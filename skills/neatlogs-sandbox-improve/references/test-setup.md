@@ -6,7 +6,7 @@ Contents: Dataset (4 bulk steps) · Field graders · Judge (only if needed) · D
 
 ## Dataset (4 bulk steps)
 
-All contract cases must come from **one dataset version**. The simplest set is one `from-traces` call with the failing traces plus traces the agent already handles correctly (your controls); both come from `ctx.json` `.traces[]`. 20–40 cases is enough; at least 40% must come from traces.
+All contract cases must come from **one dataset version**. Start from real traces: one `from-traces` call with the failing traces plus traces the agent already handles correctly (your controls), both from `ctx.json` `.traces[]`. Invent cases (from the goal and the agent's code) only to fill gaps: too few traces, too few failing cases for a proof, or goal areas no trace covers. Zero traces is allowed. 20–40 cases is enough.
 
 **1. Capture traces into a dataset** (asynchronous; there is no synchronous variant)
 
@@ -65,7 +65,7 @@ Fallback for step 3 (only if `sandbox cases expect` is unavailable): `datasets p
 
 Case rules the checks enforce:
 
-- 20–90 cases; at least 40% from traces.
+- 20–90 cases. Trace share never blocks: `cases_from_traces` always passes and reports an evidence label: Strong (≥ 40% of cases from real traces), Medium (some), Synthetic (none; suggest the user turn on tracing).
 - At least one `control` category with **3 or more** cases (inputs whose correct behavior must not change).
 - No duplicates: inputs are compared after normalisation (lowercased, punctuation and key structure stripped), so `{"a.b":"x"}` and `{"a":{"b":"x"}}`, or two inputs that differ only in case or punctuation, collide.
 - No case text in editable files (`leak`): any case may be held out.
@@ -78,11 +78,11 @@ Case rules the checks enforce:
 "graders": [{"field":"decision.needs_human","equals":"expected"}, {"field":"decision.category","equals":"expected"}]
 ```
 
-Every case needs a value for every grader field, or the `graders` check fails (unless a judge grades it). There are no format, regex or tool-call graders; put such checks in the expected fields or a judge. Cost and latency are measured by Neatlogs. With graders only (`"judges": []`, `"calibration": []`) there is no calibration step.
+A case only needs the grader fields that apply to it: cases may expect different fields (one tool returns `total`, another `eta`), and each case is graded on the fields its expected value has. A case with none of the grader fields fails the `graders` check (unless a judge grades it). There are no format, regex or tool-call graders; put such checks in the expected fields or a judge. Cost and latency are measured by Neatlogs. With graders only (`"judges": []`, `"calibration": []`) there is no calibration step.
 
 ## Judge (only for judgment calls)
 
-One binary judge per judgment failure mode: Pass/Fail definitions, three Pass and three Fail examples from working cases, a short critique before the verdict, no scales. Create it as an evaluation with an AI evaluator (`evals create --body-stdin`, `evals form set <evaluation-id> --questions-file <file>` with one `pass_fail` question; `neatlogs evals form example` prints a valid questions file). The contract lists `{"evaluationVersionId","evaluatorId"}` (all judges from one evaluation version, at most 3).
+One binary judge per judgment failure mode: Pass/Fail definitions, three Pass and three Fail examples from working cases, a short critique before the verdict, no scales. Do not create one: the API refuses `evals form set` on an AI evaluation. Reuse an AI evaluation the project already has (`/tmp/nl evals list`), otherwise stay with field graders. The contract lists `{"evaluationVersionId","evaluatorId"}` (all judges from one evaluation version, at most 3).
 
 Calibration: per judge at least 20 labels with at least 8 `Fail`, each `{"evaluatorId","caseId","output":{…},"label":"Pass"|"Fail"}`. Neatlogs adds up to 10 generated wrong outputs; the judge needs at least 90% agreement on Pass labels and 90% on wrong outputs. If it fails, fix the rubric, not the labels.
 
@@ -132,10 +132,10 @@ Other types: `conditional` (`config.conditions[] = {field, operator, value}`, `l
 |---|---|
 | `dataset` | Case ids not in that version, a non-object input, or an expected value that is not `verified`: set them with `sandbox cases expect` and use its new `datasetVersionId`. |
 | `case_count` | 20–90 cases. |
-| `cases_from_traces` | Add trace cases; hand-written cannot exceed 60%. |
+| `cases_from_traces` | Never refuses; read its evidence label (Strong / Medium / Synthetic). |
 | `controls` | Add a `control` category with at least 3 cases. |
 | `duplicates` | Remove inputs that collide after normalisation. |
 | `leak` | Remove case text from the editable files. |
-| `graders` | A case lacks a value for a grader field: set it or change the field. |
+| `graders` | A case has none of the grader fields: set an expected value for one or change the fields. |
 | `calibration_labels` / `calibration` | Add labels (20, 8 Fail) / tighten the rubric. |
 | `detections` | Missing, inactive or another project's detection: activate or replace it. |

@@ -23,7 +23,7 @@ Do not run `--help`: the commands below are complete. `/tmp/nl` is the wrapper f
 | `sandbox contract validate --body-stdin < contract.json` | Free dry run of every check: `{ok, checks[]}`. |
 | `sandbox contract submit --body-stdin --start-baseline --wait < contract.json` | Checks (and calibrates judges). With `--start-baseline` Neatlogs starts the baseline the moment it accepts, and `--wait` returns once A is measured (prints `show`, phase `candidates`). Refused: prints the contract with its checks and exits `SANDBOX_CONTRACT_REFUSED`. Without `--start-baseline`, `--wait` stops at `accepted`. Run it in the background and write the fix meanwhile. |
 | `sandbox baseline --wait` | Only if the contract was submitted without `--start-baseline`: freezes the contract, seals held-out, measures A. After `--start-baseline` it returns `CONTRACT_FROZEN`, which is fine. |
-| `sandbox candidate submit --note "<1–2000 chars>" [--run-now] [--wait] [--timeout-seconds <n>]` | Sends changed editable files from the working tree (git diff against the pinned commit). `--run-now` starts the round now instead of the 30 s gather window (use it when submitting one at a time). `--wait` prints `{phase, round, candidate}` once that candidate is scored; refused or failed exits `SANDBOX_CANDIDATE_REFUSED` / `SANDBOX_CANDIDATE_FAILED`. Without `--wait` returns the candidate (`id`, `round`, `slot`, `state`). |
+| `sandbox candidate submit --note "<1–2000 chars>" [--run-now] [--wait] [--timeout-seconds <n>]` | Sends changed editable files from the working tree (git diff against the pinned commit). `--run-now` starts the round now instead of the 30 s gather window (only for a single follow-up; to run up to 4 candidates in parallel sandboxes, omit it, submit each within 30 s, then `sandbox status --wait`). `--wait` prints `{phase, round, candidate}` once that candidate is scored; refused or failed exits `SANDBOX_CANDIDATE_REFUSED` / `SANDBOX_CANDIDATE_FAILED`. Without `--wait` returns the candidate (`id`, `round`, `slot`, `state`). |
 | `sandbox status [--wait]` | Round, baseline, every candidate's results, verdict. `--wait` returns when no candidate of `.data.round` is queued or running (use after batching candidates without `--run-now`). |
 | `sandbox finalize --candidate <uuid> --wait` | The original agent already ran on held-out at freeze, so this is faster than before. It first reruns the candidate's flipped working cases if its round never confirmed them, then runs held-out and decides. Returns `status` with `verdict`; exits `SANDBOX_FINALIZE_REFUSED` if Neatlogs releases the finalize. |
 | `sandbox pr open` | Pull request with the evidence section (`goal_met` and a repository only). |
@@ -71,6 +71,7 @@ Do not run `--help`: the commands below are complete. `/tmp/nl` is the wrapper f
 | `NOT_FOUND_OR_OPERATION_DISABLED` | 404 on a gated operation; `operationGate` names the gate (`tier-c-compute` = optional compute features). | Not a blocker: use the alternative (non-code detection, skip preview) and note it under Limitations. Only stop if a sandbox command itself returns it. |
 | `INSUFFICIENT_SCOPE` | Token lacks a scope. | Ask the user to approve a device login with the scopes in SKILL.md. |
 | `USER_TOKEN_REQUIRED` | Signed in with a non-user credential. | `auth login --device` as the user. |
+| `CLI_TOO_OLD` | `sandbox attach` refused an outdated CLI. | Run the update command in the message, then attach again. |
 | `SANDBOX_NOT_ATTACHED` | No attached session. | `sandbox attach`. |
 | `NOT_CODING_AGENT` | The experiment's brain is Neatlogs. | Stop; tell the user to create it with "your coding agent". |
 | `WRONG_PHASE` | Command does not fit the phase. | `sandbox show`, continue from its phase. |
@@ -90,6 +91,7 @@ Do not run `--help`: the commands below are complete. `/tmp/nl` is the wrapper f
 | `ALREADY_FINALIZED` | This proof attempt is already finalized. | Read the verdict; if the phase returns to candidates, improve again before the next proof on fresh hidden cases. |
 | `NOT_FINALIZED` | Report or PR before finalize. | Finalize first. |
 | `NO_REPOSITORY` | `pr open` on a local-folder agent. | Skip the PR; the evidence pack is the result. |
+| `PR_NEEDS_OWNER` | `pr open` when the owner approves pull requests themself. | Don't retry: tell the owner the run is proven and to open the PR from the experiment page. |
 | `SANDBOX_WAIT_TIMEOUT` | `--wait` ran out of time. | Run the same command again. |
 | `SANDBOX_NO_CHANGES` | No editable file differs from the pinned commit. | Edit an editable file first. |
 | `SANDBOX_PINNED_COMMIT_UNAVAILABLE` | The pinned commit is not in this git repository (or the folder is not a git repo). | `git fetch` it / run in the snapshotted folder. |

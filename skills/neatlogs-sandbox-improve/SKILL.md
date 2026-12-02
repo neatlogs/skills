@@ -11,16 +11,16 @@ You are the brain; Neatlogs is the referee. You find the failure, write the test
 
 Never run `--help` or read the OpenAPI file: commands and bodies are in [references/cli.md](references/cli.md) and [references/test-setup.md](references/test-setup.md). Every `--wait` prints `[sandbox wait] phase=… round=…` progress lines to stderr; stdout stays the JSON.
 
-1. Create the wrapper and sign in (section 1), then `/tmp/nl sandbox attach`.
+1. Create the wrapper and sign in (section 1), then `/tmp/nl sandbox attach` (`CLI_TOO_OLD`: run the update command it prints, then attach again).
 2. `/tmp/nl sandbox context --workflow <name> --traces 50 > ctx.json`: one JSON with `.show` (goal, `successCriteria`, `environment`, `limits`, `phase`), `.editableFiles[].content`, `.traces[]` (root `input`/`output`, `status`), `.detections[]`, `.errors[]`. It replaces `show`, reading files, `traces list`, per-trace `raw-spans` and `detections list`. Always pass `--workflow` (name: see section 2).
-3. Read `ctx.json`; write ~3 failure categories plus controls, and every expected value from the source of truth (policy, spec, user), never from the agent's output. Stop at ~3 categories; 20–40 cases is enough.
+3. Read `ctx.json`; write ~3 failure categories plus controls from the real traces first, inventing cases only to fill gaps (too few traces, too few failing cases, goal areas no trace covers; zero traces is allowed). Every expected value comes from the source of truth (policy, spec, user), never from the agent's output, and is exact (numbers, dates, booleans, fields) wherever derivable. Stop at ~3 categories; 20–40 cases is enough.
 4. Dataset: `datasets from-traces` → `datasets captures get <captureId>` until `completed` (gives `datasetVersionId`) → one `datasets cases` call to map `source.traceId` → `caseId`.
 5. `/tmp/nl sandbox cases expect --dataset <id> --version-id <v> --body-stdin < expected.json`: every expected value, verified, in one call. Use its new `.datasetVersionId` in the contract.
 6. Detection: reuse one from `ctx.json` `.detections[]` (`lifecycleStatus` active) or create a regex/conditional one.
 7. `sandbox contract validate` until `ok: true`, then **in the background** `/tmp/nl sandbox contract submit --body-stdin --start-baseline --wait < contract.json`. Neatlogs starts the baseline on acceptance; it returns once A is measured, or exits `SANDBOX_CONTRACT_REFUSED` naming failed checks.
 8. **While 7 waits, write the fix** (one hypothesis per category; [references/fixing.md](references/fixing.md)). Run only the targeted tests for files you changed; Neatlogs runs repo checks (`repoChecks`).
-9. `/tmp/nl sandbox candidate submit --note "<hypothesis>" --run-now --wait`: returns that candidate's scored `{phase, round, candidate:{fixes, breaks, cases, canWin, …}}`. Iterate until `canWin: true`.
-10. `/tmp/nl sandbox finalize --candidate <id> --wait`, then `/tmp/nl sandbox pr open` (repository) or `/tmp/nl sandbox report` (local folder). Final report: [references/report.md](references/report.md).
+9. Submit several distinct candidates per round (up to `limits.candidatesPerRound`, max 4): for each, edit the tree and `/tmp/nl sandbox candidate submit --note "<hypothesis>"` (no `--run-now`; all within 30 s), then `/tmp/nl sandbox status --wait` for each `{fixes, breaks, cases, canWin, …}`. Iterate until a candidate has `canWin: true`.
+10. `/tmp/nl sandbox finalize --candidate <id> --wait`, then `/tmp/nl sandbox pr open` (repository; `PR_NEEDS_OWNER`: the owner opens it from the experiment page, tell them) or `/tmp/nl sandbox report` (local folder). Final report: [references/report.md](references/report.md).
 
 Parallel, never serial: independent commands go in parallel tool calls or background jobs (`xargs -P 8`). Fall back to `traces raw-spans` / `traces payload --fields input,output` only for a trace whose `truncated` is true.
 
@@ -48,19 +48,19 @@ Work in the checkout Neatlogs pinned (`.show.environment.commit`); a local-folde
 
 ## 3. Tests and contract
 
-Method: [references/error-analysis.md](references/error-analysis.md), then [references/test-setup.md](references/test-setup.md). One dataset version holds every case (failing traces plus correctly handled controls; hand-written `datasets create` only if traces lack coverage). Field graders first; a judge only when the outcome cannot be written as fields. Copy `successCriteria` from `.show`. Validate is free; only 5 submissions per experiment.
+Method: [references/error-analysis.md](references/error-analysis.md), then [references/test-setup.md](references/test-setup.md). One dataset version holds every case (failing traces plus correctly handled controls; hand-written `datasets create` only to fill gaps the traces leave). Field graders first; each case is graded on the fields its expected value has. A judge only when an outcome cannot be written as fields. Copy `successCriteria` from `.show`. Validate is free; only 5 submissions per experiment.
 
 ## 4. Candidates
 
 - Fix the root cause of a whole category with the smallest change; the hypothesis is the `--note`.
-- `candidate submit` sends changed editable files from the working tree (max 15 files, 512 KB; no deletions; every candidate starts from the pinned commit). `--run-now` starts the round at once; omit it only to batch independent candidates within 30 s, then `sandbox status --wait`.
+- `candidate submit` sends changed editable files from the working tree (max 15 files, 512 KB; no deletions; every candidate starts from the pinned commit). `--run-now` starts the round at once; omit it to batch up to 4 distinct candidates within 30 s, then `sandbox status --wait`; use it only for a single follow-up.
 - Exit `SANDBOX_CANDIDATE_REFUSED` / `SANDBOX_CANDIDATE_FAILED`: read `refusal`, `repoChecks`, `cases[]`; change the approach.
 - Stop when a candidate has `canWin: true`, a limit is hit, or 3 rounds bring no improvement.
 
 ## 5. Finalize, PR and report
 
 - Neatlogs already ran the original agent on held-out at freeze, so finalize is faster; it still reruns a candidate's flipped cases first if its round never confirmed them. Keep 20% of the budget for it (`BUDGET_EXHAUSTED`). `SANDBOX_FINALIZE_REFUSED`: pick another `canWin` candidate or submit a new one.
-- Report the verdict exactly; "Better, not proven" (`not_confirmed`) is a valid result, never a success. `goal_met` with a repository: `pr open`. A local folder (`NO_REPOSITORY`): the proof report is the result.
+- Report the verdict exactly; "Better, not proven" (`not_confirmed`) is a valid result, never a success. `goal_met` with a repository: `pr open`, unless it answers `PR_NEEDS_OWNER` (the owner approves pull requests themself: tell them to open it from the experiment page; never retry). A local folder (`NO_REPOSITORY`): the proof report is the result.
 - With the user, use the plain words in [references/report.md](references/report.md) (hidden cases, practice cases, your agent today, idea, test, proof), not the JSON names.
 
 ## Rules that protect the evidence

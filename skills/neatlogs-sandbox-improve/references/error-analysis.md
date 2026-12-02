@@ -33,6 +33,7 @@ For a cost or latency goal, sort by `totalCostUsd` / `durationMs` and read where
 | Billing vs account confused | 3 | judgment |
 
 - Stop once about 3 categories cover the failures you read; do not keep sampling for completeness.
-- **bug** and **prompt** categories get field graders; only **judgment** needs a judge.
+- **bug** and **prompt** categories get field graders; a **judgment** category gets field graders too wherever the outcome can be written as fields.
 - Keep the trace ids per category: they become `traceIds` for `datasets from-traces` and the contract's `categories`.
 - Also note traces the agent handles correctly: they become control cases.
+- Few or no traces: still proceed. Invent cases from the goal and the agent's code to fill the gaps; with none from traces the evidence label is Synthetic, so tell the user to turn on tracing.
