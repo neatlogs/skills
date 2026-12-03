@@ -1,0 +1,3 @@
+# Codex: this skill submits work to an external service and opens pull requests,
+# so it runs only when the user invokes it (the pasted Neatlogs prompt names it).
+allow_implicit_invocation: false
