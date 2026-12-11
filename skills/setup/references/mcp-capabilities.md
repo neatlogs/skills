@@ -44,7 +44,7 @@ For a copy-prompt or standalone session, use `npx neatlogs-cli setup-key` with t
 3. Call `run_write_action` with that invocation ID. If the reply is lost or uncertain, recover it with `get_action_result` for the same ID. Keep the same local request and idempotency key across retries. If the invocation expires while the local request is still available, prepare with the same arguments and use the replacement invocation for result recovery. Avoid a fresh credential request while the outcome is unknown.
 4. Pipe JSON with `projectId`, the local request's `nonce`, `wrappedReplayKey` from preparation, and `response` set to the JSON action reply's `value` into `"$NEATLOGS_SETUP_CLI_NODE" "$NEATLOGS_SETUP_CLI_ENTRY" setup-key apply --ingest --project <project-uuid>`. The helper decrypts and writes `NEATLOGS_INGEST_KEY` locally and returns confirmation. Wire the app's direct HTTP request to this variable and verify with a real run.
 
-Use the active MCP connection. If consent is needed, continue after the coding agent's built-in authorization completes. Report a deployed-catalog, permission or local configuration blocker only when the agent cannot resolve it. Never ask the user to create or copy a credential and never read the plaintext key into model context.
+Use the plugin's NeatLogs MCP server, which runs through the CLI's sign-in. If it reports that the user is not signed in, ask them to run `npx neatlogs-cli` in a terminal, then retry. Report a deployed-catalog, permission or local configuration blocker only when the agent cannot resolve it. Never ask the user to create or copy a credential and never read the plaintext key into model context.
 
 ## Verification needs
 

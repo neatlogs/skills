@@ -1,19 +1,174 @@
 {
   "hooks": {
-    "SessionStart": [{"matcher":"","hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"}]}],
-    "UserPromptSubmit": [{"matcher":"","hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"}]}],
-    "PreToolUse": [{"matcher":"","hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"}]}],
-    "PostToolUse": [{"matcher":"","hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"}]}],
-    "PostToolUseFailure": [{"matcher":"","hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"}]}],
-    "SubagentStart": [{"matcher":"","hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"}]}],
-    "SubagentStop": [{"matcher":"","hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"}]}],
-    "TaskCreated": [{"matcher":"","hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"}]}],
-    "TaskCompleted": [{"matcher":"","hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"}]}],
-    "PermissionDenied": [{"matcher":"","hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"}]}],
-    "Stop": [{"matcher":"","hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"}]}],
-    "StopFailure": [{"matcher":"","hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"}]}],
-    "SessionEnd": [{"matcher":"","hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"}]}],
-    "PostCompact": [{"matcher":"","hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"}]}],
-    "InstructionsLoaded": [{"matcher":"","hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"}]}]
+    "SessionStart": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"
+          }
+        ]
+      }
+    ],
+    "TaskCreated": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"
+          }
+        ]
+      }
+    ],
+    "TaskCompleted": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"
+          }
+        ]
+      }
+    ],
+    "PermissionDenied": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"
+          },
+          {
+            "type": "command",
+            "command": "if [ -n \"$NEATLOGS_SETUP_KEY_DIR\" ]; then \"$NEATLOGS_SETUP_CLI_NODE\" \"$NEATLOGS_SETUP_CLI_ENTRY\" setup-gate; fi",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"
+          }
+        ]
+      }
+    ],
+    "PostCompact": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"
+          }
+        ]
+      }
+    ],
+    "InstructionsLoaded": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" claude; fi"
+          }
+        ]
+      }
+    ]
   }
 }

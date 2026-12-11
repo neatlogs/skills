@@ -1,8 +1,8 @@
 # Choose the NeatLogs project
 
-Use the NeatLogs MCP server named in the setup invocation when provided. Otherwise, use the agent's authorized NeatLogs user MCP connection at `https://ingest.neatlogs.com/mcp/user`, including an existing connection under a custom name.
+Use the plugin's NeatLogs MCP server. It runs through the NeatLogs CLI's own sign-in, so the agent never signs in itself, and it connects to the user's region. If a call reports that the user is not signed in, ask them to run `npx neatlogs-cli` in a terminal, then retry. Never ask the user for a token or key.
 
-Call `get_execution_identity` on the existing connection before the first cloud action. When the host reports that authorization is required, use its native MCP sign-in and resume after authorization. If the server is missing, use the coding agent's supported remote MCP connection flow. Separate permission errors, pending workspace approval and connection failures from missing authorization.
+Call `get_execution_identity` before the first cloud action. Separate permission errors, pending workspace approval and connection failures from a missing sign-in.
 
 Use `describe_action`, `prepare_action`, and the advertised read runner. Negotiate the catalog as specified by the server.
 
