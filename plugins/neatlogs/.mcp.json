@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "NeatLogs": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "if [ -n \"$NEATLOGS_SETUP_CLI_ENTRY\" ]; then exec \"$NEATLOGS_SETUP_CLI_NODE\" \"$NEATLOGS_SETUP_CLI_ENTRY\" mcp-proxy; else exec npx -y neatlogs-cli mcp-proxy; fi"
+      ]
+    }
+  }
+}

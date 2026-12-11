@@ -20,15 +20,14 @@ export NEATLOGS_INGEST_URL=https://eu.ingest.neatlogs.com
 export NEATLOGS_INGEST_URL=https://ingest.neatlogs.com
 ```
 
-Authenticate with a Neatlogs write key in either `x-api-key` or `Authorization: Bearer ...`. When using a write key, include the target project name in the root-level `project` field.
+Use an ingest key in `x-api-key` or `Authorization: Bearer ...`. The setup handoff configures a managed project ingest key (`nli_…`) in the app's server-side `NEATLOGS_INGEST_KEY` variable. When reusing a personal write key (`nlw_…`), use the app's existing key reference and include the target project name in the root-level `project` field.
 
 ```bash
 curl -X POST "$NEATLOGS_INGEST_URL/v1/trace" \
   -H "Content-Type: application/json" \
-  -H "x-api-key: $NEATLOGS_WRITE_KEY" \
+  -H "x-api-key: $NEATLOGS_INGEST_KEY" \
   -d '{
     "name": "answer-question",
-    "project": "my-project",
     "children": [
       {
         "name": "retrieve-context",

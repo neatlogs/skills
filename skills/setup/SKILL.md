@@ -1,0 +1,40 @@
+---
+name: setup
+description: Set up or repair NeatLogs tracing for a selected application workflow, using the matching existing SDK or ingest skill and verifying its real finalized trace. Use for /neatlogs:setup; not for changing application behavior or evaluating answer quality.
+metadata:
+  status: draft
+---
+
+# NeatLogs setup
+
+This skill routes to one phase at a time. The user's coding agent discovers and instruments the selected production workflow, then verifies a real run with `/neatlogs:verify`.
+
+## Rules for every phase
+
+- **Ask through the choice tool.** Every decision the user makes goes through Claude Code's `AskUserQuestion` or Codex's `request_user_input` when available. Put the recommended option first and label it "(Recommended)". Offer 2–5 concrete options, one decision per question, each with a one-line reason grounded in the code. Use free text only for answers only the user knows, such as an entry point you could not find. Without a choice tool, show the same numbered options and wait for an explicit pick.
+- **Do the work yourself.** Complete every step with the CLI helpers and your own tools. Ask only for choices, permissions, or inputs you cannot obtain. Never ask the user to create, fetch or copy a key.
+- **Reuse what is settled.** Reuse the application, workflow, project and authorization named in the invocation. Do not repeat a finished phase unless source or configuration changed.
+- **Be brief.** Report findings and decisions in a sentence or two. Never print key values.
+
+Read [trace semantics](references/trace-semantics.md) before editing and [MCP capabilities](references/mcp-capabilities.md) before cloud actions.
+
+## Route by mode
+
+Read the first word of the arguments:
+
+| Mode | Run |
+|---|---|
+| (none) or a workflow name | Discover → Route → Instrument → Verify |
+| `inspect` | Verify only |
+| `update-sdk` | Update the declared NeatLogs SDK below, then stop |
+
+To run a phase, open its file and follow it, keeping the arguments. In Claude Code you can also invoke it with the Skill tool.
+
+1. [Discover](../setup-discover/SKILL.md): find the application and workflow, and map the path.
+2. [Route](../setup-route/SKILL.md): choose SDK, OpenTelemetry or direct HTTP, then configure the project key.
+3. [Instrument](../setup-instrument/SKILL.md): apply the smallest complete change and check it.
+4. [Verify](../verify/SKILL.md): run the real workflow and check the finalized trace.
+
+## Update the SDK
+
+Inspect the selected package, update only its NeatLogs dependency and lockfile with the app's package manager and constraints, review the diff, then report the resulting version or blocker.
