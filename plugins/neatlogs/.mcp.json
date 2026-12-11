@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "NeatLogs": {
+      "type": "http",
+      "url": "https://ingest.neatlogs.com/mcp/user"
+    }
+  }
+}

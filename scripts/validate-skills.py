@@ -363,13 +363,32 @@ def validate_plugin_metadata(skill_names: set[str], errors: list[str]) -> None:
                 f"{marketplace_path.relative_to(ROOT)}: duplicate plugin {name!r}"
             )
         seen.add(name)
-        if name not in skill_names:
+        expected_version = version
+        if name == "neatlogs":
+            source = ROOT / "plugins" / "neatlogs"
+            manifest_path = source / ".claude-plugin" / "plugin.json"
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                expected_version = str(manifest.get("version", ""))
+            except (OSError, json.JSONDecodeError) as exc:
+                errors.append(f"neatlogs plugin manifest is unreadable: {exc}")
+                continue
+            if not SEMVER.fullmatch(expected_version):
+                errors.append(f"neatlogs plugin version {expected_version!r} is not x.y.z")
+            if (
+                entry.get("source") != "./plugins/neatlogs"
+                or (source / "skills").resolve() != ROOT / "skills"
+                or not {"setup", "verify"} <= skill_names
+                or not (source / ".mcp.json").is_file()
+            ):
+                errors.append("neatlogs plugin must bundle the shared skills, setup, verify and MCP")
+        elif name not in skill_names:
             errors.append(
                 f"{marketplace_path.relative_to(ROOT)}: plugin {name!r} has no skill directory"
             )
-        if str(entry.get("version", "")) != version:
+        if str(entry.get("version", "")) != expected_version:
             errors.append(
-                f"{marketplace_path.relative_to(ROOT)}: plugin {name!r} version must equal {version}"
+                f"{marketplace_path.relative_to(ROOT)}: plugin {name!r} version must equal {expected_version}"
             )
 
 

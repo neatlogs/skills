@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "SessionStart": [{"hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" codex; fi","timeout":5}]}],
+    "SessionEnd": [{"hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" codex; fi","timeout":3}]}],
+    "UserPromptSubmit": [{"hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" codex; fi","timeout":5}]}],
+    "PreToolUse": [{"hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" codex; fi","timeout":5}]}],
+    "PermissionRequest": [{"hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" codex; fi","timeout":30,"async":true}]}],
+    "PostToolUse": [{"hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" codex; fi","timeout":30,"async":true}]}],
+    "PreCompact": [{"hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" codex; fi","timeout":30,"async":true}]}],
+    "PostCompact": [{"hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" codex; fi","timeout":30,"async":true}]}],
+    "SubagentStart": [{"hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" codex; fi","timeout":5}]}],
+    "SubagentStop": [{"hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" codex; fi","timeout":30,"async":true}]}],
+    "Stop": [{"hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" codex; fi","timeout":30,"async":true}]}],
+    "Interrupt": [{"hooks":[{"type":"command","command":"if [ -n \"$NEATLOGS_SETUP_TRACE_KEY_FILE\" ]; then \"$NEATLOGS_SETUP_TRACE_NODE\" \"$NEATLOGS_SETUP_TRACE_HOOK\" codex; fi","timeout":3}]}]
+  }
+}

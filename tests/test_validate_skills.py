@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,45 @@ SPEC = importlib.util.spec_from_file_location(
 assert SPEC and SPEC.loader
 VALIDATOR = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(VALIDATOR)
+
+
+@pytest.mark.parametrize(
+    ("editor", "manifest_path"),
+    [
+        ("claude", ROOT / "plugins/neatlogs/hooks/hooks.json"),
+        ("codex", ROOT / "hooks/codex.json"),
+    ],
+)
+def test_setup_tracing_hooks_are_scoped_to_cli_launches(
+    editor: str, manifest_path: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    claude_plugin = json.loads((ROOT / "plugins/neatlogs/.claude-plugin/plugin.json").read_text())
+    codex_plugin = json.loads((ROOT / "plugin.json").read_text())
+    assert claude_plugin["version"] == codex_plugin["version"]
+    if editor == "codex":
+        assert ROOT / codex_plugin["extensions"]["com.openai"]["hooks"] == manifest_path
+        assert not (ROOT / "hooks/hooks.json").exists()
+    events = json.loads(manifest_path.read_text())["hooks"]
+    assert {"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SessionEnd"} <= set(events)
+
+    # A normal agent session can have a customer key without enabling these hooks.
+    monkeypatch.delenv("NEATLOGS_SETUP_TRACE_KEY_FILE", raising=False)
+    monkeypatch.setenv("NEATLOGS_API_KEY", "test-application-key")
+    monkeypatch.setenv("NEATLOGS_SETUP_TRACE_NODE", "/bin/sh")
+    marker = tmp_path / "ran"
+    runner = tmp_path / "setup-trace-hook"
+    runner.write_text(f'printf "%s" "$1" > "{marker}"')
+    monkeypatch.setenv("NEATLOGS_SETUP_TRACE_HOOK", str(runner))
+    for groups in events.values():
+        for group in groups:
+            for hook in group["hooks"]:
+                subprocess.run(["/bin/sh", "-c", hook["command"]], check=True)
+    assert not marker.exists()
+
+    monkeypatch.setenv("NEATLOGS_SETUP_TRACE_KEY_FILE", str(tmp_path / "key"))
+    command = events["PostToolUse"][0]["hooks"][0]["command"]
+    subprocess.run(["/bin/sh", "-c", command], check=True)
+    assert marker.read_text() == editor
 
 
 def guidance(language: str) -> str:
