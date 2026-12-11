@@ -36,6 +36,4 @@ Use applicable kinds from existing references: WORKFLOW, AGENT, CHAIN, TASK, LLM
 
 ## Finalized tree
 
-Compare normalized and finalized spans by ID for the exact trace. The finalizer can deduplicate repeated deliveries, filter non-actionable HTTP spans, suppress spans explicitly marked by their source, and omit unsupported leaf spans with empty I/O, no error, and no children. An HTTP span is actionable when it records an error status, a response code of 400 or higher, or an error type or message. Finalization can also attach surviving children to a retained parent when it omits an intermediate span.
-
-Use the backend's decision for that span and revision when available. Otherwise, use the rules above only where the relevant fields and span relationships are known. Check coverage against the application's exercised path and the span's own evidence. A span kind alone cannot establish why it is absent. If the raw read cannot be tied to the finalized revision, report the observed difference and the missing evidence.
+NeatLogs processing hides, merges and reparents some spans on purpose. [How NeatLogs turns received spans into the finalized trace](../../verify/references/finalized-trace.md) lists what is expected, so verification doesn't report designed behavior as a gap. A span kind alone never explains an absence: check the span's own evidence for that revision. If the received data can't be tied to the finalized revision, report the observed difference and the missing evidence.
