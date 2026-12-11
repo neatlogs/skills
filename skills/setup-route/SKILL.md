@@ -36,7 +36,7 @@ The SDK uses the **project key** in `NEATLOGS_API_KEY`. Direct HTTP uses an **in
 - **SDK or OTLP, opened by the CLI:** the CLI already holds the project key. Run `"$NEATLOGS_SETUP_CLI_NODE" "$NEATLOGS_SETUP_CLI_ENTRY" setup-key write --project <project-uuid> --destination <absolute-env-file>`. It writes `NEATLOGS_API_KEY` and returns only a confirmation. For OTLP, reference that variable from the exporter's existing header configuration.
 - **SDK without a held key:** follow [the project key handoff](../setup/references/mcp-capabilities.md#configure-the-selected-project-key).
 - **Direct HTTP, opened by the CLI:** run `"$NEATLOGS_SETUP_CLI_NODE" "$NEATLOGS_SETUP_CLI_ENTRY" setup-key write --ingest --project <project-uuid> --destination <absolute-env-file>`. The CLI creates an ingest key with its own sign-in and writes `NEATLOGS_INGEST_KEY`. It reuses a valid key already in that file.
-- **Direct HTTP without the CLI:** follow [the ingest key handoff](../setup/references/mcp-capabilities.md#configure-the-direct-http-ingest-key).
+- **Direct HTTP without the CLI:** ask the user to run `npx neatlogs-cli` from the application directory; [the ingest key step](../setup/references/mcp-capabilities.md#configure-the-direct-http-ingest-key) needs the CLI.
 
 Report which file changed and whether a running process needs a restart. If a key cannot be configured, report the exact blocker and stop before editing code.
 
