@@ -4,7 +4,7 @@
       "command": "sh",
       "args": [
         "-c",
-        "if [ -n \"$NEATLOGS_SETUP_CLI_ENTRY\" ]; then exec \"$NEATLOGS_SETUP_CLI_NODE\" \"$NEATLOGS_SETUP_CLI_ENTRY\" mcp-proxy; else exec npx -y neatlogs-cli mcp-proxy; fi"
+        "if [ -n \"$NEATLOGS_SETUP_CLI_ENTRY\" ]; then exec \"$NEATLOGS_SETUP_CLI_NODE\" \"$NEATLOGS_SETUP_CLI_ENTRY\" mcp-proxy; fi; f=\"${XDG_CONFIG_HOME:-$HOME/.config}/neatlogs/cli-entry\"; if [ -r \"$f\" ]; then { read -r n; read -r e; } < \"$f\"; if [ -x \"$n\" ] && [ -f \"$e\" ]; then exec \"$n\" \"$e\" mcp-proxy; fi; fi; echo \"NeatLogs CLI not found. Run setup once with the NeatLogs CLI (see its README), then restart the agent.\" >&2; exit 1"
       ]
     }
   }

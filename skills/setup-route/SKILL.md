@@ -27,15 +27,15 @@ Choose from capture confirmed on this path; a package in a manifest is only a le
 
 ## 2. Confirm the project
 
-When setup was opened by `npx neatlogs-cli`, the invocation names the project the user already chose. Use it. Otherwise follow [project selection](../setup/references/project-selection.md). Confirm the region from the project's deployment configuration.
+When setup was opened by the NeatLogs CLI, the invocation names the project the user already chose. Use it. Otherwise follow [project selection](../setup/references/project-selection.md). Confirm the region from the project's deployment configuration.
 
 ## 3. Configure the key
 
 The SDK uses the **project key** in `NEATLOGS_API_KEY`. Direct HTTP uses an **ingest key** in `NEATLOGS_INGEST_KEY`. An existing OTLP exporter sends the project key as `x-api-key`. Reuse a key the app already has for this project. Write a new key into the server-side environment file the app already loads, Git-ignored and inside the app.
 
-- **SDK or OTLP:** the CLI writes the project key. Opened by the CLI, run `"$NEATLOGS_SETUP_CLI_NODE" "$NEATLOGS_SETUP_CLI_ENTRY" setup-key write --project <project-uuid> --destination <absolute-env-file>`; in a standalone session run `npx neatlogs-cli setup-key write` with the same options from the application directory. It writes `NEATLOGS_API_KEY` and returns only a confirmation. See [configure the selected project key](../setup/references/mcp-capabilities.md#configure-the-selected-project-key). For OTLP, reference that variable from the exporter's existing header configuration.
+- **SDK or OTLP:** the CLI writes the project key. Opened by the CLI, run `"$NEATLOGS_SETUP_CLI_NODE" "$NEATLOGS_SETUP_CLI_ENTRY" setup-key write --project <project-uuid> --destination <absolute-env-file>`; in a standalone session run `neatlogs-local setup-key write` with the same options from the application directory. It writes `NEATLOGS_API_KEY` and returns only a confirmation. See [configure the selected project key](../setup/references/mcp-capabilities.md#configure-the-selected-project-key). For OTLP, reference that variable from the exporter's existing header configuration.
 - **Direct HTTP, opened by the CLI:** run `"$NEATLOGS_SETUP_CLI_NODE" "$NEATLOGS_SETUP_CLI_ENTRY" setup-key write --ingest --project <project-uuid> --destination <absolute-env-file>`. The CLI creates an ingest key with its own sign-in and writes `NEATLOGS_INGEST_KEY`. It reuses a valid key already in that file.
-- **Direct HTTP without the CLI:** ask the user to run `npx neatlogs-cli` from the application directory; [the ingest key step](../setup/references/mcp-capabilities.md#configure-the-direct-http-ingest-key) needs the CLI.
+- **Direct HTTP without the CLI:** run the same command with `neatlogs-local` from the application directory; [the ingest key step](../setup/references/mcp-capabilities.md#configure-the-direct-http-ingest-key) needs the CLI.
 
 Report which file changed and whether a running process needs a restart. If a key cannot be configured, report the exact blocker and stop before editing code.
 

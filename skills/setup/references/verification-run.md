@@ -2,7 +2,7 @@
 
 Use the entry point, emitted root span name, and representative inputs selected during setup. Exercise one turn at a time. Use the SDK's generated trace IDs and the app's native session ID. Complete each turn's capture before exercising the next. App or exporter output can identify a run even when the NeatLogs browser is unavailable.
 
-The examples use the CLI paths inherited by a coding agent launched from `npx neatlogs-cli`. In a copy-prompt or standalone session, replace `"$NEATLOGS_SETUP_CLI_NODE" "$NEATLOGS_SETUP_CLI_ENTRY"` with `npx neatlogs-cli`. The coding agent runs these local commands.
+The examples use the CLI paths inherited by a coding agent launched from the NeatLogs CLI. In a copy-prompt or standalone session, replace `"$NEATLOGS_SETUP_CLI_NODE" "$NEATLOGS_SETUP_CLI_ENTRY"` with `neatlogs-local`, the command a source install of the CLI provides. The coding agent runs these local commands.
 
 ## App already running
 
