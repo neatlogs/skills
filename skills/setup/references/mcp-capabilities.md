@@ -9,7 +9,7 @@ The replacement CLI and MCP should use the same backend operations. Installed ol
 | Capability | Minimum result | Current support / remaining work |
 | --- | --- | --- |
 | Execution and target context | Authenticated actor, permitted organizations/projects, selected project/environment and region; no secret values | Existing identity/project actions; use their current authorization and selection rules. Browser login/signup is handled by the CLI/host rather than an LLM tool. |
-| Ingestion credential | The key required by the selected transport and configured locally | The encrypted local helper writes the project's key for SDK setup and delivers managed ingest keys for direct HTTP through the existing credential action. |
+| Ingestion credential | The key required by the selected transport and configured locally | The CLI writes the project key for SDK setup and managed ingest keys for direct HTTP. Both exports are client-wrapped and need the CLI's local custody; the agent only receives a confirmation. |
 
 Application discovery, source inspection, naming, local edits and execution are coding-agent capabilities, not additional MCP tools. Source SDK/reference content comes from the installed matching skills and maintained documentation.
 
@@ -25,13 +25,12 @@ Reuse the required key if it is already configured for this destination. For SDK
 
 ## Configure the selected project key
 
-When `npx neatlogs-cli` opened setup, the CLI already holds the selected project's key: use `setup-key write` as the Route phase describes. Use the handoff below for copy-prompt or standalone sessions, or when the helper reports `PROJECT_KEY_NOT_HELD`. Use this handoff when the selected route uses the project's existing key (`NEATLOGS_API_KEY`) and the app lacks a compatible credential. Identify the local environment file the app already loads. The CLI helper supports untracked, Git-ignored `.env` files and preserves existing entries. If a new local file is needed, add its exact path to the repository's local Git excludes before writing a secret.
+The CLI writes the project key; the agent never handles it. Use this when the selected route uses the project's existing key (`NEATLOGS_API_KEY`) and the app lacks a compatible credential. Identify the local environment file the app already loads. The CLI accepts an untracked, Git-ignored `.env` file inside the application and preserves existing entries. If a new local file is needed, add its exact path to the repository's local Git excludes first.
 
-1. In a session launched by `npx neatlogs-cli`, run `"$NEATLOGS_SETUP_CLI_NODE" "$NEATLOGS_SETUP_CLI_ENTRY" setup-key request --project <project-uuid> --destination <absolute-path>`. In a copy-prompt or standalone session use `npx neatlogs-cli setup-key request --standalone <absolute-app-directory> --project <project-uuid> --destination <absolute-path>`. If it reports `already_configured`, confirm the existing configuration belongs to the selected project before proceeding.
-2. Describe and execute `post_api_v1_public_project_key_handoff` through the authorized user MCP catalog using the runner reported by the descriptor. Set `x-project-id` to the selected project. Pass `recipientPublicKey` and `nonce` from the local request in the body. The action requires `access:write` and permission to manage keys for that project.
-3. Pipe only the returned `data` object (`projectId`, `nonce`, `ciphertext`) as JSON on stdin to `"$NEATLOGS_SETUP_CLI_NODE" "$NEATLOGS_SETUP_CLI_ENTRY" setup-key apply --project <project-uuid>`. In a standalone session use `npx neatlogs-cli setup-key apply --project <project-uuid> --session <session-returned-by-request>`. Report the helper's confirmation and destination. The helper decrypts and writes the key locally.
+- **Opened by `npx neatlogs-cli`:** run `"$NEATLOGS_SETUP_CLI_NODE" "$NEATLOGS_SETUP_CLI_ENTRY" setup-key write --project <project-uuid> --destination <absolute-env-file>`. The CLI already holds the selected project's key.
+- **Copy-prompt or standalone session:** from the application directory, run `npx neatlogs-cli setup-key write --project <project-uuid> --destination <absolute-env-file>`. The CLI signs in with its own session, takes a single-use, five-minute handoff authorization bound to that sign-in, the project and a fresh recipient key, then receives the key through its local custody channel. If it reports that the user is not signed in, ask them to run `npx neatlogs-cli` in a terminal, then retry.
 
-If the deployed action, permission or supported local environment is missing, report the specific blocker. Preserve the user's configuration and keep key values out of chat and tool output.
+Both forms write `NEATLOGS_API_KEY` and return only a confirmation: status, file and variable name. `already_configured` means the file already has a value; confirm it belongs to the selected project. Never call the project key handoff actions yourself, never read the key into context and never ask the user to copy it. If the command reports a permission or configuration blocker, report it exactly.
 
 ## Configure the direct HTTP ingest key
 
@@ -41,7 +40,7 @@ Use the plugin's NeatLogs MCP server, which runs through the CLI's sign-in. If i
 
 ## Verification needs
 
-Use `get_api_v1_public_traces_traceId_inspect_setup` as the verification action through the existing user-MCP catalog and `run_read_action`. Its current contract returns a bounded canonical finalized page, the recorded end-user and SDK-session IDs on the first page, and an optional selected-span preview or full input/output field at the same revision. Extend this action to return the remaining verification evidence below. The backend should reuse its existing trace, payload, pricing and diagnostic readers. These rows describe evidence within the verification flow.
+Use `get_api_v1_public_traces_traceId_inspect_setup` as the verification action through the existing user-MCP catalog and `run_read_action`. Its current contract returns a bounded canonical finalized page, the recorded end-user and SDK-session IDs on the first page, and an optional selected-span preview at the same revision. Full input or output comes from `get_api_v1_public_traces_traceId_spans_spanId_payload` with `revision` set to the inspected finalized revision, which keeps the archive checks and read quota of that action. Extend this action to return the remaining verification evidence below. The backend should reuse its existing trace, payload, pricing and diagnostic readers. These rows describe evidence within the verification flow.
 
 Use the trace IDs from [real-run capture](verification-run.md). When the deployed catalog supports it, use the exact `verificationMarker` filter on `get_api_v1_public_traces` for an app launched with a temporary marker. A process marker scopes candidates to the launch. Each turn still needs its own trace ID.
 

@@ -1,5 +1,5 @@
 {
   "name": "neatlogs",
-  "version": "1.2.27",
+  "version": "1.2.28",
   "description": "Set up application tracing and verify finalized traces in NeatLogs."
 }
