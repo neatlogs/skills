@@ -122,14 +122,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Plugin-only skills (contracts/plugin-only-skills.json) need sibling skills and the plugin's MCP.
+          python scripts/validate-skills.py --list-standalone > "$RUNNER_TEMP/standalone-skills.txt"
+          test -s "$RUNNER_TEMP/standalone-skills.txt"
           cd skills
-          for dir in */; do
-            if [[ -f "${dir}SKILL.md" ]]; then
-              skill_id="${dir%/}"
-              zip -qr "${skill_id}.zip" "$dir"
-              unzip -tq "${skill_id}.zip"
-            fi
-          done
+          while read -r skill_id; do
+            zip -qr "${skill_id}.zip" "${skill_id}/"
+            unzip -tq "${skill_id}.zip"
+          done < "$RUNNER_TEMP/standalone-skills.txt"
 
       - name: Generate skill-menu.json
         if: steps.plan.outputs.action == 'publish'
@@ -141,15 +141,14 @@ jobs:
           cd skills
           base="https://github.com/neatlogs/skills/releases/latest/download"
           entries=""
-          for dir in */; do
-            [[ -f "${dir}SKILL.md" ]] || continue
-            skill_id="${dir%/}"
+          while read -r skill_id; do
+            dir="${skill_id}/"
             name=$(grep -m1 '^description:' "${dir}SKILL.md" | sed 's/^description:[[:space:]]*//' | tr -d '"' | cut -c1-80)
             [[ -n "$name" ]] || name="$skill_id"
             name=$(printf '%s' "$name" | sed 's/\\/\\\\/g; s/"/\\"/g')
             [[ -z "$entries" ]] || entries="${entries},"
             entries="${entries}{\"id\":\"${skill_id}\",\"name\":\"${name}\",\"downloadUrl\":\"${base}/${skill_id}.zip\"}"
-          done
+          done < "$RUNNER_TEMP/standalone-skills.txt"
           printf '{"version":"%s","categories":{"setup":[%s]}}' "$SKILLS_VERSION" "$entries" > skill-menu.json
           python3 -m json.tool skill-menu.json >/dev/null
 

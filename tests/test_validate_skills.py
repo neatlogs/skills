@@ -21,19 +21,20 @@ SPEC.loader.exec_module(VALIDATOR)
 @pytest.mark.parametrize(
     ("editor", "manifest_path"),
     [
-        ("claude", ROOT / "plugins/neatlogs/hooks/hooks.json"),
-        ("codex", ROOT / "hooks/codex.json"),
+        ("claude", ROOT / "plugins/neatlogs/hooks/claude.json"),
+        ("codex", ROOT / "plugins/neatlogs/hooks/codex.json"),
     ],
 )
 def test_setup_tracing_hooks_are_scoped_to_cli_launches(
     editor: str, manifest_path: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     claude_plugin = json.loads((ROOT / "plugins/neatlogs/.claude-plugin/plugin.json").read_text())
-    codex_plugin = json.loads((ROOT / "plugin.json").read_text())
+    codex_plugin = json.loads((ROOT / "plugins/neatlogs/plugin.json").read_text())
     assert claude_plugin["version"] == codex_plugin["version"]
-    if editor == "codex":
-        assert ROOT / codex_plugin["extensions"]["com.openai"]["hooks"] == manifest_path
-        assert not (ROOT / "hooks/hooks.json").exists()
+    plugin_root = ROOT / "plugins/neatlogs"
+    hooks_path = codex_plugin["extensions"]["com.openai"]["hooks"] if editor == "codex" else claude_plugin["hooks"]
+    assert (plugin_root / hooks_path).resolve() == manifest_path.resolve()
+    assert not (plugin_root / "hooks/hooks.json").exists()
     events = json.loads(manifest_path.read_text())["hooks"]
     assert {"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SessionEnd"} <= set(events)
 
@@ -346,3 +347,58 @@ def test_go_skill_uses_private_provider_adk_integration() -> None:
     assert "nladk.Run" in combined
     assert "These helpers do not create HTTP spans" in combined
     assert "deprecated and non-functional" not in combined
+
+
+def test_version_groups_are_explicit_and_consistent() -> None:
+    import sys
+    sys.path.insert(0, str(ROOT / "scripts" / "release"))
+    from versions import VERSION_GROUPS, group_versions
+
+    assert set(VERSION_GROUPS) == {"skills", "neatlogs-plugin-preview"}
+    for group in VERSION_GROUPS:
+        assert len({value for _, value in group_versions(ROOT, group)}) == 1, group
+    released = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text())
+    assert "neatlogs" not in {entry["name"] for entry in released["plugins"]}
+
+
+def test_set_group_version_updates_every_file_in_the_group(tmp_path: Path) -> None:
+    import shutil
+    import sys
+    sys.path.insert(0, str(ROOT / "scripts" / "release"))
+    from versions import VERSION_GROUPS, group_versions, set_group_version
+
+    for relative in VERSION_GROUPS["skills"]:
+        (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / relative, tmp_path / relative)
+    set_group_version(tmp_path, "skills", "9.8.7")
+    assert {value for _, value in group_versions(tmp_path, "skills")} == {"9.8.7"}
+
+
+def test_standalone_packages_exclude_plugin_only_skills() -> None:
+    standalone = set(VALIDATOR.standalone_skills())
+    plugin_only = VALIDATOR.plugin_only_skills()
+    assert standalone and not standalone & plugin_only
+    for name in standalone:
+        assert not VALIDATOR.links_outside(ROOT / "skills" / name), name
+    assert VALIDATOR.links_outside(ROOT / "skills" / "setup")
+
+
+def test_codex_manifests_match_the_published_agent_plugin_schemas() -> None:
+    for manifest, schema in (("mcp.json", "agent-plugins-mcp-1.0.0.json"), ("plugin.json", "agent-plugins-plugin-1.0.0.json")):
+        validator = Draft202012Validator(json.loads((ROOT / "contracts/schemas" / schema).read_text()))
+        assert not list(validator.iter_errors(json.loads((ROOT / "plugins/neatlogs" / manifest).read_text())))
+    server = json.loads((ROOT / "plugins/neatlogs/mcp.json").read_text())["mcpServers"]["NeatLogs"]
+    assert server["type"] == "stdio"
+
+
+def test_preview_marketplace_build_is_self_contained(tmp_path: Path) -> None:
+    out = tmp_path / "preview"
+    subprocess.run(["python3", str(ROOT / "scripts/build-preview-marketplace.py"), "--out", str(out)], check=True)
+    plugin = out / "neatlogs"
+    assert not [path for path in plugin.rglob("*") if path.is_symlink()]
+    assert (plugin / "skills/setup/SKILL.md").is_file() and (plugin / "skills/verify/SKILL.md").is_file()
+    for name in ("plugin.json", "mcp.json", ".mcp.json", ".claude-plugin/plugin.json", "hooks/claude.json", "hooks/codex.json"):
+        assert (plugin / name).is_file(), name
+    assert json.loads((out / ".claude-plugin/marketplace.json").read_text())["plugins"][0]["source"] == "./neatlogs"
+    # Rebuilding replaces only a folder this script created.
+    subprocess.run(["python3", str(ROOT / "scripts/build-preview-marketplace.py"), "--out", str(out)], check=True)

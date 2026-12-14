@@ -1,5 +1,6 @@
 {
   "name": "neatlogs",
   "version": "1.2.30",
-  "description": "Set up application tracing and verify finalized traces in NeatLogs."
+  "description": "Set up application tracing and verify finalized traces in NeatLogs.",
+  "hooks": "./hooks/claude.json"
 }

@@ -1,0 +1,19 @@
+{
+  "name": "neatlogs",
+  "metadata": {
+    "description": "Preview of the unified NeatLogs plugin. It needs the NeatLogs CLI installed from source; it is not listed publicly until a compatible CLI is published."
+  },
+  "owner": {
+    "name": "NeatLogs",
+    "email": "neatlogs-support@neatlogs.com"
+  },
+  "plugins": [
+    {
+      "name": "neatlogs",
+      "source": "./neatlogs",
+      "description": "Set up and verify NeatLogs tracing with the bundled SDK and ingest skills and NeatLogs MCP.",
+      "version": "1.2.30",
+      "category": "observability"
+    }
+  ]
+}

@@ -28,6 +28,13 @@ AWS_ACCESS_KEY = re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")
 CONTRACT_DIR = ROOT / "contracts" / "v2"
 DOCTOR_CONTRACT_DIR = ROOT / "contracts" / "doctor" / "v2"
 SUPPORT_MANIFEST = ROOT / "contracts" / "launch-support-manifest.json"
+PLUGIN_ONLY_SKILLS = ROOT / "contracts" / "plugin-only-skills.json"
+PLUGIN_DIR = ROOT / "plugins" / "neatlogs"
+PREVIEW_DIR = ROOT / "preview"
+SCHEMA_DIR = ROOT / "contracts" / "schemas"
+
+sys.path.insert(0, str(ROOT / "scripts" / "release"))
+from versions import VERSION_GROUPS, group_versions  # noqa: E402
 EXPECTED_DIALECT_ORDER = [
     "native-v2",
     "neatlogs-direct",
@@ -829,12 +836,101 @@ def validate_publishing_workflow(errors: list[str]) -> None:
         "gh release view",
         "python scripts/validate-skills.py",
         "python -m pytest -q",
+        "python scripts/validate-skills.py --list-standalone",
     ):
         if required not in workflow:
             errors.append(f"publishing workflow lacks protection {required!r}")
 
 
+def plugin_only_skills() -> set[str]:
+    return set(json.loads(PLUGIN_ONLY_SKILLS.read_text(encoding="utf-8"))["skills"])
+
+
+def links_outside(skill_dir: Path) -> set[str]:
+    """Local Markdown links that leave the skill's own folder."""
+    outside: set[str] = set()
+    for path in skill_dir.rglob("*.md"):
+        for target in MARKDOWN_LINK.findall(path.read_text(encoding="utf-8")):
+            resolved = local_link_target(path, target)
+            if resolved is not None and not resolved.resolve().is_relative_to(skill_dir.resolve()):
+                outside.add(str(resolved.resolve().relative_to(SKILLS_DIR.resolve())))
+    return outside
+
+
+def standalone_skills() -> list[str]:
+    """Skill folders published as standalone ZIPs and listed in the skill menu."""
+    excluded = plugin_only_skills()
+    return sorted(
+        path.name for path in SKILLS_DIR.iterdir()
+        if path.is_dir() and (path / "SKILL.md").is_file() and path.name not in excluded
+    )
+
+
+def validate_standalone_boundaries(errors: list[str]) -> None:
+    listed = plugin_only_skills()
+    skills = {path.name for path in SKILLS_DIR.iterdir() if (path / "SKILL.md").is_file()}
+    for name in sorted(listed - skills):
+        errors.append(f"{PLUGIN_ONLY_SKILLS.relative_to(ROOT)}: {name!r} is not a skill")
+    for name in sorted(skills - listed):
+        outside = links_outside(SKILLS_DIR / name)
+        if outside:
+            errors.append(
+                f"skills/{name}: a standalone ZIP would omit {sorted(outside)}; list it in "
+                f"{PLUGIN_ONLY_SKILLS.relative_to(ROOT)} or bundle what it needs"
+            )
+
+
+def validate_version_groups(errors: list[str]) -> None:
+    for group in VERSION_GROUPS:
+        try:
+            found = group_versions(ROOT, group)
+        except (OSError, json.JSONDecodeError, AttributeError) as exc:
+            errors.append(f"version group {group!r} is unreadable: {exc}")
+            continue
+        versions = {str(value) for _, value in found}
+        if not found or len(versions) != 1 or not SEMVER.fullmatch(next(iter(versions))):
+            errors.append(f"version group {group!r} must share one x.y.z version: {sorted(found)}")
+
+
+def validate_preview_plugin(skill_names: set[str], errors: list[str]) -> None:
+    """The unified plugin is listed only in preview/ until a compatible CLI is published."""
+    public = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
+    if any(entry.get("name") == "neatlogs" and entry.get("source") != "." for entry in public.get("plugins", [])):
+        errors.append(".claude-plugin/marketplace.json: the unified plugin must stay in preview/ until a compatible CLI is published")
+    if (ROOT / ".agents").exists():
+        errors.append(".agents: the Codex listing of the unified plugin must stay in preview/")
+    preview = json.loads((PREVIEW_DIR / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
+    codex = json.loads((PREVIEW_DIR / ".agents" / "plugins" / "marketplace.json").read_text(encoding="utf-8"))
+    if [entry.get("source") for entry in preview.get("plugins", [])] != ["./neatlogs"] or \
+            [entry.get("source") for entry in codex.get("plugins", [])] != [{"source": "local", "path": "./neatlogs"}]:
+        errors.append("preview marketplaces must each list only ./neatlogs")
+    if (PLUGIN_DIR / "skills").resolve() != SKILLS_DIR.resolve():
+        errors.append("plugins/neatlogs/skills must point at the shared skills; the preview build copies them")
+    if not {"setup", "verify"} <= skill_names:
+        errors.append("the unified plugin needs the setup and verify skills")
+    claude = json.loads((PLUGIN_DIR / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    codex_plugin = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
+    hooks = {
+        "claude": PLUGIN_DIR / str(claude.get("hooks", "")),
+        "codex": PLUGIN_DIR / str(codex_plugin.get("extensions", {}).get("com.openai", {}).get("hooks", "")),
+    }
+    for host, path in hooks.items():
+        if not path.is_file():
+            errors.append(f"plugins/neatlogs: the {host} hooks manifest is missing")
+    if (PLUGIN_DIR / "hooks" / "hooks.json").exists():
+        errors.append("plugins/neatlogs/hooks/hooks.json would load in both hosts; keep per-host hook files")
+    if not (PLUGIN_DIR / ".mcp.json").is_file():
+        errors.append("plugins/neatlogs/.mcp.json is required for Claude Code")
+    for manifest, schema in (("mcp.json", "agent-plugins-mcp-1.0.0.json"), ("plugin.json", "agent-plugins-plugin-1.0.0.json")):
+        validator = Draft202012Validator(json.loads((SCHEMA_DIR / schema).read_text(encoding="utf-8")))
+        for problem in validator.iter_errors(json.loads((PLUGIN_DIR / manifest).read_text(encoding="utf-8"))):
+            errors.append(f"plugins/neatlogs/{manifest}: {problem.message}")
+
+
 def main() -> int:
+    if sys.argv[1:] == ["--list-standalone"]:
+        print("\n".join(standalone_skills()))
+        return 0
     errors: list[str] = []
     names: list[str] = []
     for skill_dir in sorted(path for path in SKILLS_DIR.iterdir() if path.is_dir()):
@@ -847,6 +943,9 @@ def main() -> int:
         errors.append(f"duplicate skill frontmatter name: {name}")
 
     validate_plugin_metadata(set(names), errors)
+    validate_version_groups(errors)
+    validate_standalone_boundaries(errors)
+    validate_preview_plugin(set(names), errors)
     validate_contract(errors)
     validate_doctor_contract(errors)
     validate_launch_support_manifest(errors)
@@ -857,7 +956,10 @@ def main() -> int:
             print(f"ERROR: {error}", file=sys.stderr)
         return 1
 
-    print(f"Validated {len(names)} public skill packages, telemetry v2, and Doctor v2")
+    print(
+        f"Validated {len(names)} skills ({len(standalone_skills())} standalone packages), "
+        "version groups, the preview plugin, telemetry v2, and Doctor v2"
+    )
     return 0
 
 
