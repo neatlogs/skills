@@ -12,7 +12,9 @@ This skill routes to one phase at a time. The user's coding agent discovers and 
 ## Rules for every phase
 
 - **Ask through the choice tool.** Every decision the user makes goes through Claude Code's `AskUserQuestion` or Codex's `request_user_input` when available. Put the recommended option first and label it "(Recommended)". Offer 2–5 concrete options, one decision per question, each with a one-line reason grounded in the code. Use free text only for answers only the user knows, such as an entry point you could not find. Without a choice tool, show the same numbered options and wait for an explicit pick.
-- **Do the work yourself.** Complete every step with the CLI helpers and your own tools. Ask only for choices, permissions, or inputs you cannot obtain. Never ask the user to create, fetch or copy a key.
+- **Do the work yourself.** Complete every step with the CLI helpers and your own tools. Never ask the user to create, fetch or copy a key.
+- **Decide what the code and these skills settle.** Ask only for: which application or workflow to trace when several qualify; permission before anything that writes outside a local database, sends messages or spends on real accounts; and values only the user knows. Choose the capture technique, root placement, session and end-user IDs and workflow labels yourself from the code and these skills, and state the choice in one line. When the SDK cannot capture something, report the SDK gap and keep the supported integration; never offer application-code workarounds as options.
+- **Make every question informed.** Each option states its effect in NeatLogs and describes only what the SDK supports. Check the facts a choice depends on, such as which database or account a run will touch, before asking.
 - **Reuse what is settled.** Reuse the application, workflow, project and authorization named in the invocation. Do not repeat a finished phase unless source or configuration changed.
 - **Be brief.** Report findings and decisions in a sentence or two. Never print key values.
 

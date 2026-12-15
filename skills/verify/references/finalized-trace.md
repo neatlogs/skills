@@ -71,7 +71,7 @@ Use this to sort each difference between what the app sent and what NeatLogs sho
 ## 3. Root, workflow name and trace-level input/output
 
 - **Root:** the top-level span that ranks first. Root kinds are WORKFLOW, CHAIN, AGENT, MCP_TOOL and LLM; ties go to the earliest start. A lone RETRIEVER or TOOL at the top usually leaves the trace without a proper root, which is a gap.
-- **Workflow name:** `neatlogs.workflow_name` or `neatlogs.workflow.name`, ignoring `default`. Without one, it's the transport default: the trace name on `/v1/trace`, `service.name` on gRPC, `default` on OTLP HTTP.
+- **Workflow name:** the SDK's `neatlogs.workflow_name`, which `init()` or the active client sets on every span, wins; a span's `neatlogs.workflow.name` counts only when no `neatlogs.workflow_name` is present. `default` is ignored. Without one, it's the transport default: the trace name on `/v1/trace`, `service.name` on gRPC, `default` on OTLP HTTP.
 - **Traces list Input and Output cells, and the root drawer:**
   - Each side is chosen separately. The root's own value wins.
   - When the root's value is empty, the first value among these wins: a direct WORKFLOW child, the earliest direct AGENT child, the earliest direct CHAIN child, or the single direct LLM child.
