@@ -29,7 +29,7 @@ Use the same checks in Section 3 with either evidence path. Completion requires 
 
 **MCP.** Use the finalized tree and span previews for the detail view. Use `traceList.input` and `traceList.output` for the list row when the action exposes them, including their truncation flags. Compare the row and drawer separately. Report display data verified through MCP and identify any required fields the deployed catalog omits.
 
-For MCP, discover `get_api_v1_public_traces_traceId_inspect_setup` with `search_actions` or `describe_action` in the selected project. Follow the advertised input schema to prepare it, then call `run_read_action`. If the command-line session already has authorized product access, `neatlogs traces inspect <trace-id> --project <project-id>` reads the same projection.
+Run NeatLogs reads one at a time and wait for each to finish before starting the next: a workspace can run only a limited number of shared actions at once, and a parallel read can be refused with a long retry wait. For MCP, discover `get_api_v1_public_traces_traceId_inspect_setup` with `search_actions` or `describe_action` in the selected project. Follow the advertised input schema to prepare it, then call `run_read_action`. If the command-line session already has authorized product access, `neatlogs traces inspect <trace-id> --project <project-id>` reads the same projection.
 
 - Start with the exact trace ID. Retry a processing response within the run budget. A finalization failure needs pipeline evidence.
 - Use the returned `traceUrl` in the report. Compare `metadata.appVersion`, `metadata.environment` and `metadata.source` to the run configuration when applicable.
