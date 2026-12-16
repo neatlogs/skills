@@ -20,6 +20,6 @@ Follow the rules in the [setup skill](../setup/SKILL.md). This phase is read-onl
    - which integration already captures it, or that it needs a span
    - for the root: the workflow label, the end-user ID and the conversation or session ID, and where each comes from in the code
 
-   Place the root at the first point where the turn's conversation ID is known, because the SDK reads the session when the root starts. Also record a real way to exercise the path and whether it is multi-turn.
+   Place the root at the first point where the turn's conversation ID is known, because the SDK reads the session when the root starts. Also record a real way to exercise the path and whether it is multi-turn, and how production builds and starts the app: its Dockerfile, build output such as `dist/`, and host.
 
 **Next:** open the [Route phase](../setup-route/SKILL.md) and continue with the selected application, workflow and expectation.

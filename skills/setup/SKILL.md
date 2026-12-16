@@ -39,4 +39,4 @@ To run a phase, open its file and follow it, keeping the arguments. In Claude Co
 
 ## Update the SDK
 
-Inspect the selected package, update only its NeatLogs dependency and lockfile with the app's package manager and constraints, review the diff, then report the resulting version or blocker.
+Inspect the selected package, update only its NeatLogs dependency and lockfile with the app's package manager and constraints, review the diff, then report the resulting version or blocker. Also report when its deployment needs `NEATLOGS_RELEASE` to [record the commit that runs](references/instrumentation.md#record-the-commit-that-runs).
