@@ -1,0 +1,15 @@
+{
+  "description": "Skills that ship only inside the unified neatlogs plugin. They link to sibling skills and use the plugin's NeatLogs MCP server and CLI, so they are not published as standalone ZIPs.",
+  "skills": [
+    "alerts",
+    "detections",
+    "evaluations",
+    "incidents",
+    "setup",
+    "setup-discover",
+    "setup-instrument",
+    "setup-route",
+    "traces",
+    "verify"
+  ]
+}
