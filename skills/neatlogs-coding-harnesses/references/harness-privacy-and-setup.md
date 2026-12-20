@@ -46,20 +46,29 @@ export { NeatlogsOpencodePlugin as default } from 'neatlogs/opencode';
 ```
 Alternatively register `"plugin": ["neatlogs/opencode"]` in `opencode.json` (always use the `neatlogs/opencode` subpath, never the bare package root). The plugin awaits span export per turn (`chat.message` -> `session.idle`) and flushes on dispose so short-lived `opencode run` invocations do not drop traces.
 
-## 3. Version-Aware Privacy & Naming Audit Checklist
+### Workspace CLI Playbooks (`agent list/guide/install/check`)
+Distinct from session-tracing hooks above, install or verify bundled NeatLogs CLI instructions inside a workspace with `neatlogs-cli@0.4.0`:
+```bash
+neatlogs agent list --json
+neatlogs agent guide claude
+neatlogs agent install claude --dir .
+neatlogs agent check --dir . --json
+```
 
-Inspect installed and npm versions (`npm view <pkg> version`, `--version`, or local `package.json`) first:
+## 3. Feature-Gated Privacy & Naming Audit Checklist
 
-| Harness | Currently published npm versions | 6-level semantic naming release |
+Inspect installed versions and gate expectations on whether **`neatlogs.session.name`** is emitted (avoid brittle patch-only gates when patch numbers shift):
+
+| Harness | Legacy baseline (no `neatlogs.session.name`) | Semantic-naming releases (planned for / enabled in builds emitting `neatlogs.session.name`) |
 | --- | --- | --- |
-| **Claude Code** | `@neatlogs/claude-code <= 0.1.9`: prompt prefix / `'claude-code'` roots; no `neatlogs.session.name` | **`>= 0.1.10`**: `"Claude Code"`, `/rename` or `<repo> (<branch>) · <shortId>`, `"<Session Title> · Turn <N>"` |
-| **Codex CLI** | `@neatlogs/codex <= 0.1.1`: normalized prompt roots; no `neatlogs.session.name` | **`>= 0.1.2`**: `"Codex CLI"`, `/rename` or `<repo> (<branch>) · <shortId>`, `"<Session Title> · Turn <N>"` |
-| **OpenCode** | `neatlogs <= 1.1.31`: `'opencode.turn'` root, `'opencode'` workflow; no `neatlogs.session.name` | **`>= 1.1.32`**: `"OpenCode"`, root-only `neatlogs.session.name`, `"<Session Title> · Turn <N>"` |
+| **Claude Code** | Prompt prefix / `'claude-code'` roots; no `neatlogs.session.name` | `"Claude Code"`, `/rename` or `<repo> (<branch>) · <shortId>`, `"<Session Title> · Turn <N>"` |
+| **Codex CLI** | Normalized prompt roots; no `neatlogs.session.name` | `"Codex CLI"`, `/rename` or `<repo> (<branch>) · <shortId>`, `"<Session Title> · Turn <N>"` |
+| **OpenCode** | `'opencode.turn'` root, `'opencode'` workflow; no `neatlogs.session.name` | `"OpenCode"`, root-only `neatlogs.session.name`, `"<Session Title> · Turn <N>"` |
 
 Audit rules:
 
-1. **Zero raw prompts in titles (version-aware):** on `>= 0.1.10` / `>= 0.1.2` / `>= 1.1.32`, confirm root-only `neatlogs.session.name` (`<= 255` scalars) from `/rename` or `<repo> (<branch>) · <shortId>` and turn root `"<Session Title> · Turn <N>"`. On `<= 0.1.9` / `<= 0.1.1` / `<= 1.1.31`, never promise non-prompt titles—keep secrets out of opening prompts and enable Neatlogs PII redaction until upgraded.
-2. **Exact workflow labels (`>= 0.1.10` / `>= 0.1.2` / `>= 1.1.32`):** `"Claude Code"`, `"Codex CLI"`, `"OpenCode"`.
+1. **Zero raw prompts in titles (gated on `neatlogs.session.name`):** when `neatlogs.session.name` is enabled (check `sessionName` via `neatlogs-cli@0.4.0` `sessions list`/`get --json` or static emission), confirm root-only `neatlogs.session.name` (`<= 255` scalars) from `/rename` or `<repo> (<branch>) · <shortId>` and turn root `"<Session Title> · Turn <N>"`. On legacy builds that omit `neatlogs.session.name`, never promise non-prompt titles—keep secrets out of opening prompts and enable NeatLogs PII redaction until upgraded.
+2. **Exact workflow labels (when semantic naming is enabled):** `"Claude Code"`, `"Codex CLI"`, `"OpenCode"`.
 3. **Subagent scoping:** subagent activity nests inside an `AGENT` span under the parent turn—verify via `sessions get <session-id> --json` that `traceCount` matches main-thread user prompts only.
 4. **Never export sensitive local internals:** keep encrypted reasoning, raw transcript paths, writable-root lists, `.env` values, bearer tokens, and account credentials out of spans.
 5. **Stdout safety:** hook binaries must never write diagnostics to `stdout` (breaks harness hook protocols).
@@ -68,4 +77,4 @@ Audit rules:
 
 - **Hooks not firing:** restart the coding agent after `setup`; in Codex, trust definitions in `/hooks` and check `neatlogs-codex doctor --global`.
 - **Short-lived run missing traces:** confirm `NEATLOGS_API_KEY` and `NEATLOGS_ENDPOINT` (EU vs US) are visible to the harness process and that the dispose/stop hook completes before exit.
-- **CLI readback blocked:** if only `NEATLOGS_API_KEY` is configured, mark `neatlogs-cli@0.3.0` verification **blocked (waiting on human OAuth login or `NEATLOGS_TOKEN`)** and ask the owner to verify in the dashboard.
+- **CLI readback blocked:** if only `NEATLOGS_API_KEY` is configured, mark `neatlogs-cli@0.4.0` verification **blocked (waiting on human OAuth login or `NEATLOGS_TOKEN`)** and ask the owner to verify in the dashboard.

@@ -10,10 +10,10 @@ Work in the user's agent project. The coding assistant runs the workflow; Neatlo
 ## Establish intent and connection
 
 - Use the user's goal, host and project. Ask one short question if the goal is missing. Never hardcode a cost, speed or quality target. Clarify an ambiguous measurement before claiming it was achieved.
-- Use `neatlogs-cli` 0.3.0 or a newer release that supports the required experiment commands. If the CLI is missing or older, check npm for the pinned release and install it.
+- Use `neatlogs-cli` 0.4.0 or a newer release that supports the required experiment commands. If the CLI is missing or older, check npm for the pinned release and install it.
 
   ```sh
-  npm view neatlogs-cli@0.3.0 version && npm install --global neatlogs-cli@0.3.0
+  npm view neatlogs-cli@0.4.0 version && npm install --global neatlogs-cli@0.4.0
   ```
 
   If npm has not published the pinned release, report that blocker before starting an experiment. Verify the resolved executable with `command -v neatlogs` and `neatlogs --version`, then check its command help.
@@ -66,7 +66,7 @@ Inspect `neatlogs datasets from-traces --help` before creating a dataset. Pin it
 
 Inspect existing evaluations, evaluators and detections. Reuse checks only when they fit the goal and cases; otherwise create them through supported CLI commands. Pin the same evaluation version and evaluator IDs for both runs. Verify question assignments, evaluator model access, supported evidence and available allowance before generation. Use preview/readiness capabilities when available.
 
-Check accuracy, grounding and goal-specific behavior. Score against a declared source of truth; do not assume the original answer is correct. A failed grader is an execution failure, not a failed quality score. A successful tool execution does not prove its output is correct. Report detection configuration, execution and findings separately: missing findings do not establish that detection ran or passed.
+Check accuracy, grounding and goal-specific behavior. Score against a declared source of truth; do not assume the original answer is correct. A failed grader or exit `13` (`EvalIncomplete`; set `NEATLOGS_CLI_COMPAT_EXIT_CODES=0.3` only for legacy scripts expecting `4`) is an execution failure, not a failed quality score. A successful tool execution does not prove its output is correct. Report detection configuration, execution and findings separately: missing findings do not establish that detection ran or passed.
 
 Do not modify billing/credit records, weaken checks or change pass criteria to make a run succeed. Report unsupported checks and missing permissions precisely.
 

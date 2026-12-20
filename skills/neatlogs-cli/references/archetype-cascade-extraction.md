@@ -1,4 +1,4 @@
-# Archetypes 14 & 15: Model Router / Cascade & Structured Extraction (`neatlogs-cli@0.3.0`)
+# Archetypes 14 & 15: Model Router / Cascade & Structured Extraction (`neatlogs-cli@0.4.0`)
 
 Operational verification guide for **Archetype 14 (Model Router / Cascade Fallback)** and **Archetype 15 (Structured Extraction / Batch Classification)**.
 
@@ -31,7 +31,7 @@ For single-shot stateless extraction with no guardrail/repair steps, a wrapped p
 - **Trace Title (root `span.name`):** distinct per item/turn (`"Invoice #INV-204 · Extract"`), never `"extract"`, `"classify"`, `"turn"`, or verbatim `workflow_name`.
 - **Fallback & repair transparency:** record failed primary attempts and failed schema validations as distinct spans with `ERROR` (or guardrail fail) status—never swallow failed attempts before falling back, or cascade cost/latency stays invisible.
 
-## 3. `neatlogs-cli@0.3.0` Inspection Commands
+## 3. `neatlogs-cli@0.4.0` Inspection Commands
 
 ```bash
 BASE=(neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
@@ -56,7 +56,7 @@ BASE=(neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
 
 ## 4. Failure Signatures & Remediation Signals
 
-| Symptom in `0.3.0` output | Root cause | Fix |
+| Symptom in `0.4.0` output | Root cause | Fix |
 | --- | --- | --- |
 | Cascade fallback occurred, but `traces context` shows only the final `LLM` span | Primary provider failure swallowed before span recording or only fallback client wrapped | Wrap every provider client in the cascade so failed attempts record with `ERROR` |
 | `analytics cost` rises despite cheap primary tier | High fallback or schema-repair rate hidden behind `status: OK` roots | Inspect `traces spans list --type LLM` counts per trace and `analytics waste` |

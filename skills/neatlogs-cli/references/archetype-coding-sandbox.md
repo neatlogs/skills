@@ -1,4 +1,4 @@
-# Archetypes 7 & 8: CLI Coding Harness & Cloud Sandbox / SWE (`neatlogs-cli@0.3.0`)
+# Archetypes 7 & 8: CLI Coding Harness & Cloud Sandbox / SWE (`neatlogs-cli@0.4.0`)
 
 Operational verification guide for **Archetype 7 (CLI Coding Harness — Claude Code, Codex CLI, OpenCode)** and **Archetype 8 (Cloud Code Sandbox / Autonomous SWE Agent)**.
 
@@ -33,7 +33,7 @@ WORKFLOW  "Fix issue #482 · Attempt 1"                (session_id=job_482, work
 - **Subagent nesting:** harness subagent hooks reuse the parent `session_id` and nest as `AGENT` spans inside the parent turn's trace, never creating spurious top-level conversation turns.
 - **Secret redaction:** never capture `.env` values, auth headers, SSH keys, or raw credential files inside `Bash`/`Read` tool spans.
 
-## 3. `neatlogs-cli@0.3.0` Inspection Commands
+## 3. `neatlogs-cli@0.4.0` Inspection Commands
 
 ```bash
 BASE=(neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
@@ -58,9 +58,9 @@ BASE=(neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
 
 ## 4. Failure Signatures & Remediation Signals
 
-| Symptom in `0.3.0` output | Root cause | Fix |
+| Symptom in `0.4.0` output | Root cause | Fix |
 | --- | --- | --- |
-| `sessions get` shows raw prompt text in `traceName` | Published harness (`@neatlogs/claude-code <= 0.1.9`, `@neatlogs/codex <= 0.1.1`) still prefixes turn roots from prompts, or custom code interpolated prompt text | Upgrade once `>= 0.1.10` / `>= 0.1.2` (`neatlogs >= 1.1.32` for OpenCode) publish; until then, keep secrets out of opening prompts and enable Neatlogs PII redaction |
+| `sessions get` shows raw prompt text in `traceName` | Installed harness release does not yet emit `neatlogs.session.name` (legacy prompt-prefix behavior), or custom code interpolated prompt text | Upgrade to a harness release with semantic naming enabled (`neatlogs.session.name` present); until then, keep secrets out of opening prompts and enable Neatlogs PII redaction |
 | `traceCount` exceeds main-thread user turns | Subagent hook events emitted sibling top-level traces | Nest subagent events as `AGENT` spans inside the parent turn trace |
 | Short-lived `opencode run` or sandbox job missing final spans | Process exited before OTLP export flushed | Await dispose/shutdown flush hook before exiting |
 | `Bash` / `Read` tool output exposes `.env` or bearer token | Missing secret scrubbing on tool I/O | Enable secret-key redaction filter and test with synthetic secret fixtures |

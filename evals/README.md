@@ -1,29 +1,37 @@
-# NeatLogs Skills Frozen Evaluation Suite (`evals/manifest.v1.json`)
+# NeatLogs Skills Frozen Evaluation Suite (`evals/manifest.v2.json`)
 
-This directory stores the frozen offline evaluation manifest for `neatlogs/skills` and documents its provenance, split discipline, and deterministic grader contract.
+This directory stores the frozen offline evaluation manifests for `neatlogs/skills` and documents their provenance, split discipline, hardcoded SHA-256 locks, and deterministic grader contract.
 
-## Split Policy & Anti-Leakage Lock
+## Active Manifest (`evals/manifest.v2.json` — `neatlogs-cli@0.4.0`)
 
-- **Schema version:** `1.0.0`
+- **Schema version:** `2.0.0` (`cli_version`: `0.4.0`)
 - **Split policy:** `frozen_holdout_no_test_tuning`
-- **Development split (`dev`, `N_dev = 30`, IDs `DEV-01`..`DEV-30`):** covers Python/TypeScript/Go/Direct-Ingest/Multi-Workflow SDK instrumentation, 6-level semantic naming, `neatlogs-cli@0.3.0` operations, and Ring-3 operational and coding-harness workflows.
+- **Hardcoded file digest (`EXPECTED_MANIFEST_V2_SHA256`):** `34b22ae8ab5ec26fd5630e7fd15ba752f2c58f5ccc660fce81f373938cfe6c4a`
+- **Hardcoded canonical scenario-set digest (`scenario_set_sha256`):** `ae063e915b7718ecc0f94a7941aac7bb0e4d33c90ebd8d64cbbb6050591169f1`
+- **Development split (`dev`, `N_dev = 30`, IDs `DEV-01`..`DEV-30`):** covers Python/TypeScript/Go/Direct-Ingest/Multi-Workflow SDK instrumentation, 6-level semantic naming, `neatlogs-cli@0.4.0` operations (`ping`, two-phase Device OAuth `--no-wait`/`--wait` exit `14`, `nli_*` fast-fail exit `3`, global `--dry-run`/`--debug`/`--allow-file-custody`, exit `13` `EvalIncomplete` + `NEATLOGS_CLI_COMPAT_EXIT_CODES=0.3`, `sessions` `sessionName` via `Prefer: return=session-name`, `traces log` `700 KiB`, `traces diagnostics`/`compare`, `findings create`, `fixes`/`triage`, `incidents`, `alerts fire-evidence`, `analytics compare`, `projects context`, and `agent list/guide/install/check`), and Ring-3 operational and coding-harness workflows.
 - **Held-out test split (`test`, `N_test = 60`):**
-  - **Plane A (`32` scenarios, `TEST-A01`..`TEST-A32`):** `8` representative AI archetype groups × `4` cases across Python, TypeScript, Go, Direct Ingest, Multi-Workflow, and CLI archetype verification.
+  - **Plane A (`32` scenarios, `TEST-A01`..`TEST-A32`):** `8` representative AI archetype groups × `4` cases across Python, TypeScript, Go, Direct Ingest, Multi-Workflow, coding harnesses, and CLI archetype verification.
   - **Plane B (`28` scenarios, `TEST-B01`..`TEST-B28`):** `7` CLI/operational & adversarial security/vaporware categories × `4` cases.
-- **Negative controls (`negative_controls`, `23` synthetic bad outputs):** adversarial fixtures that **must** fail the programmatic hygiene grader (`raw_prompt_session_title`, `forbidden_sdk_identifier`, `cli_api_key_flag`, `nli_ingest_key_in_cli`, `root_equals_workflow`, `fixed_generic_root_title`, `escaping_markdown_link`, `multiline_yaml_description`, and `unshipped_040_cli_command`, including shell-array `"${BASE[@]}"` / post-`0.3.0` commands, standalone `NEATLOGS_TOKEN=nli_...`, `payload.prompt.slice(...)`, `turn.prompt.slice(...)`, and Python f-string prompt titles).
-- **Digest lock:** `scenario_set_sha256` pins the canonical SHA-256 of `{"dev": ..., "test": ...}`. Do not modify frozen `test` scenarios to chase grader scores; if the benchmark must evolve, create `manifest.v2.json` and document the change.
+- **Negative controls (`negative_controls`, `29` synthetic bad outputs):** adversarial fixtures that **must** fail the programmatic hygiene grader across all `9` rules (`raw_prompt_session_title`, `forbidden_sdk_identifier`, `cli_api_key_flag`, `nli_ingest_key_in_cli`, `root_equals_workflow`, `fixed_generic_root_title`, `escaping_markdown_link`, `multiline_yaml_description`, and `disallowed_cli_040_command`), including `prompt.substring(...)`, bare `prompt.slice(...)`, `payload.prompt.slice(...)`, `turn.prompt.slice(...)`, Python f-string prompt titles, YAML `NEATLOGS_TOKEN: nli_...`, reference-style `[x]: ../a.md` escaping links, `$ `-prefixed `text`/`console` fences, hallucinated non-`0.4.0` commands (`fixes delete`, `triage run`, `agent start`, `findings list`, `projects get`, `incidents delete`), and disallowed `0.4.0` flags (`--quiet`, pre-command `--allow-file-credentials`, `--hallucinated-flag`).
+
+## Historical Manifest (`evals/manifest.v1.json` — `neatlogs-cli@0.3.0`, Immutable)
+
+- Preserved byte-identical as the historical `neatlogs-cli@0.3.0` benchmark (`schema_version`: `1.0.0`, `N_dev = 30`, `N_test = 60`).
+- **Hardcoded file digest (`EXPECTED_MANIFEST_V1_SHA256`):** `f8a917f3f948297604331b7a7733a6d88fb5c508c9e17da754ca2f3ca157ad91`
+- **Canonical scenario-set digest:** `364bafd0dda4c02d1aca2733060f675cb871e8cd4c08c6f1415c0dc7f6f22bd4`
+- Do not modify frozen manifests to chase grader scores; future CLI/contract benchmark revisions must create a new versioned manifest and pin its exact SHA-256 constant in `tests/test_skill_graders.py` and this README.
 
 ## Programmatic Graders (`tests/test_skill_graders.py`)
 
 All graders run offline with Python stdlib + `pytest` only (`< 2s` runtime, zero network calls, zero customer data):
 
-1. **Manifest Integrity & Stratification:** verifies exact `30` / `60` split sizes, `32` Plane A (`8 × 4`) + `28` Plane B (`7 × 4`) stratification, disjoint IDs and prompts, and the pinned `scenario_set_sha256` digest.
+1. **Manifest Integrity, Stratification & Hardcoded SHA-256 Lock:** verifies exact `30` / `60` split sizes, `32` Plane A (`8 × 4`) + `28` Plane B (`7 × 4`) stratification, disjoint IDs and prompts, immutable `manifest.v1.json` digest, and hardcoded `EXPECTED_MANIFEST_V2_SHA256` + `EXPECTED_MANIFEST_V2_SCENARIO_SET_SHA256` locks.
 2. **Deterministic Token-Budget Bounds:** computes `max(ceil(utf8_bytes / 3.8), word_punct_tokens)` and enforces:
    - `shared/*.md <= 1,200` tokens
    - Modular non-Doctor `SKILL.md <= 1,800` tokens
    - Modular non-Doctor `SKILL.md + any single linked reference <= 3,500` tokens
 3. **Split-Agnostic Scenario Evaluation:** evaluates every `dev` and `test` scenario with one uniform function (no split- or ID-specific logic), requiring target skill existence, local reference containment, canonical domain contract concepts, and zero forbidden patterns.
-4. **100% Negative-Control Rejection & Able-to-Fail Mutation Proofs:** proves every synthetic negative control fails with its expected rule AND proves disabling any single rule lets its matching negative control slip through.
+4. **100% Negative-Control Rejection & Able-to-Fail Mutation Proofs:** proves every synthetic negative control fails with its expected rule AND proves disabling any single rule lets its matching negative controls slip through.
 
 ## Running Offline
 

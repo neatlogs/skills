@@ -92,6 +92,19 @@ def test_escaping_nonexistent_parent_link_is_rejected(
     assert any("escapes its published skill directory" in err for err in errors)
 
 
+def test_escaping_reference_style_markdown_link_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    skill_dir = _write_minimal_skill(
+        tmp_path,
+        body="# Example\n\nSee [x] for shared rules.\n\n[x]: ../a.md\n",
+    )
+    errors: list[str] = []
+    VALIDATOR.validate_skill(skill_dir, errors)
+    assert any("escapes its published skill directory" in err for err in errors)
+
+
 @pytest.mark.parametrize(
     "description_block",
     [
@@ -209,111 +222,141 @@ def test_nonexistent_session_custom_fields_identifiers_are_rejected(
 
 
 @pytest.mark.parametrize(
-    "command",
+    "markdown_snippet",
     [
-        "neatlogs fixes list",
-        "neatlogs triage run",
-        "neatlogs agent start",
-        "neatlogs ping",
-        "neatlogs findings create --title foo",
-        "neatlogs traces log abc123",
-        'neatlogs --host "$NEATLOGS_CLI_HOST" ping',
-        'neatlogs --project "$NEATLOGS_CLI_PROJECT" fixes list --json',
-        'neatlogs --host "$NEATLOGS_CLI_HOST" --credential-source token triage run',
-        'neatlogs --host "$NEATLOGS_CLI_HOST" --credential-source token findings create --title "bug"',
-        'neatlogs --host "$NEATLOGS_CLI_HOST" agent guide',
-        'neatlogs --host "$NEATLOGS_CLI_HOST" \\\n  --credential-source profile --project "$P" \\\n  traces log "<id>" --json',
-        "neatlogs-cli fixes list",
-        "npx neatlogs-cli@0.4.0 findings create",
-        "npx -y neatlogs-cli@0.4.0 findings create",
-        "npx --yes neatlogs-cli@0.4.0 fixes list",
-        'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$P" -- fixes list',
-        '"${BASE[@]}" fixes list --json',
-        '"${BASE[@]}" triage run',
-        '"${BASE[@]}" agent start',
-        '"${BASE[@]}" ping',
-        '"${BASE[@]}" findings create --title foo',
-        '"${BASE[@]}" traces log abc123',
-        '$BASE fixes list --json',
-        '"${BASE[@]}" incidents list --limit 20 --json',
-        '"${BASE[@]}" incidents get "<id>" --json',
-        '"${BASE[@]}" alerts fire-evidence "<event-id>" --max-traces 10 --json',
-        '"${BASE[@]}" analytics compare --baseline-from t1 --baseline-to t2 --json',
-        '"${BASE[@]}" traces diagnostics "<trace-id>" --json',
-        '"${BASE[@]}" traces compare --body-stdin --json',
-        '"${BASE[@]}" projects context --json',
-        '"${BASE[@]}" projects get "<project-id>" --json',
-        'neatlogs prompts compare --body-stdin --json',
-        'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$P" findings list --json',
+        "```bash\nneatlogs fixes delete fx_123\n```\n",
+        "```bash\nneatlogs triage run\n```\n",
+        "```bash\nneatlogs agent start\n```\n",
+        "```bash\nneatlogs findings list --json\n```\n",
+        '```bash\nneatlogs --host "$NEATLOGS_CLI_HOST" projects get "<project-id>" --json\n```\n',
+        '```bash\nneatlogs --host "$NEATLOGS_CLI_HOST" --credential-source token triage run\n```\n',
+        '```bash\nneatlogs --host "$NEATLOGS_CLI_HOST" \\\n  --credential-source profile --project "$P" \\\n  incidents delete "<id>" --json\n```\n',
+        "```bash\nneatlogs-cli fixes delete fx_123\n```\n",
+        "```bash\nnpx neatlogs-cli@0.4.0 findings list\n```\n",
+        "```bash\nnpx -y neatlogs-cli@0.4.0 agent start\n```\n",
+        "```bash\nnpx --yes neatlogs-cli@0.4.0 triage run\n```\n",
+        '```bash\nneatlogs --host "$NEATLOGS_CLI_HOST" --project "$P" -- fixes delete fx_1\n```\n',
+        '```bash\n"${BASE[@]}" fixes delete fx_1 --json\n```\n',
+        '```bash\n"${BASE[@]}" triage run\n```\n',
+        '```bash\n"${BASE[@]}" agent start\n```\n',
+        '```bash\n"${BASE[@]}" findings list --json\n```\n',
+        '```bash\n"${BASE[@]}" projects get "<project-id>" --json\n```\n',
+        "```bash\n$BASE fixes delete fx_1 --json\n```\n",
+        "```text\n$ neatlogs fixes delete fx_1 --json\n```\n",
+        "```console\n$ neatlogs agent start\n```\n",
+        "```text\n$ neatlogs --quiet ping\n```\n",
+        "```bash\nneatlogs --bogus-flag sessions list --json\n```\n",
+        "```bash\nneatlogs --allow-file-credentials auth login --device\n```\n",
+        "```bash\nneatlogs fixes list --hallucinated-flag --json\n```\n",
+        '```bash\nBASE=(neatlogs --quiet --host "$NEATLOGS_CLI_HOST")\n```\n',
+        '```bash\n"${BASE[@]}" fixes list --unknown-flag\n```\n',
     ],
 )
-def test_unshipped_040_cli_commands_are_rejected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+def test_disallowed_non_040_cli_commands_and_flags_are_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, markdown_snippet: str
 ) -> None:
     monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
     direct_errors: list[str] = []
     VALIDATOR.validate_forbidden_markdown_content(
-        f"```bash\n{command}\n```\n", direct_errors, "fixture"
+        markdown_snippet, direct_errors, "fixture"
     )
-    assert any("unshipped CLI command" in err for err in direct_errors)
+    assert any("unshipped CLI command or flag" in err for err in direct_errors)
 
     skill_dir = _write_minimal_skill(
         tmp_path,
-        body=f"# Example\n\n```bash\n{command}\n```\n",
+        body=f"# Example\n\n{markdown_snippet}",
     )
     errors: list[str] = []
     VALIDATOR.validate_skill(skill_dir, errors)
-    assert any("unshipped CLI command" in err for err in errors)
+    assert any("unshipped CLI command or flag" in err for err in errors)
 
 
 @pytest.mark.parametrize(
-    "command",
+    "markdown_snippet",
     [
-        "neatlogs --version",
-        'neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" --credential-source profile --project "$NEATLOGS_CLI_PROJECT" whoami --json',
-        'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$NEATLOGS_CLI_PROJECT" sessions list --limit 10 --json',
-        'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$NEATLOGS_CLI_PROJECT" sessions get "<session-id>" --limit 20 --json',
-        'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$NEATLOGS_CLI_PROJECT" traces list --limit 10 --json',
-        'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$NEATLOGS_CLI_PROJECT" traces context "<trace-id>" --wait --json',
-        'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$NEATLOGS_CLI_PROJECT" incidents publish --request-stdin --json',
-        'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$NEATLOGS_CLI_PROJECT" incidents publish-review --request-stdin --json',
-        'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$NEATLOGS_CLI_PROJECT" projects current --json',
-        '"${BASE[@]}" traces context "<trace-id>" --wait --json',
-        '"${BASE[@]}" detections trace "<detection-id>" --trace-id "<trace-id>" --mode evaluate --json',
-        "neatlogs --host https://ping.example.com --project triage-bot sessions list --json",
-        'neatlogs --host="https://ping.example.com" --project="triage" traces list --json',
-        "neatlogs --project=fixes --host=https://agent.example.com whoami --json",
-        'neatlogs --host "$NEATLOGS_CLI_HOST" --project "fixes" sessions list --json',
-        'neatlogs --host "$NEATLOGS_CLI_HOST" \\\n  --profile "$NEATLOGS_CLI_PROFILE" \\\n  --credential-source profile --project "$NEATLOGS_CLI_PROJECT" \\\n  traces context "<trace-id>" --wait --json',
-        "neatlogs doctor --local --json",
+        "```bash\nneatlogs --version\n```\n",
+        '```bash\nneatlogs --host "$NEATLOGS_CLI_HOST" ping\n```\n',
+        '```bash\nneatlogs --dry-run --host "$NEATLOGS_CLI_HOST" --project "$P" fixes list --status open --json\n```\n',
+        '```bash\nneatlogs --debug --allow-file-custody --host "$NEATLOGS_CLI_HOST" mcp status --json\n```\n',
+        '```bash\nneatlogs --host "$NEATLOGS_CLI_HOST" --profile "$P" auth login --device --no-wait --allow-file-credentials\n```\n',
+        '```bash\nneatlogs --host "$NEATLOGS_CLI_HOST" --profile "$P" auth login --device --wait --timeout 120\n```\n',
+        '```bash\nneatlogs --host "$NEATLOGS_CLI_HOST" --project "$P" triage set-status "<id>" resolved --note "ok" --idempotency-key "<uuid>" --json\n```\n',
+        '```bash\nneatlogs --host "$NEATLOGS_CLI_HOST" --project "$P" findings create --title "t" --summary "s" --fingerprint "f" --source "agent" --idempotency-key "<uuid>" --json\n```\n',
+        '```bash\nneatlogs --host "$NEATLOGS_CLI_HOST" --project "$P" traces log --body-stdin --idempotency-key "<uuid>" --json\n```\n',
+        '```bash\nneatlogs agent list --json\nneatlogs agent guide claude\nneatlogs agent install claude --dir .\nneatlogs agent check --dir . --json\n```\n',
+        '```bash\n"${BASE[@]}" incidents list --stage Confirmed --limit 20 --json\n```\n',
+        '```bash\n"${BASE[@]}" incidents get "<id>" --json\n```\n',
+        '```bash\n"${BASE[@]}" alerts fire-evidence "<event-id>" --max-traces 10 --json\n```\n',
+        '```bash\n"${BASE[@]}" analytics compare --baseline-from t1 --baseline-to t2 --comparison-from t3 --comparison-to t4 --json\n```\n',
+        '```bash\n"${BASE[@]}" traces diagnostics "<trace-id>" --json\n```\n',
+        '```bash\n"${BASE[@]}" traces compare --body-stdin --json\n```\n',
+        '```bash\n"${BASE[@]}" projects context --include-memories --json\n```\n',
+        '```bash\n"${BASE[@]}" projects set-context --expected-version 1 --stdin --idempotency-key "<uuid>" --json\n```\n',
+        "```text\n$ neatlogs --dry-run fixes list --status open --json\n```\n",
+        "```console\n$ neatlogs --host https://app.neatlogs.com ping\n```\n",
+        "```bash\nneatlogs --host https://ping.example.com --project triage-bot sessions list --json\n```\n",
+        '```bash\nneatlogs --host="https://ping.example.com" --project="triage" traces list --json\n```\n',
+        "```bash\nneatlogs --project=fixes --host=https://agent.example.com whoami --json\n```\n",
+        '```bash\nneatlogs --host "$NEATLOGS_CLI_HOST" \\\n  --profile "$NEATLOGS_CLI_PROFILE" \\\n  --credential-source profile --project "$NEATLOGS_CLI_PROJECT" \\\n  traces context "<trace-id>" --wait --json\n```\n',
+        "```bash\nneatlogs doctor --local --json\n```\n",
     ],
 )
-def test_shipped_030_cli_commands_have_zero_false_positives(command: str) -> None:
+def test_shipped_040_cli_commands_and_flags_have_zero_false_positives(
+    markdown_snippet: str,
+) -> None:
     errors: list[str] = []
-    VALIDATOR.validate_forbidden_markdown_content(
-        f"```bash\n{command}\n```\n", errors, "fixture"
-    )
+    VALIDATOR.validate_forbidden_markdown_content(markdown_snippet, errors, "fixture")
     assert errors == []
 
 
-def test_shipped_030_allowlist_pins_exact_449_commands_and_rejects_shorthand_drift() -> None:
-    assert len(VALIDATOR.SHIPPED_CLI_030_COMMANDS) == 449
-    assert "incidents publish" in VALIDATOR.SHIPPED_CLI_030_COMMANDS
-    assert "incidents publish-review" in VALIDATOR.SHIPPED_CLI_030_COMMANDS
-    assert "incidents list" not in VALIDATOR.SHIPPED_CLI_030_COMMANDS
-    assert "projects current" in VALIDATOR.SHIPPED_CLI_030_COMMANDS
-    assert "projects context" not in VALIDATOR.SHIPPED_CLI_030_COMMANDS
-    assert "projects get" not in VALIDATOR.SHIPPED_CLI_030_COMMANDS
-    assert "alerts fire-evidence" not in VALIDATOR.SHIPPED_CLI_030_COMMANDS
+def test_shipped_040_allowlist_pins_exact_commands_and_rejects_shorthand_drift() -> None:
+    assert len(VALIDATOR.SHIPPED_CLI_040_CANONICAL_COMMANDS) == 497
+    assert len(VALIDATOR.SHIPPED_CLI_040_ALIASES) == 11
+    assert len(VALIDATOR.SHIPPED_CLI_040_COMMANDS) == 508
+    assert len(VALIDATOR.SHIPPED_CLI_040_FLAGS) == 246
+    for expected_cmd in (
+        "ping",
+        "traces log",
+        "findings create",
+        "fixes list",
+        "fixes set-status",
+        "fixes restore-version",
+        "triage list",
+        "triage set-status",
+        "triage restore-version",
+        "agent guide",
+        "agent install",
+        "agent list",
+        "agent check",
+        "incidents list",
+        "incidents evidence",
+        "alerts fire-evidence",
+        "analytics compare",
+        "projects context",
+        "projects set-context",
+        "traces diagnostics",
+        "traces compare",
+    ):
+        assert expected_cmd in VALIDATOR.SHIPPED_CLI_040_COMMANDS
+    for absent_cmd in (
+        "fixes delete",
+        "triage run",
+        "findings list",
+        "agent start",
+        "projects get",
+        "incidents delete",
+    ):
+        assert absent_cmd not in VALIDATOR.SHIPPED_CLI_040_COMMANDS
 
     for bad_markdown in (
-        "Run `projects list/current/context` to check scope.\n",
-        "Check `alerts fire-evidence <event-id>` for traces.\n",
-        "Inspect `traces diagnostics <trace-id>` or `analytics compare`.\n",
+        "Run `fixes list/get/delete` to triage.\n",
+        "Run `projects list/current/get` to check scope.\n",
+        "Run `$ neatlogs agent start` in the terminal.\n",
+        "Use `neatlogs --quiet ping` to check reachability.\n",
     ):
         errors: list[str] = []
         VALIDATOR.validate_forbidden_markdown_content(bad_markdown, errors, "fixture")
-        assert any("unshipped CLI command" in err for err in errors), bad_markdown
+        assert any("unshipped CLI command or flag" in err for err in errors), bad_markdown
 
 
 def test_over_budget_modular_non_doctor_skill_lines_is_rejected(

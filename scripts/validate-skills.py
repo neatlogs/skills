@@ -22,6 +22,7 @@ from jsonschema import Draft202012Validator
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS_DIR = ROOT / "skills"
 MARKDOWN_LINK = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+MARKDOWN_REF_LINK = re.compile(r"(?m)^[ \t]{0,3}\[[^\]]+\]:[ \t]*<?([^\s>]+)>?")
 VALID_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
 AWS_ACCESS_KEY = re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")
@@ -56,47 +57,33 @@ MAX_DOCTOR_NON_SAFETY_GATE_LINES = 160
 FORBIDDEN_SDK_IDENTIFIERS = re.compile(
     r"session_custom_fields|sessionCustomFields|SessionCustomFields"
 )
-UNSHIPPED_CLI_SUBCOMMAND = (
-    r"(?:(?:fixes|triage|agent|ping)|"
-    r"findings[ \t]+create|"
-    r"traces[ \t]+log)"
-    r"(?=$|[\s`\"'|;&),])"
-)
-UNSHIPPED_CLI_FLAG_VALUE = (
-    r"(?:=(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\\`\"']+)|"
-    r"[ \t]+(?!-)(?!"
-    + UNSHIPPED_CLI_SUBCOMMAND
-    + r")(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\\`\"']+))?"
-)
-UNSHIPPED_CLI_FLAG = r"[ \t]+(?:--[a-zA-Z0-9_-]+|-[a-zA-Z])" + UNSHIPPED_CLI_FLAG_VALUE
-UNSHIPPED_CLI_INVOKER = (
-    r"(?:(?<![\w-])(?:npx[ \t]+(?:-y[ \t]+|--yes[ \t]+)?)?"
-    r"neatlogs(?:-cli)?(?:@[^\s\"'`]+)?|"
-    r"\"\$\{BASE\[@\]\}\"|\$\{BASE\[@\]\}|\$BASE)"
-)
-UNSHIPPED_CLI_COMMAND = re.compile(
-    UNSHIPPED_CLI_INVOKER
-    + r"(?:" + UNSHIPPED_CLI_FLAG + r")*"
-    r"(?:[ \t]+--)?"
-    r"[ \t]+" + UNSHIPPED_CLI_SUBCOMMAND
-)
-# Exact 449 commands shipped in neatlogs-cli@0.3.0
-# (extracted from neatlogs-app@394aaed321c:cli/docs/command-reference.md / v0.3.0).
-SHIPPED_CLI_030_COMMANDS: frozenset[str] = frozenset(
+# Exact 497 canonical commands shipped in neatlogs-cli@0.4.0
+# (extracted from neatlogs-app@6f95bd771f4:cli/docs/command-reference.md)
+# plus the 11 `triage` aliases of `fixes` (cli/src/commands/fixes.ts) = 508.
+SHIPPED_CLI_040_CANONICAL_COMMANDS: frozenset[str] = frozenset(
     (
+        "account approvals",
+        "account home-digest",
+        "account notifications",
         "account profile show",
         "account profile update",
+        "agent check",
+        "agent guide",
+        "agent install",
+        "agent list",
         "alerts changes",
         "alerts create",
         "alerts delete",
         "alerts disable",
         "alerts enable",
+        "alerts fire-evidence",
         "alerts get",
         "alerts history",
         "alerts list",
         "alerts test",
         "alerts update",
         "analytics chart",
+        "analytics compare",
         "analytics cost",
         "analytics detections",
         "analytics errors",
@@ -115,6 +102,7 @@ SHIPPED_CLI_030_COMMANDS: frozenset[str] = frozenset(
         "auth login",
         "auth logout",
         "auth status",
+        "billing credits",
         "billing plans",
         "billing subscription",
         "classifiers candidates",
@@ -158,6 +146,8 @@ SHIPPED_CLI_030_COMMANDS: frozenset[str] = frozenset(
         "comments delete",
         "comments get",
         "comments list",
+        "comments resolve",
+        "comments start-thread",
         "comments update",
         "completion",
         "credential-migrations cancel",
@@ -181,6 +171,7 @@ SHIPPED_CLI_030_COMMANDS: frozenset[str] = frozenset(
         "datasets get",
         "datasets list",
         "datasets publish-edits",
+        "datasets retry-capture",
         "detections activity",
         "detections author",
         "detections authoring commit",
@@ -200,6 +191,7 @@ SHIPPED_CLI_030_COMMANDS: frozenset[str] = frozenset(
         "detections classifiers catalog",
         "detections code repair",
         "detections code validate",
+        "detections compare",
         "detections create",
         "detections delete",
         "detections disable",
@@ -348,6 +340,18 @@ SHIPPED_CLI_030_COMMANDS: frozenset[str] = frozenset(
         "filters get",
         "filters list",
         "filters update",
+        "findings create",
+        "fixes accept",
+        "fixes dismiss",
+        "fixes get",
+        "fixes investigation",
+        "fixes list",
+        "fixes restore-version",
+        "fixes set-status",
+        "fixes steps",
+        "fixes update",
+        "fixes version",
+        "fixes versions",
         "groups create",
         "groups delete",
         "groups get",
@@ -378,8 +382,19 @@ SHIPPED_CLI_030_COMMANDS: frozenset[str] = frozenset(
         "imports jobs reprocess",
         "imports jobs resume",
         "imports jobs start",
+        "incidents answer",
+        "incidents category",
+        "incidents comments",
+        "incidents evidence",
+        "incidents get",
+        "incidents investigate",
+        "incidents investigations",
+        "incidents issue-occurrences",
+        "incidents list",
+        "incidents owner",
         "incidents publish",
         "incidents publish-review",
+        "incidents status",
         "ingest-credentials create",
         "ingest-credentials list",
         "ingest-credentials revoke",
@@ -425,6 +440,11 @@ SHIPPED_CLI_030_COMMANDS: frozenset[str] = frozenset(
         "orgs members remove",
         "orgs members update-role",
         "orgs roles list",
+        "ping",
+        "product-feedback disable",
+        "product-feedback preferences",
+        "product-feedback set-preferences",
+        "product-feedback submit",
         "profile delete",
         "profile list",
         "profile set",
@@ -433,6 +453,7 @@ SHIPPED_CLI_030_COMMANDS: frozenset[str] = frozenset(
         "projects access grant",
         "projects access revoke",
         "projects archive",
+        "projects context",
         "projects create",
         "projects current",
         "projects delete",
@@ -441,6 +462,7 @@ SHIPPED_CLI_030_COMMANDS: frozenset[str] = frozenset(
         "projects deletion schedule",
         "projects deletion status",
         "projects list",
+        "projects set-context",
         "projects unarchive",
         "projects update",
         "prompts bulk-labels",
@@ -449,6 +471,7 @@ SHIPPED_CLI_030_COMMANDS: frozenset[str] = frozenset(
         "prompts comment-delete",
         "prompts comment-update",
         "prompts comments",
+        "prompts compare",
         "prompts create",
         "prompts delete",
         "prompts diff",
@@ -506,12 +529,15 @@ SHIPPED_CLI_030_COMMANDS: frozenset[str] = frozenset(
         "skills import-github",
         "skills list",
         "skills update",
+        "traces compare",
         "traces context",
         "traces delete",
+        "traces diagnostics",
         "traces evaluations",
         "traces export",
         "traces get",
         "traces list",
+        "traces log",
         "traces payload",
         "traces raw-spans",
         "traces search",
@@ -535,93 +561,311 @@ SHIPPED_CLI_030_COMMANDS: frozenset[str] = frozenset(
         "whoami",
     )
 )
-SHIPPED_CLI_030_GROUPS: frozenset[str] = frozenset(
-    cmd.split()[0] for cmd in SHIPPED_CLI_030_COMMANDS
+SHIPPED_CLI_040_ALIASES: frozenset[str] = frozenset(
+    (
+        "triage accept",
+        "triage dismiss",
+        "triage get",
+        "triage investigation",
+        "triage list",
+        "triage restore-version",
+        "triage set-status",
+        "triage steps",
+        "triage update",
+        "triage version",
+        "triage versions",
+    )
 )
-SHIPPED_CLI_030_PREFIXES: frozenset[str] = frozenset(
+SHIPPED_CLI_040_SUBCOMMAND_FLAGS: frozenset[str] = frozenset(
+    (
+        "--account",
+        "--action",
+        "--after",
+        "--after-id",
+        "--agent",
+        "--agent-name",
+        "--aim",
+        "--alert-rule-id",
+        "--all",
+        "--allow-file-credentials",
+        "--app-version",
+        "--approval-fingerprint",
+        "--area",
+        "--assign-me",
+        "--assignment-id",
+        "--attempt",
+        "--base-version-id",
+        "--baseline",
+        "--baseline-from",
+        "--baseline-to",
+        "--batch-fields",
+        "--batch-id",
+        "--batch-schedule",
+        "--before",
+        "--before-event",
+        "--before-round",
+        "--binding",
+        "--bio",
+        "--body-stdin",
+        "--cancel-execution",
+        "--candidate",
+        "--case",
+        "--catalog-version",
+        "--category",
+        "--clear-batch-fields",
+        "--clear-bio",
+        "--clear-description",
+        "--clear-timezone",
+        "--client-id",
+        "--code-base",
+        "--code-file",
+        "--code-head",
+        "--commit-message",
+        "--comparison-from",
+        "--comparison-to",
+        "--compute-key",
+        "--config",
+        "--confirm",
+        "--content",
+        "--content-stdin",
+        "--conversation-id",
+        "--cursor",
+        "--data-only",
+        "--dataset",
+        "--date",
+        "--description",
+        "--detection",
+        "--device",
+        "--digest",
+        "--dir",
+        "--display-name",
+        "--done",
+        "--draft-id",
+        "--email",
+        "--enabled",
+        "--end-time",
+        "--endpoint",
+        "--error-class",
+        "--evaluation",
+        "--evaluator-id",
+        "--event-type",
+        "--evidence-reasoning",
+        "--execution",
+        "--expected-kind",
+        "--expected-role",
+        "--expected-version",
+        "--experiment",
+        "--expires-in-days",
+        "--explanations",
+        "--field",
+        "--file",
+        "--fingerprint",
+        "--folder",
+        "--force",
+        "--form-version-id",
+        "--format",
+        "--framework",
+        "--from",
+        "--gate",
+        "--git-branch",
+        "--git-sha",
+        "--goal",
+        "--granularity",
+        "--group",
+        "--hypothesis",
+        "--idempotency-key",
+        "--ids",
+        "--impact",
+        "--inactive",
+        "--include-archived",
+        "--include-full-document",
+        "--include-glossary",
+        "--include-machine-rejected",
+        "--include-media",
+        "--include-memories",
+        "--input",
+        "--intent",
+        "--invite-guests",
+        "--issuer",
+        "--kind",
+        "--label",
+        "--language",
+        "--limit",
+        "--live",
+        "--local",
+        "--local-only",
+        "--max-assignments",
+        "--max-bytes",
+        "--max-error-rate",
+        "--max-glossary-terms",
+        "--max-items",
+        "--max-memories",
+        "--max-spans",
+        "--max-spans-per-trace",
+        "--max-traces",
+        "--membership-id",
+        "--memory-cursor",
+        "--memory-status",
+        "--messages",
+        "--metadata-json",
+        "--method",
+        "--min-score",
+        "--mode",
+        "--name",
+        "--new-failures-only",
+        "--no-repository",
+        "--no-wait",
+        "--note",
+        "--offset",
+        "--open",
+        "--organization",
+        "--original-content-type",
+        "--output",
+        "--param",
+        "--params",
+        "--path",
+        "--period",
+        "--priority",
+        "--project-filter",
+        "--project-id",
+        "--project-name",
+        "--query",
+        "--questions-file",
+        "--rate-limit",
+        "--reason",
+        "--recipient-email",
+        "--recommended-action-md",
+        "--ref",
+        "--remote",
+        "--repository",
+        "--request-stdin",
+        "--resolution-note",
+        "--resolved",
+        "--result",
+        "--resume",
+        "--review-duration",
+        "--review-id",
+        "--revision",
+        "--role",
+        "--root-cause",
+        "--round",
+        "--rule-type",
+        "--run-id",
+        "--run-now",
+        "--run-on",
+        "--scope",
+        "--search",
+        "--service-account",
+        "--service-account-token",
+        "--session",
+        "--session-id",
+        "--session-name",
+        "--severity",
+        "--sort-by",
+        "--sort-direction",
+        "--source",
+        "--source-file",
+        "--stage",
+        "--standalone",
+        "--start-baseline",
+        "--start-time",
+        "--started-at",
+        "--state",
+        "--status",
+        "--stdin",
+        "--step",
+        "--summary",
+        "--surface",
+        "--tags",
+        "--target-type",
+        "--task",
+        "--thread",
+        "--threshold",
+        "--timeout",
+        "--timeout-seconds",
+        "--timezone",
+        "--title",
+        "--to",
+        "--token-stdin",
+        "--total",
+        "--trace",
+        "--trace-evidence",
+        "--trace-id",
+        "--trace-name",
+        "--traces",
+        "--trained-version",
+        "--triage-label",
+        "--trials",
+        "--type",
+        "--unread-only",
+        "--variables",
+        "--variant",
+        "--variants",
+        "--version-id",
+        "--version-source",
+        "--wait",
+        "--wait-ms",
+        "--workflow",
+        "--workflow-name",
+        "--yes",
+    )
+)
+SHIPPED_CLI_040_COMMANDS: frozenset[str] = (
+    SHIPPED_CLI_040_CANONICAL_COMMANDS | SHIPPED_CLI_040_ALIASES
+)
+SHIPPED_CLI_040_GROUPS: frozenset[str] = frozenset(
+    cmd.split()[0] for cmd in SHIPPED_CLI_040_COMMANDS
+)
+SHIPPED_CLI_040_PREFIXES: frozenset[str] = frozenset(
     " ".join(parts[:k])
-    for cmd in SHIPPED_CLI_030_COMMANDS
+    for cmd in SHIPPED_CLI_040_COMMANDS
     for parts in (cmd.split(),)
     for k in range(1, len(parts) + 1)
 )
-# 30 commands added post-0.3.0 on origin/dev (not shipped in neatlogs-cli@0.3.0).
-POST_030_UNRELEASED_COMMANDS: frozenset[str] = frozenset(
-    (
-        "account approvals",
-        "account home-digest",
-        "account notifications",
-        "alerts fire-evidence",
-        "analytics compare",
-        "billing credits",
-        "comments resolve",
-        "comments start-thread",
-        "datasets retry-capture",
-        "detections compare",
-        "incidents answer",
-        "incidents category",
-        "incidents comments",
-        "incidents evidence",
-        "incidents get",
-        "incidents investigate",
-        "incidents investigations",
-        "incidents issue-occurrences",
-        "incidents list",
-        "incidents owner",
-        "incidents status",
-        "product-feedback disable",
-        "product-feedback preferences",
-        "product-feedback set-preferences",
-        "product-feedback submit",
-        "projects context",
-        "projects set-context",
-        "prompts compare",
-        "traces compare",
-        "traces diagnostics",
-    )
-)
-POST_030_UNRELEASED_RE = re.compile(
-    r"(?<![\w-])(?:"
-    + "|".join(
-        re.escape(cmd).replace(r"\ ", r"[ \t]+")
-        for cmd in sorted(POST_030_UNRELEASED_COMMANDS)
-    )
-    + r")(?=$|[\s`\"'|;&),.])"
-)
+# Exact root global options registered on neatlogs-cli@0.4.0 (cli/src/cli.ts).
 CLI_GLOBAL_VALUE_FLAGS: frozenset[str] = frozenset(
     (
         "--host",
         "--profile",
-        "--project",
         "--credential-source",
+        "--project",
         "--fields",
-        "--timeout",
-        "--output",
-        "--format",
+        "--output-fields",
     )
 )
 CLI_GLOBAL_BOOL_FLAGS: frozenset[str] = frozenset(
     (
         "--json",
         "--jsonl",
-        "--quiet",
-        "--verbose",
+        "--allow-file-custody",
+        "--dry-run",
+        "--debug",
         "--no-color",
-        "--allow-file-credentials",
         "--help",
         "-h",
         "--version",
         "-V",
     )
 )
+SHIPPED_CLI_040_FLAGS: frozenset[str] = (
+    CLI_GLOBAL_VALUE_FLAGS | CLI_GLOBAL_BOOL_FLAGS | SHIPPED_CLI_040_SUBCOMMAND_FLAGS
+)
 CLI_SHELL_FENCE_RE = re.compile(r"```([a-zA-Z0-9_-]*)\n(.*?)```", re.S)
-CLI_SHELL_LANGS: frozenset[str] = frozenset(("", "sh", "bash", "zsh", "shell", "console"))
+CLI_SHELL_LANGS: frozenset[str] = frozenset(
+    ("", "sh", "bash", "zsh", "shell", "console", "text", "txt", "plaintext")
+)
 CLI_BASE_INVOKE_RE = re.compile(
     r'(?:"\$\{BASE\[@\]\}"|\$\{BASE\[@\]\}|\$BASE)[ \t]+([^\n;|&`]+)'
+)
+CLI_BASE_ASSIGN_RE = re.compile(
+    r"^BASE=\([ \t]*(?:npx[ \t]+(?:-y[ \t]+|--yes[ \t]+)?)?"
+    r"neatlogs(?:-cli(?:@[^\s`\"']+)?)?[ \t]+([^\n)]+)\)?$"
 )
 CLI_DIRECT_CMD_RE = re.compile(
     r"^(?:npx[ \t]+(?:-y[ \t]+|--yes[ \t]+)?)?"
     r"neatlogs(?:-cli(?:@[^\s`\"']+)?)?[ \t]+(.+)$"
 )
+CLI_FLAG_TOKEN_RE = re.compile(r"^--[a-z][a-z0-9-]*$|^-[A-Za-z]$")
 SAFETY_GATE_SECTION = re.compile(r"(?ms)^## Safety gate\s*$\n.*?(?=^#{1,2}\s|\Z)")
 YAML_BLOCK_SCALAR_HEADER = re.compile(r"^[|>][0-9+-]*(?:\s+#.*)?$")
 EXPECTED_DIALECT_ORDER = [
@@ -784,14 +1028,22 @@ def validate_single_line_description(path: Path, errors: list[str], label: str) 
             in_description = True
 
 
-def _extract_cli_command_tokens(rest: str) -> tuple[str, list[str]]:
-    """Parse global CLI flags and return (kind, command_tokens)."""
+def extract_markdown_links(text: str) -> list[str]:
+    """Return both inline [label](target) and reference-style [label]: target links."""
+    return [*MARKDOWN_LINK.findall(text), *MARKDOWN_REF_LINK.findall(text)]
+
+
+def _extract_cli_command_tokens(rest: str) -> tuple[str, list[str], list[str]]:
+    """Parse global CLI flags, command tokens, and post-command flags.
+
+    Returns ``(kind, command_tokens, post_flags)``.
+    """
     toks = re.findall(r'"[^"]*"|\'[^\']*\'|\S+', rest)
     i = 0
     while i < len(toks):
         tok = toks[i]
-        if tok in ("|", "||", "&&", ";", ">", "<", "2>&1", "2>/dev/null"):
-            return ("empty", [])
+        if tok in ("|", "||", "&&", ";", ">", "<", "2>&1", "2>/dev/null", "#", ")"):
+            return ("empty", [], [])
         if tok == "...":
             i += 1
             continue
@@ -799,15 +1051,15 @@ def _extract_cli_command_tokens(rest: str) -> tuple[str, list[str]]:
             i += 1
             break
         if tok in ("--help", "-h", "--version", "-V"):
-            return ("meta", [tok])
+            return ("meta", [tok], [])
         if tok.startswith("-"):
             flag = tok.split("=", 1)[0]
-            if "=" in tok or flag in CLI_GLOBAL_BOOL_FLAGS:
+            if flag in CLI_GLOBAL_VALUE_FLAGS:
+                i += 1 if "=" in tok else 2
+            elif flag in CLI_GLOBAL_BOOL_FLAGS and "=" not in tok:
                 i += 1
-            elif flag in CLI_GLOBAL_VALUE_FLAGS:
-                i += 2
             else:
-                i += 1
+                return ("bad_flag", [flag], [])
             continue
         break
 
@@ -815,15 +1067,27 @@ def _extract_cli_command_tokens(rest: str) -> tuple[str, list[str]]:
     while i < len(toks) and len(cmd_toks) < 4:
         tok = toks[i]
         if tok in ("--help", "-h"):
-            return ("help", cmd_toks) if cmd_toks else ("meta", [tok])
+            return ("help", cmd_toks, []) if cmd_toks else ("meta", [tok], [])
         if re.fullmatch(r"[a-z][a-z0-9-]*(?:(?:/|\\?\|)[a-z][a-z0-9-]+)*", tok):
             cmd_toks.append(tok)
             i += 1
         else:
             break
     if i < len(toks) and toks[i] in ("--help", "-h") and cmd_toks:
-        return ("help", cmd_toks)
-    return ("cmd", cmd_toks)
+        return ("help", cmd_toks, [])
+
+    post_flags: list[str] = []
+    while i < len(toks):
+        tok = toks[i]
+        if tok in ("|", "||", "&&", ";", ">", "<", "2>&1", "2>/dev/null", "#", ")", "--"):
+            break
+        if tok.startswith("-"):
+            raw = tok.split("=", 1)[0].rstrip(".,;)]}")
+            if CLI_FLAG_TOKEN_RE.fullmatch(raw):
+                post_flags.append(raw)
+        i += 1
+
+    return ("cmd", cmd_toks, post_flags)
 
 
 def _expand_cli_token_branches(toks: list[str]) -> list[list[str]]:
@@ -834,7 +1098,11 @@ def _expand_cli_token_branches(toks: list[str]) -> list[list[str]]:
     return branches
 
 
-def _check_cli_030_tokens(kind: str, toks: list[str]) -> str | None:
+def _check_cli_040_tokens(
+    kind: str, toks: list[str], post_flags: list[str] = ()
+) -> str | None:
+    if kind == "bad_flag":
+        return toks[0] if toks else None
     if kind in ("empty", "meta") or not toks:
         return None
     if toks[0] == "doctor":
@@ -842,29 +1110,36 @@ def _check_cli_030_tokens(kind: str, toks: list[str]) -> str | None:
     for branch in _expand_cli_token_branches(toks):
         if kind == "help":
             prefix = " ".join(branch)
-            if prefix not in SHIPPED_CLI_030_PREFIXES:
+            if prefix not in SHIPPED_CLI_040_PREFIXES:
                 return prefix
             continue
         matched = False
         for k in range(len(branch), 0, -1):
-            if " ".join(branch[:k]) in SHIPPED_CLI_030_COMMANDS:
+            if " ".join(branch[:k]) in SHIPPED_CLI_040_COMMANDS:
                 matched = True
                 break
         if not matched:
             return " ".join(branch[:2])
+    for flag in post_flags:
+        if flag not in SHIPPED_CLI_040_FLAGS:
+            return f"{' '.join(toks[:2])} {flag}"
     return None
+
+
+def _strip_shell_prompt(segment: str) -> str:
+    return re.sub(r"^\$[ \t]+", "", segment.strip())
 
 
 def _strip_shell_env_prefix(segment: str) -> str:
     return re.sub(
         r"^(?:env[ \t]+(?:-u[ \t]+\S+[ \t]+)*|[A-Z_][A-Z0-9_]*=(?:\"[^\"]*\"|'[^']*'|\S+)[ \t]+)+",
         "",
-        segment.strip(),
+        _strip_shell_prompt(segment),
     )
 
 
-def find_disallowed_cli_030_commands(text: str) -> list[str]:
-    """Return all unshipped / post-0.3.0 CLI command references found in text."""
+def find_disallowed_cli_040_commands(text: str) -> list[str]:
+    """Return all unsupported / non-0.4.0 CLI commands or flags found in text."""
     findings: list[str] = []
     seen: set[str] = set()
 
@@ -875,41 +1150,42 @@ def find_disallowed_cli_030_commands(text: str) -> list[str]:
 
     folded_text = re.sub(r"\\\r?\n[ \t]*", " ", text)
 
-    # 1. Explicit unshipped 0.4.0 commands (direct neatlogs or $BASE shell array).
-    for match in UNSHIPPED_CLI_COMMAND.finditer(folded_text):
-        _record(match.group(0))
-
-    # 2. Explicit post-0.3.0 unreleased commands anywhere (even in shorthand).
-    for match in POST_030_UNRELEASED_RE.finditer(folded_text):
-        _record(match.group(0))
-
-    # 3. Shell-array "${BASE[@]}" / ${BASE[@]} / $BASE invocations against 0.3.0 allowlist.
+    # 1. Shell-array "${BASE[@]}" / ${BASE[@]} / $BASE invocations against 0.4.0 allowlist.
     for match in CLI_BASE_INVOKE_RE.finditer(folded_text):
-        kind, toks = _extract_cli_command_tokens(match.group(1))
-        bad = _check_cli_030_tokens(kind, toks)
+        kind, toks, post_flags = _extract_cli_command_tokens(match.group(1))
+        bad = _check_cli_040_tokens(kind, toks, post_flags)
         if bad is not None:
             _record(f"$BASE {bad}")
 
     def _check_shell_segment(segment: str) -> None:
-        cleaned = _strip_shell_env_prefix(segment)
+        stripped_prompt = _strip_shell_prompt(segment)
+        if not stripped_prompt:
+            return
+        bm = CLI_BASE_ASSIGN_RE.match(stripped_prompt)
+        if bm is not None:
+            kind, toks, _ = _extract_cli_command_tokens(bm.group(1))
+            if kind == "bad_flag" and toks:
+                _record(f"neatlogs {toks[0]}")
+            return
+        cleaned = _strip_shell_env_prefix(stripped_prompt)
         if not cleaned or cleaned.startswith("BASE="):
             return
         dm = CLI_DIRECT_CMD_RE.match(cleaned)
         if dm is None:
             return
-        kind, toks = _extract_cli_command_tokens(dm.group(1))
-        bad = _check_cli_030_tokens(kind, toks)
+        kind, toks, post_flags = _extract_cli_command_tokens(dm.group(1))
+        bad = _check_cli_040_tokens(kind, toks, post_flags)
         if bad is not None:
             _record(f"neatlogs {bad}")
 
     def _check_shell_line(raw_line: str) -> None:
-        stripped = raw_line.strip()
+        stripped = _strip_shell_prompt(raw_line)
         if not stripped or stripped.startswith("#"):
             return
         for segment in re.split(r"\s*(?:&&|\|\||;)\s*", stripped):
             _check_shell_segment(segment)
 
-    # 4. Direct invocations in shell fenced blocks and standalone raw command lines.
+    # 2. Direct invocations in shell, console, and text fenced blocks plus standalone lines.
     fenced_spans: list[tuple[int, int]] = []
     for block in CLI_SHELL_FENCE_RE.finditer(folded_text):
         fenced_spans.append((block.start(), block.end()))
@@ -928,36 +1204,37 @@ def find_disallowed_cli_030_commands(text: str) -> list[str]:
             continue
         _check_shell_segment(stripped)
 
-    # 5. Inline backticked invocations and slash-expanded group shorthands.
+    # 3. Inline backticked invocations and slash-expanded group shorthands.
     for inline in re.finditer(r"`([^`\n]+)`", folded_text):
-        raw_inner = inline.group(1).strip()
+        raw_inner = _strip_shell_prompt(inline.group(1))
         if "&&" in raw_inner or "||" in raw_inner or ";" in raw_inner:
             _check_shell_line(raw_inner)
             continue
         inner = _strip_shell_env_prefix(raw_inner)
         dm = CLI_DIRECT_CMD_RE.match(inner)
         if dm is not None:
-            kind, toks = _extract_cli_command_tokens(dm.group(1))
-            bad = _check_cli_030_tokens(kind, toks)
+            kind, toks, post_flags = _extract_cli_command_tokens(dm.group(1))
+            bad = _check_cli_040_tokens(kind, toks, post_flags)
             if bad is not None:
                 _record(f"neatlogs {bad}")
             continue
-        # Slash-expanded group shorthand (e.g. `projects list/current/context` or `traces spans list/get`).
-        shorthand_toks = re.findall(r"[a-z][a-z0-9-]*(?:/[a-z][a-z0-9-]+)*", inner.split(" --", 1)[0])
+        # Slash-expanded group shorthand (e.g. `projects list/current/context` or `fixes list/get/accept`).
+        shorthand_toks = re.findall(
+            r"[a-z][a-z0-9-]*(?:/[a-z][a-z0-9-]+)*", inner.split(" --", 1)[0]
+        )
         if (
             len(shorthand_toks) >= 2
-            and shorthand_toks[0] in SHIPPED_CLI_030_GROUPS
+            and shorthand_toks[0] in SHIPPED_CLI_040_GROUPS
             and any("/" in t for t in shorthand_toks[1:3])
         ):
-            # Only validate if the first branch matches a real 0.3.0 command/prefix (avoids prose false positives).
             branches = _expand_cli_token_branches(shorthand_toks[:3])
             if any(
-                " ".join(branches[0][:k]) in SHIPPED_CLI_030_PREFIXES
+                " ".join(branches[0][:k]) in SHIPPED_CLI_040_PREFIXES
                 for k in range(2, len(branches[0]) + 1)
             ):
                 for branch in branches:
                     if not any(
-                        " ".join(branch[:k]) in SHIPPED_CLI_030_PREFIXES
+                        " ".join(branch[:k]) in SHIPPED_CLI_040_PREFIXES
                         for k in range(2, len(branch) + 1)
                     ):
                         _record(" ".join(branch[:2]))
@@ -972,9 +1249,9 @@ def validate_forbidden_markdown_content(
         errors.append(
             f"{label}: contains non-existent SDK identifier {match.group(0)!r}"
         )
-    for detail in find_disallowed_cli_030_commands(text):
+    for detail in find_disallowed_cli_040_commands(text):
         errors.append(
-            f"{label}: references unshipped CLI command {detail!r}"
+            f"{label}: references unshipped CLI command or flag {detail!r}"
         )
 
 
@@ -1089,7 +1366,7 @@ def validate_shared_references(errors: list[str]) -> None:
                 f"{src_label}: shared commands must not put project credentials in arguments"
             )
         validate_forbidden_markdown_content(src_text, errors, src_label)
-        for target in MARKDOWN_LINK.findall(src_text):
+        for target in extract_markdown_links(src_text):
             resolved = local_link_target(src, target)
             if resolved is None:
                 continue
@@ -1308,7 +1585,7 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
             continue
         text = data.decode("utf-8")
         validate_forbidden_markdown_content(text, errors, path_label)
-        for target in MARKDOWN_LINK.findall(text):
+        for target in extract_markdown_links(text):
             resolved = local_link_target(path, target)
             if resolved is None:
                 continue

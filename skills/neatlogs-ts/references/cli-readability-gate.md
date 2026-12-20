@@ -10,29 +10,30 @@ Complete the language skill's `## Safety gate` first (`neatlogs-ingest` direct H
 2. With separate explicit user approval, run Doctor probe (`--probe --json`) to confirm four-span ingest and readback.
 3. Doctor proves only the controlled SDK fixture; verify the real workflow in Steps 2–3.
 
-## Step 2 — CLI Auth Boundary (`neatlogs-cli` `0.3.0`)
+## Step 2 — CLI Auth Boundary (`neatlogs-cli` `0.4.0`)
 
-Terminal readback uses standalone **`neatlogs-cli` (`>= 0.3.0`)** against the **dashboard/app host** (`https://app.neatlogs.com`, `https://eu.app.neatlogs.com`, `https://staging.neatlogs.com`, or `https://dev.neatlogs.com`). Confirm via `npx neatlogs-cli@0.3.0 --version`—standalone `neatlogs-cli` is distinct from the TS SDK's `neatlogs` Doctor binary.
+Terminal readback uses standalone **`neatlogs-cli` (`>= 0.4.0`)** against the **dashboard/app host** (`https://app.neatlogs.com`, `https://eu.app.neatlogs.com`, `https://staging.neatlogs.com`, or `https://dev.neatlogs.com`). Confirm via `npx neatlogs-cli@0.4.0 --version`—standalone `neatlogs-cli` is distinct from the TS SDK's `neatlogs` Doctor binary.
 
-- **Never send an SDK ingest key (`nli_*` / `NEATLOGS_API_KEY`) to CLI public API reads.**
+- **Never send an SDK ingest key (`nli_*` / `NEATLOGS_API_KEY`) to CLI reads.** `0.4.0` fails fast locally with exit `3` (`INVALID_CREDENTIAL`, `0` wire bytes).
 - **Never edit `.env`** for CLI credentials, and never put tokens in args, logs, or output.
-- Pass one explicit source: `--credential-source profile --profile "$NEATLOGS_CLI_PROFILE"` (OAuth) or `--credential-source token` with env `NEATLOGS_TOKEN`.
+- Pass one explicit source: `--credential-source profile --profile "$NEATLOGS_CLI_PROFILE"` (keychain OAuth; headless uses `auth login --device --no-wait` / `--wait`, exit `14` pending) or `--credential-source token` with `NEATLOGS_TOKEN`.
 - **If only `NEATLOGS_API_KEY` exists**, stop and report **`blocked` (waiting on human OAuth login)** without editing `.env`; ask the user to log in or check the dashboard.
 
-Confirm version and project access first (`BASE` sets the shared host/auth/project flags):
+Confirm binary, unauthenticated host reachability (`ping`), and project access first:
 
 ```bash
 neatlogs --version
+neatlogs --host "$NEATLOGS_CLI_HOST" ping
 BASE=(neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
   --credential-source profile --project "$NEATLOGS_CLI_PROJECT")
 "${BASE[@]}" whoami --json
 ```
 
-*(For token runs, replace `--profile "$NEATLOGS_CLI_PROFILE" --credential-source profile` with `--credential-source token`.)*
+*(For token runs, use `--credential-source token` instead of `--profile ... --credential-source profile`.)*
 
 ## Step 3 — 4-Case Readability Verification
 
-Exercise one real workflow (2+ turns for chat apps), flush/shutdown cleanly, then run these `0.3.0` checks:
+Exercise one real workflow (2+ turns for chat apps), flush/shutdown cleanly, then run these `0.4.0` checks:
 
 ### Case 1 — Workflow & Session List Hygiene (`sessions list`)
 
@@ -40,7 +41,7 @@ Exercise one real workflow (2+ turns for chat apps), flush/shutdown cleanly, the
 "${BASE[@]}" sessions list --limit 10 --json
 ```
 
-Verify live (`live_verified`): low-cardinality `workflowName` (`2–25`/project), immutable `sessionId` grouping, expected `traceCount`, and zero `/health` or non-AI CRUD noise. On `0.3.0`, `sessions list`/`traces context` omit `sessionName`—verify PII-safe root-only `neatlogs.session.name` (`<= 255` scalars, never raw prompts) statically at emission (`doc_verified`; confirm `sessionName` in JSON on `0.4.0+` + `S7`).
+Verify live (`live_verified`): low-cardinality `workflowName` (`2–25`/project), immutable `sessionId`, expected `traceCount`, PII-safe `sessionName` (`<= 255` scalars, never raw prompts; `0.4.0` sends `Prefer: return=session-name` automatically), and zero `/health` or non-AI CRUD noise. If an older host omits `sessionName`, verify root-only `neatlogs.session.name` statically at emission (`doc_verified`).
 
 ### Case 2 — Multi-Turn Session Grouping (`sessions get`)
 
@@ -48,7 +49,7 @@ Verify live (`live_verified`): low-cardinality `workflowName` (`2–25`/project)
 "${BASE[@]}" sessions get "<session-id>" --limit 20 --json
 ```
 
-Verify live (`live_verified`): all test turns group under one `sessionId` with matching `traceCount` and distinct per-turn `traceName` titles (never `"turn"` or verbatim `workflowName`).
+Verify live (`live_verified`): all turns group under one `sessionId` with matching `traceCount`, expected `sessionName` (when returned), and distinct per-turn `traceName` titles (never `"turn"` or verbatim `workflowName`).
 
 ### Case 3 — Trace Waterfall & Anomaly Check (`traces context`)
 
@@ -60,5 +61,5 @@ Verify live (`live_verified`): finalized status (exit `6` / `TRACE_PROCESSING`: 
 
 ### Case 4 — Boundary Continuity & Honest Disposition
 
-- For cross-service (`A8`) flows, verify live (`live_verified`) in `traces context` that caller and callee share `trace_id` with expected `session_id`, `workflow`, and per-turn `name`. On `0.3.0`, verify child-session `neatlogs.session.name` reset statically at emission (`doc_verified`; confirm `sessionName` in JSON on `0.4.0+` + `S7`).
+- For cross-service (`A8`) flows, verify live (`live_verified`) in `traces context` and `sessions get --json` that caller and callee share `trace_id` with expected `session_id`, `workflow`, per-turn `name`, and child-session `sessionName` reset (or verify child `neatlogs.session.name` statically as `doc_verified` if the host omits `sessionName`).
 - Report each check as **passed**, **failed**, **blocked**, or **not run**. Never claim completion with an unverified real trace.

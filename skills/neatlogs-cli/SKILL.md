@@ -1,39 +1,41 @@
 ---
 name: neatlogs-cli
-description: Inspect NeatLogs traces, sessions, incidents, detections, analytics, alerts, prompts, datasets, and evals with standalone neatlogs-cli@0.3.0. Covers binary disambiguation, auth isolation, pagination, exit codes, and 15 AI archetypes.
+description: Inspect NeatLogs traces, sessions, fixes, findings, incidents, detections, analytics, alerts, prompts, datasets, evals, and agent guides with standalone neatlogs-cli@0.4.0. Covers binary disambiguation, ping, auth isolation, --dry-run, exit codes 0..15, and 15 AI archetypes.
 ---
 
-# NeatLogs CLI (`neatlogs-cli@0.3.0`)
+# NeatLogs CLI (`neatlogs-cli@0.4.0`)
 
-Use this skill for **cloud project readback and operations** via standalone **`neatlogs-cli@0.3.0`**. For app instrumentation or trace export, use `neatlogs-py`, `neatlogs-ts`, `neatlogs-go`, or `neatlogs-ingest`.
+Use this skill for **cloud project readback, triage, and operations** via standalone **`neatlogs-cli@0.4.0`**. For app instrumentation or OTLP export, use `neatlogs-py`, `neatlogs-ts`, `neatlogs-go`, or `neatlogs-ingest`.
 
-## 1. Binary Disambiguation
+## 1. Binary Disambiguation & Reachability
 
-Two npm packages ship a `neatlogs` binary; verify which resolves first:
-- **`neatlogs-cli` (`0.3.0`)**: standalone Public API CLI (`npx neatlogs-cli@0.3.0 --version` or `npm install --global neatlogs-cli@0.3.0`).
+Two npm packages ship a `neatlogs` binary; verify which resolves first, then check host reachability with unauthenticated `neatlogs ping` (`0` headers, `GET /api/v1/public/ping`):
+- **`neatlogs-cli` (`0.4.0`)**: standalone Public API CLI (`npx neatlogs-cli@0.4.0 --version` or `npm install --global neatlogs-cli@0.4.0`).
 - **`neatlogs` (TypeScript SDK)**: provides `neatlogs doctor` only, not Public API reads.
 
 ```bash
 command -v neatlogs && neatlogs --version
-npx neatlogs-cli@0.3.0 --version
+npx neatlogs-cli@0.4.0 --version
+neatlogs --host 'https://app.neatlogs.com' ping
 ```
 
-## 2. Host & Credential Isolation
+## 2. Host, Credential Isolation & Global Flags
 
 Target only the **dashboard/app origin** (`/api/v1/public/*`): `https://app.neatlogs.com`, `https://eu.app.neatlogs.com`, `https://staging.neatlogs.com`, `https://dev.neatlogs.com`, or an enabled localhost profile. Never send Public API reads to `ingest.neatlogs.com`, `eu.ingest.neatlogs.com`, or `/api/traces/v3/*`.
 
-- **Never use `nli_*` or `NEATLOGS_API_KEY` for CLI reads.** Keep it solely for SDK trace export.
-- **Never pass tokens or keys as CLI flag arguments**, in chat, logs, or repo files.
-- **Humans (OAuth):** pass `--host`, `--profile`, and `--credential-source profile`.
-- **Agents / CI:** expose an expiring `nlsa_` token in `NEATLOGS_TOKEN` from a secret store and pass `--credential-source token`.
-- **Discovery (`projects list`):** never pass `--project` or `NEATLOGS_PROJECT_ID`; strip it per process with `env -u NEATLOGS_PROJECT_ID`.
+- **Never use `nli_*` or `NEATLOGS_API_KEY` for CLI reads.** `0.4.0` fails fast locally with exit `3` (`INVALID_CREDENTIAL`, `0` wire bytes). Never pass tokens in CLI args, chat, logs, or repo files.
+- **Humans (keychain OAuth):** pass `--host`, `--profile`, and `--credential-source profile`. Headless sessions use two-phase Device OAuth (`auth login --device --no-wait` exits `14` pending; resume via `auth login --device --wait`).
+- **Agents / CI:** pass an expiring `nlsa_` token via env `NEATLOGS_TOKEN` with `--credential-source token`.
+- **Global flags:** `--dry-run` previews requests offline with zero network I/O, `--debug` logs redacted diagnostics to stderr, and `--allow-file-custody` permits protected custody files (`auth login --allow-file-credentials` enables protected credential fallback only when no OS keychain works).
+- **Discovery:** strip `--project` and `NEATLOGS_PROJECT_ID` (`env -u NEATLOGS_PROJECT_ID`) before `projects list`.
 
 ```bash
 NEATLOGS_CLI_HOST='https://app.neatlogs.com'
 NEATLOGS_CLI_PROFILE='neatlogs-us'
 BASE=(neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" --credential-source profile)
-neatlogs --host "$NEATLOGS_CLI_HOST" profile list
-"${BASE[@]}" auth login --device --scope context:read observability:read offline_access
+"${BASE[@]}" auth login --device --no-wait --scope context:read observability:read offline_access
+# After browser approval:
+"${BASE[@]}" auth login --device --wait --timeout 120
 env -u NEATLOGS_PROJECT_ID "${BASE[@]}" projects list --json
 NEATLOGS_CLI_PROJECT='<project-uuid>'
 "${BASE[@]}" --project "$NEATLOGS_CLI_PROJECT" whoami --json
@@ -41,33 +43,25 @@ NEATLOGS_CLI_PROJECT='<project-uuid>'
 
 If only `NEATLOGS_API_KEY` exists, stop and report CLI readback **blocked (waiting on human OAuth login or scoped service token)** without editing `.env`.
 
-## 3. Shipped `0.3.0` Command Routing
+## 3. Command Routing (`0.4.0`)
 
-Keep `--host`, `--project`, and `--credential-source` (plus `--profile` for OAuth) consistent on every command:
+Keep `--host`, `--project`, and `--credential-source` consistent across commands; load the matching reference for exact subcommands and flags:
 
-| Group | Shipped `0.3.0` commands | Primary use |
+| Domain | Highlights in `0.4.0` | Reference |
 | --- | --- | --- |
-| Auth & Profile | `auth login --device`, `auth status`, `auth logout`, `profile list/set/show/use`, `projects list/current`, `whoami` | Profiles, discovery, scopes |
-| Traces | `traces list`, `traces get`, `traces context <id> --wait`, `traces spans list/get`, `traces raw-spans`, `traces payload`, `traces search`, `traces semantic-search`, `traces export` | Waterfall, anomalies, spans |
-| Sessions | `sessions list`, `sessions get <id>`, `sessions export` | `sessionId`, `traceCount`, `traceName` |
-| Incidents | `incidents publish`, `incidents publish-review` (triage reads: `traces`, `sessions`, `detections`, `alerts`, `mcp proxy`) | Publishing (`schema search incidents`) |
-| Detections | `detections list/get/preview/results/hits/trends/trace/backfill`, `detections code/trace-rules validate`, `detections create/update/enable/disable` | Authoring, backfills, calibration |
-| Alerts | `alerts list/get/history/changes`, `alerts create/update/enable/disable`, `alerts test <id> --mode dry-run` | Rules, history, dry-run tests |
-| Analytics | `analytics kpis/chart/cost/time/errors/detections/tools/waste/facets/export` | Spend, latency, errors, waste |
-| Prompts | `prompts list/get/history/changelog/diff/labels/tags` | Registry & version diffs |
-| Evals & Datasets | `evals list/get/run/status/compare/gates/stats`, `evaluators list/get/preview/run`, `datasets list/get/cases/from-traces` | Datasets, evals, regressions |
-| Skills & MCP | `skills list/get/import`, `mcp status/list/login/connect/proxy` | Hosted skills & MCP custody |
-| Schema & API | `schema list`, `schema search <q>`, `schema show <op>`, `api <op>` | Offline OpenAPI & discovery |
+| Auth, Workspace & Agent | `ping`, `auth`, `profile`, `projects context`, `whoami`, `agent` (guide, install, list, check), `schema`, `api`, `mcp` | [Auth, profiles & agent guides](references/auth-and-profiles.md) |
+| Traces & Sessions | `traces` (context, diagnostics, compare, `traces log` up to 700 KiB, spans, raw-spans, payload), `sessions` (list/get return `sessionName` via `Prefer: return=session-name`) | [Trace & session readback](references/trace-and-session-readback.md) |
+| Fixes, Findings & Incidents | `fixes` (alias `triage`), `findings create`, `incidents` (list, get, evidence, investigations, publish) | `neatlogs-incident-triage` |
+| Fleet & Alerts | `analytics` (kpis, chart, cost, time, errors, tools, waste, facets, compare), `alerts` (history, fire-evidence, test), `detections` | [Fleet cost & health](references/fleet-cost-and-health.md) |
+| Prompts & Evals | `prompts` (history, diff, compare), `evals` (run, status, compare, gates), `evaluators`, `datasets` | [Prompts & evals](references/prompts-and-evals.md) |
 
-Verify commands with `neatlogs --help` or `neatlogs schema search <q>`; never assume unshipped future commands exist.
+Preview writes with `--dry-run`, verify flags via `neatlogs --help` or `neatlogs schema search <q>`, and never invent commands outside `0.4.0`.
 
-## 4. JSON Envelope, Pagination & Exit Codes
+## 4. Envelope, Pagination & Exit Codes (`0..15`)
 
-- **Output:** `--json` returns `{ success, requestId, data }` (`data.page` holds `limit`, `hasMore`, `nextCursor`); `--jsonl` streams items; `--fields a,b` projects up to 32 fields.
-- **Pagination:** pass `--cursor <nextCursor>` until `null`, or bounded `--all --max-items <1-1000>`. Label truncated reads partial.
-- **Exit codes:** `0` ok, `1` eval gate fail, `2` usage, `3` auth (`UNAUTHORIZED`), `4` scope/role, `5` not found, `6` conflict (`TRACE_PROCESSING` on `--wait`—retry boundedly), `7` rate-limit, `8` timeout/network, `9` partial bulk, `10` missing `--confirm`, `11` server error.
+- **Output & pagination:** `--json` returns `{ success, requestId, data }`; `--jsonl` streams items; `--fields` projects up to 32 paths. Follow `--cursor` until `null` or bound with `--all --max-items`.
+- **Exit codes:** 0 ok, 1 eval gate fail, 2 usage, 3 auth (`nli_*` fast-fail), 4 scope or role, 5 not found, 6 conflict (`TRACE_PROCESSING`), 7 rate limit, 8 network timeout, 9 partial bulk, 10 missing `--confirm`, 11 server error, 12 billing required, 13 `EvalIncomplete` (`NEATLOGS_CLI_COMPAT_EXIT_CODES=0.3` maps 13 to 4), 14 `AuthorizationPending`, 15 reserved.
 
-## 5. Modular References
+## 5. Archetype References (15 AI Archetypes)
 
-- **Core:** [Auth & profiles](references/auth-and-profiles.md), [Trace & session readback](references/trace-and-session-readback.md), [Fleet cost & health](references/fleet-cost-and-health.md), [Prompts & evals](references/prompts-and-evals.md)
-- **15 AI Archetypes:** [1–2 Chat & RAG](references/archetype-rag-conversational.md), [3–4 ReAct & HITL](references/archetype-tool-react-hitl.md), [5–6 Multi-agent & swarm](references/archetype-multi-agent-swarm.md), [7–8 Coding harness & sandbox](references/archetype-coding-sandbox.md), [9–10 Voice & multimodal](references/archetype-voice-multimodal.md), [11 Browser & computer-use](references/archetype-browser-computer-use.md), [12–13 Durable & scheduled](references/archetype-durable-background.md), [14–15 Cascade & extraction](references/archetype-cascade-extraction.md)
+[1–2 Chat & RAG](references/archetype-rag-conversational.md) · [3–4 ReAct & HITL](references/archetype-tool-react-hitl.md) · [5–6 Multi-agent & swarm](references/archetype-multi-agent-swarm.md) · [7–8 Coding harness & sandbox](references/archetype-coding-sandbox.md) · [9–10 Voice & multimodal](references/archetype-voice-multimodal.md) · [11 Browser & computer-use](references/archetype-browser-computer-use.md) · [12–13 Durable & scheduled](references/archetype-durable-background.md) · [14–15 Cascade & extraction](references/archetype-cascade-extraction.md)

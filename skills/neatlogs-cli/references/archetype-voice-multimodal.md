@@ -1,4 +1,4 @@
-# Archetypes 9 & 10: Realtime Voice & Vision / Document Multimodal (`neatlogs-cli@0.3.0`)
+# Archetypes 9 & 10: Realtime Voice & Vision / Document Multimodal (`neatlogs-cli@0.4.0`)
 
 Operational verification guide for **Archetype 9 (Realtime Voice / Audio Agent)** and **Archetype 10 (Vision / Document Multimodal Pipeline)**.
 
@@ -33,7 +33,7 @@ WORKFLOW  "Claim packet #778 · Page batch 1"   (session_id=claim_778, workflow=
 - **Trace Title (root `span.name`):** `"<Safe Title> · Turn <N>"` or `"<Document Batch> · Pass <N>"`.
 - **Media payload discipline:** preserve multimodal references cleanly without blowing span attribute size budgets or leaking unredacted PII audio/images into span metadata.
 
-## 3. `neatlogs-cli@0.3.0` Inspection Commands
+## 3. `neatlogs-cli@0.4.0` Inspection Commands
 
 ```bash
 BASE=(neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
@@ -61,7 +61,7 @@ BASE=(neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
 
 ## 4. Failure Signatures & Remediation Signals
 
-| Symptom in `0.3.0` output | Root cause | Fix |
+| Symptom in `0.4.0` output | Root cause | Fix |
 | --- | --- | --- |
 | Single 20-minute voice trace with 40+ interleaved `LLM` spans | Entire WebSocket call kept open in one `WORKFLOW` root | Emit one `WORKFLOW` trace per utterance turn under a shared `session_id` |
 | Interrupted barge-in turn missing `LLM` output or hanging open | Stream abandoned without closing span on cancel/interrupt | Close span in cancel/`finally` handler with partial output & barge-in status |

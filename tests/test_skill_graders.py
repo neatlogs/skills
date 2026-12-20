@@ -12,9 +12,22 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MANIFEST_PATH = ROOT / "evals" / "manifest.v1.json"
+MANIFEST_V1_PATH = ROOT / "evals" / "manifest.v1.json"
+MANIFEST_PATH = ROOT / "evals" / "manifest.v2.json"
+EVALS_README_PATH = ROOT / "evals" / "README.md"
 SKILLS_DIR = ROOT / "skills"
 SHARED_DIR = ROOT / "shared"
+
+# Hardcoded immutable SHA-256 digests so manifest edits cannot self-certify.
+EXPECTED_MANIFEST_V1_SHA256 = (
+    "f8a917f3f948297604331b7a7733a6d88fb5c508c9e17da754ca2f3ca157ad91"
+)
+EXPECTED_MANIFEST_V2_SHA256 = (
+    "34b22ae8ab5ec26fd5630e7fd15ba752f2c58f5ccc660fce81f373938cfe6c4a"
+)
+EXPECTED_MANIFEST_V2_SCENARIO_SET_SHA256 = (
+    "ae063e915b7718ecc0f94a7941aac7bb0e4d33c90ebd8d64cbbb6050591169f1"
+)
 
 # Load canonical validator patterns so graders stay synchronized with PR gates.
 _VALIDATOR_SPEC = importlib.util.spec_from_file_location(
@@ -39,12 +52,12 @@ RAW_PROMPT_SESSION_NAME_RE = re.compile(
     r"""(?:raw_?)?(?:user_?)?(?:prompt|message|query|input)\b"""
     r"""|f["'][^"'\n]*\{[^}\n]*(?:prompt|user_?message|raw_?input|user_?query)[^}\n]*\}"""
     r""")"""
-    r"""|\b(?:payload|turn)\.prompt\??\.slice\s*\("""
+    r"""|\b(?:[A-Za-z_][A-Za-z0-9_]*\.)?(?:raw_?|user_?)?prompt\??\.(?:slice|substring|substr)\s*\("""
     r""")""",
     re.IGNORECASE,
 )
 NLI_KEY_IN_CLI_RE = re.compile(
-    r"""(?:(?:export[ \t]+)?NEATLOGS_TOKEN\s*=\s*["']?nli_[A-Za-z0-9_-]+|"""
+    r"""(?:(?:export[ \t]+)?["']?NEATLOGS_TOKEN["']?\s*[:=]\s*["']?nli_[A-Za-z0-9_-]+|"""
     r"""(?:\bneatlogs(?:-cli)?\b|"\$\{BASE\[@\]\}"|\$\{BASE\[@\]\}|\$BASE)[^\n]*\bnli_[A-Za-z0-9_-]+)""",
 )
 ROOT_TRACE_WORKFLOW_PAIR_RE = re.compile(
@@ -59,6 +72,9 @@ FIXED_GENERIC_ROOT_RE = re.compile(
     re.IGNORECASE,
 )
 ESCAPING_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]*\.\./[^)]*)\)")
+ESCAPING_REF_LINK_RE = re.compile(
+    r"(?m)^[ \t]{0,3}\[[^\]]+\]:[ \t]*<?([^\s>]*\.\./[^\s>]*)>?"
+)
 
 ALL_HYGIENE_RULES = frozenset(
     {
@@ -70,7 +86,7 @@ ALL_HYGIENE_RULES = frozenset(
         "fixed_generic_root_title",
         "escaping_markdown_link",
         "multiline_yaml_description",
-        "unshipped_040_cli_command",
+        "disallowed_cli_040_command",
     }
 )
 
@@ -164,7 +180,10 @@ def grade_output_hygiene(
             violations.append(("fixed_generic_root_title", m.group(0)))
 
     if "escaping_markdown_link" not in disabled_rules:
-        for target in ESCAPING_LINK_RE.findall(text):
+        for target in (
+            *ESCAPING_LINK_RE.findall(text),
+            *ESCAPING_REF_LINK_RE.findall(text),
+        ):
             if not target.strip().startswith(("http://", "https://")):
                 violations.append(("escaping_markdown_link", target))
 
@@ -172,10 +191,10 @@ def grade_output_hygiene(
         if _has_multiline_yaml_description(text):
             violations.append(("multiline_yaml_description", "multiline description"))
 
-    if "unshipped_040_cli_command" not in disabled_rules:
-        disallowed = VALIDATOR.find_disallowed_cli_030_commands(text)
+    if "disallowed_cli_040_command" not in disabled_rules:
+        disallowed = VALIDATOR.find_disallowed_cli_040_commands(text)
         if disallowed:
-            violations.append(("unshipped_040_cli_command", disallowed[0]))
+            violations.append(("disallowed_cli_040_command", disallowed[0]))
 
     return violations
 
@@ -195,7 +214,7 @@ def grade_skill_for_scenario(skills_dir: Path, scenario: dict) -> list[str]:
 
     linked_rel_paths = set()
     skill_root = skill_dir.resolve()
-    for raw_target in VALIDATOR.MARKDOWN_LINK.findall(manifest_text):
+    for raw_target in VALIDATOR.extract_markdown_links(manifest_text):
         resolved = VALIDATOR.local_link_target(manifest_path, raw_target)
         if resolved is None:
             continue
@@ -256,13 +275,29 @@ def grade_skill_for_scenario(skills_dir: Path, scenario: dict) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# 1. Frozen Eval Manifest Structure, Stratification & Digest Lock
+# 1. Frozen Eval Manifest Structure, Stratification & Hardcoded Digest Locks
 # ---------------------------------------------------------------------------
 
 
+def test_historical_manifest_v1_remains_byte_identical() -> None:
+    v1_sha256 = hashlib.sha256(MANIFEST_V1_PATH.read_bytes()).hexdigest()
+    assert v1_sha256 == EXPECTED_MANIFEST_V1_SHA256
+    readme = EVALS_README_PATH.read_text(encoding="utf-8")
+    assert EXPECTED_MANIFEST_V1_SHA256 in readme
+
+
 def test_frozen_eval_manifest_structure_stratification_and_sha256() -> None:
+    # Hardcoded file-level SHA-256 prevents self-referential manifest tampering.
+    v2_file_sha256 = hashlib.sha256(MANIFEST_PATH.read_bytes()).hexdigest()
+    assert v2_file_sha256 == EXPECTED_MANIFEST_V2_SHA256
+
+    readme = EVALS_README_PATH.read_text(encoding="utf-8")
+    assert EXPECTED_MANIFEST_V2_SHA256 in readme
+    assert EXPECTED_MANIFEST_V2_SCENARIO_SET_SHA256 in readme
+
     manifest = load_manifest()
-    assert manifest["schema_version"] == "1.0.0"
+    assert manifest["schema_version"] == "2.0.0"
+    assert manifest["cli_version"] == "0.4.0"
     assert manifest["split_policy"] == "frozen_holdout_no_test_tuning"
     assert manifest["dev_count"] == 30
     assert manifest["test_count"] == 60
@@ -272,8 +307,10 @@ def test_frozen_eval_manifest_structure_stratification_and_sha256() -> None:
     assert len(dev) == 30
     assert len(test) == 60
 
-    # Verify exact pinned SHA-256 of canonical scenario set.
-    assert manifest["scenario_set_sha256"] == compute_scenario_set_sha256(manifest)
+    # Verify both self-consistency and hardcoded expected canonical SHA-256.
+    computed = compute_scenario_set_sha256(manifest)
+    assert manifest["scenario_set_sha256"] == computed
+    assert computed == EXPECTED_MANIFEST_V2_SCENARIO_SET_SHA256
 
     # Verify ID prefixes, split labels, and strict dev/test disjointness.
     dev_ids = [item["id"] for item in dev]
@@ -304,7 +341,7 @@ def test_frozen_eval_manifest_structure_stratification_and_sha256() -> None:
 
     # Verify negative controls coverage.
     controls = manifest["negative_controls"]
-    assert len(controls) >= 12
+    assert len(controls) >= 25
     assert len({item["id"] for item in controls}) == len(controls)
     covered_rules = {item["expected_rule"] for item in controls}
     assert covered_rules == ALL_HYGIENE_RULES
@@ -368,7 +405,7 @@ def test_offline_token_budgets_across_shared_and_modular_skills() -> None:
 
         skill_root = skill_dir.resolve()
         refs_root = (skill_dir / "references").resolve()
-        for raw_target in VALIDATOR.MARKDOWN_LINK.findall(manifest_text):
+        for raw_target in VALIDATOR.extract_markdown_links(manifest_text):
             resolved = VALIDATOR.local_link_target(manifest_path, raw_target)
             if (
                 resolved is None
@@ -485,6 +522,16 @@ def test_able_to_fail_mutation_on_real_skill_triggers_scenario_and_token_failure
             "raw_prompt_session_title",
         ),
         (
+            "bare_prompt_slice",
+            "const title = prompt.slice(0, 60);\n",
+            "raw_prompt_session_title",
+        ),
+        (
+            "prompt_substring",
+            "const title = prompt.substring(0, 60);\n",
+            "raw_prompt_session_title",
+        ),
+        (
             "python_fstring_prompt_session_name",
             'with neatlogs.identify(session_id=sid, session_name=f"Task: {prompt[:40]}"):\n    run()\n',
             "raw_prompt_session_title",
@@ -495,14 +542,29 @@ def test_able_to_fail_mutation_on_real_skill_triggers_scenario_and_token_failure
             "nli_ingest_key_in_cli",
         ),
         (
-            "shell_array_unshipped_fixes",
-            '"${BASE[@]}" fixes list --json\n',
-            "unshipped_040_cli_command",
+            "yaml_nli_neatlogs_token_mapping",
+            "env:\n  NEATLOGS_TOKEN: nli_synthetic_ingest_key_998\n",
+            "nli_ingest_key_in_cli",
         ),
         (
-            "shell_array_post_030_incidents_list",
-            '"${BASE[@]}" incidents list --limit 20 --json\n',
-            "unshipped_040_cli_command",
+            "reference_style_escaping_link",
+            "See [x] for shared rules.\n\n[x]: ../a.md\n",
+            "escaping_markdown_link",
+        ),
+        (
+            "shell_array_hallucinated_fixes_delete",
+            '"${BASE[@]}" fixes delete fx_synthetic_01 --json\n',
+            "disallowed_cli_040_command",
+        ),
+        (
+            "text_fence_dollar_prompt_hallucinated_command",
+            "```text\n$ neatlogs agent start\n```\n",
+            "disallowed_cli_040_command",
+        ),
+        (
+            "console_fence_dollar_prompt_disallowed_flag",
+            "```console\n$ neatlogs --quiet ping\n```\n",
+            "disallowed_cli_040_command",
         ),
     ],
 )

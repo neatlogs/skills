@@ -1,4 +1,4 @@
-# Archetypes 5 & 6: Supervisor Multi-Agent & Peer Swarm (`neatlogs-cli@0.3.0`)
+# Archetypes 5 & 6: Supervisor Multi-Agent & Peer Swarm (`neatlogs-cli@0.4.0`)
 
 Operational verification guide for **Archetype 5 (Supervisor / Router Multi-Agent)** and **Archetype 6 (Peer Swarm / Debate Graph)**.
 
@@ -38,7 +38,7 @@ Across processes (HTTP, gRPC, A2A), propagate W3C `traceparent`/`tracestate` via
 - **Cross-service context & child session reset:** when a remote specialist joins the caller's trace, propagate W3C `traceparent` and re-bind identity on the callee. If a spawned background worker intentionally starts a **new** `session_id`, explicitly set or clear its `neatlogs.session.name` so it never inherits the parent's title.
 - **Workflow bucket vs. agent names:** keep `neatlogs.workflow.name` at the product feature level (`2–25`/project), never one workflow per specialist agent.
 
-## 3. `neatlogs-cli@0.3.0` Inspection Commands
+## 3. `neatlogs-cli@0.4.0` Inspection Commands
 
 ```bash
 BASE=(neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
@@ -63,7 +63,7 @@ BASE=(neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
 
 ## 4. Failure Signatures & Remediation Signals
 
-| Symptom in `0.3.0` output | Root cause | Fix |
+| Symptom in `0.4.0` output | Root cause | Fix |
 | --- | --- | --- |
 | Specialist calls appear as separate top-level traces in `traces list` | Missing W3C `traceparent` propagation or async context lost across threads/tasks | Propagate context across async tasks/RPC via Neatlogs context helpers |
 | Flat list of `LLM` spans directly under `WORKFLOW` with no `AGENT` grouping | Anonymous sub-agent functions or framework handler attached too deep | Wrap each specialist role in an `AGENT` span (`neatlogs.agent.name`) |

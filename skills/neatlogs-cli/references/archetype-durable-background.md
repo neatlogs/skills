@@ -1,4 +1,4 @@
-# Archetypes 12 & 13: Durable Queue & Scheduled / Webhook Workers (`neatlogs-cli@0.3.0`)
+# Archetypes 12 & 13: Durable Queue & Scheduled / Webhook Workers (`neatlogs-cli@0.4.0`)
 
 Operational verification guide for **Archetype 12 (Durable Temporal / Queue-Backed AI Workflow)** and **Archetype 13 (Scheduled Cron / Event / Webhook Triage Worker)**.
 
@@ -35,7 +35,7 @@ Exclude non-AI health pings, empty queue polls, and no-op cron ticks—open a `W
 - **Trace Title (root `span.name`):** distinct per job/activity/event (`"<Safe Entity> · Activity <N>"` or `"Webhook triage #<shortId>"`), never `"job"`, `"worker"`, or verbatim `workflow_name`.
 - **Flush & shutdown discipline:** short-lived workers, queue consumers, and cron processes **must** flush and shut down the SDK exporter before exiting (and on `SIGTERM`), or trailing spans silently drop.
 
-## 3. `neatlogs-cli@0.3.0` Inspection Commands
+## 3. `neatlogs-cli@0.4.0` Inspection Commands
 
 ```bash
 BASE=(neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
@@ -61,7 +61,7 @@ BASE=(neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
 
 ## 4. Failure Signatures & Remediation Signals
 
-| Symptom in `0.3.0` output | Root cause | Fix |
+| Symptom in `0.4.0` output | Root cause | Fix |
 | --- | --- | --- |
 | Cron/worker runs succeed locally, zero traces appear in `traces list` | Process exited before OTLP batch exporter flushed | Call SDK `flush()` / `shutdown()` in worker teardown and signal handlers |
 | Thousands of empty 1-span traces with `llmCallsCount: 0` | Root span opened on every empty queue poll or cron tick | Open `WORKFLOW` root only after dequeuing real AI work |

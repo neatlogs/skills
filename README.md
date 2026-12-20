@@ -17,7 +17,12 @@ The installed SDK Doctor output contract lives in [`contracts/doctor/v2`](./cont
 | [`neatlogs-go`](./skills/neatlogs-go/) | Go | Instrument Go LLM apps with `neatlogs-go` — Gemini via `WrapGenAI`, direct/unsupported providers via explicit helpers, custom boundaries, and per-request identity |
 | [`neatlogs-ingest`](./skills/neatlogs-ingest/) | Any other language | Send nested JSON to HTTP ingest (`POST /v1/trace`) or configure OTLP/gRPC when OpenTelemetry already exists |
 | [`neatlogs-local-testing`](./skills/neatlogs-local-testing/) | Agent project / CLI | Create or resume experiments, choose fresh or existing cases, run actual agents and compare quality, tools and performance |
-| [`neatlogs-public-api-cli`](./skills/neatlogs-public-api-cli/) | Public API / terminal | Read project traces and use the supported `neatlogs-cli` with project-scoped authorization |
+| [`neatlogs-cli`](./skills/neatlogs-cli/) | Public API / CLI | Modular `neatlogs-cli@0.4.0` hub for traces, sessions (`sessionName`), fixes (`triage`), findings, incidents, detections, analytics, alerts, prompts, datasets, evals, agent guides, and 15 AI archetypes |
+| [`neatlogs-public-api-cli`](./skills/neatlogs-public-api-cli/) | Public API / terminal | Compatibility quickstart and forwarding stub for `neatlogs-cli@0.4.0` and direct Public API reads |
+| [`neatlogs-telemetry-audit`](./skills/neatlogs-telemetry-audit/) | Audit / CLI | Audit instrumented codebases and live `neatlogs-cli@0.4.0` traces and sessions against the 6-level semantic naming contract and 4-case readability gate |
+| [`neatlogs-incident-triage`](./skills/neatlogs-incident-triage/) | Incidents / CLI | Evidence-first AI incident triage via `neatlogs fixes` (`triage`), `incidents`, `findings create`, trace diagnostics, alert fire evidence, and hosted MCP |
+| [`neatlogs-detection-engineering`](./skills/neatlogs-detection-engineering/) | Detections / CLI | Author, validate, backtest, calibrate, and wire dry-run alerts for NeatLogs detections with `neatlogs-cli@0.4.0` |
+| [`neatlogs-coding-harnesses`](./skills/neatlogs-coding-harnesses/) | Coding harnesses | Set up and verify privacy-safe tracing for `@neatlogs/claude-code`, `@neatlogs/codex`, and the OpenCode plugin (`neatlogs/opencode`) |
 
 ## Local agent testing
 
@@ -44,7 +49,8 @@ These Agent Skills teach coding agents to instrument the application you are bui
 
 ```bash
 npm install -g @neatlogs/codex
-neatlogs-codex setup --global --api-key YOUR_PROJECT_KEY
+# Set NEATLOGS_API_KEY in your environment or ~/.config/neatlogs/config.json (chmod 600)
+neatlogs-codex setup --global
 neatlogs-codex status --global
 neatlogs-codex doctor --global
 ```

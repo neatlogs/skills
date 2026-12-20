@@ -1,4 +1,4 @@
-# Archetypes 3 & 4: Tool-Calling ReAct & HITL Approval (`neatlogs-cli@0.3.0`)
+# Archetypes 3 & 4: Tool-Calling ReAct & HITL Approval (`neatlogs-cli@0.4.0`)
 
 Operational verification guide for **Archetype 3 (Tool-Calling ReAct Agent)** and **Archetype 4 (Human-in-the-Loop Approval Agent)**.
 
@@ -30,7 +30,7 @@ Both traces carry the same immutable `neatlogs.session.id` and `neatlogs.workflo
 - **HITL phase clarity:** distinguish proposal vs. approval-resume traces via root `span.name` (`"<Safe Title> · Proposal"` vs. `"<Safe Title> · Execution"`), keeping `workflow_name` constant and `session_id` identical.
 - **Privacy:** redact sensitive tool parameters (tokens, card numbers, PII) before span capture; keep `neatlogs.session.name` (`<= 255` scalars) derived from safe ticket/case metadata.
 
-## 3. `neatlogs-cli@0.3.0` Inspection Commands
+## 3. `neatlogs-cli@0.4.0` Inspection Commands
 
 ```bash
 BASE=(neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
@@ -55,7 +55,7 @@ BASE=(neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
 
 ## 4. Failure Signatures & Remediation Signals
 
-| Symptom in `0.3.0` output | Root cause | Fix |
+| Symptom in `0.4.0` output | Root cause | Fix |
 | --- | --- | --- |
 | `invoked_tools` empty while `llmCallsCount > 1` | Tool execution not wrapped as `TOOL` span or emitted as raw `HTTP` | Add `TOOL` span (or framework handler) preserving `tool.call.id` |
 | Repeated identical `TOOL` calls in `traces context` (`anomalies` or high `analytics waste`) | Unbounded ReAct retry loop without max-iteration / circuit breaker | Add step limit, error-aware tool response, and detection rule |

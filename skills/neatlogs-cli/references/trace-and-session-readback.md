@@ -1,53 +1,46 @@
-# Trace & Session Readback (`neatlogs-cli@0.3.0`)
+# Trace & Session Readback & Logging (`neatlogs-cli@0.4.0`)
 
-Use this reference for end-to-end trace waterfall inspection, multi-turn session hygiene checks, finalization polling, and honest projection boundaries.
+Use this reference for trace waterfall inspection, browserless diagnostics, side-by-side comparison, session hygiene (`sessionName`), and `traces log` ingestion.
 
-## 1. Core Readback Commands
+## 1. Core Trace & Session Commands (`0.4.0`)
 
-Keep the same `--host`, `--profile` (or `--credential-source token`), `--credential-source`, and `--project` binding across every read and pagination step:
+Keep `--host`, `--profile` (or `--credential-source token`), `--credential-source`, and `--project` consistent across every read and pagination step:
 
-| Task | Shipped `0.3.0` command | Key flags |
+| Task | Shipped `0.4.0` command | Key flags |
 | --- | --- | --- |
-| List sessions | `neatlogs sessions list --limit 10 --json` | `--from`, `--to`, `--workflow`, `--status`, `--cursor`, `--all --max-items` |
-| Inspect multi-turn session | `neatlogs sessions get <session-id> --limit 20 --json` | `--cursor`, `--all --max-items` |
+| List / inspect sessions | `neatlogs sessions list --limit 10 --json` / `sessions get <id> --limit 20 --json` | `--from`, `--to`, `--workflow`, `--status`, `--cursor`, `--all --max-items` |
 | Export session | `neatlogs sessions export <session-id> --format json` | `--format json\|markdown\|csv` |
 | List traces | `neatlogs traces list --limit 10 --json` | `--from`, `--to`, `--workflow`, `--session`, `--status`, `--cursor`, `--all --max-items` |
-| Waterfall & anomaly context | `neatlogs traces context <trace-id> --wait --json` | `--limit <1-50>`, `--wait`, `--wait-ms <0-15000>` |
-| Safe trace metadata | `neatlogs traces get <trace-id> --wait --json` | `--wait`, `--wait-ms` |
-| Safe span tree (paginated) | `neatlogs traces spans list <trace-id> --limit 50 --json` | `--cursor`, `--status`, `--type`, `--wait`, `--all --max-items` |
-| Single safe span | `neatlogs traces spans get <trace-id> <span-id> --json` | `--wait`, `--wait-ms` |
-| Search / semantic search | `neatlogs traces search "<query>" --json` | `traces semantic-search "<query>"`, `--workflow`, `--session`, `--from`, `--to` |
-| Trace evaluations / export | `neatlogs traces evaluations <trace-id> --json` | `traces export <trace-id> --format json\|markdown\|csv` |
-| Raw emitted spans (authz) | `neatlogs traces raw-spans <trace-id> --limit 50 --json` | Separate permission; verifies emitted topology |
-| Span payload (authz) | `neatlogs traces payload <trace-id> <span-id> --fields input,output --json` | Separate permission; `--include-media` |
+| Waterfall & anomalies | `neatlogs traces context <trace-id> --wait --json` | `--limit <1-50>`, `--wait`, `--wait-ms <0-15000>` |
+| Diagnostics / compare | `neatlogs traces diagnostics <trace-id> --json` / `traces compare --body-stdin --json` | Browserless timing & deep links; bounded JSON diff |
+| Log agent trace (`700 KiB`) | `neatlogs traces log --body-stdin --idempotency-key <uuid> --json` | `--workflow`, `--session-id`, `--session-name`, `--trace-name`, `--input`, `--output` |
+| Trace metadata & spans | `neatlogs traces get <id> --wait --json` / `traces spans list <id> --limit 50 --json` | `traces spans get <id> <span-id>`, `--cursor`, `--status`, `--type`, `--all --max-items` |
+| Search & evaluations | `neatlogs traces search "<q>" --json` / `traces semantic-search "<q>"` | `traces evaluations <id>`, `traces export <id> --format json\|markdown\|csv` |
+| Raw spans / payload (authz) | `neatlogs traces raw-spans <id> --limit 50 --json` / `traces payload <id> <span-id> --fields input,output --json` | Separate permission; verifies emitted topology or payload (`--include-media`) |
 
-## 2. Exact `0.3.0` JSON Response Fields
+## 2. Exact `0.4.0` JSON Response Fields
 
-- **`sessions list`** (`data.sessions[]`): `sessionId`, `workflowName`, `status`, `traceCount`, `lastActivityAt`, plus `data.page.{limit,hasMore,nextCursor}`.
-- **`sessions get <session-id>`**: `data.session` (`sessionId`, `workflowName`, `status`, `traceCount`, `spansCount`) and `data.traces[]` (each with `traceId`, `traceName`, `workflowName`, `status`, `startedAt`), plus `data.page`.
-  - Note: in `0.3.0`, `sessions list` and `sessions get` do **not** return `sessionName` yet. Verify root-only `neatlogs.session.name` (`<= 255` scalars, never raw prompts) statically at the emission site until a future CLI/API release adds session-title readback.
-- **`traces get <trace-id>`** (`data`): `traceId`, `sessionId`, `traceName`, `workflowName`, `status`, `finalizationStatus`, `spansCount`, `llmCallsCount`, `toolCallsCount`, `totalTokens`. It does **not** return a `spans` array.
-- **`traces context <trace-id>`**: returns a waterfall summary (`trace_id`, `session_id`, `name`, `workflow`, `framework`, `tags`, `invoked_tools`, `status`, `finalization_status`, `duration_ms`, `span_count`, `returned_span_count`, `partial_span_page`, `pagination`, `total_tokens`, `total_cost_usd`, `anomalies`, `spans`).
-- **`traces spans list <trace-id>`** (`data.spans[]`): `spanId`, `parentSpanId`, `spanName`, `spanType`, `status`, `promptTokens`, `completionTokens`, `totalTokens`, plus `data.page`.
+- **`sessions list`** (`data.sessions[]`): `sessionId`, `sessionName` (automatic `Prefer: return=session-name` on supported hosts), `workflowName`, `status`, `traceCount`, `lastActivityAt`, plus `data.page.{limit,hasMore,nextCursor}`.
+- **`sessions get <session-id>`**: `data.session` (`sessionId`, `sessionName`, `workflowName`, `status`, `traceCount`, `spansCount`) and `data.traces[]` (`traceId`, `traceName`, `workflowName`, `status`, `startedAt`), plus `data.page`. If an older host omits `sessionName`, verify root-only `neatlogs.session.name` (`<= 255` scalars, never raw prompts) statically (`doc_verified`).
+- **`traces get`** (`data`): `traceId`, `sessionId`, `traceName`, `workflowName`, `status`, `finalizationStatus`, `spansCount`, `llmCallsCount`, `toolCallsCount`, `totalTokens` (no `spans` array).
+- **`traces context`**: `trace_id`, `session_id`, `name`, `workflow`, `framework`, `tags`, `invoked_tools`, `status`, `finalization_status`, `duration_ms`, `span_count`, `returned_span_count`, `partial_span_page`, `pagination`, `total_tokens`, `total_cost_usd`, `anomalies`, `spans`.
+- **`traces spans list`** (`data.spans[]`): `spanId`, `parentSpanId`, `spanName`, `spanType`, `status`, `promptTokens`, `completionTokens`, `totalTokens`, plus `data.page`.
 
-## 3. Waiting for Finalization (`--wait`, Exit Code `6`)
+## 3. Trace Logging (`traces log`, `700 KiB`)
 
-Traces finalize asynchronously after SDK flush:
+Submit a high-level execution trace (up to `700 KiB`) via `--body-stdin` or flags after previewing with `--dry-run`, getting approval, and setting a UUID `--idempotency-key`:
 
 ```bash
 neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
-  --credential-source profile --project "$NEATLOGS_CLI_PROJECT" \
-  traces context "<trace-id>" --wait --wait-ms 15000 --json
+  --credential-source profile --project "$NEATLOGS_CLI_PROJECT" --dry-run \
+  traces log --workflow 'Release Verifier' --session-id 'rel_2026_q4' \
+  --session-name 'Release 4.2 check' --trace-name 'Release 4.2 · Smoke run' \
+  --idempotency-key '<uuid>' --json
 ```
 
-- `--wait` polls up to `15,000` ms (max 20 polls) using server retry hints.
-- **Exit `6` (`TRACE_PROCESSING`) or `finalizationStatus: "pending"`:** trace is still finalizing. Retry boundedly; if still pending after your retry budget, report `pending`/`blocked`—never report pass.
-- **`finalizationStatus: "dlq"`:** ingestion/finalization failure requiring investigation, never "just waiting for flush."
-- **Exit `8` (`REQUEST_TIMEOUT`):** wait budget or network timed out; re-check before retrying writes.
+## 4. Finalization Polling (`--wait`, Exit `6`) & Projection Honesty
 
-## 4. Full Cursor Pagination & Projection Honesty
-
-- `traces spans list` defaults to a bounded page (`1–50`). Check `data.page.hasMore` and follow `--cursor <nextCursor>` until `null`, or use `--all --max-items <N>` (`1–1000`).
-- In `traces context`, check `partial_span_page`. If `true`, fetch all remaining spans with `traces spans list` before asserting "all spans checked" or "zero duplicates."
-- **Finalized projection vs. emitted topology:** `traces context` and `traces spans list` read the canonical finalized public projection (`spans_simplified`), where finalization can repair missing parent links or fold extra roots under one canonical root. Therefore a clean single root in `traces spans list` proves what users see, **not** that the app emitted a single root. When emitted topology matters, run separately authorized `traces raw-spans <trace-id>` or explicitly mark emitted topology unverified.
-- **Zero tokens:** `totalTokens: 0` alone is not an SDK bug; some providers/models omit usage fields. Check provider semantics first.
+- `--wait` polls up to `15,000` ms (max 20 polls). **Exit `6` (`TRACE_PROCESSING`)** or `finalizationStatus: "pending"` means still finalizing—retry boundedly or report `pending`/`blocked`, never pass. **`finalizationStatus: "dlq"`** is an ingestion failure. **Exit `8`** is timeout/network.
+- **Pagination:** check `data.page.hasMore` and `partial_span_page`; follow `--cursor <nextCursor>` or `--all --max-items <1-1000>` before asserting all spans were checked.
+- **Finalized vs. emitted topology:** `traces context` and `traces spans list` read the canonical finalized projection (`spans_simplified`), which can repair missing parents or fold extra roots. Use separately authorized `traces raw-spans <trace-id>` when emitted root topology matters, or mark it unverified.
+- **Zero tokens:** `totalTokens: 0` alone is not an SDK bug when a provider omits usage fields.

@@ -1,24 +1,27 @@
-# Trace and Session Readback (`neatlogs-cli@0.3.0`)
+# Trace and Session Readback (`neatlogs-cli@0.4.0`)
 
-Use this reference for safe Public API trace and session readback on `neatlogs-cli@0.3.0`. Always pass the same `--host`, `--credential-source` (`profile` + `--profile`, or `token`), and `--project` binding on every read and pagination step.
+Use this reference for safe Public API trace and session readback on `neatlogs-cli@0.4.0`. Always pass the same `--host`, `--credential-source` (`profile` + `--profile`, or `token`), and `--project` binding on every read and pagination step.
 
 ## Commands and Public API Routes
 
-| Need | `neatlogs-cli@0.3.0` command | Public API route |
+| Need | `neatlogs-cli@0.4.0` command | Public API route |
 | --- | --- | --- |
+| Reachability precheck | `neatlogs --host <origin> ping` | `GET /api/v1/public/ping` (`0` headers) |
 | Waterfall & anomaly context | `neatlogs traces context <trace-id> --wait --json` | Trace + finalized span tree projection |
+| Browserless diagnostics | `neatlogs traces diagnostics <trace-id> --json` | Trace waterfall timing, deep links & anomalies |
 | Exact trace metadata | `neatlogs traces get <trace-id> --wait --json` | `GET /api/v1/public/traces/{traceId}` |
 | Safe span metadata page | `neatlogs traces spans list <trace-id> --limit 50 --json` | `GET /api/v1/public/traces/{traceId}/spans?limit=50` |
 | Single safe span | `neatlogs traces spans get <trace-id> <span-id> --json` | `GET /api/v1/public/traces/{traceId}/spans/{spanId}` |
-| Session list & multi-turn readback | `neatlogs sessions list --limit 10 --json` / `sessions get <session-id> --limit 20 --json` | `GET /api/v1/public/sessions` / `/sessions/{sessionId}` |
+| Session list & multi-turn readback | `neatlogs sessions list --limit 10 --json` / `sessions get <session-id> --limit 20 --json` | `GET /api/v1/public/sessions` / `/sessions/{sessionId}` (`Prefer: return=session-name`) |
+| High-level trace log (`700 KiB`) | `neatlogs traces log --body-stdin --idempotency-key <uuid> --json` | `POST /api/v1/public/traces/log` |
 | Bounded safe export | `neatlogs traces export <trace-id> --format json` | `GET /api/v1/public/traces/{traceId}/export?format=json` |
 
-## Response Shapes (`0.3.0`)
+## Response Shapes (`0.4.0`)
 
 - **`traces get`** (`data`): `traceId`, `sessionId`, `traceName`, `workflowName`, `status`, `finalizationStatus`, `spansCount`, `llmCallsCount`, `toolCallsCount`, `totalTokens`. Does **not** contain a `spans` array.
 - **`traces context`**: returns snake_case waterfall diagnostics (`trace_id`, `session_id`, `name`, `workflow`, `status`, `finalization_status`, `span_count`, `returned_span_count`, `partial_span_page`, `pagination`, `total_tokens`, `total_cost_usd`, `invoked_tools`, `anomalies`, `spans`).
 - **`traces spans list`** (`data`): `spans[]` (`spanId`, `parentSpanId`, `spanName`, `spanType`, `status`, `promptTokens`, `completionTokens`, `totalTokens`) and `page` (`limit`, `hasMore`, `nextCursor`).
-- **`sessions list` / `sessions get`**: returns `sessionId`, `workflowName`, `status`, `traceCount`, and per-turn `traces[].traceName` (`sessionName` is not yet returned in `0.3.0`; check root-only `neatlogs.session.name` at the emission site).
+- **`sessions list` / `sessions get`**: `neatlogs-cli@0.4.0` sends `Prefer: return=session-name` automatically, returning `sessionName` alongside `sessionId`, `workflowName`, `status`, `traceCount`, and per-turn `traces[].traceName` on supported hosts (if an older host omits `sessionName`, verify root-only `neatlogs.session.name` at the emission site).
 
 ## Pagination, Finalization & Projection Honesty
 

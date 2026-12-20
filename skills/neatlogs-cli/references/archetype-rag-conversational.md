@@ -1,4 +1,4 @@
-# Archetypes 1 & 2: Conversational Chat & Hybrid RAG (`neatlogs-cli@0.3.0`)
+# Archetypes 1 & 2: Conversational Chat & Hybrid RAG (`neatlogs-cli@0.4.0`)
 
 Operational verification guide for **Archetype 1 (Multi-Turn Conversational Chat)** and **Archetype 2 (Hybrid RAG / Knowledge Retrieval)**.
 
@@ -29,7 +29,7 @@ WORKFLOW  "Policy lookup · Turn 1"             (session_id=conv_91b0, workflow=
 - **Trace Title (root `span.name`):** distinct per turn (e.g., `"Billing inquiry #4821 · Turn 2"`), never `"turn"`, `"chat"`, `"chat_turn"`, or verbatim `workflowName`.
 - **Retrieval namespace:** emit canonical `neatlogs.retriever.*` (or OTel `gen_ai.retrieval.*`), never legacy `neatlogs.retrieval.*`.
 
-## 3. `neatlogs-cli@0.3.0` Inspection Commands
+## 3. `neatlogs-cli@0.4.0` Inspection Commands
 
 ```bash
 BASE=(neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
@@ -56,7 +56,7 @@ BASE=(neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
 
 ## 4. Failure Signatures & Remediation Signals
 
-| Symptom in `0.3.0` output | Root cause | Fix |
+| Symptom in `0.4.0` output | Root cause | Fix |
 | --- | --- | --- |
 | `sessions list` shows `traceCount: 1` for a 4-turn chat | New `session_id` generated per turn or omitted | Pass the same immutable `session_id` across every turn |
 | `sessions get` shows identical `traceName` (`"turn"`, `"chat"`, or equal to `workflowName`) | Fixed or missing root title | Format distinct per-turn root `span.name` (`"<Safe Title> · Turn <N>"`) |
