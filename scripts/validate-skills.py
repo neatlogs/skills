@@ -28,6 +28,43 @@ AWS_ACCESS_KEY = re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")
 CONTRACT_DIR = ROOT / "contracts" / "v2"
 DOCTOR_CONTRACT_DIR = ROOT / "contracts" / "doctor" / "v2"
 SUPPORT_MANIFEST = ROOT / "contracts" / "launch-support-manifest.json"
+REQUIRED_SHARED_FILES = (
+    "phase-0-repo-scan.md",
+    "naming-6-level-contract.md",
+    "cli-readability-gate.md",
+)
+SHARED_CONSUMING_SKILLS = (
+    "neatlogs-py",
+    "neatlogs-py-setup",
+    "neatlogs-ts",
+    "neatlogs-go",
+    "neatlogs-ingest",
+    "neatlogs-multi-workflow",
+)
+MAX_SHARED_BYTES = 4500
+MAX_NON_DOCTOR_LINES = 180
+MAX_NON_DOCTOR_SKILL_BYTES = 6800
+MAX_COMBINED_BYTES = 13000
+LEGACY_NON_DOCTOR_SKILL_BYTE_CAPS: dict[str, int] = {
+    "neatlogs-local-testing": 18000,
+    "neatlogs-public-api-cli": 8500,
+}
+LEGACY_NON_DOCTOR_COMBINED_BYTE_CAPS: dict[str, int] = {
+    "neatlogs-local-testing": 18000,
+    "neatlogs-public-api-cli": 14000,
+}
+MAX_DOCTOR_TOTAL_LINES = 260
+MAX_DOCTOR_NON_SAFETY_GATE_LINES = 160
+FORBIDDEN_SDK_IDENTIFIERS = re.compile(
+    r"session_custom_fields|sessionCustomFields|SessionCustomFields"
+)
+UNSHIPPED_CLI_COMMAND = re.compile(
+    r"\bneatlogs[ \t]+(?:(?:fixes|triage|agent|ping)\b|"
+    r"findings[ \t]+create\b|"
+    r"traces[ \t]+log\b)"
+)
+SAFETY_GATE_SECTION = re.compile(r"(?ms)^## Safety gate\s*$\n.*?(?=^#{1,2}\s|\Z)")
+YAML_BLOCK_SCALARS = {">", "|", ">-", "|-", ">+", "|+"}
 EXPECTED_DIALECT_ORDER = [
     "native-v2",
     "neatlogs-direct",
@@ -159,6 +196,185 @@ def frontmatter(path: Path) -> dict[str, str]:
     raise ValueError("missing closing YAML frontmatter delimiter")
 
 
+def validate_single_line_description(path: Path, errors: list[str], label: str) -> None:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    if not lines or lines[0].strip() != "---":
+        return
+
+    in_description = False
+    for line in lines[1:]:
+        if line.strip() == "---":
+            return
+        if in_description:
+            if line[:1].isspace():
+                errors.append(
+                    f"{label}: frontmatter description must be a single line (no continuation lines)"
+                )
+                return
+            in_description = False
+        match = re.match(r"^description:\s*(.*)$", line)
+        if match:
+            raw_value = match.group(1).strip()
+            if not raw_value or raw_value in YAML_BLOCK_SCALARS:
+                errors.append(
+                    f"{label}: frontmatter description must be a single line (multiline YAML block scalars are forbidden)"
+                )
+                return
+            in_description = True
+
+
+def validate_forbidden_markdown_content(
+    text: str, errors: list[str], label: str
+) -> None:
+    for match in FORBIDDEN_SDK_IDENTIFIERS.finditer(text):
+        errors.append(
+            f"{label}: contains non-existent SDK identifier {match.group(0)!r}"
+        )
+    for match in UNSHIPPED_CLI_COMMAND.finditer(text):
+        errors.append(
+            f"{label}: references unshipped CLI command {match.group(0)!r}"
+        )
+
+
+def validate_skill_size_budgets(
+    name: str,
+    skill_dir: Path,
+    manifest_text: str,
+    linked_ref_paths: set[Path],
+    errors: list[str],
+    label: str,
+) -> None:
+    total_lines = len(manifest_text.splitlines())
+    skill_bytes = len(manifest_text.encode("utf-8"))
+    if doctor_language(name) is not None:
+        if total_lines > MAX_DOCTOR_TOTAL_LINES:
+            errors.append(
+                f"{label}: {total_lines} lines exceeds Doctor-gated skill cap of {MAX_DOCTOR_TOTAL_LINES}"
+            )
+        sg_match = SAFETY_GATE_SECTION.search(manifest_text)
+        non_sg_text = (
+            manifest_text[: sg_match.start()] + manifest_text[sg_match.end() :]
+            if sg_match is not None
+            else manifest_text
+        )
+        non_sg_lines = len(non_sg_text.splitlines())
+        non_sg_bytes = len(non_sg_text.encode("utf-8"))
+        if non_sg_lines > MAX_DOCTOR_NON_SAFETY_GATE_LINES:
+            errors.append(
+                f"{label}: {non_sg_lines} non-Safety-gate lines exceeds cap of {MAX_DOCTOR_NON_SAFETY_GATE_LINES}"
+            )
+        shared_names = set(REQUIRED_SHARED_FILES)
+        shared_dir = ROOT / "shared"
+        if shared_dir.is_dir():
+            shared_names.update(
+                p.name for p in shared_dir.iterdir() if p.is_file() and p.suffix == ".md"
+            )
+        refs_dir = skill_dir / "references"
+        if refs_dir.is_dir() and (
+            name in SHARED_CONSUMING_SKILLS
+            or any((refs_dir / fname).is_file() for fname in shared_names)
+        ):
+            for fname in sorted(shared_names):
+                ref_path = refs_dir / fname
+                if not ref_path.is_file():
+                    continue
+                combined = non_sg_bytes + len(ref_path.read_bytes())
+                if combined > MAX_COMBINED_BYTES:
+                    errors.append(
+                        f"{label}: non-Safety-gate SKILL.md ({non_sg_bytes} B) + references/{fname} "
+                        f"({len(ref_path.read_bytes())} B) = {combined} B exceeds {MAX_COMBINED_BYTES} B"
+                    )
+        return
+
+    max_skill_bytes = LEGACY_NON_DOCTOR_SKILL_BYTE_CAPS.get(
+        name, MAX_NON_DOCTOR_SKILL_BYTES
+    )
+    max_combined_bytes = LEGACY_NON_DOCTOR_COMBINED_BYTE_CAPS.get(
+        name, MAX_COMBINED_BYTES
+    )
+    if total_lines > MAX_NON_DOCTOR_LINES:
+        errors.append(
+            f"{label}: {total_lines} lines exceeds modular skill cap of {MAX_NON_DOCTOR_LINES}"
+        )
+    if skill_bytes > max_skill_bytes:
+        errors.append(
+            f"{label}: {skill_bytes} UTF-8 B exceeds skill cap of {max_skill_bytes} B"
+        )
+    refs_root = (skill_dir / "references").resolve()
+    for ref_path in sorted(linked_ref_paths):
+        if not ref_path.is_file() or not ref_path.is_relative_to(refs_root):
+            continue
+        ref_bytes = len(ref_path.read_bytes())
+        combined = skill_bytes + ref_bytes
+        if combined > max_combined_bytes:
+            errors.append(
+                f"{label}: SKILL.md ({skill_bytes} B) + {ref_path.relative_to(skill_dir.resolve())} "
+                f"({ref_bytes} B) = {combined} B exceeds {max_combined_bytes} B"
+            )
+
+
+def validate_shared_references(errors: list[str]) -> None:
+    shared_dir = ROOT / "shared"
+    skills_dir = ROOT / "skills"
+    if not shared_dir.is_dir():
+        errors.append("shared/: canonical shared directory is missing")
+        return
+
+    shared_files = sorted(
+        path for path in shared_dir.iterdir() if path.is_file() and path.suffix == ".md"
+    )
+    found_names = {path.name for path in shared_files}
+    for required in REQUIRED_SHARED_FILES:
+        if required not in found_names:
+            errors.append(f"shared/{required}: canonical shared file is missing")
+
+    shared_root = shared_dir.resolve()
+    for src in shared_files:
+        src_label = str(src.relative_to(ROOT))
+        if src.is_symlink():
+            errors.append(f"{src_label}: canonical shared file must not be a symlink")
+            continue
+        src_bytes = src.read_bytes()
+        if len(src_bytes) > MAX_SHARED_BYTES:
+            errors.append(
+                f"{src_label}: {len(src_bytes)} UTF-8 B exceeds shared cap of {MAX_SHARED_BYTES} B"
+            )
+        src_text = src_bytes.decode("utf-8")
+        if AWS_ACCESS_KEY.search(src_text):
+            errors.append(f"{src_label}: looks like a live AWS access key")
+        if "--api-key" in src_text:
+            errors.append(
+                f"{src_label}: shared commands must not put project credentials in arguments"
+            )
+        validate_forbidden_markdown_content(src_text, errors, src_label)
+        for target in MARKDOWN_LINK.findall(src_text):
+            resolved = local_link_target(src, target)
+            if resolved is None:
+                continue
+            if not resolved.is_relative_to(shared_root):
+                errors.append(
+                    f"{src_label}: local link {target!r} escapes shared directory"
+                )
+            elif not resolved.exists():
+                errors.append(f"{src_label}: local link {target!r} does not exist")
+
+        for skill_name in SHARED_CONSUMING_SKILLS:
+            dest = skills_dir / skill_name / "references" / src.name
+            dest_label = f"skills/{skill_name}/references/{src.name}"
+            if dest.is_symlink():
+                errors.append(
+                    f"{dest_label}: synced shared reference must be a regular file, not a symlink"
+                )
+            elif not dest.is_file():
+                errors.append(
+                    f"{dest_label}: missing synced copy of {src_label}; run scripts/sync-shared-references.py"
+                )
+            elif dest.read_bytes() != src_bytes:
+                errors.append(
+                    f"{dest_label}: drifted from {src_label}; run scripts/sync-shared-references.py"
+                )
+
+
 def doctor_language(name: str) -> str | None:
     if name == "neatlogs-go":
         return "go"
@@ -273,6 +489,7 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
         return None
 
     label = str(manifest.relative_to(ROOT))
+    validate_single_line_description(manifest, errors, label)
     name = metadata.get("name", "").strip()
     description = metadata.get("description", "").strip()
     if name != skill_dir.name:
@@ -291,6 +508,7 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
     skill_root = skill_dir.resolve()
     manifest_text = manifest.read_text(encoding="utf-8")
     validate_doctor_guidance(name, manifest_text, errors, label)
+    linked_ref_paths: set[Path] = set()
     for path in sorted(skill_dir.rglob("*")):
         if path.is_symlink():
             resolved = path.resolve()
@@ -317,12 +535,25 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
         if path.suffix.lower() not in {".md", ".markdown"}:
             continue
         text = data.decode("utf-8")
+        validate_forbidden_markdown_content(text, errors, path_label)
         for target in MARKDOWN_LINK.findall(text):
             resolved = local_link_target(path, target)
-            if resolved is not None and not resolved.exists():
+            if resolved is None:
+                continue
+            if not resolved.is_relative_to(skill_root):
                 errors.append(
-                    f"{path.relative_to(ROOT)}: local link {target!r} does not exist"
+                    f"{path_label}: local link {target!r} escapes its published skill directory"
                 )
+            elif not resolved.exists():
+                errors.append(
+                    f"{path_label}: local link {target!r} does not exist"
+                )
+            elif path == manifest:
+                linked_ref_paths.add(resolved)
+
+    validate_skill_size_budgets(
+        name, skill_dir, manifest_text, linked_ref_paths, errors, label
+    )
 
     return name
 
@@ -619,6 +850,34 @@ def validate_contract(errors: list[str]) -> None:
     if root_policy.get("recovered_root_status_must_not_be_fabricated_ok") is not True:
         errors.append("recovery contract must forbid fabricated OK status")
 
+    session_name_schema = (
+        schema.get("properties", {})
+        .get("attributes", {})
+        .get("properties", {})
+        .get("neatlogs.session.name", {})
+    )
+    if (
+        session_name_schema.get("type") != "string"
+        or session_name_schema.get("maxLength") != 255
+    ):
+        errors.append(
+            "telemetry v2 schema must define optional string attributes['neatlogs.session.name'] with maxLength 255"
+        )
+    direct_compat = next(
+        (
+            entry
+            for entry in policy.get("compatibility", [])
+            if isinstance(entry, dict) and entry.get("dialect") == "neatlogs-direct"
+        ),
+        {},
+    )
+    direct_patterns = set(direct_compat.get("patterns", []))
+    for required_pattern in ("neatlogs.session.*", "neatlogs.end_user.*"):
+        if required_pattern not in direct_patterns:
+            errors.append(
+                f"telemetry v2 neatlogs-direct compatibility must include {required_pattern!r}"
+            )
+
     validator = Draft202012Validator(schema)
     golden_paths = sorted((CONTRACT_DIR / "golden").glob("*.json"))
     if not golden_paths:
@@ -827,6 +1086,7 @@ def main() -> int:
     for name in duplicates:
         errors.append(f"duplicate skill frontmatter name: {name}")
 
+    validate_shared_references(errors)
     validate_plugin_metadata(set(names), errors)
     validate_contract(errors)
     validate_doctor_contract(errors)

@@ -1,22 +1,15 @@
 ---
 name: neatlogs-ts
-description: >
-  NeatLogs is an AI agent debugging and observability platform. Use this skill when
-  instrumenting TypeScript/Node.js LLM applications with neatlogs for tracing, monitoring,
-  debugging, observability, spans, or instrumentation of
-  LLM providers and agent frameworks.
+description: Instrument TypeScript and Node.js LLM or agent applications with NeatLogs for tracing, monitoring, debugging, spans, and provider or framework observability.
 ---
 
 # NeatLogs TypeScript SDK — Agent Skill
 
-NeatLogs auto-instruments LLM calls, agent frameworks, and custom code with these core exports:
-`init()`, `flush()`, `shutdown()`, `span()`, `Span()`, `trace()`, `identify()`, and `log()`.
-
----
+NeatLogs auto-instruments LLM calls, agent frameworks, and custom code with core exports: `init()`, `flush()`, `shutdown()`, `span()`, `Span()`, `trace()`, `identify()`, and `log()`.
 
 ## Installation
 
-Always install the latest published version (don't pin an older one):
+Always install the latest published version (never pin an older release):
 
 ```bash
 npm install neatlogs@latest
@@ -25,28 +18,17 @@ npm install neatlogs@latest
 
 Requires Node.js >= 18.
 
----
-
 ## Core Principles
 
-1. **Import order does NOT matter**: instrumentation is per-instance via a `wrap*` helper (`wrapOpenAI(new OpenAI())`), so static top-of-file imports are fine. No dynamic `import()` gymnastics.
-2. **Scripts**: end with `await flush()` then `await shutdown()`. **Servers**: call `init()` once at startup; do NOT call `flush()` or `shutdown()` on every request.
-3. **One capture owner per operation**: a provider/framework wrapper, handler, hook, or processor owns the spans for calls it captures. Use `span()` for your own orchestration. Use `trace()` for custom attributes or a manual LLM span only when no supported capture layer owns that operation.
-4. **Region endpoint**: for EU projects, set `endpoint: 'https://eu.ingest.neatlogs.com'` in `init()`. For other managed projects, omit `endpoint`, `baseUrl`, and `NEATLOGS_ENDPOINT`. Preserve an explicit self-hosted endpoint.
-4. **NEVER pass `instrumentations: [...]`.** The public option and registry are removed. TypeScript rejects the property, and the JavaScript compatibility guard throws a typed configuration error before telemetry starts. Use the explicit helper from the [Supported Instrumentations](#supported-instrumentations) table.
-5. **Init is single-shot**: `init()` configures a **private** telemetry provider (never registered globally — see [OTel Isolation](#otel-isolation)). Calling it again is a no-op (with a warning). Call `shutdown()` first to reinitialize (rare).
-6. **All lifecycle functions are async**: `init()`, `flush()`, and `shutdown()` return Promises and must be awaited.
-7. **Named imports**: Always use named imports from `'neatlogs'`.
-
-### Transport selection
-
-Use this SDK for TypeScript/Node.js. Neatlogs also has SDKs for Python and Go. For a language without a supported Neatlogs SDK, default to the dependency-free HTTP ingest endpoint `POST /v1/trace`; if that project already emits OpenTelemetry, OTLP/gRPC is also supported. Use the `neatlogs-ingest` skill for the complete HTTP and gRPC contracts. Do not confuse `/v1/trace` nested JSON with the `/v1/traces` OTLP/HTTP protobuf route.
-
----
+1. **Phase 0 first**: Complete [Phase 0 repo scan](references/phase-0-repo-scan.md) (`file:line` census, `A1–A8` archetype, exclusions, naming blueprint) before editing code.
+2. **Per-instance helpers (no import-order hacks)**: Use explicit `wrap*` / handler / hook / processor helpers from [supported instrumentations](references/supported-instrumentations.md). **NEVER pass `instrumentations: [...]`** — that option is removed and throws a configuration error.
+3. **Async lifecycle**: `init()`, `flush()`, and `shutdown()` are async and must be awaited. Scripts call `await flush()` then `await shutdown()` at exit; servers call `await init()` once at startup and flush/shutdown once at shutdown.
+4. **One capture owner per operation**: Wrappers/handlers/hooks/processors own the spans they capture. Use `span()` for your own orchestration; use `trace()` for custom attributes or raw/unsupported calls only.
+5. **Private OTel isolation & single-shot `init()`**: `init()` configures a private `TracerProvider` (never registered globally) and is single-shot — see [isolation & sessions](references/isolation-and-sessions.md). Always use named imports from `'neatlogs'`.
+6. **6-level naming**: Follow [6-level naming contract](references/naming-6-level-contract.md) (`2–25` workflows/project, immutable `sessionId`, PII-safe `neatlogs.session.name` `<= 255` scalars, distinct per-turn root titles).
+7. **Region & transport**: For EU projects set `endpoint: 'https://eu.ingest.neatlogs.com'`; omit `endpoint`, `baseUrl`, and `NEATLOGS_ENDPOINT` for other managed projects; preserve explicit self-hosted endpoints. For unsupported languages use `neatlogs-ingest` (`POST /v1/trace` JSON or OTLP/gRPC — never confuse `/v1/trace` with OTLP/HTTP `/v1/traces`).
 
 ## Quick Start
-
-Complete minimal working example:
 
 ```typescript
 import { init, wrapOpenAI, span, flush, shutdown } from 'neatlogs';
@@ -54,13 +36,12 @@ import { OpenAI } from 'openai';
 
 await init({
   apiKey: process.env.NEATLOGS_API_KEY ?? '',
-  workflowName: 'my-app',
+  workflowName: 'Support Copilot',
 });
 
-// wrapOpenAI patches THIS instance — import order is irrelevant.
 const client = wrapOpenAI(new OpenAI());
 
-const myWorkflow = span({ kind: 'WORKFLOW' }, async (query: string) => {
+const handleTurn = span({ kind: 'WORKFLOW', name: 'Support inquiry · Turn 1' }, async (query: string) => {
   const response = await client.chat.completions.create({
     model: 'gpt-4o',
     messages: [{ role: 'user', content: query }],
@@ -68,24 +49,17 @@ const myWorkflow = span({ kind: 'WORKFLOW' }, async (query: string) => {
   return response.choices[0].message.content;
 });
 
-await myWorkflow('Hello!');
+await handleTurn('Hello!');
 await flush();
 await shutdown();
 ```
 
----
-
 ## Instrumentation Workflow
 
-1. **Assess**: Detect what LLM providers/frameworks the project uses.
-2. **Instrument**: Choose the correct approach:
-   - Providers/frameworks → the matching `wrap*` helper / handler / processor (see [Supported Instrumentations](#supported-instrumentations))
-   - `span()` wrappers for custom orchestration code
-   - `trace()` for custom span attributes and unsupported/raw operations only—never around a call already owned by a wrapper, handler, hook, processor, or instrumentor
-3. **Init**: Add `await init()` once at startup, with **no** `instrumentations` key.
-4. **Verify**: build/typecheck the changed project, restart any server/startup process, exercise the real instrumented path, and confirm a new NeatLogs trace with one canonical span per operation.
-
-For a generic Next.js retrieval-and-generation example, see [Retrieval-and-generation workflow verification](references/retrieval-generation-workflow.md).
+1. **Scan (Phase 0)**: Record entry points, `A1–A8` archetype, exclusions (`/health`, CRUD), and naming blueprint per [`references/phase-0-repo-scan.md`](references/phase-0-repo-scan.md).
+2. **Safety gate**: Run the project-local Doctor command below before editing.
+3. **Instrument**: Attach the single capture owner ([supported instrumentations](references/supported-instrumentations.md)), add `span()` / `trace()` for orchestration and [6-level naming](references/naming-6-level-contract.md), and bind session/end-user identity ([isolation & sessions](references/isolation-and-sessions.md)). See [retrieval-generation workflow](references/retrieval-generation-workflow.md) for a Next.js RAG example.
+4. **Verify**: Run approved build/typecheck/tests, Doctor probe (when approved), and [CLI readability gate](references/cli-readability-gate.md).
 
 ## Safety gate
 
@@ -170,249 +144,25 @@ success from installation, local logs, exporter flush, HTTP 2xx, or any
 uncorrelated trace. Probe success proves the controlled path only. Verify the
 real user workflow separately through the completion gate below.
 
-## Public CLI credentials after SDK verification
-
-The project key supports SDK Doctor probe readback without public CLI login.
-If it is the only credential available, report optional CLI readback as
-**waiting on a human** and verify the application's exact trace separately in
-the dashboard. A controlled probe is not proof of the real workflow.
-
-For terminal readback, follow the `neatlogs-public-api-cli` skill or
-https://docs.neatlogs.com/cli if that skill is unavailable. Its 0.2.1 guidance
-uses explicit dashboard host, OAuth profile or service-token selection, and
-project discovery before project-scoped reads. Keep the SDK key available to
-the app; it must not override CLI authentication. Check publication and installed
-version before using 0.2.1 options; the CLI skill documents the 0.2.0 fallback.
-
 ## Completion gate
 
-After local Doctor passes and the requested instrumentation is in place:
+After local Doctor passes and instrumentation is in place:
 
-1. Show the exact project build, test, and real-workflow commands and obtain
-   explicit user approval before running them.
-2. Run only the approved checks. Restart a long-running process so it loads the
-   new initialization and wrappers; keep reruns idempotent.
-3. Exercise one representative real user workflow. End every opened span and
-   use the documented flush/shutdown lifecycle for that process type.
-4. Through the target project's normal product trace view or supported public
-   read path, verify that exact run is finalized, has one meaningful root and
-   the expected semantic hierarchy, and contains no duplicate operation spans.
-   If using a terminal public read, follow the separate
-   `neatlogs-public-api-cli` skill; its app-origin credentials and
-   `neatlogs traces get` command are not the SDK's ingest key or Doctor. Its
-   root and parent checks cover the canonical public projection, not emitted
-   span topology.
-
-Keep project credentials in the process environment or client secret storage;
-never put them in commands, output, files, or agent context. Do not use a
-legacy marker-discovery protocol. Installation, local logs, exporter flush,
-HTTP 2xx, a local Doctor pass, and a separate probe pass are not proof that the
-application's real workflow is correct. If the exact user trace cannot be
-inspected, report the missing access or observation as a blocker and provide
-rollback/manual recovery instructions without claiming completion.
-
-## `init()` Reference
-
-```typescript
-import { init } from 'neatlogs';
-await init(options);
-```
-
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `apiKey` | `string` | `undefined` | API key (or set `NEATLOGS_API_KEY` env var). If neither is set, spans are created locally but **silently not exported** |
-| `workflowName` | `string` | derived from `process.argv[1]` | Name for this workflow/application |
-| `tags` | `string[]` | `undefined` | Tags for filtering in dashboard |
-| `userId` | `string` | `undefined` | The **operator** running the SDK (developer / service account), NOT your app's end-user. For end-user & session identity, see [Sessions & End-Users](#sessions--end-users) |
-| `sampleRate` | `number` | `1.0` | Sampling rate (0.0 to 1.0) |
-| `flushInterval` | `number` | `5` | Seconds between batch flushes |
-| `batchSize` | `number` | `100` | Max spans per batch |
-| `debug` | `boolean` | `false` | Enable verbose logging |
-| `disableExport` | `boolean` | `false` | Disable span export to backend |
-| `captureLogs` | `boolean` | `false` | Capture `log()` calls as LOG spans |
-| `pii` | `'redact' \| 'hash' \| false` | `undefined` | PII detection setting |
-| `piiEnabled` | `boolean` | `undefined` | Override team-level server-side PII redaction |
-| `piiSpanTypes` | `string[]` | `undefined` | Override which span types have PII redaction |
-| `mask` | `MaskFunction` | `undefined` | Client-side mask function |
-| `metadata` | `Record<string, any>` | `undefined` | Custom metadata to attach to all spans |
-| `tracerProvider` | `BasicTracerProvider` | `undefined` | Caller-owned private provider. Neatlogs adds its processors + flushes it, but never registers it globally or shuts it down |
-| `registerShutdownHandlers` | `boolean` | `true` when Neatlogs owns the provider, else `false` | Register `beforeExit`/`SIGTERM`/`SIGINT` flush + shutdown handlers |
-
----
-
-## OTel Isolation
-
-Neatlogs runs on a **private `TracerProvider` and a private active-context store** — it never registers globally, and never adopts or shuts down a foreign global provider. A co-tenant tracer's active span (Datadog, Braintrust, another OTel SDK) can't become a Neatlogs parent, and vice-versa; `trace()`, auto-roots, `log()`, and `isRootSpan()` all resolve the active span from the private store.
-
-- **`tracerProvider`** (init option): pass your own `BasicTracerProvider` — the SDK adds processors + flushes but never registers it globally or shuts it down.
-- **`registerShutdownHandlers`** (init option): `beforeExit`/`SIGTERM`/`SIGINT` flush + shutdown; defaults `true` when Neatlogs owns the provider (so scripts drain spans), `false` when you pass `tracerProvider`.
-- **`injectTraceContext(carrier)`**: caller-side W3C propagation. Returns `false` if no valid Neatlogs span is active.
-- **`extractTraceContext(carrier, fn)`**: callee-side continuation. Runs `fn` under the inbound remote parent in Neatlogs' private context and returns its sync value or Promise. Invalid/missing headers are a fail-open passthrough.
-
-```typescript
-import { extractTraceContext, injectTraceContext, trace } from 'neatlogs';
-const headers: Record<string, string> = {};
-if (injectTraceContext(headers)) await fetch(url, { headers });
-
-await extractTraceContext(request.headers, () =>
-  trace({ name: 'remote_work' }, async () => { /* joins caller's trace */ }),
-);
-```
-
----
-
-## Trace Output
-
-`setTraceOutput(value)` stamps `neatlogs.trace.output` on the active trace's ROOT span, so the dashboard shows a meaningful output instead of a raw status object (e.g. an agent that suspends awaiting input). No-op outside a trace; never throws.
-
-```typescript
-import { trace, setTraceOutput } from 'neatlogs';
-await trace({ name: 'turn', sessionId }, async () => {
-  const plan = await proposePlan();
-  setTraceOutput(plan.title); // show the plan, not the raw status object
-});
-```
-
----
-
-## Sessions & End-Users
-
-Track **your app's end-users** and group a conversation's turns so you can analyze usage/cost/errors per customer & segment, view multi-turn timelines, and do per-customer replay.
-
-Model: **one turn = one trace**; a **session** groups the turns of a conversation (pass the same `sessionId` on every turn). The end-user is per session. Identity is stamped on the **trace ROOT only** — the backend rolls it up; child spans ignore these fields. `init()` does **not** accept any session/end-user param.
-
-Three ways to declare identity (per-request):
-
-```typescript
-// 1. On a trace() root
-await trace({ name: 'turn', sessionId: 'conv_123', endUserId: 'u_456', endUserMetadata: { plan: 'pro' } }, async () => { /* ... */ });
-
-// 2. On a span() root
-span({ kind: 'WORKFLOW', sessionId: 'conv_123', endUserId: 'u_456', endUserMetadata: { plan: 'pro' } }, fn);
-
-// 3. Wrapper-only code (no root of your own — you only call neatlogs.wrap(...))
-await identify({ sessionId: 'conv_123', endUserId: 'u_456', endUserMetadata: { plan: 'pro' } }, async () => {
-  await client.chat.completions.create(/* ... */); // the LLM root inherits the identity
-});
-```
-
-Lineage uses `parentSessionId`; application-defined fields use one arbitrary `sessionCustomFields` object:
-
-```typescript
-await identify({
-  sessionId: 'child_123',
-  parentSessionId: 'parent_456',
-  sessionCustomFields: { feature_name: 'chat', entry_point: 'slack', tenant: 'acme' },
-}, runTurn);
-```
-
-Never hardcode a custom key as a new SDK option. Custom fields are encoded under `neatlogs.session.custom_fields`.
-
-For retrieval spans, always emit the canonical `neatlogs.retriever.*`
-namespace. `neatlogs.retrieval.*` is an ingestion-only legacy alias.
-
-> **Browser SDK** (`neatlogs/browser`) uses the same field names — `endUserId`, `endUserMetadata`, `sessionId` — as client-constructor defaults or per-call on `trace()` / `trackAI()`.
-
----
-
-## Supported Instrumentations
-
-**There is no `instrumentations: [...]` path in the TypeScript SDK.** Each library gets an explicit helper you attach to the object yourself. This is the ONLY supported mechanism.
-
-| Library | Helper | Import from |
-|---|---|---|
-| `openai` | `wrapOpenAI(client)` | `neatlogs` or `neatlogs/openai` |
-| `@anthropic-ai/sdk` | `wrapAnthropic(client)` | `neatlogs` or `neatlogs/anthropic` |
-| Azure OpenAI | `wrapAzureOpenAI(client)` | `neatlogs/azure-openai` |
-| `@aws-sdk/client-bedrock-runtime` | `wrapBedrock(client)` | `neatlogs/bedrock` |
-| `@google/genai` (Gemini / AI Studio, `provider=google`) | `wrapGoogleGenAI(client)`, `wrapGoogleGenAIChat(chat)` | `neatlogs/google-genai` |
-| `@google/genai` in Vertex mode (`provider=vertex_ai`) | `wrapVertexAI(client)`, `wrapVertexAIChat(chat)` | `neatlogs/vertex-ai` |
-| OpenRouter | `wrapOpenRouterAgent(client)`, `wrapCallModel(fn)` | `neatlogs/openrouter-agent` |
-| Vercel AI SDK (`ai`) | `wrapAISDK(ai)` | `neatlogs/ai` |
-| Mastra | `wrapMastra(entity)`, `wrapMastraRerank(fn)` | `neatlogs/mastra` |
-| `@anthropic-ai/claude-agent-sdk` | `wrapClaudeAgentSDK(sdk)` | `neatlogs/claude-agent-sdk` |
-| `@langchain/core` (covers LangGraph) | `langchainHandler()` → `config.callbacks` | `neatlogs` or `neatlogs/langchain` |
-| OpenAI Agents SDK | `openaiAgentsProcessor()` → `addTraceProcessor()` | `neatlogs` |
-| Strands / Pi agents | `strandsHooks(agent)` / `piAgentHooks(agent)` | `neatlogs` |
-| OpenCode | `NeatlogsOpencodePlugin` | `neatlogs/opencode` |
-
-The direct provider wrappers (`wrapOpenAI`, `wrapAnthropic`, `wrapAzureOpenAI`, `wrapBedrock`, `wrapGoogleGenAI`, `wrapVertexAI`, `wrapOpenRouterAgent`) keep a parentless `LLM` as the trace root. A standalone non-root provider or manual operation receives one automatic `WORKFLOW` parent. Framework helpers root themselves.
-
-### Why the instrumentations key was removed
-
-Global OpenInference/OTel-contrib instrumentors create and activate spans on process-global context, which a private Neatlogs provider cannot isolate in either direction. The TypeScript SDK therefore has no public `instrumentations` option or runtime registry. A compatibility guard rejects the removed property before initialization and points to explicit per-instance helpers:
-
-```
-The "openai" auto-instrumentation uses the global OpenTelemetry context and cannot
-guarantee isolation from other tracing SDKs (Datadog, etc.).
-
-Use wrapOpenAI() from 'neatlogs/openai' for isolated tracing. Neatlogs does not
-support shared global-context instrumentation.
-```
-
-No provider/framework key is accepted, including formerly advertised no-op keys. Python retains a limited fallback `instrumentations=[...]` path for uncovered providers; do not port that list into TypeScript.
-
-> **HTTP auto-instrumentation** (fetch/undici) is always enabled by `init()` for trace context propagation — nothing to configure.
-
----
+1. Show exact build, test, and real-workflow commands and obtain explicit user approval before running them.
+2. Restart long-running processes, exercise a representative real workflow, and await flush/shutdown cleanly.
+3. Verify readability and hierarchy via [`references/cli-readability-gate.md`](references/cli-readability-gate.md) (`neatlogs-cli` `0.3.0` with `--credential-source profile` or `NEATLOGS_TOKEN` — never send `nli_*` ingest keys to CLI reads) or the dashboard; report CLI readback **blocked** waiting on human OAuth login if only an SDK key exists.
+4. Never infer success from installation, local logs, exporter flush, HTTP 2xx, or Doctor alone.
 
 ## Reference Docs
 
-For deep dives, see the companion reference files:
-
-- **Custom instrumentation** with `span()`, `Span()`, and `trace()` → [`references/decorators-and-traces.md`](references/decorators-and-traces.md)
-- **Raw HTTP LLM calls** (fetch/undici/axios — wrappers are BLIND, need manual spans; streaming lifecycle + per-provider field paths) → [`references/raw-http-llm.md`](references/raw-http-llm.md)
-- **Framework-specific** integration patterns → [`references/framework-integrations.md`](references/framework-integrations.md)
-- **Troubleshooting** and common mistakes → [`references/troubleshooting.md`](references/troubleshooting.md)
-- **Multiple independent workflows in one codebase** (a copilot + a summarizer + a background job, each a distinct dashboard workflow) → use the `neatlogs-multi-workflow` skill. `workflowName` on `init()` is process-wide/single-shot; give each feature its own `WORKFLOW` root via `trace({ name, kind: 'WORKFLOW', attributes: { 'neatlogs.workflow.name': ... } }, …)`.
-
----
-
-## Environment Variables
-
-| Variable | Description |
-|---|---|
-| `NEATLOGS_API_KEY` | API key (alternative to `apiKey` param) |
-| `NEATLOGS_DISABLE_EXPORT` | Set to `"true"` to disable span export |
-
----
-
-## Data Masking and PII
-
-NeatLogs supports both client-side and server-side PII redaction.
-
-### Client-Side Masking
-
-Provide a `mask` callback to `init()` to redact sensitive data before spans leave the process. You can also pass `mask` per-span via `span({ mask: fn })` or `trace({ mask: fn })`.
-
-```typescript
-import { init } from 'neatlogs';
-import type { MaskFunction } from 'neatlogs';
-
-const redactPii: MaskFunction = (spanData) => {
-  for (const key of Object.keys(spanData)) {
-    if (key.includes('email') || key.includes('password')) {
-      spanData[key] = '[REDACTED]';
-    }
-  }
-  return spanData;
-};
-
-await init({ mask: redactPii });
-```
-
-### Server-Side PII Redaction
-
-Enable automatic server-side redaction:
-
-```typescript
-await init({
-  piiEnabled: true,
-});
-```
-
----
-
-## Documentation
-
-Full documentation: [https://docs.neatlogs.com/](https://docs.neatlogs.com/)
+- Phase 0 pre-edit scan → [`references/phase-0-repo-scan.md`](references/phase-0-repo-scan.md)
+- 6-level naming contract & root-span `neatlogs.session.name` → [`references/naming-6-level-contract.md`](references/naming-6-level-contract.md)
+- Post-instrumentation CLI readability gate → [`references/cli-readability-gate.md`](references/cli-readability-gate.md)
+- `init()` reference, env vars & PII masking → [`references/init-and-privacy.md`](references/init-and-privacy.md)
+- OTel isolation, trace output & sessions → [`references/isolation-and-sessions.md`](references/isolation-and-sessions.md)
+- Supported instrumentations → [`references/supported-instrumentations.md`](references/supported-instrumentations.md)
+- Custom `span()` / `Span()` / `trace()` → [`references/decorators-and-traces.md`](references/decorators-and-traces.md)
+- Raw HTTP LLM calls (`fetch`/undici/axios) → [`references/raw-http-llm.md`](references/raw-http-llm.md)
+- Framework integrations → [`references/framework-integrations.md`](references/framework-integrations.md)
+- Troubleshooting → [`references/troubleshooting.md`](references/troubleshooting.md)
+- Multiple independent workflows in one process → use `neatlogs-multi-workflow`. Docs: https://docs.neatlogs.com/

@@ -32,21 +32,26 @@ ctx = neatlogs.Identify(ctx, neatlogs.IdentifyOptions{
 })
 ```
 
-`IdentifyOptions` includes `SessionID`, optional `ParentSessionID`, arbitrary
-`SessionCustomFields map[string]any`, `EndUserID`, and `EndUserMetadata`.
-Custom fields merge when `Identify` is called again and are encoded under
-`neatlogs.session.custom_fields` on the root span.
+`IdentifyOptions` includes `SessionID`, optional `ParentSessionID`,
+`SessionFeatureName`, `SessionEntryPoint`, `EndUserID`, and `EndUserMetadata`.
+Keep `SessionID` opaque and immutable across turns; to attach an optional
+human-readable, PII-safe session title (`<= 255` characters; never default to a
+raw user prompt), pass `neatlogs.session.name` on the root span:
 
 ```go
 ctx = neatlogs.Identify(ctx, neatlogs.IdentifyOptions{
-    SessionID:       "child_123",
+    SessionID:       "conv_123",
     ParentSessionID: "parent_456",
-    SessionCustomFields: map[string]any{
-        "feature_name": "chat",
-        "entry_point":  "slack",
-        "tenant":       "acme",
-    },
+    EndUserID:       "u_456",
 })
+ctx, root, end := neatlogs.StartSpan(
+    ctx,
+    "Billing inquiry · Turn 1",
+    "workflow",
+    attribute.String("neatlogs.session.name", "Billing inquiry #4821"),
+)
+defer end()
+_ = root
 ```
 
 ## Multi-turn example (Gemini via `WrapGenAI`)
@@ -93,7 +98,7 @@ If you open your own root, run it under the `Identify`-derived ctx:
 
 ```go
 ctx = neatlogs.Identify(ctx, neatlogs.IdentifyOptions{SessionID: "conv_123", EndUserID: "u_456"})
-ctx, span, end := neatlogs.Trace(ctx, "chat_turn")
+ctx, span, end := neatlogs.Trace(ctx, "Billing inquiry · Turn 1")
 defer end()
 ```
 

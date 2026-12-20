@@ -2,7 +2,7 @@
 
 Framework-specific integration patterns for the NeatLogs TypeScript SDK. Covers the wrapper for each supported LLM provider and agent framework, plus representative code examples.
 
-> **The public `instrumentations` option and registry are removed.** TypeScript rejects the property and the JavaScript compatibility guard throws before telemetry starts. Instrumentation is always an explicit helper applied to the object — see [Supported Instrumentations](../SKILL.md#supported-instrumentations). Because helpers patch the **instance**, not the module, import order never matters.
+> **The public `instrumentations` option and registry are removed.** TypeScript rejects the property and the JavaScript compatibility guard throws before telemetry starts. Instrumentation is always an explicit helper applied to the object — see [Supported Instrumentations](supported-instrumentations.md). Because helpers patch the **instance**, not the module, import order never matters.
 
 ---
 

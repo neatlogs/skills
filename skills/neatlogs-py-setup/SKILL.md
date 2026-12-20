@@ -40,7 +40,7 @@ Layer `@neatlogs.span` / `neatlogs.log` only on your own orchestration and custo
 
 ## Steps
 
-0. **Understand the agentic system first** (read-only; do this before any edits) → `references/understand-first.md`
+0. **Phase 0 read-only repo scan & blueprint** (do this before any edits) → [`references/phase-0-repo-scan.md`](references/phase-0-repo-scan.md) and [`references/understand-first.md`](references/understand-first.md)
 1. **Install SDK** → `references/1-install-sdk.md`
 2. **Add init()** → `references/2-add-init.md`
 3. **Set environment variables** → `references/3-set-env.md`
@@ -57,6 +57,7 @@ Layer `@neatlogs.span` / `neatlogs.log` only on your own orchestration and custo
 - Never hardcode API keys in source. Use `os.getenv()`.
 - For EU projects, set `endpoint="https://eu.ingest.neatlogs.com"` in `neatlogs.init()`; for other managed projects, omit `endpoint` and `NEATLOGS_ENDPOINT`.
 - `@neatlogs.span()` goes BELOW framework decorators (`@retry`, `@app.route`, `@tool`) — closest to `def`.
+- Follow the 6-level naming contract ([`references/naming-6-level-contract.md`](references/naming-6-level-contract.md)): `2–25` workflows/project, immutable `session_id`, PII-safe `neatlogs.session.name` (`<= 255` scalars, never raw prompts), and distinct per-turn trace titles.
 - Minimal edits only. Add wrap()/handler/decorators + imports. Do not reformat, add comments, or refactor.
 
 ## Safety gate
@@ -158,6 +159,10 @@ After local Doctor passes and the requested instrumentation is in place:
 4. Through the target project's normal product trace view or supported public
    read path, verify that exact run is finalized, has one meaningful root and
    the expected semantic hierarchy, and contains no duplicate operation spans.
+   Follow [`references/cli-readability-gate.md`](references/cli-readability-gate.md)
+   (`neatlogs-cli` `0.3.0` with `--credential-source profile` or `NEATLOGS_TOKEN`
+   — never send `nli_*` ingest keys to CLI reads; report `blocked` waiting on human
+   OAuth login if only an SDK key exists).
 
 Keep project credentials in the process environment or client secret storage;
 never put them in commands, output, files, or agent context. Do not use a
@@ -169,7 +174,10 @@ rollback/manual recovery instructions without claiming completion.
 
 ## Reference (for decision-making during steps 4-6)
 
-- Build the component inventory BEFORE instrumenting → `references/understand-first.md`
+- Phase 0 pre-edit scan (`file:line` census, `A1–A8`, exclusions) → [`references/phase-0-repo-scan.md`](references/phase-0-repo-scan.md)
+- 6-level semantic naming contract & `neatlogs.session.name` passthrough → [`references/naming-6-level-contract.md`](references/naming-6-level-contract.md)
+- Post-instrumentation CLI readability gate (`neatlogs-cli` `0.3.0`) → [`references/cli-readability-gate.md`](references/cli-readability-gate.md)
+- Build the component inventory BEFORE instrumenting → [`references/understand-first.md`](references/understand-first.md)
 - Sessions & end-users (group multi-turn conversations, per-customer analytics) → `references/sessions-and-end-users.md`
 - Span kinds and when to use each → `references/span-kinds.md`
 - What the wrapper/handler/processor already covers → `references/auto-instrumented.md`
