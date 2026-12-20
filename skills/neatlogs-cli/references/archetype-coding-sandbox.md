@@ -60,7 +60,7 @@ BASE=(neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
 
 | Symptom in `0.3.0` output | Root cause | Fix |
 | --- | --- | --- |
-| `sessions get` shows raw prompt text in `traceName` | Harness titled turn directly from user prompt | Switch title builder to `<Session Title> · Turn <N>` with safe repo/branch metadata |
+| `sessions get` shows raw prompt text in `traceName` | Published harness (`@neatlogs/claude-code <= 0.1.9`, `@neatlogs/codex <= 0.1.1`) still prefixes turn roots from prompts, or custom code interpolated prompt text | Upgrade once `>= 0.1.10` / `>= 0.1.2` (`neatlogs >= 1.1.32` for OpenCode) publish; until then, keep secrets out of opening prompts and enable Neatlogs PII redaction |
 | `traceCount` exceeds main-thread user turns | Subagent hook events emitted sibling top-level traces | Nest subagent events as `AGENT` spans inside the parent turn trace |
 | Short-lived `opencode run` or sandbox job missing final spans | Process exited before OTLP export flushed | Await dispose/shutdown flush hook before exiting |
 | `Bash` / `Read` tool output exposes `.env` or bearer token | Missing secret scrubbing on tool I/O | Enable secret-key redaction filter and test with synthetic secret fixtures |

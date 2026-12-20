@@ -13,7 +13,6 @@ Requires `configuration:read` (and `configuration:write` for explicitly authoriz
 | Version history | `neatlogs prompts history <prompt-id> --limit 25 --json` | Cursor-paginated revision list (`--all --max-items`) |
 | Changelog | `neatlogs prompts changelog <prompt-id> --limit 25 --json` | Audit trail of prompt edits |
 | Diff two versions | `neatlogs prompts diff <from-prompt-id> <to-prompt-id> --json` | Line-level diff between two prompt versions |
-| Compare prompts | `neatlogs prompts compare --body-stdin --json` | Structured comparison payload from stdin |
 | Labels & tags | `neatlogs prompts labels <prompt-id>` / `prompts tags <prompt-id>` | Promotion labels (`prod`, `staging`) & tags |
 
 ```bash
@@ -48,7 +47,7 @@ Note: in `neatlogs-cli@0.3.0`, evaluation commands live under **`evals`** and **
 | List evaluations | `neatlogs evals list --limit 25 --json` | `--status`, `--cursor`, `--all --max-items` |
 | Evaluation detail / stats | `neatlogs evals get <evaluation-id> --json` | `evals stats --period <period>` |
 | Batches & responses | `neatlogs evals batches list <evaluation-id> --json` | `evals batches summary <eval-id> <batch-id>`, `evals responses <eval-id>` |
-| Run local eval task | `neatlogs evals run <task-file> --dataset <id> --version-id <ver> --json` | `--case`, `--trials`, `--evaluator-id`, `--form-version-id`, `--gate`, `--baseline`, `--trace-evidence`, `--state <file> --resume` |
+| Run local eval task | `neatlogs evals run <task-file> --dataset <id> --label <label> --version-id <ver> --json` | Required `--dataset` and `--label`; optional `--case`, `--trials`, `--evaluator-id`, `--form-version-id`, `--gate`, `--baseline`, `--trace-evidence`, `--state <file> --resume` |
 | Check run & gates | `neatlogs evals status <run-id> --json` | `evals gates <run-id> --gate <rule> --baseline <ref>` (exit `1` on gate failure, `4` if incomplete) |
 | Compare two runs | `neatlogs evals compare <baseline-run> <candidate-run> --json` | `--new-failures-only` surfaces regressions fast |
 | Trace-level evals | `neatlogs traces evaluations <trace-id> --json` | Lists evaluations attached to a specific trace |

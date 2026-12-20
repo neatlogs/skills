@@ -32,14 +32,20 @@ MAX_COMBINED_SKILL_REF_TOKENS = 3500
 # Programmatic hygiene rule regexes (stdlib only, zero network).
 WORD_PUNCT_RE = re.compile(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]")
 RAW_PROMPT_SESSION_NAME_RE = re.compile(
+    r"""(?:"""
     r"""(?:["']neatlogs\.session\.name["']\s*[,:=]\s*|session_name\s*=\s*|sessionName\s*[:=]\s*)"""
-    r"""(?:(?:req|request|event|msg|message|input|turn)\.)?"""
-    r"""(?:raw_?)?(?:user_?)?(?:prompt|message|query|input)\b""",
+    r"""(?:"""
+    r"""(?:(?:req|request|event|msg|message|input|turn|payload)\.)?"""
+    r"""(?:raw_?)?(?:user_?)?(?:prompt|message|query|input)\b"""
+    r"""|f["'][^"'\n]*\{[^}\n]*(?:prompt|user_?message|raw_?input|user_?query)[^}\n]*\}"""
+    r""")"""
+    r"""|\b(?:payload|turn)\.prompt\??\.slice\s*\("""
+    r""")""",
     re.IGNORECASE,
 )
 NLI_KEY_IN_CLI_RE = re.compile(
-    r"""(?:NEATLOGS_TOKEN\s*=\s*["']?nli_[A-Za-z0-9_-]+[^\n]*\bneatlogs(?:-cli)?\b|"""
-    r"""\bneatlogs(?:-cli)?\b[^\n]*\bnli_[A-Za-z0-9_-]+)""",
+    r"""(?:(?:export[ \t]+)?NEATLOGS_TOKEN\s*=\s*["']?nli_[A-Za-z0-9_-]+|"""
+    r"""(?:\bneatlogs(?:-cli)?\b|"\$\{BASE\[@\]\}"|\$\{BASE\[@\]\}|\$BASE)[^\n]*\bnli_[A-Za-z0-9_-]+)""",
 )
 ROOT_TRACE_WORKFLOW_PAIR_RE = re.compile(
     r"""(?:neatlogs\.trace|trace\s*\(\s*\{?\s*(?:name\s*:\s*)?|StartSpan\s*\(\s*[^,\n]+,\s*)"""
@@ -167,9 +173,9 @@ def grade_output_hygiene(
             violations.append(("multiline_yaml_description", "multiline description"))
 
     if "unshipped_040_cli_command" not in disabled_rules:
-        m = VALIDATOR.UNSHIPPED_CLI_COMMAND.search(folded)
-        if m:
-            violations.append(("unshipped_040_cli_command", m.group(0)))
+        disallowed = VALIDATOR.find_disallowed_cli_030_commands(text)
+        if disallowed:
+            violations.append(("unshipped_040_cli_command", disallowed[0]))
 
     return violations
 
@@ -463,3 +469,49 @@ def test_able_to_fail_mutation_on_real_skill_triggers_scenario_and_token_failure
     # Token estimator must reject an over-budget modular skill.
     oversized = "word " * 1900
     assert estimate_tokens(oversized) > MAX_MODULAR_SKILL_TOKENS
+
+
+@pytest.mark.parametrize(
+    ("label", "sample", "expected_rule"),
+    [
+        (
+            "payload_prompt_slice",
+            "const title = payload.prompt.slice(0, 60);\n",
+            "raw_prompt_session_title",
+        ),
+        (
+            "turn_prompt_slice",
+            "const title = turn.prompt.slice(0, 60);\n",
+            "raw_prompt_session_title",
+        ),
+        (
+            "python_fstring_prompt_session_name",
+            'with neatlogs.identify(session_id=sid, session_name=f"Task: {prompt[:40]}"):\n    run()\n',
+            "raw_prompt_session_title",
+        ),
+        (
+            "standalone_nli_neatlogs_token_env",
+            "NEATLOGS_TOKEN=nli_synthetic_ingest_key_999\n",
+            "nli_ingest_key_in_cli",
+        ),
+        (
+            "shell_array_unshipped_fixes",
+            '"${BASE[@]}" fixes list --json\n',
+            "unshipped_040_cli_command",
+        ),
+        (
+            "shell_array_post_030_incidents_list",
+            '"${BASE[@]}" incidents list --limit 20 --json\n',
+            "unshipped_040_cli_command",
+        ),
+    ],
+)
+def test_hardened_hygiene_patterns_have_able_to_fail_proof(
+    label: str, sample: str, expected_rule: str
+) -> None:
+    violations = grade_output_hygiene(sample)
+    assert any(rule == expected_rule for rule, _ in violations), (
+        f"{label}: expected {expected_rule!r}, got {violations!r}"
+    )
+    released = grade_output_hygiene(sample, disabled_rules={expected_rule})
+    assert released == [], f"{label}: disabling {expected_rule!r} left {released!r}"

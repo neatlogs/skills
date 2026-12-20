@@ -207,7 +207,9 @@ Endpoint hosts that mean "this is an LLM call":
 import json, neatlogs
 
 # non-streaming: the app-owned request is the eligible root
-with neatlogs.trace(f"Support inquiry #{ticket_id} · Turn {turn}", kind="WORKFLOW"):
+ticket_id = "4821"
+turn_number = 1
+with neatlogs.trace(f"Support inquiry #{ticket_id} · Turn {turn_number}", kind="WORKFLOW"):
     with neatlogs.trace("Gemini generate", kind="LLM") as span:
         span.set_attribute("neatlogs.llm.model_name", model)
         span.set_attribute("neatlogs.llm.provider", "google")

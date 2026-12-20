@@ -69,13 +69,558 @@ UNSHIPPED_CLI_FLAG_VALUE = (
     + r")(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\\`\"']+))?"
 )
 UNSHIPPED_CLI_FLAG = r"[ \t]+(?:--[a-zA-Z0-9_-]+|-[a-zA-Z])" + UNSHIPPED_CLI_FLAG_VALUE
+UNSHIPPED_CLI_INVOKER = (
+    r"(?:(?<![\w-])(?:npx[ \t]+(?:-y[ \t]+|--yes[ \t]+)?)?"
+    r"neatlogs(?:-cli)?(?:@[^\s\"'`]+)?|"
+    r"\"\$\{BASE\[@\]\}\"|\$\{BASE\[@\]\}|\$BASE)"
+)
 UNSHIPPED_CLI_COMMAND = re.compile(
-    r"(?<![\w-])"
-    r"(?:npx[ \t]+(?:-y[ \t]+|--yes[ \t]+)?)?"
-    r"neatlogs(?:-cli)?(?:@[^\s\"'`]+)?"
-    r"(?:" + UNSHIPPED_CLI_FLAG + r")*"
+    UNSHIPPED_CLI_INVOKER
+    + r"(?:" + UNSHIPPED_CLI_FLAG + r")*"
     r"(?:[ \t]+--)?"
     r"[ \t]+" + UNSHIPPED_CLI_SUBCOMMAND
+)
+# Exact 449 commands shipped in neatlogs-cli@0.3.0
+# (extracted from neatlogs-app@394aaed321c:cli/docs/command-reference.md / v0.3.0).
+SHIPPED_CLI_030_COMMANDS: frozenset[str] = frozenset(
+    (
+        "account profile show",
+        "account profile update",
+        "alerts changes",
+        "alerts create",
+        "alerts delete",
+        "alerts disable",
+        "alerts enable",
+        "alerts get",
+        "alerts history",
+        "alerts list",
+        "alerts test",
+        "alerts update",
+        "analytics chart",
+        "analytics cost",
+        "analytics detections",
+        "analytics errors",
+        "analytics export",
+        "analytics facets",
+        "analytics kpis",
+        "analytics time",
+        "analytics tools",
+        "analytics views save",
+        "analytics waste",
+        "api",
+        "api-keys create",
+        "api-keys list",
+        "api-keys revoke",
+        "api-keys rotate",
+        "auth login",
+        "auth logout",
+        "auth status",
+        "billing plans",
+        "billing subscription",
+        "classifiers candidates",
+        "classifiers create",
+        "classifiers datasets build",
+        "classifiers datasets list",
+        "classifiers delete",
+        "classifiers get",
+        "classifiers jobs cancel",
+        "classifiers jobs get",
+        "classifiers labels delete",
+        "classifiers labels list",
+        "classifiers labels save",
+        "classifiers library create",
+        "classifiers library delete",
+        "classifiers library examples delete",
+        "classifiers library examples list",
+        "classifiers library examples save",
+        "classifiers library get",
+        "classifiers library list",
+        "classifiers library update",
+        "classifiers list",
+        "classifiers predict",
+        "classifiers publish",
+        "classifiers ready",
+        "classifiers references",
+        "classifiers suggest-labels",
+        "classifiers synthetic",
+        "classifiers training list",
+        "classifiers training start",
+        "classifiers unpublish",
+        "classifiers update",
+        "coding-tools connect",
+        "coding-tools disable",
+        "coding-tools disconnect",
+        "coding-tools enable",
+        "coding-tools list",
+        "coding-tools status",
+        "coding-tools update",
+        "comments create",
+        "comments delete",
+        "comments get",
+        "comments list",
+        "comments update",
+        "completion",
+        "credential-migrations cancel",
+        "credential-migrations create",
+        "credential-migrations cutover",
+        "credential-migrations get",
+        "credential-migrations legacy-compatibility",
+        "credential-migrations replacement",
+        "credential-migrations revoke-source",
+        "credentials emergency-revoke",
+        "datasets add-traces",
+        "datasets captures abort",
+        "datasets captures complete",
+        "datasets captures get",
+        "datasets captures list",
+        "datasets captures start",
+        "datasets case",
+        "datasets cases",
+        "datasets create",
+        "datasets from-traces",
+        "datasets get",
+        "datasets list",
+        "datasets publish-edits",
+        "detections activity",
+        "detections author",
+        "detections authoring commit",
+        "detections authoring context",
+        "detections authoring conversations cancel",
+        "detections authoring conversations show",
+        "detections authoring conversations start",
+        "detections authoring conversations turn",
+        "detections authoring helper",
+        "detections authoring prepare",
+        "detections authoring retest",
+        "detections authoring revise",
+        "detections authoring show",
+        "detections backfill",
+        "detections backfills cancel",
+        "detections backfills get",
+        "detections classifiers catalog",
+        "detections code repair",
+        "detections code validate",
+        "detections create",
+        "detections delete",
+        "detections disable",
+        "detections draft",
+        "detections duplicate",
+        "detections enable",
+        "detections generate",
+        "detections get",
+        "detections history",
+        "detections hits",
+        "detections list",
+        "detections pause",
+        "detections pending-suggestions accept",
+        "detections pending-suggestions dismiss",
+        "detections pending-suggestions generate",
+        "detections pending-suggestions list",
+        "detections preview",
+        "detections results",
+        "detections suggestion-accept",
+        "detections suggestion-dismiss",
+        "detections suggestions-list",
+        "detections suggestions-run",
+        "detections suggestions-run-cancel",
+        "detections suggestions-run-status",
+        "detections trace",
+        "detections trace-rules validate",
+        "detections trends",
+        "detections trends-batch",
+        "detections update",
+        "evals activate",
+        "evals add-ai",
+        "evals add-guests",
+        "evals add-members",
+        "evals ai-insights",
+        "evals ai-metrics",
+        "evals archive",
+        "evals assignments list",
+        "evals assistant chat",
+        "evals assistant decide",
+        "evals assistant delete-session",
+        "evals assistant messages",
+        "evals assistant preview",
+        "evals assistant sessions",
+        "evals batches close",
+        "evals batches cube",
+        "evals batches dispatch",
+        "evals batches export-report",
+        "evals batches generate-report",
+        "evals batches get",
+        "evals batches list",
+        "evals batches remind",
+        "evals batches report",
+        "evals batches report-status",
+        "evals batches set-deadline",
+        "evals batches summary",
+        "evals cancel",
+        "evals close",
+        "evals cohort add",
+        "evals cohort preview",
+        "evals cohort remove",
+        "evals cohorts",
+        "evals compare",
+        "evals create",
+        "evals discard",
+        "evals dispatch-ai",
+        "evals export",
+        "evals exports cancel",
+        "evals exports create",
+        "evals exports download",
+        "evals exports resume",
+        "evals exports status",
+        "evals form example",
+        "evals form generate",
+        "evals form get",
+        "evals form management",
+        "evals form set",
+        "evals gates",
+        "evals generate-metadata",
+        "evals get",
+        "evals guest-invitations",
+        "evals items get",
+        "evals items list",
+        "evals launch",
+        "evals list",
+        "evals progress",
+        "evals regrade",
+        "evals remove-reviewer",
+        "evals response",
+        "evals response-insight",
+        "evals responses",
+        "evals review draft",
+        "evals review edit",
+        "evals review get",
+        "evals review submit",
+        "evals reviewers",
+        "evals run",
+        "evals run-diagnostics",
+        "evals run-trace",
+        "evals schedules get",
+        "evals schedules list",
+        "evals schedules update",
+        "evals stats",
+        "evals status",
+        "evals tag",
+        "evals templates create",
+        "evals templates delete",
+        "evals templates get",
+        "evals templates list",
+        "evals templates update",
+        "evals update",
+        "evaluators archive",
+        "evaluators create",
+        "evaluators duplicate",
+        "evaluators get",
+        "evaluators list",
+        "evaluators playground",
+        "evaluators preview",
+        "evaluators restore",
+        "evaluators run",
+        "evaluators run-cancel",
+        "evaluators run-status",
+        "evaluators runs",
+        "evaluators set-skills",
+        "evaluators skills",
+        "evaluators update",
+        "evaluators validate-code",
+        "experiments checks",
+        "experiments create",
+        "experiments get",
+        "experiments list",
+        "experiments record",
+        "experiments round",
+        "experiments status",
+        "feedback bulk",
+        "feedback create",
+        "feedback delete",
+        "feedback get",
+        "feedback list",
+        "feedback span",
+        "feedback span-delete",
+        "feedback span-set",
+        "feedback spans",
+        "feedback update",
+        "filters create",
+        "filters delete",
+        "filters get",
+        "filters list",
+        "filters update",
+        "groups create",
+        "groups delete",
+        "groups get",
+        "groups list",
+        "groups update",
+        "guest context",
+        "guest submit",
+        "guest-links bulk-mint",
+        "guest-links bulk-revoke",
+        "guest-links deliver",
+        "guest-links export",
+        "guest-links get",
+        "guest-links list",
+        "guest-links mint",
+        "guest-links revoke",
+        "guest-links rotate",
+        "imports connections create",
+        "imports connections delete",
+        "imports connections get",
+        "imports connections list",
+        "imports connections source-projects",
+        "imports connections update",
+        "imports connections verify",
+        "imports jobs cancel",
+        "imports jobs get",
+        "imports jobs list",
+        "imports jobs pause",
+        "imports jobs reprocess",
+        "imports jobs resume",
+        "imports jobs start",
+        "incidents publish",
+        "incidents publish-review",
+        "ingest-credentials create",
+        "ingest-credentials list",
+        "ingest-credentials revoke",
+        "ingest-credentials rotate",
+        "integrations connect",
+        "integrations disconnect",
+        "integrations issue-create",
+        "integrations issue-labels",
+        "integrations issue-members",
+        "integrations issue-status",
+        "integrations issue-targets",
+        "integrations list",
+        "integrations oauth-start",
+        "integrations oauth-status",
+        "integrations providers",
+        "integrations test",
+        "integrations update",
+        "local connect",
+        "mcp connect",
+        "mcp disable",
+        "mcp disconnect",
+        "mcp enable",
+        "mcp list",
+        "mcp login",
+        "mcp logout",
+        "mcp proxy",
+        "mcp reveal",
+        "mcp status",
+        "mcp update",
+        "notifications preferences show",
+        "notifications preferences update",
+        "orgs audit export",
+        "orgs audit list",
+        "orgs get",
+        "orgs invitations accept",
+        "orgs invitations invite",
+        "orgs invitations list",
+        "orgs invitations resend",
+        "orgs invitations revoke",
+        "orgs list",
+        "orgs members get",
+        "orgs members list",
+        "orgs members remove",
+        "orgs members update-role",
+        "orgs roles list",
+        "profile delete",
+        "profile list",
+        "profile set",
+        "profile show",
+        "profile use",
+        "projects access grant",
+        "projects access revoke",
+        "projects archive",
+        "projects create",
+        "projects current",
+        "projects delete",
+        "projects deletion preview",
+        "projects deletion recover",
+        "projects deletion schedule",
+        "projects deletion status",
+        "projects list",
+        "projects unarchive",
+        "projects update",
+        "prompts bulk-labels",
+        "prompts changelog",
+        "prompts comment-create",
+        "prompts comment-delete",
+        "prompts comment-update",
+        "prompts comments",
+        "prompts create",
+        "prompts delete",
+        "prompts diff",
+        "prompts get",
+        "prompts history",
+        "prompts label",
+        "prompts label-remove",
+        "prompts labels",
+        "prompts list",
+        "prompts tag-add",
+        "prompts tag-remove",
+        "prompts tags",
+        "runs complete",
+        "runs get",
+        "runs outputs",
+        "runs register",
+        "sandbox attach",
+        "sandbox baseline",
+        "sandbox candidate submit",
+        "sandbox cases expect",
+        "sandbox context",
+        "sandbox contract submit",
+        "sandbox contract validate",
+        "sandbox finalize",
+        "sandbox incident",
+        "sandbox pr open",
+        "sandbox report",
+        "sandbox setup",
+        "sandbox show",
+        "sandbox status",
+        "schema list",
+        "schema search",
+        "schema show",
+        "service-accounts audit list",
+        "service-accounts bindings add",
+        "service-accounts bindings list",
+        "service-accounts bindings remove",
+        "service-accounts bindings set-role",
+        "service-accounts create",
+        "service-accounts disable",
+        "service-accounts get",
+        "service-accounts list",
+        "service-accounts tokens list",
+        "service-accounts tokens mint",
+        "service-accounts tokens revoke",
+        "service-accounts tokens rotate",
+        "service-accounts update",
+        "sessions export",
+        "sessions get",
+        "sessions list",
+        "sharing traces get",
+        "skills delete",
+        "skills get",
+        "skills import",
+        "skills import-github",
+        "skills list",
+        "skills update",
+        "traces context",
+        "traces delete",
+        "traces evaluations",
+        "traces export",
+        "traces get",
+        "traces list",
+        "traces payload",
+        "traces raw-spans",
+        "traces search",
+        "traces semantic-search",
+        "traces spans get",
+        "traces spans list",
+        "traces update-metadata",
+        "usage alerts",
+        "usage show",
+        "version",
+        "webhooks create",
+        "webhooks delete",
+        "webhooks deliveries",
+        "webhooks disable",
+        "webhooks enable",
+        "webhooks get",
+        "webhooks list",
+        "webhooks replay",
+        "webhooks test",
+        "webhooks update",
+        "whoami",
+    )
+)
+SHIPPED_CLI_030_GROUPS: frozenset[str] = frozenset(
+    cmd.split()[0] for cmd in SHIPPED_CLI_030_COMMANDS
+)
+SHIPPED_CLI_030_PREFIXES: frozenset[str] = frozenset(
+    " ".join(parts[:k])
+    for cmd in SHIPPED_CLI_030_COMMANDS
+    for parts in (cmd.split(),)
+    for k in range(1, len(parts) + 1)
+)
+# 30 commands added post-0.3.0 on origin/dev (not shipped in neatlogs-cli@0.3.0).
+POST_030_UNRELEASED_COMMANDS: frozenset[str] = frozenset(
+    (
+        "account approvals",
+        "account home-digest",
+        "account notifications",
+        "alerts fire-evidence",
+        "analytics compare",
+        "billing credits",
+        "comments resolve",
+        "comments start-thread",
+        "datasets retry-capture",
+        "detections compare",
+        "incidents answer",
+        "incidents category",
+        "incidents comments",
+        "incidents evidence",
+        "incidents get",
+        "incidents investigate",
+        "incidents investigations",
+        "incidents issue-occurrences",
+        "incidents list",
+        "incidents owner",
+        "incidents status",
+        "product-feedback disable",
+        "product-feedback preferences",
+        "product-feedback set-preferences",
+        "product-feedback submit",
+        "projects context",
+        "projects set-context",
+        "prompts compare",
+        "traces compare",
+        "traces diagnostics",
+    )
+)
+POST_030_UNRELEASED_RE = re.compile(
+    r"(?<![\w-])(?:"
+    + "|".join(
+        re.escape(cmd).replace(r"\ ", r"[ \t]+")
+        for cmd in sorted(POST_030_UNRELEASED_COMMANDS)
+    )
+    + r")(?=$|[\s`\"'|;&),.])"
+)
+CLI_GLOBAL_VALUE_FLAGS: frozenset[str] = frozenset(
+    (
+        "--host",
+        "--profile",
+        "--project",
+        "--credential-source",
+        "--fields",
+        "--timeout",
+        "--output",
+        "--format",
+    )
+)
+CLI_GLOBAL_BOOL_FLAGS: frozenset[str] = frozenset(
+    (
+        "--json",
+        "--jsonl",
+        "--quiet",
+        "--verbose",
+        "--no-color",
+        "--allow-file-credentials",
+        "--help",
+        "-h",
+        "--version",
+        "-V",
+    )
+)
+CLI_SHELL_FENCE_RE = re.compile(r"```([a-zA-Z0-9_-]*)\n(.*?)```", re.S)
+CLI_SHELL_LANGS: frozenset[str] = frozenset(("", "sh", "bash", "zsh", "shell", "console"))
+CLI_BASE_INVOKE_RE = re.compile(
+    r'(?:"\$\{BASE\[@\]\}"|\$\{BASE\[@\]\}|\$BASE)[ \t]+([^\n;|&`]+)'
+)
+CLI_DIRECT_CMD_RE = re.compile(
+    r"^(?:npx[ \t]+(?:-y[ \t]+|--yes[ \t]+)?)?"
+    r"neatlogs(?:-cli(?:@[^\s`\"']+)?)?[ \t]+(.+)$"
 )
 SAFETY_GATE_SECTION = re.compile(r"(?ms)^## Safety gate\s*$\n.*?(?=^#{1,2}\s|\Z)")
 YAML_BLOCK_SCALAR_HEADER = re.compile(r"^[|>][0-9+-]*(?:\s+#.*)?$")
@@ -239,6 +784,187 @@ def validate_single_line_description(path: Path, errors: list[str], label: str) 
             in_description = True
 
 
+def _extract_cli_command_tokens(rest: str) -> tuple[str, list[str]]:
+    """Parse global CLI flags and return (kind, command_tokens)."""
+    toks = re.findall(r'"[^"]*"|\'[^\']*\'|\S+', rest)
+    i = 0
+    while i < len(toks):
+        tok = toks[i]
+        if tok in ("|", "||", "&&", ";", ">", "<", "2>&1", "2>/dev/null"):
+            return ("empty", [])
+        if tok == "...":
+            i += 1
+            continue
+        if tok == "--":
+            i += 1
+            break
+        if tok in ("--help", "-h", "--version", "-V"):
+            return ("meta", [tok])
+        if tok.startswith("-"):
+            flag = tok.split("=", 1)[0]
+            if "=" in tok or flag in CLI_GLOBAL_BOOL_FLAGS:
+                i += 1
+            elif flag in CLI_GLOBAL_VALUE_FLAGS:
+                i += 2
+            else:
+                i += 1
+            continue
+        break
+
+    cmd_toks: list[str] = []
+    while i < len(toks) and len(cmd_toks) < 4:
+        tok = toks[i]
+        if tok in ("--help", "-h"):
+            return ("help", cmd_toks) if cmd_toks else ("meta", [tok])
+        if re.fullmatch(r"[a-z][a-z0-9-]*(?:(?:/|\\?\|)[a-z][a-z0-9-]+)*", tok):
+            cmd_toks.append(tok)
+            i += 1
+        else:
+            break
+    if i < len(toks) and toks[i] in ("--help", "-h") and cmd_toks:
+        return ("help", cmd_toks)
+    return ("cmd", cmd_toks)
+
+
+def _expand_cli_token_branches(toks: list[str]) -> list[list[str]]:
+    branches: list[list[str]] = [[]]
+    for tok in toks:
+        alts = re.split(r"/|\\?\|", tok)
+        branches = [branch + [alt] for branch in branches for alt in alts]
+    return branches
+
+
+def _check_cli_030_tokens(kind: str, toks: list[str]) -> str | None:
+    if kind in ("empty", "meta") or not toks:
+        return None
+    if toks[0] == "doctor":
+        return None
+    for branch in _expand_cli_token_branches(toks):
+        if kind == "help":
+            prefix = " ".join(branch)
+            if prefix not in SHIPPED_CLI_030_PREFIXES:
+                return prefix
+            continue
+        matched = False
+        for k in range(len(branch), 0, -1):
+            if " ".join(branch[:k]) in SHIPPED_CLI_030_COMMANDS:
+                matched = True
+                break
+        if not matched:
+            return " ".join(branch[:2])
+    return None
+
+
+def _strip_shell_env_prefix(segment: str) -> str:
+    return re.sub(
+        r"^(?:env[ \t]+(?:-u[ \t]+\S+[ \t]+)*|[A-Z_][A-Z0-9_]*=(?:\"[^\"]*\"|'[^']*'|\S+)[ \t]+)+",
+        "",
+        segment.strip(),
+    )
+
+
+def find_disallowed_cli_030_commands(text: str) -> list[str]:
+    """Return all unshipped / post-0.3.0 CLI command references found in text."""
+    findings: list[str] = []
+    seen: set[str] = set()
+
+    def _record(detail: str) -> None:
+        if detail not in seen:
+            seen.add(detail)
+            findings.append(detail)
+
+    folded_text = re.sub(r"\\\r?\n[ \t]*", " ", text)
+
+    # 1. Explicit unshipped 0.4.0 commands (direct neatlogs or $BASE shell array).
+    for match in UNSHIPPED_CLI_COMMAND.finditer(folded_text):
+        _record(match.group(0))
+
+    # 2. Explicit post-0.3.0 unreleased commands anywhere (even in shorthand).
+    for match in POST_030_UNRELEASED_RE.finditer(folded_text):
+        _record(match.group(0))
+
+    # 3. Shell-array "${BASE[@]}" / ${BASE[@]} / $BASE invocations against 0.3.0 allowlist.
+    for match in CLI_BASE_INVOKE_RE.finditer(folded_text):
+        kind, toks = _extract_cli_command_tokens(match.group(1))
+        bad = _check_cli_030_tokens(kind, toks)
+        if bad is not None:
+            _record(f"$BASE {bad}")
+
+    def _check_shell_segment(segment: str) -> None:
+        cleaned = _strip_shell_env_prefix(segment)
+        if not cleaned or cleaned.startswith("BASE="):
+            return
+        dm = CLI_DIRECT_CMD_RE.match(cleaned)
+        if dm is None:
+            return
+        kind, toks = _extract_cli_command_tokens(dm.group(1))
+        bad = _check_cli_030_tokens(kind, toks)
+        if bad is not None:
+            _record(f"neatlogs {bad}")
+
+    def _check_shell_line(raw_line: str) -> None:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            return
+        for segment in re.split(r"\s*(?:&&|\|\||;)\s*", stripped):
+            _check_shell_segment(segment)
+
+    # 4. Direct invocations in shell fenced blocks and standalone raw command lines.
+    fenced_spans: list[tuple[int, int]] = []
+    for block in CLI_SHELL_FENCE_RE.finditer(folded_text):
+        fenced_spans.append((block.start(), block.end()))
+        if block.group(1).lower() in CLI_SHELL_LANGS:
+            for line in block.group(2).splitlines():
+                _check_shell_line(line)
+
+    pos = 0
+    for line in folded_text.splitlines(keepends=True):
+        line_start = pos
+        pos += len(line)
+        if any(start <= line_start < end for start, end in fenced_spans):
+            continue
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", "-", "*", ">", "|")) or "`" in stripped:
+            continue
+        _check_shell_segment(stripped)
+
+    # 5. Inline backticked invocations and slash-expanded group shorthands.
+    for inline in re.finditer(r"`([^`\n]+)`", folded_text):
+        raw_inner = inline.group(1).strip()
+        if "&&" in raw_inner or "||" in raw_inner or ";" in raw_inner:
+            _check_shell_line(raw_inner)
+            continue
+        inner = _strip_shell_env_prefix(raw_inner)
+        dm = CLI_DIRECT_CMD_RE.match(inner)
+        if dm is not None:
+            kind, toks = _extract_cli_command_tokens(dm.group(1))
+            bad = _check_cli_030_tokens(kind, toks)
+            if bad is not None:
+                _record(f"neatlogs {bad}")
+            continue
+        # Slash-expanded group shorthand (e.g. `projects list/current/context` or `traces spans list/get`).
+        shorthand_toks = re.findall(r"[a-z][a-z0-9-]*(?:/[a-z][a-z0-9-]+)*", inner.split(" --", 1)[0])
+        if (
+            len(shorthand_toks) >= 2
+            and shorthand_toks[0] in SHIPPED_CLI_030_GROUPS
+            and any("/" in t for t in shorthand_toks[1:3])
+        ):
+            # Only validate if the first branch matches a real 0.3.0 command/prefix (avoids prose false positives).
+            branches = _expand_cli_token_branches(shorthand_toks[:3])
+            if any(
+                " ".join(branches[0][:k]) in SHIPPED_CLI_030_PREFIXES
+                for k in range(2, len(branches[0]) + 1)
+            ):
+                for branch in branches:
+                    if not any(
+                        " ".join(branch[:k]) in SHIPPED_CLI_030_PREFIXES
+                        for k in range(2, len(branch) + 1)
+                    ):
+                        _record(" ".join(branch[:2]))
+
+    return findings
+
+
 def validate_forbidden_markdown_content(
     text: str, errors: list[str], label: str
 ) -> None:
@@ -246,10 +972,9 @@ def validate_forbidden_markdown_content(
         errors.append(
             f"{label}: contains non-existent SDK identifier {match.group(0)!r}"
         )
-    folded_text = re.sub(r"\\\r?\n[ \t]*", " ", text)
-    for match in UNSHIPPED_CLI_COMMAND.finditer(folded_text):
+    for detail in find_disallowed_cli_030_commands(text):
         errors.append(
-            f"{label}: references unshipped CLI command {match.group(0)!r}"
+            f"{label}: references unshipped CLI command {detail!r}"
         )
 
 

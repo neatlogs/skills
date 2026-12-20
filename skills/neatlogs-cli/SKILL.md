@@ -20,7 +20,7 @@ npx neatlogs-cli@0.3.0 --version
 
 ## 2. Host & Credential Isolation
 
-Target only the **dashboard/app origin** (`/api/v1/public/*`): `https://app.neatlogs.com`, `https://eu.app.neatlogs.com`, `https://staging.neatlogs.com`, `https://dev.neatlogs.com`, or an enabled localhost dev profile. Never send Public API reads to `ingest.neatlogs.com`, `eu.ingest.neatlogs.com`, or `/api/traces/v3/*`.
+Target only the **dashboard/app origin** (`/api/v1/public/*`): `https://app.neatlogs.com`, `https://eu.app.neatlogs.com`, `https://staging.neatlogs.com`, `https://dev.neatlogs.com`, or an enabled localhost profile. Never send Public API reads to `ingest.neatlogs.com`, `eu.ingest.neatlogs.com`, or `/api/traces/v3/*`.
 
 - **Never use `nli_*` or `NEATLOGS_API_KEY` for CLI reads.** Keep it solely for SDK trace export.
 - **Never pass tokens or keys as CLI flag arguments**, in chat, logs, or repo files.
@@ -47,16 +47,16 @@ Keep `--host`, `--project`, and `--credential-source` (plus `--profile` for OAut
 
 | Group | Shipped `0.3.0` commands | Primary use |
 | --- | --- | --- |
-| Auth & Profile | `auth login --device`, `auth status`, `auth logout`, `profile list/set/show/use`, `projects list/current/context`, `whoami` | Profiles, discovery, scopes |
-| Traces | `traces list`, `traces get`, `traces context <id> --wait`, `traces spans list/get`, `traces raw-spans`, `traces payload`, `traces search`, `traces diagnostics`, `traces export` | Waterfall, anomalies, spans |
+| Auth & Profile | `auth login --device`, `auth status`, `auth logout`, `profile list/set/show/use`, `projects list/current`, `whoami` | Profiles, discovery, scopes |
+| Traces | `traces list`, `traces get`, `traces context <id> --wait`, `traces spans list/get`, `traces raw-spans`, `traces payload`, `traces search`, `traces semantic-search`, `traces export` | Waterfall, anomalies, spans |
 | Sessions | `sessions list`, `sessions get <id>`, `sessions export` | `sessionId`, `traceCount`, `traceName` |
-| Incidents | `incidents list`, `incidents get`, `incidents evidence`, `incidents investigations`, `incidents investigate`, `incidents comments` | Cloud incidents (`schema search incidents`) |
-| Detections | `detections list/get/preview/results/hits/trends/trace/backfill`, `detections code validate`, `detections trace-rules validate`, `detections create/update/enable/disable` | Authoring, backfills, calibration |
-| Alerts | `alerts list/get/history/changes/fire-evidence`, `alerts create/update/enable/disable`, `alerts test <id> --mode dry-run` | Rules, history, dry-run tests |
-| Analytics | `analytics kpis/chart/cost/time/errors/detections/tools/waste/facets/compare/export` | Spend, latency, errors, waste |
-| Prompts | `prompts list/get/history/changelog/diff/compare/labels/tags` | Registry & version diffs |
+| Incidents | `incidents publish`, `incidents publish-review` (triage reads: `traces`, `sessions`, `detections`, `alerts`, `mcp proxy`) | Publishing (`schema search incidents`) |
+| Detections | `detections list/get/preview/results/hits/trends/trace/backfill`, `detections code/trace-rules validate`, `detections create/update/enable/disable` | Authoring, backfills, calibration |
+| Alerts | `alerts list/get/history/changes`, `alerts create/update/enable/disable`, `alerts test <id> --mode dry-run` | Rules, history, dry-run tests |
+| Analytics | `analytics kpis/chart/cost/time/errors/detections/tools/waste/facets/export` | Spend, latency, errors, waste |
+| Prompts | `prompts list/get/history/changelog/diff/labels/tags` | Registry & version diffs |
 | Evals & Datasets | `evals list/get/run/status/compare/gates/stats`, `evaluators list/get/preview/run`, `datasets list/get/cases/from-traces` | Datasets, evals, regressions |
-| Skills & MCP | `skills list/get/import`, `mcp status/list/login/connect` | Hosted skills & MCP custody |
+| Skills & MCP | `skills list/get/import`, `mcp status/list/login/connect/proxy` | Hosted skills & MCP custody |
 | Schema & API | `schema list`, `schema search <q>`, `schema show <op>`, `api <op>` | Offline OpenAPI & discovery |
 
 Verify commands with `neatlogs --help` or `neatlogs schema search <q>`; never assume unshipped future commands exist.
@@ -65,7 +65,7 @@ Verify commands with `neatlogs --help` or `neatlogs schema search <q>`; never as
 
 - **Output:** `--json` returns `{ success, requestId, data }` (`data.page` holds `limit`, `hasMore`, `nextCursor`); `--jsonl` streams items; `--fields a,b` projects up to 32 fields.
 - **Pagination:** pass `--cursor <nextCursor>` until `null`, or bounded `--all --max-items <1-1000>`. Label truncated reads partial.
-- **Exit codes:** `0` ok, `1` eval gate failed, `2` usage, `3` auth (`UNAUTHORIZED`), `4` scope/role, `5` not found, `6` conflict (`TRACE_PROCESSING` on `--wait`—retry boundedly), `7` rate-limited, `8` timeout/network, `10` missing `--confirm`, `11` server error.
+- **Exit codes:** `0` ok, `1` eval gate fail, `2` usage, `3` auth (`UNAUTHORIZED`), `4` scope/role, `5` not found, `6` conflict (`TRACE_PROCESSING` on `--wait`—retry boundedly), `7` rate-limit, `8` timeout/network, `9` partial bulk, `10` missing `--confirm`, `11` server error.
 
 ## 5. Modular References
 

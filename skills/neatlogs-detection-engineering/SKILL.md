@@ -36,11 +36,15 @@ neatlogs schema search detections
 "${BASE[@]}" detections preview --request-stdin --json < preview-req.json
 
 # 5. Create inactive first (requires explicit user approval + saved UUID key)
-"${BASE[@]}" detections create --inactive --body-stdin \
+# Set "isActive": false inside detection.json — never combine --inactive with --body-stdin (exits 2)
+"${BASE[@]}" detections create --body-stdin \
   --idempotency-key '<uuid>' --json < detection.json
+# Flag-based alternative without --body-stdin:
+# "${BASE[@]}" detections create --group '<group-uuid>' --name '<name>' \
+#   --type trace_rules --config '<json>' --inactive --idempotency-key '<uuid>' --json
 
-# 6. Test on specific known-good and known-bad traces
-"${BASE[@]}" detections trace '<detection-id>' --trace-id '<trace-id>' --json
+# 6. Evaluate on specific known-good and known-bad traces (--mode evaluate|inspect is required)
+"${BASE[@]}" detections trace '<detection-id>' --trace-id '<trace-id>' --mode evaluate --json
 ```
 
 ## 3. Backtesting, Calibration & Alert Dry-Run

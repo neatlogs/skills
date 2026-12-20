@@ -17,7 +17,6 @@ All primary `analytics` read commands require an inclusive RFC 3339 `--from` and
 | Detection volume | `neatlogs analytics detections --from <ts> --to <ts> --json` | Detection hit rates across the window |
 | Token / retry waste | `neatlogs analytics waste --from <ts> --to <ts> --json` | Redundant calls, retries, cache misses |
 | Cardinality & filter values | `neatlogs analytics facets --from <ts> --to <ts> --field workflowName --json` | `--field workflowName\|detections\|sessionId\|status`, `--limit`, `--search` |
-| Window-over-window diff | `neatlogs analytics compare --baseline-from <t1> --baseline-to <t2> --comparison-from <t3> --comparison-to <t4> --json` | Optional `--workflow-name <name>` |
 | Bounded export | `neatlogs analytics export --request-stdin --json` | Fixed analytics projection from stdin JSON |
 
 ### Slicing by Workflow, Session, Status, or Detection
@@ -50,16 +49,15 @@ Requires `configuration:read` for reads and `configuration:write` plus explicit 
 | List alert rules | `neatlogs alerts list --enabled all --limit 50 --json` | `--enabled all\|true\|false`, `--rule-type`, `--cursor`, `--all --max-items` |
 | Inspect one rule | `neatlogs alerts get <alert-rule-id> --json` | Full rule condition & routing metadata |
 | Alert fire history | `neatlogs alerts history --alert-rule-id <uuid> --start-time <ts> --end-time <ts> --json` | `--cursor`, `--all --max-items` |
-| Fire evidence traces | `neatlogs alerts fire-evidence <event-id> --max-traces 10 --json` | Links fired alert event to triggering traces |
 | Rule audit trail | `neatlogs alerts changes <alert-rule-id> --limit 25 --json` | Privacy-safe rule modification history |
 | Dry-run / deliver test | `neatlogs alerts test <alert-rule-id> --mode dry-run --idempotency-key <uuid> --json` | Always start with `--mode dry-run`; use `deliver` only when explicitly approved |
 | Create / update rule | `neatlogs alerts create --body-stdin --idempotency-key <uuid>` | `alerts update <id> --body-stdin`; validate schema first via `schema search alerts` |
-| Toggle / delete rule | `neatlogs alerts enable\|disable <id>` / `alerts delete <id> --confirm <id>` | Delete requires exact `--confirm <alert-rule-id>` |
+| Toggle / delete rule | `neatlogs alerts enable <id>` / `alerts disable <id>` / `alerts delete <id> --confirm <id>` | Delete requires exact `--confirm <alert-rule-id>` |
 
 ## 3. Fleet Health Triage Sequence
 
-1. **Quantify the regression window:** run `analytics kpis` and `analytics compare` (baseline vs. incident window) to separate cost, latency, error, and volume shifts.
+1. **Quantify the regression window:** run `analytics kpis` and `analytics chart` across baseline (`--from`/`--to`) and incident windows to separate cost, latency, error, and volume shifts.
 2. **Isolate the culprit slice:** run `analytics facets --field workflowName`, then `analytics errors`, `analytics tools`, and `analytics waste` scoped to the affected `--workflow`.
-3. **Cross-check fired alerts:** run `alerts history --start-time <t> --end-time <t>` and `alerts fire-evidence <event-id>` to pull concrete failing trace IDs.
+3. **Cross-check fired alerts:** run `alerts history --start-time <t> --end-time <t>` and correlate the firing window via `traces list --from <t> --to <t> --status ERROR --json` (and `detections hits`) to pull concrete failing trace IDs.
 4. **Drill into concrete traces:** hand failing trace IDs to `traces context <trace-id> --wait --json` (see [trace & session readback](trace-and-session-readback.md)) before proposing fixes.
 5. **Distinguish missing data from zero:** absent token/cost fields on a provider response do not mean `$0` cost; report unavailable metrics explicitly.

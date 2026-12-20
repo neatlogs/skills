@@ -21,33 +21,42 @@ All three harnesses export OTLP traces to NeatLogs ingest (`https://ingest.neatl
 | **Codex CLI** | `@neatlogs/codex` | `npm install -g @neatlogs/codex@latest` · `neatlogs-codex setup --global` (or `--project`) · `neatlogs-codex status --global` · `neatlogs-codex doctor --global` | `~/.codex/hooks.json` (or `<repo>/.codex/hooks.json`); review & trust in `/hooks` |
 | **OpenCode** | `neatlogs` (`neatlogs/opencode`) | Re-export `NeatlogsOpencodePlugin as default` in `.opencode/plugin/neatlogs.ts` (or `~/.config/opencode/plugin/neatlogs.ts`), or add `"plugin": ["neatlogs/opencode"]` to `opencode.json` | `.opencode/plugin/neatlogs.ts` or `opencode.json` |
 
-## 2. Strict Privacy-Safe Naming Contract
+## 2. Published vs. Upcoming Semantic Naming Contract
 
-Every coding-harness integration must follow the 6-level semantic naming hierarchy without leaking user prompts or repo secrets into session or trace titles:
+Check installed and npm versions before assuming 6-level semantic session naming is active:
 
-| Field | Required Rule | Allowed Value / Pattern | Forbidden |
+- **Published npm releases (`@neatlogs/claude-code <= 0.1.9`, `@neatlogs/codex <= 0.1.1`, `neatlogs <= 1.1.31` `neatlogs/opencode`):** turn roots still use truncated prompt prefixes or `'opencode.turn'` (`'claude-code'` / prompt / `'opencode'` workflows) and do **not** emit `neatlogs.session.name`. Keep secrets/PII out of opening prompts, use a dedicated dev project, and enable Neatlogs PII redaction on sensitive repos.
+- **6-level semantic contract (ships in `@neatlogs/claude-code >= 0.1.10`, `@neatlogs/codex >= 0.1.2`, `neatlogs >= 1.1.32`):**
+
+| Field | Contract (`>= 0.1.10` / `>= 0.1.2` / `>= 1.1.32`) | Allowed Value / Pattern | Forbidden |
 | --- | --- | --- | --- |
-| **`neatlogs.workflow_name`** | Stable harness bucket | `"Claude Code"`, `"Codex CLI"`, `"OpenCode"` | Repo paths, usernames, or dynamic task IDs |
-| **`neatlogs.session.id`** | Immutable opaque harness session ID | Harness native session UUID across every turn | Mutable title or per-turn random ID |
-| **`neatlogs.session.name`** | **Root `WORKFLOW` span only**, `<= 255` Unicode scalars | Explicit user custom title, or `<repo> (<branch>) · <shortId>` | **Zero raw user prompt text**, file contents, or secrets |
-| **Turn root `span.name`** | Distinct per-turn trace title | `"<Session Title> · Turn <N>"` | Raw prompt truncation, bare `"turn"`, or verbatim `workflow_name` |
-| **Subagent spans** | Nested inside parent turn trace | `AGENT` span (with child `LLM` / `TOOL` spans) under parent `WORKFLOW` | Creating sibling top-level conversation turns for subagent hooks |
+| **`neatlogs.workflow_name`** | Stable harness bucket | `"Claude Code"`, `"Codex CLI"`, `"OpenCode"` | Repo paths, usernames, dynamic IDs |
+| **`neatlogs.session.id`** | Immutable opaque session ID | Native harness session UUID across turns | Mutable title or per-turn ID |
+| **`neatlogs.session.name`** | **Root `WORKFLOW` only**, `<= 255` scalars | `/rename` / custom title, or `<repo> (<branch>) · <shortId>` | **Zero raw prompt text** or secrets |
+| **Turn root `span.name`** | Distinct per-turn trace title | `"<Session Title> · Turn <N>"` | Prompt prefix, `"turn"`, or `workflow_name` |
+| **Subagent spans** | Nested in parent turn trace | `AGENT` span (with `LLM`/`TOOL` children) under `WORKFLOW` | Sibling top-level conversation turns |
 
-## 3. Setup & Live Readback Verification (`neatlogs-cli@0.3.0`)
+## 3. Version Check, Setup & Live Readback (`neatlogs-cli@0.3.0`)
 
-1. Configure `NEATLOGS_API_KEY` (and `NEATLOGS_ENDPOINT=https://eu.ingest.neatlogs.com` for EU) in shell env or `~/.config/neatlogs/config.json` (`chmod 600`).
-2. Install the package, run setup (`--global` or `--project`), restart the coding agent (and trust `/hooks` in Codex), and execute a safe 2-turn synthetic prompt + one read-only tool call.
-3. Verify the resulting session and turns via standalone **`neatlogs-cli@0.3.0`** using OAuth (`--credential-source profile`) or `NEATLOGS_TOKEN` (`--credential-source token`)—**never** `NEATLOGS_API_KEY`:
+1. Check npm and local versions so expectations match the installed release:
+   ```bash
+   npm view @neatlogs/claude-code version && npm view @neatlogs/codex version && npm view neatlogs version
+   neatlogs-claude-code --version 2>/dev/null; neatlogs-codex --version 2>/dev/null
+   node -p "require('neatlogs/package.json').version" 2>/dev/null
+   ```
+2. Set `NEATLOGS_API_KEY` (and `NEATLOGS_ENDPOINT=https://eu.ingest.neatlogs.com` for EU) in env or `~/.config/neatlogs/config.json` (`chmod 600`).
+3. Install, run setup (`--global` or `--project`), restart the harness (trust `/hooks` in Codex), and run a 2-turn synthetic test + one read-only tool call.
+4. Verify via standalone **`neatlogs-cli@0.3.0`** with `--credential-source profile` or `token` (`NEATLOGS_TOKEN`)—**never** `NEATLOGS_API_KEY`:
 
 ```bash
 BASE=(neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
   --credential-source profile --project "$NEATLOGS_CLI_PROJECT")
 
-"${BASE[@]}" sessions list --workflow 'Codex CLI' --limit 10 --json
+"${BASE[@]}" sessions list --limit 10 --json
 "${BASE[@]}" sessions get '<session-id>' --limit 20 --json
 "${BASE[@]}" traces context '<trace-id>' --wait --json
 ```
 
-Confirm: exact turn count (`traceCount` = main-thread user turns only, no stray subagent turns), safe non-prompt `traceName` (`"<Session Title> · Turn <N>"`), nested `LLM`/`TOOL`/`AGENT` spans, and zero leaked secrets.
+Confirm exact `traceCount` (main-thread turns only), nested `LLM`/`TOOL`/`AGENT` spans, and zero secrets. On `>= 0.1.10` / `>= 0.1.2` / `>= 1.1.32`, confirm `"Claude Code"` / `"Codex CLI"` / `"OpenCode"` and `"<Session Title> · Turn <N>"`; on earlier releases (`<= 0.1.9` / `<= 0.1.1` / `<= 1.1.31`), note prompt-prefix / `'opencode.turn'` titles as a published-version limitation.
 
 Load [the harness privacy, setup & troubleshooting guide](references/harness-privacy-and-setup.md) for per-harness setup snippets, redaction boundaries, and uninstall steps.

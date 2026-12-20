@@ -228,6 +228,23 @@ def test_nonexistent_session_custom_fields_identifiers_are_rejected(
         "npx -y neatlogs-cli@0.4.0 findings create",
         "npx --yes neatlogs-cli@0.4.0 fixes list",
         'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$P" -- fixes list',
+        '"${BASE[@]}" fixes list --json',
+        '"${BASE[@]}" triage run',
+        '"${BASE[@]}" agent start',
+        '"${BASE[@]}" ping',
+        '"${BASE[@]}" findings create --title foo',
+        '"${BASE[@]}" traces log abc123',
+        '$BASE fixes list --json',
+        '"${BASE[@]}" incidents list --limit 20 --json',
+        '"${BASE[@]}" incidents get "<id>" --json',
+        '"${BASE[@]}" alerts fire-evidence "<event-id>" --max-traces 10 --json',
+        '"${BASE[@]}" analytics compare --baseline-from t1 --baseline-to t2 --json',
+        '"${BASE[@]}" traces diagnostics "<trace-id>" --json',
+        '"${BASE[@]}" traces compare --body-stdin --json',
+        '"${BASE[@]}" projects context --json',
+        '"${BASE[@]}" projects get "<project-id>" --json',
+        'neatlogs prompts compare --body-stdin --json',
+        'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$P" findings list --json',
     ],
 )
 def test_unshipped_040_cli_commands_are_rejected(
@@ -258,8 +275,11 @@ def test_unshipped_040_cli_commands_are_rejected(
         'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$NEATLOGS_CLI_PROJECT" sessions get "<session-id>" --limit 20 --json',
         'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$NEATLOGS_CLI_PROJECT" traces list --limit 10 --json',
         'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$NEATLOGS_CLI_PROJECT" traces context "<trace-id>" --wait --json',
-        'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$NEATLOGS_CLI_PROJECT" incidents list --json',
-        'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$NEATLOGS_CLI_PROJECT" findings list --json',
+        'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$NEATLOGS_CLI_PROJECT" incidents publish --request-stdin --json',
+        'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$NEATLOGS_CLI_PROJECT" incidents publish-review --request-stdin --json',
+        'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$NEATLOGS_CLI_PROJECT" projects current --json',
+        '"${BASE[@]}" traces context "<trace-id>" --wait --json',
+        '"${BASE[@]}" detections trace "<detection-id>" --trace-id "<trace-id>" --mode evaluate --json',
         "neatlogs --host https://ping.example.com --project triage-bot sessions list --json",
         'neatlogs --host="https://ping.example.com" --project="triage" traces list --json',
         "neatlogs --project=fixes --host=https://agent.example.com whoami --json",
@@ -274,6 +294,26 @@ def test_shipped_030_cli_commands_have_zero_false_positives(command: str) -> Non
         f"```bash\n{command}\n```\n", errors, "fixture"
     )
     assert errors == []
+
+
+def test_shipped_030_allowlist_pins_exact_449_commands_and_rejects_shorthand_drift() -> None:
+    assert len(VALIDATOR.SHIPPED_CLI_030_COMMANDS) == 449
+    assert "incidents publish" in VALIDATOR.SHIPPED_CLI_030_COMMANDS
+    assert "incidents publish-review" in VALIDATOR.SHIPPED_CLI_030_COMMANDS
+    assert "incidents list" not in VALIDATOR.SHIPPED_CLI_030_COMMANDS
+    assert "projects current" in VALIDATOR.SHIPPED_CLI_030_COMMANDS
+    assert "projects context" not in VALIDATOR.SHIPPED_CLI_030_COMMANDS
+    assert "projects get" not in VALIDATOR.SHIPPED_CLI_030_COMMANDS
+    assert "alerts fire-evidence" not in VALIDATOR.SHIPPED_CLI_030_COMMANDS
+
+    for bad_markdown in (
+        "Run `projects list/current/context` to check scope.\n",
+        "Check `alerts fire-evidence <event-id>` for traces.\n",
+        "Inspect `traces diagnostics <trace-id>` or `analytics compare`.\n",
+    ):
+        errors: list[str] = []
+        VALIDATOR.validate_forbidden_markdown_content(bad_markdown, errors, "fixture")
+        assert any("unshipped CLI command" in err for err in errors), bad_markdown
 
 
 def test_over_budget_modular_non_doctor_skill_lines_is_rejected(

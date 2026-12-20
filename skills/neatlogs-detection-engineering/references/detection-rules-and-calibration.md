@@ -15,8 +15,8 @@ Prefer the simplest deterministic mechanism that catches the failure mode reliab
 ## 2. Iterative Authoring & Backtest Loop
 
 1. **Define exact scope:** narrow `--run-on` to the target low-cardinality `workflowName` (`2–25`/project) so unrelated workflows do not dilute hit rates or inflate judge cost.
-2. **Draft & revise safely:** use `detections authoring prepare`, `detections authoring show --draft-id <id>`, `detections authoring revise`, and `detections authoring retest` (or `detections preview --request-stdin`) before committing (`detections authoring commit --confirm <draft-id>`).
-3. **Create `--inactive` first:** verify on at least 5 true-positive traces and 5 hard negative traces via `detections trace <detection-id> --trace-id <trace-id> --json`.
+2. **Draft & revise safely:** use `detections authoring prepare --request-stdin`, `detections authoring show --draft-id <id>`, `detections authoring revise --draft-id <id> --request-stdin`, and `detections authoring retest --draft-id <id> --request-stdin` (or `detections preview --request-stdin`) before committing with all 4 required flags: `detections authoring commit --draft-id <id> --revision <number> --fingerprint <hash> --approval-fingerprint <hash>` (add optional `--confirm <draft-id>` to activate immediately).
+3. **Create inactive first:** set `"isActive": false` inside the `--body-stdin` JSON payload, or use flag-based `detections create --group <uuid> --name <name> --type <type> --config '<json>' --inactive`—never mix `--inactive` with `--body-stdin` (exits `2`). Verify on at least 5 true-positive traces and 5 hard negative traces via `detections trace <detection-id> --trace-id <trace-id> --mode evaluate --json` (use `--mode inspect` to read stored findings).
 4. **Run bounded backfill:**
    ```bash
    BASE=(neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
@@ -48,8 +48,9 @@ Prefer the simplest deterministic mechanism that catches the failure mode reliab
 "${BASE[@]}" alerts create --body-stdin --idempotency-key '<uuid>' --json < alert-rule.json
 "${BASE[@]}" alerts test '<alert-rule-id>' --mode dry-run --idempotency-key '<uuid>' --json
 
-# Inspect triggering evidence & audit rule changes after enabling
-"${BASE[@]}" alerts fire-evidence '<event-id>' --max-traces 10 --json
+# Correlate fired alert windows with failing traces/hits & audit rule changes after enabling
+"${BASE[@]}" traces list --from '<ts1>' --to '<ts2>' --status ERROR --limit 20 --json
+"${BASE[@]}" detections hits '<detection-id>' --limit 25 --json
 "${BASE[@]}" alerts changes '<alert-rule-id>' --limit 20 --json
 ```
 

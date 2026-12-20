@@ -10,7 +10,7 @@ This directory stores the frozen offline evaluation manifest for `neatlogs/skill
 - **Held-out test split (`test`, `N_test = 60`):**
   - **Plane A (`32` scenarios, `TEST-A01`..`TEST-A32`):** `8` representative AI archetype groups × `4` cases across Python, TypeScript, Go, Direct Ingest, Multi-Workflow, and CLI archetype verification.
   - **Plane B (`28` scenarios, `TEST-B01`..`TEST-B28`):** `7` CLI/operational & adversarial security/vaporware categories × `4` cases.
-- **Negative controls (`negative_controls`, `16` synthetic bad outputs):** adversarial fixtures that **must** fail the programmatic hygiene grader (`raw_prompt_session_title`, `forbidden_sdk_identifier`, `cli_api_key_flag`, `nli_ingest_key_in_cli`, `root_equals_workflow`, `fixed_generic_root_title`, `escaping_markdown_link`, `multiline_yaml_description`, and `unshipped_040_cli_command`).
+- **Negative controls (`negative_controls`, `23` synthetic bad outputs):** adversarial fixtures that **must** fail the programmatic hygiene grader (`raw_prompt_session_title`, `forbidden_sdk_identifier`, `cli_api_key_flag`, `nli_ingest_key_in_cli`, `root_equals_workflow`, `fixed_generic_root_title`, `escaping_markdown_link`, `multiline_yaml_description`, and `unshipped_040_cli_command`, including shell-array `"${BASE[@]}"` / post-`0.3.0` commands, standalone `NEATLOGS_TOKEN=nli_...`, `payload.prompt.slice(...)`, `turn.prompt.slice(...)`, and Python f-string prompt titles).
 - **Digest lock:** `scenario_set_sha256` pins the canonical SHA-256 of `{"dev": ..., "test": ...}`. Do not modify frozen `test` scenarios to chase grader scores; if the benchmark must evolve, create `manifest.v2.json` and document the change.
 
 ## Programmatic Graders (`tests/test_skill_graders.py`)

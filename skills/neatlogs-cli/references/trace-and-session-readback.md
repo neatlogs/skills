@@ -17,7 +17,7 @@ Keep the same `--host`, `--profile` (or `--credential-source token`), `--credent
 | Safe span tree (paginated) | `neatlogs traces spans list <trace-id> --limit 50 --json` | `--cursor`, `--status`, `--type`, `--wait`, `--all --max-items` |
 | Single safe span | `neatlogs traces spans get <trace-id> <span-id> --json` | `--wait`, `--wait-ms` |
 | Search / semantic search | `neatlogs traces search "<query>" --json` | `traces semantic-search "<query>"`, `--workflow`, `--session`, `--from`, `--to` |
-| Diagnostics / compare | `neatlogs traces diagnostics <trace-id> --json` | `--max-spans`; `traces compare --body-stdin` |
+| Trace evaluations / export | `neatlogs traces evaluations <trace-id> --json` | `traces export <trace-id> --format json\|markdown\|csv` |
 | Raw emitted spans (authz) | `neatlogs traces raw-spans <trace-id> --limit 50 --json` | Separate permission; verifies emitted topology |
 | Span payload (authz) | `neatlogs traces payload <trace-id> <span-id> --fields input,output --json` | Separate permission; `--include-media` |
 
@@ -25,7 +25,7 @@ Keep the same `--host`, `--profile` (or `--credential-source token`), `--credent
 
 - **`sessions list`** (`data.sessions[]`): `sessionId`, `workflowName`, `status`, `traceCount`, `lastActivityAt`, plus `data.page.{limit,hasMore,nextCursor}`.
 - **`sessions get <session-id>`**: `data.session` (`sessionId`, `workflowName`, `status`, `traceCount`, `spansCount`) and `data.traces[]` (each with `traceId`, `traceName`, `workflowName`, `status`, `startedAt`), plus `data.page`.
-  - Note: in `0.3.0`, `sessions list` and `sessions get` do **not** return `sessionName` yet. Verify root-only `neatlogs.session.name` (`<= 255` scalars, never raw prompts) statically at the emission site until `0.4.0+` against an `S7`-enabled host.
+  - Note: in `0.3.0`, `sessions list` and `sessions get` do **not** return `sessionName` yet. Verify root-only `neatlogs.session.name` (`<= 255` scalars, never raw prompts) statically at the emission site until a future CLI/API release adds session-title readback.
 - **`traces get <trace-id>`** (`data`): `traceId`, `sessionId`, `traceName`, `workflowName`, `status`, `finalizationStatus`, `spansCount`, `llmCallsCount`, `toolCallsCount`, `totalTokens`. It does **not** return a `spans` array.
 - **`traces context <trace-id>`**: returns a waterfall summary (`trace_id`, `session_id`, `name`, `workflow`, `framework`, `tags`, `invoked_tools`, `status`, `finalization_status`, `duration_ms`, `span_count`, `returned_span_count`, `partial_span_page`, `pagination`, `total_tokens`, `total_cost_usd`, `anomalies`, `spans`).
 - **`traces spans list <trace-id>`** (`data.spans[]`): `spanId`, `parentSpanId`, `spanName`, `spanType`, `status`, `promptTokens`, `completionTokens`, `totalTokens`, plus `data.page`.

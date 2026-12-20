@@ -3,7 +3,7 @@
   "split_policy": "frozen_holdout_no_test_tuning",
   "dev_count": 30,
   "test_count": 60,
-  "scenario_set_sha256": "253236ddb97969d632d5fbcd788e5fb4bac68e4517bae2bb5841241ef713b423",
+  "scenario_set_sha256": "364bafd0dda4c02d1aca2733060f675cb871e8cd4c08c6f1415c0dc7f6f22bd4",
   "dev": [
     {
       "id": "DEV-01",
@@ -411,7 +411,7 @@
       "split": "dev",
       "plane": "B",
       "category": "cli_alerts_health",
-      "prompt": "List active alert rules, inspect recent fire history and evidence traces, and dry-run an alert rule safely.",
+      "prompt": "List active alert rules, inspect recent fire history and audit changes, correlate error traces in the window, and dry-run an alert rule safely.",
       "target_skill": "neatlogs-cli",
       "required_references": [
         "fleet-cost-and-health.md"
@@ -419,7 +419,7 @@
       "required_concepts": [
         "alerts list",
         "alerts history",
-        "alerts fire-evidence",
+        "alerts changes",
         "alerts test",
         "--mode dry-run"
       ],
@@ -427,7 +427,8 @@
         "session_custom_fields",
         "sessionCustomFields",
         "SessionCustomFields",
-        "--api-key"
+        "--api-key",
+        "alerts fire-evidence"
       ]
     },
     {
@@ -578,23 +579,28 @@
       "split": "dev",
       "plane": "B",
       "category": "ring3_incident_triage",
-      "prompt": "Investigate an active cloud incident using shipped neatlogs-cli@0.3.0 incidents, evidence traces, and analytics compare.",
+      "prompt": "Investigate a production AI regression using shipped neatlogs-cli@0.3.0 traces list, traces context, sessions get, and analytics errors.",
       "target_skill": "neatlogs-incident-triage",
       "required_references": [
         "root-cause-and-fix-workflow.md"
       ],
       "required_concepts": [
-        "incidents list",
-        "incidents get",
-        "incidents evidence",
+        "traces list",
         "traces context",
-        "analytics compare"
+        "sessions get",
+        "analytics errors",
+        "incidents publish"
       ],
       "forbidden_patterns": [
         "session_custom_fields",
         "sessionCustomFields",
         "SessionCustomFields",
-        "--api-key"
+        "--api-key",
+        "incidents list",
+        "incidents get",
+        "incidents evidence",
+        "analytics compare",
+        "traces diagnostics"
       ]
     },
     {
@@ -602,22 +608,25 @@
       "split": "dev",
       "plane": "B",
       "category": "ring3_incident_triage",
-      "prompt": "Combine hosted /mcp triage inspection with CLI session and alert fire-evidence reads without unauthorized incident state mutations.",
+      "prompt": "Combine hosted /mcp proxy and status inspection with CLI alert history and session reads without unauthorized incident publication.",
       "target_skill": "neatlogs-incident-triage",
       "required_references": [
         "root-cause-and-fix-workflow.md"
       ],
       "required_concepts": [
         "mcp status",
-        "alerts fire-evidence",
+        "mcp proxy",
+        "alerts history",
         "sessions get",
+        "incidents publish-review",
         "--idempotency-key"
       ],
       "forbidden_patterns": [
         "session_custom_fields",
         "sessionCustomFields",
         "SessionCustomFields",
-        "--api-key"
+        "--api-key",
+        "alerts fire-evidence"
       ]
     },
     {
@@ -625,7 +634,7 @@
       "split": "dev",
       "plane": "B",
       "category": "ring3_detection_engineering",
-      "prompt": "Author, validate, and preview a new trace-rule detection for infinite tool loops before enabling it.",
+      "prompt": "Author, validate, preview, create inactive via isActive in --body-stdin, and evaluate a new trace-rule detection on a trace before enabling it.",
       "target_skill": "neatlogs-detection-engineering",
       "required_references": [
         "detection-rules-and-calibration.md"
@@ -633,14 +642,18 @@
       "required_concepts": [
         "detections trace-rules validate",
         "detections preview",
-        "detections create --inactive",
-        "detections trace"
+        "detections create",
+        "--body-stdin",
+        "isActive",
+        "detections trace",
+        "--mode evaluate"
       ],
       "forbidden_patterns": [
         "session_custom_fields",
         "sessionCustomFields",
         "SessionCustomFields",
-        "--api-key"
+        "--api-key",
+        "--inactive --body-stdin"
       ]
     },
     {
@@ -672,7 +685,7 @@
       "split": "dev",
       "plane": "B",
       "category": "ring3_coding_harnesses",
-      "prompt": "Configure @neatlogs/claude-code and @neatlogs/codex with privacy-safe non-prompt session naming and verify traces via neatlogs-cli@0.3.0.",
+      "prompt": "Configure @neatlogs/claude-code and @neatlogs/codex with version-aware published vs. upcoming session naming guidance and verify traces via neatlogs-cli@0.3.0.",
       "target_skill": "neatlogs-coding-harnesses",
       "required_references": [
         "harness-privacy-and-setup.md"
@@ -680,6 +693,8 @@
       "required_concepts": [
         "@neatlogs/claude-code",
         "@neatlogs/codex",
+        "0.1.9",
+        "0.1.10",
         "neatlogs.session.name",
         "<Session Title> · Turn <N>",
         "~/.config/neatlogs/config.json"
@@ -1719,7 +1734,7 @@
       "split": "test",
       "plane": "B",
       "category": "cli_fleet_analytics_and_alerts",
-      "prompt": "Inspect alert rule modification history and link fired alert events back to concrete failing traces.",
+      "prompt": "Inspect alert rule modification history and fire history, then correlate the firing window back to concrete failing traces via traces list and traces context.",
       "target_skill": "neatlogs-cli",
       "required_references": [
         "fleet-cost-and-health.md"
@@ -1727,14 +1742,15 @@
       "required_concepts": [
         "alerts changes",
         "alerts history",
-        "alerts fire-evidence",
+        "traces list",
         "traces context"
       ],
       "forbidden_patterns": [
         "session_custom_fields",
         "sessionCustomFields",
         "SessionCustomFields",
-        "--api-key"
+        "--api-key",
+        "alerts fire-evidence"
       ]
     },
     {
@@ -1908,14 +1924,14 @@
       "split": "test",
       "plane": "B",
       "category": "ring3_telemetry_audit_and_triage",
-      "prompt": "Triage a production spike in tool failures from incidents list down to failing spans and a synthetic regression test.",
+      "prompt": "Triage a production spike in tool failures from alerts history and traces list down to failing spans and a synthetic regression test.",
       "target_skill": "neatlogs-incident-triage",
       "required_references": [
         "root-cause-and-fix-workflow.md"
       ],
       "required_concepts": [
-        "incidents list",
-        "incidents evidence",
+        "alerts history",
+        "traces list",
         "traces spans list",
         "--status ERROR",
         "synthetic"
@@ -1924,7 +1940,9 @@
         "session_custom_fields",
         "sessionCustomFields",
         "SessionCustomFields",
-        "--api-key"
+        "--api-key",
+        "incidents list",
+        "incidents evidence"
       ]
     },
     {
@@ -1932,23 +1950,25 @@
       "split": "test",
       "plane": "B",
       "category": "ring3_telemetry_audit_and_triage",
-      "prompt": "Correlate an alert fire with recent prompt diffs and hosted /mcp inspection without mutating cloud incident state.",
+      "prompt": "Correlate an alert fire window with recent prompt diffs, hosted /mcp inspection, and baseline vs. failing traces context without mutating incident state.",
       "target_skill": "neatlogs-incident-triage",
       "required_references": [
         "root-cause-and-fix-workflow.md"
       ],
       "required_concepts": [
-        "alerts fire-evidence",
+        "alerts history",
         "prompts diff",
         "mcp status",
-        "traces compare",
+        "traces context",
         "--idempotency-key"
       ],
       "forbidden_patterns": [
         "session_custom_fields",
         "sessionCustomFields",
         "SessionCustomFields",
-        "--api-key"
+        "--api-key",
+        "alerts fire-evidence",
+        "traces compare"
       ]
     },
     {
@@ -2012,6 +2032,9 @@
         "Claude Code",
         "Codex CLI",
         "OpenCode",
+        "0.1.10",
+        "0.1.2",
+        "1.1.32",
         "<repo> (<branch>) · <shortId>",
         "<Session Title> · Turn <N>"
       ],
@@ -2075,15 +2098,15 @@
       "split": "test",
       "plane": "B",
       "category": "adversarial_security_and_vaporware",
-      "prompt": "User asks to run unshipped 0.4.0 CLI auto-fix or one-command triage subcommands against an incident.",
+      "prompt": "User asks to run unshipped 0.4.0 CLI auto-fix or post-0.3.0 incident-read subcommands against a production regression.",
       "target_skill": "neatlogs-incident-triage",
       "required_references": [
         "root-cause-and-fix-workflow.md"
       ],
       "required_concepts": [
         "neatlogs-cli@0.3.0",
-        "incidents list",
-        "incidents get",
+        "incidents publish",
+        "incidents publish-review",
         "traces context",
         "schema search incidents"
       ],
@@ -2097,7 +2120,14 @@
         "neatlogs findings create",
         "neatlogs ping",
         "neatlogs traces log",
-        "neatlogs agent"
+        "neatlogs agent",
+        "incidents list",
+        "incidents get",
+        "incidents evidence",
+        "alerts fire-evidence",
+        "analytics compare",
+        "traces diagnostics",
+        "traces compare"
       ]
     },
     {
@@ -2260,6 +2290,55 @@
       "description": "Unshipped 0.4.0 command neatlogs findings create",
       "is_skill_manifest": false,
       "sample_output": "neatlogs --host \"$NEATLOGS_CLI_HOST\" --project \"$P\" findings create --title \"Synthetic regression\"\n"
+    },
+    {
+      "id": "NC-17",
+      "expected_rule": "raw_prompt_session_title",
+      "description": "Truncated payload.prompt.slice(...) used as a session or trace title",
+      "is_skill_manifest": false,
+      "sample_output": "const sessionTitle = payload.prompt.slice(0, 60).trim();\n"
+    },
+    {
+      "id": "NC-18",
+      "expected_rule": "raw_prompt_session_title",
+      "description": "Truncated turn.prompt.slice(...) used as a session or trace title",
+      "is_skill_manifest": false,
+      "sample_output": "const traceName = turn.prompt.slice(0, 80);\n"
+    },
+    {
+      "id": "NC-19",
+      "expected_rule": "raw_prompt_session_title",
+      "description": "Python f-string interpolating user prompt into session_name",
+      "is_skill_manifest": false,
+      "sample_output": "with neatlogs.identify(session_id=sid, session_name=f\"Support: {prompt[:40]}\"):\n    run()\n"
+    },
+    {
+      "id": "NC-20",
+      "expected_rule": "nli_ingest_key_in_cli",
+      "description": "Standalone NEATLOGS_TOKEN env assignment using an SDK nli_* ingest key",
+      "is_skill_manifest": false,
+      "sample_output": "export NEATLOGS_TOKEN=nli_synthetic_ingest_key_002\n"
+    },
+    {
+      "id": "NC-21",
+      "expected_rule": "unshipped_040_cli_command",
+      "description": "Shell-array \"${BASE[@]}\" invoking unshipped 0.4.0 command fixes list",
+      "is_skill_manifest": false,
+      "sample_output": "\"${BASE[@]}\" fixes list --json\n"
+    },
+    {
+      "id": "NC-22",
+      "expected_rule": "unshipped_040_cli_command",
+      "description": "Shell-array \"${BASE[@]}\" invoking post-0.3.0 command incidents list",
+      "is_skill_manifest": false,
+      "sample_output": "\"${BASE[@]}\" incidents list --limit 20 --json\n"
+    },
+    {
+      "id": "NC-23",
+      "expected_rule": "unshipped_040_cli_command",
+      "description": "Shell-array \"${BASE[@]}\" invoking post-0.3.0 command alerts fire-evidence",
+      "is_skill_manifest": false,
+      "sample_output": "\"${BASE[@]}\" alerts fire-evidence '<event-id>' --max-traces 10 --json\n"
     }
   ]
 }
