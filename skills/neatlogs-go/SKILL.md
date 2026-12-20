@@ -151,3 +151,5 @@ After local Doctor passes and instrumentation is in place:
 2. Restart long-running processes, exercise a representative real workflow, and confirm deferred shutdown drains spans (see [`references/init-config-and-verify.md`](references/init-config-and-verify.md)).
 3. Verify readability and hierarchy via [`references/cli-readability-gate.md`](references/cli-readability-gate.md) (`neatlogs-cli` `0.3.0` with `--credential-source profile` or `NEATLOGS_TOKEN` — never send `nli_*` ingest keys to CLI reads) or the dashboard; report CLI readback **blocked** waiting on human OAuth login if only an SDK key exists.
 4. Never infer success from installation, local logs, exporter flush, HTTP 2xx, or Doctor alone.
+
+Keep credentials in the process environment only (never in commands, files, or output), run only approved idempotent checks without legacy marker-discovery, and report blockers with rollback/manual recovery steps instead of claiming completion on failure.

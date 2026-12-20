@@ -13,10 +13,12 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+SYNC_MANIFEST_NAME = "manifest.json"
 REQUIRED_SHARED_FILES = (
     "phase-0-repo-scan.md",
     "naming-6-level-contract.md",
@@ -41,6 +43,31 @@ def discover_shared_files(shared_dir: Path) -> list[Path]:
     )
 
 
+def _read_sync_manifest(manifest_path: Path, errors: list[str]) -> list[str] | None:
+    if manifest_path.is_symlink():
+        errors.append(
+            f"shared/{SYNC_MANIFEST_NAME}: sync manifest must not be a symlink"
+        )
+        return None
+    if not manifest_path.is_file():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        errors.append(f"shared/{SYNC_MANIFEST_NAME}: unreadable: {exc}")
+        return None
+    synced = data.get("synced_files") if isinstance(data, dict) else None
+    if not isinstance(synced, list) or not all(
+        isinstance(item, str) and Path(item).name == item and item.endswith(".md")
+        for item in synced
+    ):
+        errors.append(
+            f"shared/{SYNC_MANIFEST_NAME}: synced_files must be a list of .md filenames"
+        )
+        return None
+    return synced
+
+
 def sync_shared_references(root: Path = ROOT, *, check: bool = False) -> tuple[int, list[str]]:
     """Sync or verify byte-identical shared/*.md copies across consuming skills.
 
@@ -58,6 +85,27 @@ def sync_shared_references(root: Path = ROOT, *, check: bool = False) -> tuple[i
 
     if errors:
         return 0, errors
+
+    manifest_path = shared_dir / SYNC_MANIFEST_NAME
+    previous_synced = _read_sync_manifest(manifest_path, errors)
+    current_names = sorted(found_names)
+    stale_names = sorted(set(previous_synced or ()) - found_names)
+
+    for stale_name in stale_names:
+        for skill in CONSUMING_SKILLS:
+            refs_dir = skills_dir / skill / "references"
+            stale_dest = refs_dir / stale_name
+            if not (stale_dest.exists() or stale_dest.is_symlink()):
+                continue
+            if check:
+                errors.append(
+                    f"skills/{skill}/references/{stale_name}: stale synced file removed from shared/; "
+                    "run `python3 -B scripts/sync-shared-references.py`"
+                )
+            elif stale_dest.parent == refs_dir and (
+                stale_dest.is_symlink() or stale_dest.is_file()
+            ):
+                stale_dest.unlink()
 
     count = 0
     for src in shared_files:
@@ -97,6 +145,21 @@ def sync_shared_references(root: Path = ROOT, *, check: bool = False) -> tuple[i
                     dest.unlink()
                 dest.write_bytes(src_bytes)
                 count += 1
+
+    expected_manifest = json.dumps({"synced_files": current_names}, indent=2) + "\n"
+    if check:
+        if previous_synced is None and not manifest_path.is_symlink() and not manifest_path.exists():
+            errors.append(
+                f"shared/{SYNC_MANIFEST_NAME}: missing sync manifest; "
+                "run `python3 -B scripts/sync-shared-references.py`"
+            )
+        elif previous_synced is not None and sorted(previous_synced) != current_names:
+            errors.append(
+                f"shared/{SYNC_MANIFEST_NAME}: drifted from shared/*.md; "
+                "run `python3 -B scripts/sync-shared-references.py`"
+            )
+    elif not errors:
+        manifest_path.write_text(expected_manifest, encoding="utf-8")
 
     return count, errors
 

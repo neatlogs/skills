@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -97,7 +98,11 @@ def test_escaping_nonexistent_parent_link_is_rejected(
         "description: >\n  Folded multiline description.",
         "description: |\n  Literal multiline description.",
         "description: >-\n  Chomped folded description.",
+        "description: >2- # comment\n  Indented block scalar with comment.",
+        "description: |2\n  Explicit indent indicator block scalar.",
+        "description: |+ # keep\n  Keep-chomp block scalar with comment.",
         "description: First line\n  indented continuation line.",
+        "description: First line\n\n  continuation line after blank line.",
     ],
 )
 def test_multiline_frontmatter_description_is_rejected(
@@ -108,6 +113,19 @@ def test_multiline_frontmatter_description_is_rejected(
     errors: list[str] = []
     VALIDATOR.validate_skill(skill_dir, errors)
     assert any("frontmatter description must be a single line" in err for err in errors)
+
+
+def test_single_line_description_followed_by_blank_line_and_metadata_is_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    skill_dir = _write_minimal_skill(
+        tmp_path,
+        description_block="description: Valid single-line description.\n\nmetadata:\n  author: neatlogs",
+    )
+    errors: list[str] = []
+    VALIDATOR.validate_skill(skill_dir, errors)
+    assert errors == []
 
 
 def test_drifted_shared_copy_is_rejected_by_validator_and_syncer(
@@ -199,12 +217,29 @@ def test_nonexistent_session_custom_fields_identifiers_are_rejected(
         "neatlogs ping",
         "neatlogs findings create --title foo",
         "neatlogs traces log abc123",
+        'neatlogs --host "$NEATLOGS_CLI_HOST" ping',
+        'neatlogs --project "$NEATLOGS_CLI_PROJECT" fixes list --json',
+        'neatlogs --host "$NEATLOGS_CLI_HOST" --credential-source token triage run',
+        'neatlogs --host "$NEATLOGS_CLI_HOST" --credential-source token findings create --title "bug"',
+        'neatlogs --host "$NEATLOGS_CLI_HOST" agent guide',
+        'neatlogs --host "$NEATLOGS_CLI_HOST" \\\n  --credential-source profile --project "$P" \\\n  traces log "<id>" --json',
+        "neatlogs-cli fixes list",
+        "npx neatlogs-cli@0.4.0 findings create",
+        "npx -y neatlogs-cli@0.4.0 findings create",
+        "npx --yes neatlogs-cli@0.4.0 fixes list",
+        'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$P" -- fixes list',
     ],
 )
 def test_unshipped_040_cli_commands_are_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
 ) -> None:
     monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    direct_errors: list[str] = []
+    VALIDATOR.validate_forbidden_markdown_content(
+        f"```bash\n{command}\n```\n", direct_errors, "fixture"
+    )
+    assert any("unshipped CLI command" in err for err in direct_errors)
+
     skill_dir = _write_minimal_skill(
         tmp_path,
         body=f"# Example\n\n```bash\n{command}\n```\n",
@@ -212,6 +247,33 @@ def test_unshipped_040_cli_commands_are_rejected(
     errors: list[str] = []
     VALIDATOR.validate_skill(skill_dir, errors)
     assert any("unshipped CLI command" in err for err in errors)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "neatlogs --version",
+        'neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" --credential-source profile --project "$NEATLOGS_CLI_PROJECT" whoami --json',
+        'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$NEATLOGS_CLI_PROJECT" sessions list --limit 10 --json',
+        'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$NEATLOGS_CLI_PROJECT" sessions get "<session-id>" --limit 20 --json',
+        'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$NEATLOGS_CLI_PROJECT" traces list --limit 10 --json',
+        'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$NEATLOGS_CLI_PROJECT" traces context "<trace-id>" --wait --json',
+        'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$NEATLOGS_CLI_PROJECT" incidents list --json',
+        'neatlogs --host "$NEATLOGS_CLI_HOST" --project "$NEATLOGS_CLI_PROJECT" findings list --json',
+        "neatlogs --host https://ping.example.com --project triage-bot sessions list --json",
+        'neatlogs --host="https://ping.example.com" --project="triage" traces list --json',
+        "neatlogs --project=fixes --host=https://agent.example.com whoami --json",
+        'neatlogs --host "$NEATLOGS_CLI_HOST" --project "fixes" sessions list --json',
+        'neatlogs --host "$NEATLOGS_CLI_HOST" \\\n  --profile "$NEATLOGS_CLI_PROFILE" \\\n  --credential-source profile --project "$NEATLOGS_CLI_PROJECT" \\\n  traces context "<trace-id>" --wait --json',
+        "neatlogs doctor --local --json",
+    ],
+)
+def test_shipped_030_cli_commands_have_zero_false_positives(command: str) -> None:
+    errors: list[str] = []
+    VALIDATOR.validate_forbidden_markdown_content(
+        f"```bash\n{command}\n```\n", errors, "fixture"
+    )
+    assert errors == []
 
 
 def test_over_budget_modular_non_doctor_skill_lines_is_rejected(
@@ -356,6 +418,140 @@ def test_legacy_ratcheted_non_doctor_skills_reject_growth(
     errors: list[str] = []
     VALIDATOR.validate_skill(skill_dir, errors)
     assert any(f"exceeds skill cap of {limit} B" in err for err in errors)
+
+
+def test_sync_shared_references_cleans_up_removed_shared_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir()
+    for fname in (*VALIDATOR.REQUIRED_SHARED_FILES, "obsolete-shared.md"):
+        (shared_dir / fname).write_text(f"# Canonical {fname}\n", encoding="utf-8")
+    for skill_name in VALIDATOR.SHARED_CONSUMING_SKILLS:
+        refs = tmp_path / "skills" / skill_name / "references"
+        refs.mkdir(parents=True)
+    local_ref = tmp_path / "skills" / "neatlogs-py" / "references" / "local-only.md"
+    local_ref.write_text("# Local skill reference\n", encoding="utf-8")
+
+    count, errors = SYNCER.sync_shared_references(tmp_path, check=False)
+    assert errors == []
+    assert count == 4 * len(VALIDATOR.SHARED_CONSUMING_SKILLS)
+
+    # Remove the extra shared file and prove --check and validator reject stale copies.
+    (shared_dir / "obsolete-shared.md").unlink()
+    _, stale_sync_errors = SYNCER.sync_shared_references(tmp_path, check=True)
+    assert any("stale synced file" in err for err in stale_sync_errors)
+    stale_val_errors: list[str] = []
+    VALIDATOR.validate_shared_references(stale_val_errors)
+    assert any("stale synced file" in err for err in stale_val_errors)
+
+    # Re-running sync deletes stale synced copies while preserving skill-local files.
+    new_count, resync_errors = SYNCER.sync_shared_references(tmp_path, check=False)
+    assert resync_errors == []
+    assert new_count == 3 * len(VALIDATOR.SHARED_CONSUMING_SKILLS)
+    assert local_ref.is_file()
+    for skill_name in VALIDATOR.SHARED_CONSUMING_SKILLS:
+        assert not (
+            tmp_path / "skills" / skill_name / "references" / "obsolete-shared.md"
+        ).exists()
+    _, post_check_errors = SYNCER.sync_shared_references(tmp_path, check=True)
+    assert post_check_errors == []
+    post_val_errors: list[str] = []
+    VALIDATOR.validate_shared_references(post_val_errors)
+    assert post_val_errors == []
+
+
+def test_main_invokes_validate_shared_references_and_fails_on_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir()
+    for fname in VALIDATOR.REQUIRED_SHARED_FILES:
+        (shared_dir / fname).write_text(f"# Canonical {fname}\n", encoding="utf-8")
+    for skill_name in VALIDATOR.SHARED_CONSUMING_SKILLS:
+        (tmp_path / "skills" / skill_name).mkdir(parents=True)
+
+    _, sync_errors = SYNCER.sync_shared_references(tmp_path, check=False)
+    assert sync_errors == []
+
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", tmp_path / "skills")
+    for fn_name in (
+        "validate_plugin_metadata",
+        "validate_contract",
+        "validate_doctor_contract",
+        "validate_launch_support_manifest",
+        "validate_publishing_workflow",
+    ):
+        monkeypatch.setattr(VALIDATOR, fn_name, lambda *args, **kwargs: None)
+
+    assert VALIDATOR.main() == 0
+    capsys.readouterr()
+
+    drifted = tmp_path / "skills" / "neatlogs-py" / "references" / "phase-0-repo-scan.md"
+    drifted.write_text("# Drifted copy\n", encoding="utf-8")
+
+    assert VALIDATOR.main() == 1
+    captured = capsys.readouterr()
+    assert "drifted from shared/phase-0-repo-scan.md" in captured.err
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_error"),
+    [
+        ("remove_session_name", "attributes['neatlogs.session.name'] with maxLength 255"),
+        ("wrong_max_length", "attributes['neatlogs.session.name'] with maxLength 255"),
+        ("wrong_type", "attributes['neatlogs.session.name'] with maxLength 255"),
+        ("remove_session_glob", "neatlogs.session.*"),
+        ("remove_end_user_glob", "neatlogs.end_user.*"),
+    ],
+)
+def test_validate_contract_rejects_session_name_and_compat_regressions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+    expected_error: str,
+) -> None:
+    tmp_contract_dir = tmp_path / "contracts" / "v2"
+    shutil.copytree(ROOT / "contracts" / "v2", tmp_contract_dir)
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    monkeypatch.setattr(VALIDATOR, "CONTRACT_DIR", tmp_contract_dir)
+
+    baseline_errors: list[str] = []
+    VALIDATOR.validate_contract(baseline_errors)
+    assert baseline_errors == []
+
+    schema_path = tmp_contract_dir / "neatlogs-telemetry.schema.json"
+    manifest_path = tmp_contract_dir / "manifest.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    attrs = schema["properties"]["attributes"]["properties"]
+    direct_compat = next(
+        entry
+        for entry in schema["x-neatlogs-policy"]["compatibility"]
+        if entry["dialect"] == "neatlogs-direct"
+    )
+    if mutation == "remove_session_name":
+        del attrs["neatlogs.session.name"]
+    elif mutation == "wrong_max_length":
+        attrs["neatlogs.session.name"]["maxLength"] = 256
+    elif mutation == "wrong_type":
+        attrs["neatlogs.session.name"]["type"] = "integer"
+    elif mutation == "remove_session_glob":
+        direct_compat["patterns"].remove("neatlogs.session.*")
+    elif mutation == "remove_end_user_glob":
+        direct_compat["patterns"].remove("neatlogs.end_user.*")
+
+    mutated_bytes = (json.dumps(schema, indent=2) + "\n").encode("utf-8")
+    schema_path.write_bytes(mutated_bytes)
+    manifest["schema_sha256"] = hashlib.sha256(mutated_bytes).hexdigest()
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    errors: list[str] = []
+    VALIDATOR.validate_contract(errors)
+    assert any(expected_error in err for err in errors)
 
 
 def test_repo_passes_full_s1_validator_and_sync_check() -> None:

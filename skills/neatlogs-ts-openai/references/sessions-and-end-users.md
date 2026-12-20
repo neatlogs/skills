@@ -75,7 +75,7 @@ When you already wrap the turn in `trace()` or `span()`, set the same fields the
 
 ```typescript
 await trace(
-  { name: 'turn', sessionId: 'conv_123', endUserId: 'u_456', endUserMetadata: { plan: 'pro' } },
+  { name: `Billing inquiry · Turn ${turnNumber}`, kind: 'WORKFLOW', sessionId: 'conv_123', endUserId: 'u_456', endUserMetadata: { plan: 'pro' } },
   async () => { /* this turn's LLM calls */ },
 );
 

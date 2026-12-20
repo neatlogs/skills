@@ -39,6 +39,8 @@ human-readable, PII-safe session title (`<= 255` characters; never default to a
 raw user prompt), pass `neatlogs.session.name` on the root span:
 
 ```go
+runes := []rune(safeTitle) // safe metadata, never raw prompt
+sessionName := string(runes[:min(len(runes), 255)])
 ctx = neatlogs.Identify(ctx, neatlogs.IdentifyOptions{
     SessionID:       "conv_123",
     ParentSessionID: "parent_456",
@@ -46,9 +48,9 @@ ctx = neatlogs.Identify(ctx, neatlogs.IdentifyOptions{
 })
 ctx, root, end := neatlogs.StartSpan(
     ctx,
-    "Billing inquiry · Turn 1",
+    fmt.Sprintf("%s · Turn %d", sessionName, turn),
     "workflow",
-    attribute.String("neatlogs.session.name", "Billing inquiry #4821"),
+    attribute.String("neatlogs.session.name", sessionName),
 )
 defer end()
 _ = root

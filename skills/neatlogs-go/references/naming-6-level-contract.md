@@ -52,6 +52,8 @@ await trace(
 
 **Go:**
 ```go
+runes := []rune(safeTitle)
+sessionName := string(runes[:min(len(runes), 255)])
 turnCtx := neatlogs.Identify(ctx, neatlogs.IdentifyOptions{
     SessionID: sessionID,
     EndUserID: endUserID,
@@ -61,7 +63,7 @@ turnCtx, root, end := neatlogs.StartSpan(
     turnTitle,
     "workflow",
     attribute.String("neatlogs.workflow.name", "Support Copilot"),
-    attribute.String("neatlogs.session.name", safeTitle),
+    attribute.String("neatlogs.session.name", sessionName),
 )
 defer end()
 _ = root

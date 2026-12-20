@@ -76,6 +76,8 @@ await trace(
 ```go
 import "go.opentelemetry.io/otel/attribute"
 
+runes := []rune(req.SafeTopic) // safe metadata, never raw prompt
+safeTitle := string(runes[:min(len(runes), 255)])
 turnCtx := neatlogs.Identify(ctx, neatlogs.IdentifyOptions{
     SessionID: req.SessionID,
     EndUserID: req.UserID,
@@ -101,3 +103,5 @@ Create one workflow bucket (`2–25`/project) for each distinct product feature,
 2. Restart the process that loads the changed boundaries and exercise each changed workflow entry point with safe representative input.
 3. Verify every workflow through [`references/cli-readability-gate.md`](references/cli-readability-gate.md) (`neatlogs-cli` `0.3.0` with `--credential-source profile` or `NEATLOGS_TOKEN` — never send `nli_*` ingest keys to CLI reads) or the dashboard: distinct workflow buckets, distinct per-turn trace titles, single meaningful root, and zero duplicate spans.
 4. Do not infer success from installation, local logs, exporter flush, or HTTP acceptance. If any workflow cannot be inspected, report its blocker and leave verification incomplete.
+
+Keep credentials in the process environment only (never in commands, files, or output), run only approved idempotent checks without legacy marker-discovery, and provide rollback/manual recovery steps instead of claiming completion on failure.

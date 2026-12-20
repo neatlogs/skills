@@ -14,6 +14,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Changed
 
 - Pointed the primary SDK and direct-ingest skills to the supported public trace-read skill for post-instrumentation verification.
+- Versioned the canonical telemetry contract at 2.2.0 with optional `neatlogs.session.name` (max 255 chars) and `neatlogs.session.*` / `neatlogs.end_user.*` compatibility patterns, alongside synced `shared/` Phase 0, 6-level naming, and CLI readability gates.
 
 ## [1.2.11] - 2026-10-02
 

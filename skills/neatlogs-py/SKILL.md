@@ -49,13 +49,13 @@ def researcher(query: str) -> str:
     return response.choices[0].message.content
 
 
-@neatlogs.span(kind="WORKFLOW", name="Quantum overview · Turn 1")
-def run(query: str) -> str:
-    return researcher(query)
+def run(query: str, turn: int = 1) -> str:
+    with neatlogs.trace(f"Quantum overview · Turn {turn}", kind="WORKFLOW"):
+        return researcher(query)
 
 
 if __name__ == "__main__":
-    print(run("Explain quantum computing briefly."))
+    print(run("Explain quantum computing briefly.", turn=1))
     neatlogs.flush()
     neatlogs.shutdown()
 ```
@@ -149,6 +149,8 @@ After local Doctor passes and instrumentation is in place:
 2. Restart long-running processes, exercise a representative real workflow, and drain via flush/shutdown.
 3. Verify readability and hierarchy via [`references/cli-readability-gate.md`](references/cli-readability-gate.md) (`neatlogs-cli` `0.3.0` with `--credential-source profile` or `NEATLOGS_TOKEN` — never send `nli_*` ingest keys to CLI reads) or the dashboard; report CLI readback **blocked** waiting on human OAuth login if only an SDK key exists.
 4. Never infer success from installation, local logs, exporter flush, HTTP 2xx, or Doctor alone.
+
+Keep credentials in the process environment only (never in commands, files, or output), run only approved idempotent checks without legacy marker-discovery, and report blockers with rollback/manual recovery steps instead of claiming completion on failure.
 
 ## Reference Docs
 

@@ -58,13 +58,29 @@ MAX_DOCTOR_NON_SAFETY_GATE_LINES = 160
 FORBIDDEN_SDK_IDENTIFIERS = re.compile(
     r"session_custom_fields|sessionCustomFields|SessionCustomFields"
 )
+UNSHIPPED_CLI_SUBCOMMAND = (
+    r"(?:(?:fixes|triage|agent|ping)|"
+    r"findings[ \t]+create|"
+    r"traces[ \t]+log)"
+    r"(?=$|[\s`\"'|;&),])"
+)
+UNSHIPPED_CLI_FLAG_VALUE = (
+    r"(?:=(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\\`\"']+)|"
+    r"[ \t]+(?!-)(?!"
+    + UNSHIPPED_CLI_SUBCOMMAND
+    + r")(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\\`\"']+))?"
+)
+UNSHIPPED_CLI_FLAG = r"[ \t]+(?:--[a-zA-Z0-9_-]+|-[a-zA-Z])" + UNSHIPPED_CLI_FLAG_VALUE
 UNSHIPPED_CLI_COMMAND = re.compile(
-    r"\bneatlogs[ \t]+(?:(?:fixes|triage|agent|ping)\b|"
-    r"findings[ \t]+create\b|"
-    r"traces[ \t]+log\b)"
+    r"(?<![\w-])"
+    r"(?:npx[ \t]+(?:-y[ \t]+|--yes[ \t]+)?)?"
+    r"neatlogs(?:-cli)?(?:@[^\s\"'`]+)?"
+    r"(?:" + UNSHIPPED_CLI_FLAG + r")*"
+    r"(?:[ \t]+--)?"
+    r"[ \t]+" + UNSHIPPED_CLI_SUBCOMMAND
 )
 SAFETY_GATE_SECTION = re.compile(r"(?ms)^## Safety gate\s*$\n.*?(?=^#{1,2}\s|\Z)")
-YAML_BLOCK_SCALARS = {">", "|", ">-", "|-", ">+", "|+"}
+YAML_BLOCK_SCALAR_HEADER = re.compile(r"^[|>][0-9+-]*(?:\s+#.*)?$")
 EXPECTED_DIALECT_ORDER = [
     "native-v2",
     "neatlogs-direct",
@@ -206,6 +222,8 @@ def validate_single_line_description(path: Path, errors: list[str], label: str) 
         if line.strip() == "---":
             return
         if in_description:
+            if not line.strip():
+                continue
             if line[:1].isspace():
                 errors.append(
                     f"{label}: frontmatter description must be a single line (no continuation lines)"
@@ -215,7 +233,7 @@ def validate_single_line_description(path: Path, errors: list[str], label: str) 
         match = re.match(r"^description:\s*(.*)$", line)
         if match:
             raw_value = match.group(1).strip()
-            if not raw_value or raw_value in YAML_BLOCK_SCALARS:
+            if not raw_value or YAML_BLOCK_SCALAR_HEADER.fullmatch(raw_value):
                 errors.append(
                     f"{label}: frontmatter description must be a single line (multiline YAML block scalars are forbidden)"
                 )
@@ -230,7 +248,8 @@ def validate_forbidden_markdown_content(
         errors.append(
             f"{label}: contains non-existent SDK identifier {match.group(0)!r}"
         )
-    for match in UNSHIPPED_CLI_COMMAND.finditer(text):
+    folded_text = re.sub(r"\\\r?\n[ \t]*", " ", text)
+    for match in UNSHIPPED_CLI_COMMAND.finditer(folded_text):
         errors.append(
             f"{label}: references unshipped CLI command {match.group(0)!r}"
         )
@@ -373,6 +392,36 @@ def validate_shared_references(errors: list[str]) -> None:
                 errors.append(
                     f"{dest_label}: drifted from {src_label}; run scripts/sync-shared-references.py"
                 )
+
+    manifest_path = shared_dir / "manifest.json"
+    if manifest_path.is_symlink():
+        errors.append("shared/manifest.json: sync manifest must not be a symlink")
+    elif manifest_path.is_file():
+        try:
+            manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            errors.append(f"shared/manifest.json: unreadable: {exc}")
+            return
+        synced_files = manifest_data.get("synced_files") if isinstance(manifest_data, dict) else None
+        if not isinstance(synced_files, list) or not all(
+            isinstance(item, str) and Path(item).name == item and item.endswith(".md")
+            for item in synced_files
+        ):
+            errors.append("shared/manifest.json: synced_files must be a list of .md filenames")
+            return
+        current_names = sorted(found_names)
+        stale_names = sorted(set(synced_files) - found_names)
+        for stale_name in stale_names:
+            for skill_name in SHARED_CONSUMING_SKILLS:
+                stale_dest = skills_dir / skill_name / "references" / stale_name
+                if stale_dest.exists() or stale_dest.is_symlink():
+                    errors.append(
+                        f"skills/{skill_name}/references/{stale_name}: stale synced file removed from shared/; run scripts/sync-shared-references.py"
+                    )
+        if sorted(synced_files) != current_names:
+            errors.append(
+                "shared/manifest.json: drifted from shared/*.md; run scripts/sync-shared-references.py"
+            )
 
 
 def doctor_language(name: str) -> str | None:

@@ -139,12 +139,13 @@ If it is the only credential available, report optional CLI readback as
 **waiting on a human** and verify the application's exact trace separately in
 the dashboard. A controlled probe is not proof of the real workflow.
 
-For terminal readback, follow the `neatlogs-public-api-cli` skill or
-https://docs.neatlogs.com/cli if that skill is unavailable. Its 0.2.1 guidance
-uses explicit dashboard host, OAuth profile or service-token selection, and
-project discovery before project-scoped reads. Keep the SDK key available to
-the app; it must not override CLI authentication. Check publication and installed
-version before using 0.2.1 options; the CLI skill documents the 0.2.0 fallback.
+For terminal readback, follow [`references/cli-readability-gate.md`](references/cli-readability-gate.md),
+the `neatlogs-public-api-cli` skill, or https://docs.neatlogs.com/cli. Use
+`neatlogs-cli` `>= 0.3.0` with an explicit dashboard host, OAuth profile or
+service-token selection (`--credential-source`), and project discovery before
+project-scoped reads. Keep the SDK key available to the app; it must not
+override CLI authentication. Confirm `neatlogs --version` before running
+`0.3.0` commands (`sessions list`, `sessions get`, `traces context`).
 
 ## Completion gate
 
