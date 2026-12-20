@@ -9,10 +9,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- Added the modular `neatlogs-cli` skill grounded in shipped `neatlogs-cli@0.3.0` with 12 progressive-disclosure references (auth/profiles, trace/session readback, fleet cost/health, prompts/evals, and 8 archetype guides covering all 15 AI archetypes).
+- Added four Ring-3 operational and coding-harness skills: `neatlogs-telemetry-audit`, `neatlogs-incident-triage`, `neatlogs-detection-engineering`, and `neatlogs-coding-harnesses`, registered in `.claude-plugin/marketplace.json` at `1.2.13`.
+- Added the frozen evaluation manifest (`evals/manifest.v1.json`, `evals/README.md`) with `N_dev = 30` and held-out `N_test = 60` scenarios plus deterministic offline programmatic graders and negative-control tests (`tests/test_skill_graders.py`).
 - Added a Public API and CLI skill aligned with the `neatlogs-app` staging contract: app-origin authentication, the separate `neatlogs-cli` package, safe trace reads, cursor pagination, and terminal trace states.
 
 ### Changed
 
+- Converted `neatlogs-public-api-cli` into a self-contained `neatlogs-cli@0.3.0` compatibility and forwarding stub graduated to standard modular byte caps, and aligned `neatlogs-local-testing` to `neatlogs-cli@0.3.0`.
+- Updated `shared/cli-readability-gate.md` (`traceName` / `name` JSON field names, `neatlogs-cli` vs. TS SDK binary disambiguation, and `neatlogs-ingest` Doctor skip note) and replaced remaining `"chat_turn"` / `"chat_request"` fixed root titles in Python sub-skill references.
 - Pointed the primary SDK and direct-ingest skills to the supported public trace-read skill for post-instrumentation verification.
 - Versioned the canonical telemetry contract at 2.2.0 with optional `neatlogs.session.name` (max 255 chars) and `neatlogs.session.*` / `neatlogs.end_user.*` compatibility patterns, alongside synced `shared/` Phase 0, 6-level naming, and CLI readability gates.
 

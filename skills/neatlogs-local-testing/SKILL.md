@@ -10,10 +10,10 @@ Work in the user's agent project. The coding assistant runs the workflow; Neatlo
 ## Establish intent and connection
 
 - Use the user's goal, host and project. Ask one short question if the goal is missing. Never hardcode a cost, speed or quality target. Clarify an ambiguous measurement before claiming it was achieved.
-- Use `neatlogs-cli` 0.2.3 or a newer release that supports the required experiment commands. If the CLI is missing or older, check npm for the pinned release and install it.
+- Use `neatlogs-cli` 0.3.0 or a newer release that supports the required experiment commands. If the CLI is missing or older, check npm for the pinned release and install it.
 
   ```sh
-  npm view neatlogs-cli@0.2.3 version && npm install --global neatlogs-cli@0.2.3
+  npm view neatlogs-cli@0.3.0 version && npm install --global neatlogs-cli@0.3.0
   ```
 
   If npm has not published the pinned release, report that blocker before starting an experiment. Verify the resolved executable with `command -v neatlogs` and `neatlogs --version`, then check its command help.

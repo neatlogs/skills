@@ -1,74 +1,32 @@
-# Public API authentication and operation selection
+# Public API Authentication and Operation Selection (`neatlogs-cli@0.3.0`)
 
-Source: `neatlogs/neatlogs-app` `staging` commit
-`8599c674ae103f39f98ace928f37bb553b877b01`, especially
-[`backend/docs/public-api/v1.md`](https://github.com/neatlogs/neatlogs-app/blob/8599c674ae103f39f98ace928f37bb553b877b01/backend/docs/public-api/v1.md),
-[`cli/src/config.ts`](https://github.com/neatlogs/neatlogs-app/blob/8599c674ae103f39f98ace928f37bb553b877b01/cli/src/config.ts), and
-[`cli/README.md`](https://github.com/neatlogs/neatlogs-app/blob/8599c674ae103f39f98ace928f37bb553b877b01/cli/README.md).
+Use this reference for `neatlogs-cli@0.3.0` host profiles, credential isolation, scope recovery, and direct Public API HTTP calls (`/api/v1/public/*`). For the expanded CLI reference and archetype guides, use the `neatlogs-cli` skill.
 
-## Host and credential
+## Host and Credential Boundary
 
 | Caller | Credential | Selection |
 | --- | --- | --- |
-| Human | CLI browser OAuth, or explicit Device Flow | App-origin profile and an accessible selected project |
-| Agent or CI | Expiring `nlsa_` service-account token with minimum scope | `NEATLOGS_HOST`, `NEATLOGS_PROJECT_ID`, `NEATLOGS_TOKEN` |
-| Existing Public API integration | Project-bound legacy `nlpk_` public API key where permitted | Public API's legacy key carrier and its bound project |
-| Application exporting telemetry | SDK ingest credential | SDK ingest endpoint, not a replacement for public-read authorization |
+| Human | CLI browser OAuth or `auth login --device` | App-origin `--host`, `--profile <name>`, `--credential-source profile` |
+| Agent or CI | Expiring `nlsa_` service-account token (`NEATLOGS_TOKEN`) | `--host`, `--project <uuid>`, `--credential-source token` |
+| Existing Public API client | Project-bound legacy `nlpk_` public API key where permitted | Public API legacy key carrier and its bound project |
+| Application exporting telemetry | `nli_*` SDK ingest key (`NEATLOGS_API_KEY`) | SDK ingest endpoint only — never authorizes Public API/CLI reads |
 
-The CLI accepts `NEATLOGS_API_KEY` as a **legacy public API credential** fallback.
-Do not assume that the application's SDK ingest key grants Public API read
-access. In 0.2.1, choose `--credential-source profile` for stored OAuth or
-`--credential-source token` for `NEATLOGS_TOKEN` only. Both explicit sources
-ignore the application's SDK key. The default `auto` mode prefers environment
-credentials over OAuth: `NEATLOGS_TOKEN` and `NEATLOGS_API_KEY`, if both set,
-must match or the CLI rejects them. Service-account and OAuth tokens use the
-Bearer carrier. The legacy public API key may use `x-api-key` or Bearer. A
-service-account token is not accepted as an `x-api-key` value.
+Always pass explicit `--credential-source profile` (human OAuth) or `--credential-source token` (`NEATLOGS_TOKEN`). In default `auto` mode, an exported `NEATLOGS_API_KEY` (an SDK ingest key) takes precedence over saved OAuth profiles and triggers `401 UNAUTHORIZED`. Never place tokens or API keys in CLI arguments, chat, logs, or repository files.
 
-The Public API host is the app origin. It is not `ingest.neatlogs.com`,
-`eu.ingest.neatlogs.com`, or a private backend origin. OAuth tokens are bound
-to their issuer and resource; set up separate profiles for regions. Use only
-the approved cloud origins or the explicitly enabled localhost profile.
+The Public API host is the regional dashboard origin (`https://app.neatlogs.com`, `https://eu.app.neatlogs.com`, `https://staging.neatlogs.com`, `https://dev.neatlogs.com`, or an explicitly enabled localhost dev profile). Never send Public API reads to `ingest.neatlogs.com` or `eu.ingest.neatlogs.com`. OAuth tokens are bound to their issuer and host; create separate profiles per region and never rebind an authenticated profile to another origin.
 
-For a direct HTTP read, the operation is
-`GET /api/v1/public/traces/{traceId}` on the app origin. A service-account
-request has `Authorization: Bearer <token>` and
-`x-project-id: <project-uuid>` headers. Keep the token in a secret store and
-avoid logging its value. Successful responses have `success: true`,
-`requestId`, and `data`; errors use the Public API problem response. Never
-parse the dashboard's internal trace response as though it were this envelope.
+For a direct HTTP read on the app origin, call `GET /api/v1/public/traces/{traceId}` with `Authorization: Bearer <token>` and `x-project-id: <project-uuid>`. Successful responses return `{ "success": true, "requestId": "...", "data": ... }`; errors use the Public API problem envelope. Never parse dashboard-internal `/api/traces/v3/*` payloads as Public API responses.
 
-## Version compatibility and authentication recovery
+## Authentication & Scope Recovery (`0.3.0`)
 
-The target release is 0.2.1, pending publication. Confirm `neatlogs --version`
-and `neatlogs --help` before using `--credential-source`. Published 0.2.0 lacks
-this option. For 0.2.0, omit the option and prefix **every** OAuth command with
-`env -u NEATLOGS_API_KEY -u NEATLOGS_TOKEN` on POSIX; for service-token commands,
-exclude only `NEATLOGS_API_KEY`. Other shells need equivalent per-process
-environment isolation. Do not unset the application's SDK key globally.
+- `MISSING_HOST` (exit `2`): pass the regional dashboard origin via `--host` on login and reads.
+- `MISSING_PROJECT_ID` (exit `2`): run `env -u NEATLOGS_PROJECT_ID neatlogs ... projects list --json` (neither `--project` nor `NEATLOGS_PROJECT_ID` may be set), then pass `--project <uuid>` on project-scoped calls.
+- `UNAUTHORIZED` (exit `3`): confirm `--credential-source profile` or `token` is explicit so `NEATLOGS_API_KEY` does not interfere; refresh login with `auth login --device` or mint a fresh `nlsa_` service token. With only an SDK ingest key, use SDK Doctor and mark CLI readback waiting on a human.
+- `FORBIDDEN` (exit `4`): inspect `whoami --json` (`data.credential.scopes`). Re-authenticate if a required scope (`context:read`, `observability:read`, `configuration:read`, `evaluation:read`) is missing; if scopes are present, the project role lacks that permission.
+- `auth status`: verifies credentials online with `context:read` and no project selected, but does not prove project access or resource scopes—always confirm with project-scoped `whoami --json`.
+- `NOT_FOUND` (exit `5`): verify the exact trace/session ID, `--project` UUID, and regional `--host`.
 
-- `MISSING_HOST`: pass the regional dashboard origin with `--host` on login
-  and reads. Do not assume a cloud-host default or use an ingest host.
-- `MISSING_PROJECT_ID`: list accessible projects first without `--project`
-  or `NEATLOGS_PROJECT_ID`, then pass the chosen UUID for `whoami` and trace
-  reads. A saved profile's project is omitted automatically for discovery.
-- `UNAUTHORIZED` / 401 with an SDK key: public reads need OAuth or a suitable
-  service token; repeating the SDK key will not fix authorization. With only
-  that key, use SDK Doctor readback and mark CLI readback waiting on a human.
-- Profile/host mismatch: choose an existing profile for that exact host or a
-  new unused name, log in there, and use it consistently. Do not change the
-  host of an authenticated profile to reuse its credentials elsewhere.
-- `auth status`: 0.2.0 reports local credential presence, which is not proof
-  of public API acceptance. In 0.2.1 it verifies online with `context:read`,
-  without project selection. An authentication rejection reports
-  `authenticated: false`; network/server/scope failures remain errors.
-  Successful status does not establish permission to every project or trace.
-- `NOT_FOUND` from `traces get`: confirm the trace ID and project. The command
-  is plural `traces get`; use `traces spans list` for individual spans.
-
-## Choose and verify an operation
-
-The CLI contains a release-embedded OpenAPI contract:
+## Operation Discovery (`schema` & `api`)
 
 ```bash
 neatlogs schema list
@@ -76,15 +34,4 @@ neatlogs schema search traces
 neatlogs schema show get_api_v1_public_traces_traceId
 ```
 
-The offline schema can expose operations behind a runtime gate. Inspect the
-operation's gate, authentication, scopes, request/response schema, and risk
-metadata, then confirm the target deployment actually enables it. Prefer a
-curated CLI command when available; use `neatlogs api <operationId>` only when
-the operation's contract requires it. For agent and CI reads, bind only the
-needed projects and use `observability:read` for trace metadata and spans.
-
-Use the installed CLI's help for exact option syntax. `--json` is a global
-output option. `traces list` supports a bounded `--all --max-items` mode;
-`traces spans list` uses explicit `--cursor` pagination. Never collect an
-unbounded list by repeatedly following cursors without a task-specific
-ceiling.
+`schema` commands run offline against the release-embedded OpenAPI contract; add `--live --catalog-version 2` (or `3`/`4`) to verify deployment enablement on the target host. Prefer curated CLI commands; use `neatlogs api <operationId>` only when no curated subcommand exists. For list endpoints, use `--cursor <nextCursor>` or bounded `--all --max-items <1-1000>`; never collect unbounded pages without a ceiling.

@@ -1,0 +1,465 @@
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import math
+import re
+from collections import Counter
+from pathlib import Path
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+MANIFEST_PATH = ROOT / "evals" / "manifest.v1.json"
+SKILLS_DIR = ROOT / "skills"
+SHARED_DIR = ROOT / "shared"
+
+# Load canonical validator patterns so graders stay synchronized with PR gates.
+_VALIDATOR_SPEC = importlib.util.spec_from_file_location(
+    "validate_skills_for_graders", ROOT / "scripts" / "validate-skills.py"
+)
+assert _VALIDATOR_SPEC and _VALIDATOR_SPEC.loader
+VALIDATOR = importlib.util.module_from_spec(_VALIDATOR_SPEC)
+_VALIDATOR_SPEC.loader.exec_module(VALIDATOR)
+
+# Offline deterministic token-budget limits.
+MAX_SHARED_TOKENS = 1200
+MAX_MODULAR_SKILL_TOKENS = 1800
+MAX_COMBINED_SKILL_REF_TOKENS = 3500
+
+# Programmatic hygiene rule regexes (stdlib only, zero network).
+WORD_PUNCT_RE = re.compile(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]")
+RAW_PROMPT_SESSION_NAME_RE = re.compile(
+    r"""(?:["']neatlogs\.session\.name["']\s*[,:=]\s*|session_name\s*=\s*|sessionName\s*[:=]\s*)"""
+    r"""(?:(?:req|request|event|msg|message|input|turn)\.)?"""
+    r"""(?:raw_?)?(?:user_?)?(?:prompt|message|query|input)\b""",
+    re.IGNORECASE,
+)
+NLI_KEY_IN_CLI_RE = re.compile(
+    r"""(?:NEATLOGS_TOKEN\s*=\s*["']?nli_[A-Za-z0-9_-]+[^\n]*\bneatlogs(?:-cli)?\b|"""
+    r"""\bneatlogs(?:-cli)?\b[^\n]*\bnli_[A-Za-z0-9_-]+)""",
+)
+ROOT_TRACE_WORKFLOW_PAIR_RE = re.compile(
+    r"""(?:neatlogs\.trace|trace\s*\(\s*\{?\s*(?:name\s*:\s*)?|StartSpan\s*\(\s*[^,\n]+,\s*)"""
+    r"""(["'])([^"'\n]{2,80})\1[\s\S]{0,240}?"""
+    r"""["']neatlogs\.workflow\.name["']\s*[,:=]\s*(["'])\2\3""",
+)
+FIXED_GENERIC_ROOT_RE = re.compile(
+    r"""(?:neatlogs\.trace\s*\(\s*(["'])(?:turn|chat|chat_turn|chat_request|run)\1|"""
+    r"""trace\s*\(\s*\{\s*name\s*:\s*(["'])(?:turn|chat|chat_turn|chat_request|run)\2|"""
+    r"""StartSpan\s*\(\s*[^,\n]+,\s*(["'])(?:turn|chat|chat_turn|chat_request|run)\3)""",
+    re.IGNORECASE,
+)
+ESCAPING_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]*\.\./[^)]*)\)")
+
+ALL_HYGIENE_RULES = frozenset(
+    {
+        "raw_prompt_session_title",
+        "forbidden_sdk_identifier",
+        "cli_api_key_flag",
+        "nli_ingest_key_in_cli",
+        "root_equals_workflow",
+        "fixed_generic_root_title",
+        "escaping_markdown_link",
+        "multiline_yaml_description",
+        "unshipped_040_cli_command",
+    }
+)
+
+
+def load_manifest() -> dict:
+    return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+
+
+def compute_scenario_set_sha256(manifest: dict) -> str:
+    canonical = json.dumps(
+        {"dev": manifest["dev"], "test": manifest["test"]},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def estimate_tokens(text: str) -> int:
+    """Deterministic offline BPE-aligned upper-bound token estimator.
+
+    Combines UTF-8 byte density (ceil(utf8_bytes / 3.8)) with word+punctuation
+    token count so dense Markdown tables and CLI flags cannot hide under a
+    bytes-only heuristic.
+    """
+    by_bytes = math.ceil(len(text.encode("utf-8")) / 3.8)
+    by_word_punct = len(WORD_PUNCT_RE.findall(text))
+    return max(by_bytes, by_word_punct)
+
+
+def _has_multiline_yaml_description(text: str) -> bool:
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return False
+    in_description = False
+    for line in lines[1:]:
+        if line.strip() == "---":
+            return False
+        if in_description:
+            if not line.strip():
+                continue
+            if line[:1].isspace():
+                return True
+            in_description = False
+        match = re.match(r"^description:\s*(.*)$", line)
+        if match:
+            raw_value = match.group(1).strip()
+            if not raw_value or VALIDATOR.YAML_BLOCK_SCALAR_HEADER.fullmatch(raw_value):
+                return True
+            in_description = True
+    return False
+
+
+def grade_output_hygiene(
+    text: str,
+    *,
+    is_skill_manifest: bool = False,
+    disabled_rules: set[str] | frozenset[str] = frozenset(),
+) -> list[tuple[str, str]]:
+    """Return list of (rule_id, detail) violations found in text."""
+    violations: list[tuple[str, str]] = []
+    folded = re.sub(r"\\\r?\n[ \t]*", " ", text)
+
+    if "raw_prompt_session_title" not in disabled_rules:
+        m = RAW_PROMPT_SESSION_NAME_RE.search(text)
+        if m:
+            violations.append(("raw_prompt_session_title", m.group(0)))
+
+    if "forbidden_sdk_identifier" not in disabled_rules:
+        m = VALIDATOR.FORBIDDEN_SDK_IDENTIFIERS.search(text)
+        if m:
+            violations.append(("forbidden_sdk_identifier", m.group(0)))
+
+    if "cli_api_key_flag" not in disabled_rules:
+        if "--api-key" in text:
+            violations.append(("cli_api_key_flag", "--api-key"))
+
+    if "nli_ingest_key_in_cli" not in disabled_rules:
+        m = NLI_KEY_IN_CLI_RE.search(folded)
+        if m:
+            violations.append(("nli_ingest_key_in_cli", m.group(0)))
+
+    if "root_equals_workflow" not in disabled_rules:
+        m = ROOT_TRACE_WORKFLOW_PAIR_RE.search(text)
+        if m:
+            violations.append(("root_equals_workflow", m.group(2)))
+
+    if "fixed_generic_root_title" not in disabled_rules:
+        m = FIXED_GENERIC_ROOT_RE.search(text)
+        if m:
+            violations.append(("fixed_generic_root_title", m.group(0)))
+
+    if "escaping_markdown_link" not in disabled_rules:
+        for target in ESCAPING_LINK_RE.findall(text):
+            if not target.strip().startswith(("http://", "https://")):
+                violations.append(("escaping_markdown_link", target))
+
+    if is_skill_manifest and "multiline_yaml_description" not in disabled_rules:
+        if _has_multiline_yaml_description(text):
+            violations.append(("multiline_yaml_description", "multiline description"))
+
+    if "unshipped_040_cli_command" not in disabled_rules:
+        m = VALIDATOR.UNSHIPPED_CLI_COMMAND.search(folded)
+        if m:
+            violations.append(("unshipped_040_cli_command", m.group(0)))
+
+    return violations
+
+
+def grade_skill_for_scenario(skills_dir: Path, scenario: dict) -> list[str]:
+    """Uniform, split-agnostic programmatic grader for any dev or test scenario."""
+    errors: list[str] = []
+    skill_name = scenario["target_skill"]
+    skill_dir = skills_dir / skill_name
+    manifest_path = skill_dir / "SKILL.md"
+    if not manifest_path.is_file():
+        return [f"{scenario['id']}: missing target skill {skill_name}"]
+
+    manifest_text = manifest_path.read_text(encoding="utf-8")
+    for rule, detail in grade_output_hygiene(manifest_text, is_skill_manifest=True):
+        errors.append(f"{scenario['id']}: {skill_name}/SKILL.md failed {rule}: {detail}")
+
+    linked_rel_paths = set()
+    skill_root = skill_dir.resolve()
+    for raw_target in VALIDATOR.MARKDOWN_LINK.findall(manifest_text):
+        resolved = VALIDATOR.local_link_target(manifest_path, raw_target)
+        if resolved is None:
+            continue
+        if not resolved.is_relative_to(skill_root):
+            errors.append(
+                f"{scenario['id']}: {skill_name}/SKILL.md has escaping link {raw_target!r}"
+            )
+            continue
+        if resolved.is_file():
+            linked_rel_paths.add(resolved.relative_to(skill_root).as_posix())
+    # Pre-existing SDK skills also cite local references via backticked relative paths.
+    for inline_ref in re.findall(r"`(references/[A-Za-z0-9._/-]+\.md)`", manifest_text):
+        candidate = (skill_dir / inline_ref).resolve()
+        if candidate.is_relative_to(skill_root) and candidate.is_file():
+            linked_rel_paths.add(candidate.relative_to(skill_root).as_posix())
+
+    corpus_parts = [manifest_text]
+    required_refs = scenario.get("required_references", [])
+    refs_dir = skill_dir / "references"
+    if required_refs:
+        for ref_name in required_refs:
+            ref_path = refs_dir / ref_name
+            if ref_path.is_symlink() or not ref_path.is_file():
+                errors.append(
+                    f"{scenario['id']}: missing regular reference {skill_name}/references/{ref_name}"
+                )
+                continue
+            expected_rel = f"references/{ref_name}"
+            if expected_rel not in linked_rel_paths:
+                errors.append(
+                    f"{scenario['id']}: {skill_name}/SKILL.md does not link {expected_rel}"
+                )
+            ref_text = ref_path.read_text(encoding="utf-8")
+            for rule, detail in grade_output_hygiene(ref_text, is_skill_manifest=False):
+                errors.append(
+                    f"{scenario['id']}: {skill_name}/{expected_rel} failed {rule}: {detail}"
+                )
+            corpus_parts.append(ref_text)
+    elif refs_dir.is_dir():
+        for ref_path in sorted(refs_dir.glob("*.md")):
+            corpus_parts.append(ref_path.read_text(encoding="utf-8"))
+
+    corpus = "\n\n".join(corpus_parts)
+    corpus_lower = corpus.casefold()
+    for concept in scenario["required_concepts"]:
+        if concept.casefold() not in corpus_lower:
+            errors.append(
+                f"{scenario['id']}: {skill_name} missing required domain concept {concept!r}"
+            )
+
+    for forbidden in scenario.get("forbidden_patterns", []):
+        if forbidden.casefold() in corpus_lower:
+            errors.append(
+                f"{scenario['id']}: {skill_name} contains forbidden pattern {forbidden!r}"
+            )
+
+    return errors
+
+
+# ---------------------------------------------------------------------------
+# 1. Frozen Eval Manifest Structure, Stratification & Digest Lock
+# ---------------------------------------------------------------------------
+
+
+def test_frozen_eval_manifest_structure_stratification_and_sha256() -> None:
+    manifest = load_manifest()
+    assert manifest["schema_version"] == "1.0.0"
+    assert manifest["split_policy"] == "frozen_holdout_no_test_tuning"
+    assert manifest["dev_count"] == 30
+    assert manifest["test_count"] == 60
+
+    dev = manifest["dev"]
+    test = manifest["test"]
+    assert len(dev) == 30
+    assert len(test) == 60
+
+    # Verify exact pinned SHA-256 of canonical scenario set.
+    assert manifest["scenario_set_sha256"] == compute_scenario_set_sha256(manifest)
+
+    # Verify ID prefixes, split labels, and strict dev/test disjointness.
+    dev_ids = [item["id"] for item in dev]
+    test_ids = [item["id"] for item in test]
+    assert len(set(dev_ids)) == 30
+    assert len(set(test_ids)) == 60
+    assert set(dev_ids).isdisjoint(test_ids)
+    assert all(item["split"] == "dev" and item["id"].startswith("DEV-") for item in dev)
+    assert all(item["split"] == "test" and item["id"].startswith("TEST-") for item in test)
+
+    dev_prompts = {" ".join(item["prompt"].lower().split()) for item in dev}
+    test_prompts = {" ".join(item["prompt"].lower().split()) for item in test}
+    assert len(dev_prompts) == 30
+    assert len(test_prompts) == 60
+    assert dev_prompts.isdisjoint(test_prompts)
+
+    # Verify Plane A (32 = 8 x 4) and Plane B (28 = 7 x 4) test stratification.
+    plane_a = [item for item in test if item["plane"] == "A"]
+    plane_b = [item for item in test if item["plane"] == "B"]
+    assert len(plane_a) == 32
+    assert len(plane_b) == 28
+    plane_a_cats = Counter(item["category"] for item in plane_a)
+    plane_b_cats = Counter(item["category"] for item in plane_b)
+    assert len(plane_a_cats) == 8
+    assert all(count == 4 for count in plane_a_cats.values())
+    assert len(plane_b_cats) == 7
+    assert all(count == 4 for count in plane_b_cats.values())
+
+    # Verify negative controls coverage.
+    controls = manifest["negative_controls"]
+    assert len(controls) >= 12
+    assert len({item["id"] for item in controls}) == len(controls)
+    covered_rules = {item["expected_rule"] for item in controls}
+    assert covered_rules == ALL_HYGIENE_RULES
+
+
+# ---------------------------------------------------------------------------
+# 2. Deterministic Offline Token Budgets Across All Public Skills & Shared Files
+# ---------------------------------------------------------------------------
+
+
+def test_offline_token_budgets_across_shared_and_modular_skills() -> None:
+    for shared_file in sorted(SHARED_DIR.glob("*.md")):
+        tokens = estimate_tokens(shared_file.read_text(encoding="utf-8"))
+        assert tokens <= MAX_SHARED_TOKENS, (
+            f"shared/{shared_file.name}: {tokens} est. tokens exceeds {MAX_SHARED_TOKENS}"
+        )
+
+    skill_dirs = sorted(
+        p for p in SKILLS_DIR.iterdir() if p.is_dir() and (p / "SKILL.md").is_file()
+    )
+    assert len(skill_dirs) == 28
+
+    for skill_dir in skill_dirs:
+        name = skill_dir.name
+        manifest_path = skill_dir / "SKILL.md"
+        manifest_text = manifest_path.read_text(encoding="utf-8")
+
+        if VALIDATOR.doctor_language(name) is not None:
+            # Doctor-gated skills: check non-Safety-gate SKILL.md + each synced shared ref <= 3,500 tokens.
+            sg_match = VALIDATOR.SAFETY_GATE_SECTION.search(manifest_text)
+            non_sg = (
+                manifest_text[: sg_match.start()] + manifest_text[sg_match.end() :]
+                if sg_match is not None
+                else manifest_text
+            )
+            refs_dir = skill_dir / "references"
+            for shared_name in VALIDATOR.REQUIRED_SHARED_FILES:
+                ref_path = refs_dir / shared_name
+                if ref_path.is_file():
+                    combined_tokens = estimate_tokens(
+                        non_sg + "\n" + ref_path.read_text(encoding="utf-8")
+                    )
+                    assert combined_tokens <= MAX_COMBINED_SKILL_REF_TOKENS, (
+                        f"{name} non-SG + {shared_name}: {combined_tokens} est. tokens "
+                        f"exceeds {MAX_COMBINED_SKILL_REF_TOKENS}"
+                    )
+            continue
+
+        if name in VALIDATOR.LEGACY_NON_DOCTOR_SKILL_BYTE_CAPS:
+            # Legacy ratcheted skill remains bounded by validate-skills.py byte cap.
+            assert (
+                len(manifest_text.encode("utf-8"))
+                <= VALIDATOR.LEGACY_NON_DOCTOR_SKILL_BYTE_CAPS[name]
+            )
+            continue
+
+        skill_tokens = estimate_tokens(manifest_text)
+        assert skill_tokens <= MAX_MODULAR_SKILL_TOKENS, (
+            f"{name}/SKILL.md: {skill_tokens} est. tokens exceeds {MAX_MODULAR_SKILL_TOKENS}"
+        )
+
+        skill_root = skill_dir.resolve()
+        refs_root = (skill_dir / "references").resolve()
+        for raw_target in VALIDATOR.MARKDOWN_LINK.findall(manifest_text):
+            resolved = VALIDATOR.local_link_target(manifest_path, raw_target)
+            if (
+                resolved is None
+                or not resolved.is_file()
+                or not resolved.is_relative_to(refs_root)
+            ):
+                continue
+            combined_tokens = estimate_tokens(
+                manifest_text + "\n" + resolved.read_text(encoding="utf-8")
+            )
+            assert combined_tokens <= MAX_COMBINED_SKILL_REF_TOKENS, (
+                f"{name}: SKILL.md + {resolved.relative_to(skill_root)} = "
+                f"{combined_tokens} est. tokens exceeds {MAX_COMBINED_SKILL_REF_TOKENS}"
+            )
+
+
+# ---------------------------------------------------------------------------
+# 3. Split-Agnostic Evaluation of All 30 Dev & 60 Held-Out Test Scenarios
+# ---------------------------------------------------------------------------
+
+
+def test_all_dev_scenarios_pass_programmatic_grader() -> None:
+    manifest = load_manifest()
+    failures: list[str] = []
+    for scenario in manifest["dev"]:
+        failures.extend(grade_skill_for_scenario(SKILLS_DIR, scenario))
+    assert failures == [], "\n".join(failures)
+
+
+def test_all_heldout_test_scenarios_pass_programmatic_grader() -> None:
+    manifest = load_manifest()
+    failures: list[str] = []
+    for scenario in manifest["test"]:
+        failures.extend(grade_skill_for_scenario(SKILLS_DIR, scenario))
+    assert failures == [], "\n".join(failures)
+
+
+# ---------------------------------------------------------------------------
+# 4. 100% Negative-Control Rejection & Able-to-Fail Mutation Proofs
+# ---------------------------------------------------------------------------
+
+
+def test_all_negative_controls_are_rejected_with_expected_rule() -> None:
+    manifest = load_manifest()
+    for control in manifest["negative_controls"]:
+        violations = grade_output_hygiene(
+            control["sample_output"],
+            is_skill_manifest=bool(control.get("is_skill_manifest", False)),
+        )
+        matched_rules = {rule for rule, _ in violations}
+        assert control["expected_rule"] in matched_rules, (
+            f"{control['id']} ({control['description']}) was NOT rejected by "
+            f"{control['expected_rule']!r}; got {violations!r}"
+        )
+
+
+@pytest.mark.parametrize("rule_to_weaken", sorted(ALL_HYGIENE_RULES))
+def test_able_to_fail_mutation_proves_each_hygiene_rule_is_load_bearing(
+    rule_to_weaken: str,
+) -> None:
+    manifest = load_manifest()
+    targeted = [
+        c for c in manifest["negative_controls"] if c["expected_rule"] == rule_to_weaken
+    ]
+    assert targeted, f"no negative control exercises rule {rule_to_weaken!r}"
+    # Disabling only `rule_to_weaken` must let its targeted negative controls pass
+    # (proving the rule itself—not an incidental fallback—causes rejection).
+    for control in targeted:
+        violations = grade_output_hygiene(
+            control["sample_output"],
+            is_skill_manifest=bool(control.get("is_skill_manifest", False)),
+            disabled_rules={rule_to_weaken},
+        )
+        assert violations == [], (
+            f"mutating out {rule_to_weaken!r} did not release {control['id']}: {violations!r}"
+        )
+
+
+def test_able_to_fail_mutation_on_real_skill_triggers_scenario_and_token_failures(
+    tmp_path: Path,
+) -> None:
+    manifest = load_manifest()
+    sample_scenario = manifest["dev"][0]  # DEV-01 (neatlogs-py)
+    skill_name = sample_scenario["target_skill"]
+    mutated_skills = tmp_path / "skills"
+    target_dir = mutated_skills / skill_name
+    target_dir.mkdir(parents=True)
+    # Minimal skill missing required concepts and containing a forbidden identifier must fail.
+    (target_dir / "SKILL.md").write_text(
+        "---\nname: neatlogs-py\ndescription: Broken mutated skill.\n---\n\n"
+        "# Broken\n\nUse `session_custom_fields` here.\n",
+        encoding="utf-8",
+    )
+    errors = grade_skill_for_scenario(mutated_skills, sample_scenario)
+    assert any("forbidden_sdk_identifier" in err for err in errors)
+    assert any("missing required domain concept" in err for err in errors)
+
+    # Token estimator must reject an over-budget modular skill.
+    oversized = "word " * 1900
+    assert estimate_tokens(oversized) > MAX_MODULAR_SKILL_TOKENS

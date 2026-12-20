@@ -47,11 +47,9 @@ MAX_NON_DOCTOR_SKILL_BYTES = 6800
 MAX_COMBINED_BYTES = 13000
 LEGACY_NON_DOCTOR_SKILL_BYTE_CAPS: dict[str, int] = {
     "neatlogs-local-testing": 18000,
-    "neatlogs-public-api-cli": 8500,
 }
 LEGACY_NON_DOCTOR_COMBINED_BYTE_CAPS: dict[str, int] = {
     "neatlogs-local-testing": 18000,
-    "neatlogs-public-api-cli": 14000,
 }
 MAX_DOCTOR_TOTAL_LINES = 260
 MAX_DOCTOR_NON_SAFETY_GATE_LINES = 160

@@ -61,7 +61,7 @@ chat_session("conv_123", "u_456", ["Hi", "What's my order status?", "Thanks!"])
 If a turn is already wrapped in your own root (`@neatlogs.span(kind="WORKFLOW")` or `with neatlogs.trace(...)`), skip `identify()` and pass identity to the root directly instead:
 
 ```python
-with neatlogs.trace("chat_turn", session_id="conv_123", end_user_id="u_456", end_user_metadata={"plan": "pro"}):
+with neatlogs.trace(f"Billing inquiry #4821 · Turn {turn}", session_id="conv_123", end_user_id="u_456", end_user_metadata={"plan": "pro"}):
     resp = client.chat.completions.create(model="gpt-4o", messages=history)
 ```
 

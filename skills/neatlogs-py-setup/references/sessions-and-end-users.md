@@ -52,8 +52,8 @@ a top-level `with neatlogs.trace(...)`) — the common case for this generic set
 def handle_turn(message: str) -> str:
     ...
 
-# or the context-manager form:
-with neatlogs.trace("chat_turn", session_id="conv_123", end_user_id="u_456"):
+# or the context-manager form (use a distinct per-turn title):
+with neatlogs.trace(f"Billing inquiry #4821 · Turn {turn}", session_id="conv_123", end_user_id="u_456"):
     run_agent(message)
 ```
 
@@ -70,8 +70,8 @@ with neatlogs.identify(session_id="conv_123", end_user_id="u_456", end_user_meta
 ```python
 SESSION_ID = f"conv_{conversation_id}"   # one id for the whole conversation
 
-for message in conversation:
-    with neatlogs.trace("chat_turn", session_id=SESSION_ID, end_user_id="u_456",
+for turn_number, message in enumerate(conversation, start=1):
+    with neatlogs.trace(f"Billing inquiry #4821 · Turn {turn_number}", session_id=SESSION_ID, end_user_id="u_456",
                         end_user_metadata={"plan": "pro"}):
         run_agent(message)
 # → one trace per turn, all grouped under SESSION_ID, attributed to u_456

@@ -406,7 +406,6 @@ def test_over_budget_doctor_skill_total_lines_is_rejected(
     ("skill_id", "limit"),
     [
         ("neatlogs-local-testing", 18000),
-        ("neatlogs-public-api-cli", 8500),
     ],
 )
 def test_legacy_ratcheted_non_doctor_skills_reject_growth(
@@ -418,6 +417,127 @@ def test_legacy_ratcheted_non_doctor_skills_reject_growth(
     errors: list[str] = []
     VALIDATOR.validate_skill(skill_dir, errors)
     assert any(f"exceeds skill cap of {limit} B" in err for err in errors)
+
+
+def test_public_api_cli_enforces_standard_modular_caps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    assert "neatlogs-public-api-cli" not in VALIDATOR.LEGACY_NON_DOCTOR_SKILL_BYTE_CAPS
+    assert "neatlogs-public-api-cli" not in VALIDATOR.LEGACY_NON_DOCTOR_COMBINED_BYTE_CAPS
+    body = "# Forwarding stub\n\n" + ("a" * 6800) + "\n"
+    skill_dir = _write_minimal_skill(
+        tmp_path, skill_id="neatlogs-public-api-cli", body=body
+    )
+    errors: list[str] = []
+    VALIDATOR.validate_skill(skill_dir, errors)
+    assert any("exceeds skill cap of 6800 B" in err for err in errors)
+
+
+def test_legacy_combined_byte_cap_is_enforced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    # Within 18,000 B combined cap passes.
+    ok_body = "# Local testing\n\nSee [guide](references/guide.md).\n\n" + ("a" * 10000) + "\n"
+    ok_dir = _write_minimal_skill(
+        tmp_path,
+        skill_id="neatlogs-local-testing",
+        body=ok_body,
+        references={"guide.md": "# Guide\n\n" + ("b" * 7000) + "\n"},
+    )
+    ok_errors: list[str] = []
+    VALIDATOR.validate_skill(ok_dir, ok_errors)
+    assert ok_errors == []
+
+    # Exceeding 18,000 B combined cap fails even though SKILL.md alone is <= 18,000 B.
+    over_dir = _write_minimal_skill(
+        tmp_path,
+        skill_id="neatlogs-local-testing",
+        body=ok_body,
+        references={"guide.md": "# Guide\n\n" + ("b" * 8200) + "\n"},
+    )
+    over_errors: list[str] = []
+    VALIDATOR.validate_skill(over_dir, over_errors)
+    assert any("exceeds 18000 B" in err for err in over_errors)
+
+
+def test_doctor_skill_exact_160_vs_161_non_safety_gate_line_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    gate = _minimal_doctor_safety_gate("python")
+    # Frontmatter (4 lines) + blank + H1 + blank + "## Extra" = 8 non-SG lines;
+    # adding 152 note lines yields exactly 160 non-Safety-gate lines.
+    base_prefix = f"# Python Skill\n\n{gate}\n## Extra\n"
+    extra_160 = "\n".join(f"note {i}" for i in range(152)) + "\n"
+    dir_160 = _write_minimal_skill(
+        tmp_path, skill_id="neatlogs-py", body=base_prefix + extra_160
+    )
+    text_160 = (dir_160 / "SKILL.md").read_text(encoding="utf-8")
+    sg_match = VALIDATOR.SAFETY_GATE_SECTION.search(text_160)
+    assert sg_match is not None
+    non_sg_160 = text_160[: sg_match.start()] + text_160[sg_match.end() :]
+    assert len(non_sg_160.splitlines()) == 160
+    errors_160: list[str] = []
+    VALIDATOR.validate_skill(dir_160, errors_160)
+    assert errors_160 == []
+
+    extra_161 = "\n".join(f"note {i}" for i in range(153)) + "\n"
+    dir_161 = _write_minimal_skill(
+        tmp_path, skill_id="neatlogs-py", body=base_prefix + extra_161
+    )
+    text_161 = (dir_161 / "SKILL.md").read_text(encoding="utf-8")
+    sg_match_161 = VALIDATOR.SAFETY_GATE_SECTION.search(text_161)
+    assert sg_match_161 is not None
+    non_sg_161 = text_161[: sg_match_161.start()] + text_161[sg_match_161.end() :]
+    assert len(non_sg_161.splitlines()) == 161
+    errors_161: list[str] = []
+    VALIDATOR.validate_skill(dir_161, errors_161)
+    assert any(
+        "161 non-Safety-gate lines exceeds cap of 160" in err for err in errors_161
+    )
+
+
+def test_shared_manifest_only_stale_entry_is_detected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir()
+    for fname in VALIDATOR.REQUIRED_SHARED_FILES:
+        (shared_dir / fname).write_text(f"# Canonical {fname}\n", encoding="utf-8")
+    for skill_name in VALIDATOR.SHARED_CONSUMING_SKILLS:
+        (tmp_path / "skills" / skill_name).mkdir(parents=True)
+
+    _, init_errors = SYNCER.sync_shared_references(tmp_path, check=False)
+    assert init_errors == []
+
+    # Add a ghost entry to shared/manifest.json only (no file exists in shared/ or skills/).
+    manifest_path = shared_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["synced_files"].append("ghost-stale-entry.md")
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    _, sync_check_errors = SYNCER.sync_shared_references(tmp_path, check=True)
+    assert any(
+        "shared/manifest.json: drifted from shared/*.md" in err
+        for err in sync_check_errors
+    )
+    val_errors: list[str] = []
+    VALIDATOR.validate_shared_references(val_errors)
+    assert any(
+        "shared/manifest.json: drifted from shared/*.md" in err for err in val_errors
+    )
+
+    # Re-running sync repairs shared/manifest.json cleanly.
+    _, repair_errors = SYNCER.sync_shared_references(tmp_path, check=False)
+    assert repair_errors == []
+    _, post_sync_errors = SYNCER.sync_shared_references(tmp_path, check=True)
+    assert post_sync_errors == []
+    post_val_errors: list[str] = []
+    VALIDATOR.validate_shared_references(post_val_errors)
+    assert post_val_errors == []
 
 
 def test_sync_shared_references_cleans_up_removed_shared_file(
