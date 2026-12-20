@@ -39,7 +39,7 @@ BASE=(neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
 # Verify project binding & scopes first
 "${BASE[@]}" whoami --json
 
-# Case 1 — Workflow cardinality & session hygiene (automatic Prefer: return=session-name)
+# Case 1 — Workflow cardinality & session hygiene (negotiated Prefer: return=session-name)
 "${BASE[@]}" analytics facets --from '<rfc3339-start>' --to '<rfc3339-end>' \
   --field workflowName --limit 50 --json
 "${BASE[@]}" sessions list --limit 20 --json
@@ -53,7 +53,7 @@ BASE=(neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
 "${BASE[@]}" traces spans list '<trace-id>' --all --max-items 500 --json
 ```
 
-*(In `0.4.0`, `sessions list`/`get` request `Prefer: return=session-name` automatically to return `sessionName` on supported hosts; if an older host omits `sessionName`, verify root-only `neatlogs.session.name` statically as `doc_verified`.)*
+*(CLI builds supporting session-title negotiation send `Prefer: return=session-name` on `sessions list`/`get` and return `sessionName` when `SESSION_TITLE_ROLLUP_ENABLED` is enabled on the target host; if `sessionName` is omitted because either the CLI build or host has not enabled negotiation, inspect root span names or verify root-only `neatlogs.session.name` statically as `doc_verified`.)*
 
 ## 4. Defect Matrix & Honest Reporting
 

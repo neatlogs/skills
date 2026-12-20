@@ -12,7 +12,7 @@ Use this reference for safe Public API trace and session readback on `neatlogs-c
 | Exact trace metadata | `neatlogs traces get <trace-id> --wait --json` | `GET /api/v1/public/traces/{traceId}` |
 | Safe span metadata page | `neatlogs traces spans list <trace-id> --limit 50 --json` | `GET /api/v1/public/traces/{traceId}/spans?limit=50` |
 | Single safe span | `neatlogs traces spans get <trace-id> <span-id> --json` | `GET /api/v1/public/traces/{traceId}/spans/{spanId}` |
-| Session list & multi-turn readback | `neatlogs sessions list --limit 10 --json` / `sessions get <session-id> --limit 20 --json` | `GET /api/v1/public/sessions` / `/sessions/{sessionId}` (`Prefer: return=session-name`) |
+| Session list & multi-turn readback | `neatlogs sessions list --limit 10 --json` / `sessions get <session-id> --limit 20 --json` | `GET /api/v1/public/sessions` / `/sessions/{sessionId}` (negotiated `Prefer: return=session-name`) |
 | High-level trace log (`700 KiB`) | `neatlogs traces log --body-stdin --idempotency-key <uuid> --json` | `POST /api/v1/public/traces/log` |
 | Bounded safe export | `neatlogs traces export <trace-id> --format json` | `GET /api/v1/public/traces/{traceId}/export?format=json` |
 
@@ -21,7 +21,7 @@ Use this reference for safe Public API trace and session readback on `neatlogs-c
 - **`traces get`** (`data`): `traceId`, `sessionId`, `traceName`, `workflowName`, `status`, `finalizationStatus`, `spansCount`, `llmCallsCount`, `toolCallsCount`, `totalTokens`. Does **not** contain a `spans` array.
 - **`traces context`**: returns snake_case waterfall diagnostics (`trace_id`, `session_id`, `name`, `workflow`, `status`, `finalization_status`, `span_count`, `returned_span_count`, `partial_span_page`, `pagination`, `total_tokens`, `total_cost_usd`, `invoked_tools`, `anomalies`, `spans`).
 - **`traces spans list`** (`data`): `spans[]` (`spanId`, `parentSpanId`, `spanName`, `spanType`, `status`, `promptTokens`, `completionTokens`, `totalTokens`) and `page` (`limit`, `hasMore`, `nextCursor`).
-- **`sessions list` / `sessions get`**: `neatlogs-cli@0.4.0` sends `Prefer: return=session-name` automatically, returning `sessionName` alongside `sessionId`, `workflowName`, `status`, `traceCount`, and per-turn `traces[].traceName` on supported hosts (if an older host omits `sessionName`, verify root-only `neatlogs.session.name` at the emission site).
+- **`sessions list` / `sessions get`**: CLI builds supporting session-title negotiation send `Prefer: return=session-name` and return `sessionName` alongside `sessionId`, `workflowName`, `status`, `traceCount`, and per-turn `traces[].traceName` when `SESSION_TITLE_ROLLUP_ENABLED` is enabled on the target host. If `sessionName` is omitted because either the CLI build or the target host has not enabled session-title negotiation, inspect root span names or verify root-only `neatlogs.session.name` statically (`doc_verified`).
 
 ## Pagination, Finalization & Projection Honesty
 

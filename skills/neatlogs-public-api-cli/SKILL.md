@@ -42,13 +42,13 @@ neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
   --credential-source profile --project "$NEATLOGS_CLI_PROJECT" traces context '<trace-id>' --wait --json
 ```
 
-*(For unattended token runs, omit `--profile` and use `--credential-source token` with `NEATLOGS_TOKEN`. Use `--dry-run` to preview any request offline.)*
+*(For unattended token runs, omit `--profile` and use `--credential-source token` with `NEATLOGS_TOKEN`. Use `--dry-run` to preview online Public API requests and `ping` offline.)*
 
 ## 3. Safe Readback & Local References
 
 - `projects list` must receive neither `--project` nor `NEATLOGS_PROJECT_ID` (`env -u NEATLOGS_PROJECT_ID` strips it per process).
 - `traces context <trace-id> --wait --json` polls until finalized (exit `6` / `TRACE_PROCESSING` means still pending—retry boundedly; `finalization_status: "dlq"` requires investigation).
-- `sessions list` and `sessions get` send `Prefer: return=session-name` automatically in `0.4.0` to return `sessionName` on supported deployments.
+- `sessions list` and `sessions get` return `sessionName` when a CLI build supporting session-title negotiation sends `Prefer: return=session-name` and the target host enables `SESSION_TITLE_ROLLUP_ENABLED` (if omitted because either side has not enabled negotiation, inspect root span names or record static `doc_verified` checks).
 - `traces get` returns metadata only (no `spans` array). Follow `data.page.nextCursor` on `traces spans list` (or `--all --max-items <1-1000>`) before claiming all spans were checked. Use separately authorized `traces raw-spans` if emitted root topology matters.
 - Discover the release-embedded contract offline with `neatlogs schema list`, `neatlogs schema search <query>`, and `neatlogs schema show <operationId>`.
 

@@ -41,7 +41,7 @@ Exercise one real workflow (2+ turns for chat apps), flush/shutdown cleanly, the
 "${BASE[@]}" sessions list --limit 10 --json
 ```
 
-Verify live (`live_verified`): low-cardinality `workflowName` (`2–25`/project), immutable `sessionId`, expected `traceCount`, PII-safe `sessionName` (`<= 255` scalars, never raw prompts; `0.4.0` sends `Prefer: return=session-name` automatically), and zero `/health` or non-AI CRUD noise. If an older host omits `sessionName`, verify root-only `neatlogs.session.name` statically at emission (`doc_verified`).
+Verify live (`live_verified`): low-cardinality `workflowName` (`2–25`/project), immutable `sessionId`, expected `traceCount`, zero `/health` or CRUD noise, and PII-safe `sessionName` (`<= 255` scalars, never raw prompts) when CLI `Prefer: return=session-name` and host `SESSION_TITLE_ROLLUP_ENABLED` negotiation are enabled; if omitted by either side, inspect root span names or record static `neatlogs.session.name` emission (`doc_verified`).
 
 ### Case 2 — Multi-Turn Session Grouping (`sessions get`)
 
@@ -61,5 +61,5 @@ Verify live (`live_verified`): finalized status (exit `6` / `TRACE_PROCESSING`: 
 
 ### Case 4 — Boundary Continuity & Honest Disposition
 
-- For cross-service (`A8`) flows, verify live (`live_verified`) in `traces context` and `sessions get --json` that caller and callee share `trace_id` with expected `session_id`, `workflow`, per-turn `name`, and child-session `sessionName` reset (or verify child `neatlogs.session.name` statically as `doc_verified` if the host omits `sessionName`).
+- For cross-service (`A8`) flows, verify live (`live_verified`) in `traces context` and `sessions get --json` that caller and callee share `trace_id`, `session_id`, `workflow`, per-turn `name`, and child-session `sessionName` reset (or inspect root span names / static child `neatlogs.session.name` as `doc_verified` when negotiation is disabled).
 - Report each check as **passed**, **failed**, **blocked**, or **not run**. Never claim completion with an unverified real trace.

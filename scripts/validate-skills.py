@@ -22,7 +22,7 @@ from jsonschema import Draft202012Validator
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS_DIR = ROOT / "skills"
 MARKDOWN_LINK = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
-MARKDOWN_REF_LINK = re.compile(r"(?m)^[ \t]{0,3}\[[^\]]+\]:[ \t]*<?([^\s>]+)>?")
+MARKDOWN_REF_LINK = re.compile(r"(?m)^[ \t]{0,3}\[(?!\^)[^\]]+\]:[ \t]*<?([^\s>]+)>?")
 VALID_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
 AWS_ACCESS_KEY = re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")
@@ -850,6 +850,26 @@ CLI_GLOBAL_BOOL_FLAGS: frozenset[str] = frozenset(
 SHIPPED_CLI_040_FLAGS: frozenset[str] = (
     CLI_GLOBAL_VALUE_FLAGS | CLI_GLOBAL_BOOL_FLAGS | SHIPPED_CLI_040_SUBCOMMAND_FLAGS
 )
+BUNDLED_AGENT_TARGETS: frozenset[str] = frozenset(
+    ("claude-code", "cursor", "codex", "generic")
+)
+CLI_040_NO_DRY_RUN_GROUPS: frozenset[str] = frozenset(
+    (
+        "auth",
+        "profile",
+        "agent",
+        "guest",
+        "mcp",
+        "schema",
+        "completion",
+        "version",
+        "local",
+    )
+)
+CLI_040_NO_DRY_RUN_COMMANDS: frozenset[str] = frozenset(("evals run",))
+CLI_PIPE_RHS_RE = re.compile(
+    r"^(?:npx\b|neatlogs(?:-cli)?\b|env\b|[A-Z_][A-Z0-9_]*=|\$BASE\b|\"?\$\{BASE\[@\]\}\"?)"
+)
 CLI_SHELL_FENCE_RE = re.compile(r"```([a-zA-Z0-9_-]*)\n(.*?)```", re.S)
 CLI_SHELL_LANGS: frozenset[str] = frozenset(
     ("", "sh", "bash", "zsh", "shell", "console", "text", "txt", "plaintext")
@@ -1028,22 +1048,131 @@ def validate_single_line_description(path: Path, errors: list[str], label: str) 
             in_description = True
 
 
+def _strip_fenced_code_blocks(text: str) -> str:
+    """Remove lines inside backtick or tilde fenced code blocks."""
+    out: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    for line in text.splitlines(keepends=True):
+        if fence_char is None:
+            open_match = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$", line)
+            if open_match:
+                marker, info = open_match.groups()
+                if marker[0] == "~" or "`" not in info:
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    continue
+            out.append(line)
+        else:
+            close_match = re.match(
+                rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*\r?\n?$",
+                line,
+            )
+            if close_match:
+                fence_char = None
+                fence_len = 0
+    return "".join(out)
+
+
 def extract_markdown_links(text: str) -> list[str]:
-    """Return both inline [label](target) and reference-style [label]: target links."""
-    return [*MARKDOWN_LINK.findall(text), *MARKDOWN_REF_LINK.findall(text)]
+    """Return inline [label](target) and non-footnote reference-style [label]: target links."""
+    outside_fences = _strip_fenced_code_blocks(text)
+    return [
+        *MARKDOWN_LINK.findall(text),
+        *MARKDOWN_REF_LINK.findall(outside_fences),
+    ]
 
 
-def _extract_cli_command_tokens(rest: str) -> tuple[str, list[str], list[str]]:
-    """Parse global CLI flags, command tokens, and post-command flags.
+def _is_cli_placeholder(token: str) -> bool:
+    raw = token.strip().strip("\"'")
+    if not raw or raw == "...":
+        return True
+    if "$" in raw:
+        return True
+    if (
+        (raw.startswith("<") and raw.endswith(">"))
+        or (raw.startswith("[") and raw.endswith("]"))
+        or (raw.startswith("{") and raw.endswith("}"))
+    ):
+        return True
+    return False
 
-    Returns ``(kind, command_tokens, post_flags)``.
+
+def _split_shell_segments(line: str) -> list[str]:
+    """Split a shell command line on &&, ||, ;, and unquoted shell pipes |."""
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if quote is not None:
+            buf.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                buf.append(line[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            buf.append(line[i + 1])
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ";" or (ch == "&" and i + 1 < n and line[i + 1] == "&"):
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf.clear()
+            i += 2 if ch == "&" else 1
+            continue
+        if ch == "|":
+            if i + 1 < n and line[i + 1] == "|":
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf.clear()
+                i += 2
+                continue
+            prev_ws = i > 0 and line[i - 1].isspace()
+            next_ws = i + 1 < n and line[i + 1].isspace()
+            if prev_ws or next_ws or CLI_PIPE_RHS_RE.match(line[i + 1 :]):
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf.clear()
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def _extract_cli_command_tokens(
+    rest: str,
+) -> tuple[str, list[str], list[str], list[str], list[str]]:
+    """Parse global CLI flags, command tokens, post-command flags, and post-command positionals.
+
+    Returns ``(kind, command_tokens, post_flags, global_flags, post_positionals)``.
     """
     toks = re.findall(r'"[^"]*"|\'[^\']*\'|\S+', rest)
+    global_flags: list[str] = []
     i = 0
     while i < len(toks):
         tok = toks[i]
         if tok in ("|", "||", "&&", ";", ">", "<", "2>&1", "2>/dev/null", "#", ")"):
-            return ("empty", [], [])
+            return ("empty", [], [], global_flags, [])
         if tok == "...":
             i += 1
             continue
@@ -1051,15 +1180,17 @@ def _extract_cli_command_tokens(rest: str) -> tuple[str, list[str], list[str]]:
             i += 1
             break
         if tok in ("--help", "-h", "--version", "-V"):
-            return ("meta", [tok], [])
+            return ("meta", [tok], [], global_flags, [])
         if tok.startswith("-"):
             flag = tok.split("=", 1)[0]
             if flag in CLI_GLOBAL_VALUE_FLAGS:
+                global_flags.append(flag)
                 i += 1 if "=" in tok else 2
             elif flag in CLI_GLOBAL_BOOL_FLAGS and "=" not in tok:
+                global_flags.append(flag)
                 i += 1
             else:
-                return ("bad_flag", [flag], [])
+                return ("bad_flag", [flag], [], global_flags, [])
             continue
         break
 
@@ -1067,27 +1198,41 @@ def _extract_cli_command_tokens(rest: str) -> tuple[str, list[str], list[str]]:
     while i < len(toks) and len(cmd_toks) < 4:
         tok = toks[i]
         if tok in ("--help", "-h"):
-            return ("help", cmd_toks, []) if cmd_toks else ("meta", [tok], [])
+            return (
+                ("help", cmd_toks, [], global_flags, [])
+                if cmd_toks
+                else ("meta", [tok], [], global_flags, [])
+            )
         if re.fullmatch(r"[a-z][a-z0-9-]*(?:(?:/|\\?\|)[a-z][a-z0-9-]+)*", tok):
             cmd_toks.append(tok)
             i += 1
         else:
             break
     if i < len(toks) and toks[i] in ("--help", "-h") and cmd_toks:
-        return ("help", cmd_toks, [])
+        return ("help", cmd_toks, [], global_flags, [])
 
     post_flags: list[str] = []
+    post_positionals: list[str] = []
+    value_flags = CLI_GLOBAL_VALUE_FLAGS | {"--dir"}
+    shell_stops = ("|", "||", "&&", ";", ">", "<", "2>&1", "2>/dev/null", "#", ")", "--")
     while i < len(toks):
         tok = toks[i]
-        if tok in ("|", "||", "&&", ";", ">", "<", "2>&1", "2>/dev/null", "#", ")", "--"):
+        if tok in shell_stops:
             break
         if tok.startswith("-"):
             raw = tok.split("=", 1)[0].rstrip(".,;)]}")
             if CLI_FLAG_TOKEN_RE.fullmatch(raw):
                 post_flags.append(raw)
+            if "=" not in tok and raw in value_flags and i + 1 < len(toks):
+                next_tok = toks[i + 1]
+                if not next_tok.startswith("-") and next_tok not in shell_stops:
+                    i += 2
+                    continue
+        else:
+            post_positionals.append(tok)
         i += 1
 
-    return ("cmd", cmd_toks, post_flags)
+    return ("cmd", cmd_toks, post_flags, global_flags, post_positionals)
 
 
 def _expand_cli_token_branches(toks: list[str]) -> list[list[str]]:
@@ -1099,7 +1244,11 @@ def _expand_cli_token_branches(toks: list[str]) -> list[list[str]]:
 
 
 def _check_cli_040_tokens(
-    kind: str, toks: list[str], post_flags: list[str] = ()
+    kind: str,
+    toks: list[str],
+    post_flags: list[str] = (),
+    global_flags: list[str] = (),
+    post_positionals: list[str] = (),
 ) -> str | None:
     if kind == "bad_flag":
         return toks[0] if toks else None
@@ -1107,19 +1256,40 @@ def _check_cli_040_tokens(
         return None
     if toks[0] == "doctor":
         return None
+    all_flags = (*global_flags, *post_flags)
+    has_dry_run = "--dry-run" in all_flags
+    has_allow_file_creds = "--allow-file-credentials" in post_flags
     for branch in _expand_cli_token_branches(toks):
         if kind == "help":
             prefix = " ".join(branch)
             if prefix not in SHIPPED_CLI_040_PREFIXES:
                 return prefix
             continue
-        matched = False
+        matched_cmd: str | None = None
         for k in range(len(branch), 0, -1):
-            if " ".join(branch[:k]) in SHIPPED_CLI_040_COMMANDS:
-                matched = True
+            candidate = " ".join(branch[:k])
+            if candidate in SHIPPED_CLI_040_COMMANDS:
+                matched_cmd = candidate
                 break
-        if not matched:
+        if matched_cmd is None:
             return " ".join(branch[:2])
+        if has_allow_file_creds and branch[:2] != ["auth", "login"]:
+            return f"{matched_cmd} --allow-file-credentials"
+        if has_dry_run and (
+            branch[0] in CLI_040_NO_DRY_RUN_GROUPS
+            or matched_cmd in CLI_040_NO_DRY_RUN_COMMANDS
+        ):
+            return f"{matched_cmd} --dry-run"
+        if matched_cmd in ("agent guide", "agent install"):
+            target_raw: str | None = None
+            if len(branch) > 2:
+                target_raw = branch[2]
+            elif post_positionals:
+                target_raw = post_positionals[0]
+            if target_raw is not None and not _is_cli_placeholder(target_raw):
+                target = target_raw.strip().strip("\"'")
+                if target not in BUNDLED_AGENT_TARGETS:
+                    return f"{matched_cmd} {target}"
     for flag in post_flags:
         if flag not in SHIPPED_CLI_040_FLAGS:
             return f"{' '.join(toks[:2])} {flag}"
@@ -1152,8 +1322,12 @@ def find_disallowed_cli_040_commands(text: str) -> list[str]:
 
     # 1. Shell-array "${BASE[@]}" / ${BASE[@]} / $BASE invocations against 0.4.0 allowlist.
     for match in CLI_BASE_INVOKE_RE.finditer(folded_text):
-        kind, toks, post_flags = _extract_cli_command_tokens(match.group(1))
-        bad = _check_cli_040_tokens(kind, toks, post_flags)
+        kind, toks, post_flags, global_flags, post_positionals = (
+            _extract_cli_command_tokens(match.group(1))
+        )
+        bad = _check_cli_040_tokens(
+            kind, toks, post_flags, global_flags, post_positionals
+        )
         if bad is not None:
             _record(f"$BASE {bad}")
 
@@ -1163,7 +1337,7 @@ def find_disallowed_cli_040_commands(text: str) -> list[str]:
             return
         bm = CLI_BASE_ASSIGN_RE.match(stripped_prompt)
         if bm is not None:
-            kind, toks, _ = _extract_cli_command_tokens(bm.group(1))
+            kind, toks, _, _, _ = _extract_cli_command_tokens(bm.group(1))
             if kind == "bad_flag" and toks:
                 _record(f"neatlogs {toks[0]}")
             return
@@ -1173,8 +1347,12 @@ def find_disallowed_cli_040_commands(text: str) -> list[str]:
         dm = CLI_DIRECT_CMD_RE.match(cleaned)
         if dm is None:
             return
-        kind, toks, post_flags = _extract_cli_command_tokens(dm.group(1))
-        bad = _check_cli_040_tokens(kind, toks, post_flags)
+        kind, toks, post_flags, global_flags, post_positionals = (
+            _extract_cli_command_tokens(dm.group(1))
+        )
+        bad = _check_cli_040_tokens(
+            kind, toks, post_flags, global_flags, post_positionals
+        )
         if bad is not None:
             _record(f"neatlogs {bad}")
 
@@ -1182,7 +1360,7 @@ def find_disallowed_cli_040_commands(text: str) -> list[str]:
         stripped = _strip_shell_prompt(raw_line)
         if not stripped or stripped.startswith("#"):
             return
-        for segment in re.split(r"\s*(?:&&|\|\||;)\s*", stripped):
+        for segment in _split_shell_segments(stripped):
             _check_shell_segment(segment)
 
     # 2. Direct invocations in shell, console, and text fenced blocks plus standalone lines.
@@ -1202,19 +1380,23 @@ def find_disallowed_cli_040_commands(text: str) -> list[str]:
         stripped = line.strip()
         if not stripped or stripped.startswith(("#", "-", "*", ">", "|")) or "`" in stripped:
             continue
-        _check_shell_segment(stripped)
+        _check_shell_line(stripped)
 
     # 3. Inline backticked invocations and slash-expanded group shorthands.
     for inline in re.finditer(r"`([^`\n]+)`", folded_text):
         raw_inner = _strip_shell_prompt(inline.group(1))
-        if "&&" in raw_inner or "||" in raw_inner or ";" in raw_inner:
+        if len(_split_shell_segments(raw_inner)) > 1:
             _check_shell_line(raw_inner)
             continue
         inner = _strip_shell_env_prefix(raw_inner)
         dm = CLI_DIRECT_CMD_RE.match(inner)
         if dm is not None:
-            kind, toks, post_flags = _extract_cli_command_tokens(dm.group(1))
-            bad = _check_cli_040_tokens(kind, toks, post_flags)
+            kind, toks, post_flags, global_flags, post_positionals = (
+                _extract_cli_command_tokens(dm.group(1))
+            )
+            bad = _check_cli_040_tokens(
+                kind, toks, post_flags, global_flags, post_positionals
+            )
             if bad is not None:
                 _record(f"neatlogs {bad}")
             continue

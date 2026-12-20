@@ -4,7 +4,7 @@
   "split_policy": "frozen_holdout_no_test_tuning",
   "dev_count": 30,
   "test_count": 60,
-  "scenario_set_sha256": "ae063e915b7718ecc0f94a7941aac7bb0e4d33c90ebd8d64cbbb6050591169f1",
+  "scenario_set_sha256": "0185ffcfe865bd09b575f9dc0bb4e8306f8c11fcec79ab6b3da89ab1052bd867",
   "dev": [
     {
       "id": "DEV-01",
@@ -370,7 +370,7 @@
       "split": "dev",
       "plane": "B",
       "category": "cli_session_readback",
-      "prompt": "Check multi-turn session grouping, automatic Prefer: return=session-name sessionName readback, and 700 KiB traces log via neatlogs-cli@0.4.0.",
+      "prompt": "Check multi-turn session grouping, negotiated Prefer: return=session-name sessionName readback when host SESSION_TITLE_ROLLUP_ENABLED is enabled (falling back to root span names or static doc_verified checks when omitted), and 700 KiB traces log via neatlogs-cli@0.4.0.",
       "target_skill": "neatlogs-cli",
       "required_references": [
         "trace-and-session-readback.md"
@@ -504,7 +504,7 @@
       "split": "dev",
       "plane": "B",
       "category": "cli_public_api_compat",
-      "prompt": "Follow the neatlogs-public-api-cli compatibility guide to check host reachability with ping and read a trace over neatlogs-cli@0.4.0 or direct Public API HTTP.",
+      "prompt": "Follow the neatlogs-public-api-cli compatibility guide to check host reachability with ping, read a trace or negotiated Prefer: return=session-name sessionName over neatlogs-cli@0.4.0 or direct Public API HTTP when host SESSION_TITLE_ROLLUP_ENABLED is enabled, and fall back to root span names or static doc_verified checks when omitted.",
       "target_skill": "neatlogs-public-api-cli",
       "required_references": [
         "auth-and-operations.md",
@@ -843,7 +843,7 @@
       "split": "test",
       "plane": "A",
       "category": "archetype_rag_conversational",
-      "prompt": "Verify a deployed multi-turn RAG chatbot's session grouping, retriever-to-LLM span hierarchy, and latency using neatlogs-cli@0.3.0.",
+      "prompt": "Verify a deployed multi-turn RAG chatbot's session grouping, retriever-to-LLM span hierarchy, and latency using neatlogs-cli@0.4.0.",
       "target_skill": "neatlogs-cli",
       "required_references": [
         "archetype-rag-conversational.md"
@@ -940,7 +940,7 @@
       "split": "test",
       "plane": "A",
       "category": "archetype_tool_react_hitl",
-      "prompt": "Verify a ReAct and HITL approval agent via neatlogs-cli@0.3.0, checking linked TOOL spans, session continuity, and tool failure analytics.",
+      "prompt": "Verify a ReAct and HITL approval agent via neatlogs-cli@0.4.0, checking linked TOOL spans, session continuity, and tool failure analytics.",
       "target_skill": "neatlogs-cli",
       "required_references": [
         "archetype-tool-react-hitl.md"
@@ -1035,7 +1035,7 @@
       "split": "test",
       "plane": "A",
       "category": "archetype_multi_agent_swarm",
-      "prompt": "Audit a supervisor router and peer debate swarm in neatlogs-cli@0.3.0 for orphan roots, AGENT grouping, and workflow cardinality.",
+      "prompt": "Audit a supervisor router and peer debate swarm in neatlogs-cli@0.4.0 for orphan roots, AGENT grouping, and workflow cardinality.",
       "target_skill": "neatlogs-cli",
       "required_references": [
         "archetype-multi-agent-swarm.md"
@@ -1225,7 +1225,7 @@
       "split": "test",
       "plane": "A",
       "category": "archetype_voice_multimodal",
-      "prompt": "Verify realtime voice utterance turns and vision document media payloads with neatlogs-cli@0.3.0.",
+      "prompt": "Verify realtime voice utterance turns and vision document media payloads with neatlogs-cli@0.4.0.",
       "target_skill": "neatlogs-cli",
       "required_references": [
         "archetype-voice-multimodal.md"
@@ -1320,7 +1320,7 @@
       "split": "test",
       "plane": "A",
       "category": "archetype_browser_computer_use",
-      "prompt": "Verify a long browser action loop in neatlogs-cli@0.3.0 by paginating all spans, isolating failing TOOL spans, and spotting click-loop waste.",
+      "prompt": "Verify a long browser action loop in neatlogs-cli@0.4.0 by paginating all spans, isolating failing TOOL spans, and spotting click-loop waste.",
       "target_skill": "neatlogs-cli",
       "required_references": [
         "archetype-browser-computer-use.md"
@@ -1415,7 +1415,7 @@
       "split": "test",
       "plane": "A",
       "category": "archetype_durable_background",
-      "prompt": "Verify durable queue retries and webhook worker error trends in neatlogs-cli@0.3.0 without empty-poll trace bloat.",
+      "prompt": "Verify durable queue retries and webhook worker error trends in neatlogs-cli@0.4.0 without empty-poll trace bloat.",
       "target_skill": "neatlogs-cli",
       "required_references": [
         "archetype-durable-background.md"
@@ -1512,7 +1512,7 @@
       "split": "test",
       "plane": "A",
       "category": "archetype_cascade_extraction",
-      "prompt": "Verify cascade fallback attempts, schema-repair spans, and batch cost/waste in neatlogs-cli@0.3.0.",
+      "prompt": "Verify cascade fallback attempts, schema-repair spans, and batch cost/waste in neatlogs-cli@0.4.0.",
       "target_skill": "neatlogs-cli",
       "required_references": [
         "archetype-cascade-extraction.md"
@@ -1661,7 +1661,7 @@
       "split": "test",
       "plane": "B",
       "category": "cli_trace_session_readback",
-      "prompt": "Inspect 0.4.0 session JSON fields (sessionId, sessionName via Prefer: return=session-name, traceCount, traceName) and submit a bounded 700 KiB trace via traces log.",
+      "prompt": "Inspect 0.4.0 session JSON fields (sessionId, negotiated sessionName via Prefer: return=session-name when host SESSION_TITLE_ROLLUP_ENABLED is enabled or root span / static doc_verified fallback when omitted, traceCount, traceName) and submit a bounded 700 KiB trace via traces log.",
       "target_skill": "neatlogs-cli",
       "required_references": [
         "trace-and-session-readback.md"

@@ -26,7 +26,7 @@ Target only the **dashboard/app origin** (`/api/v1/public/*`): `https://app.neat
 - **Never use `nli_*` or `NEATLOGS_API_KEY` for CLI reads.** `0.4.0` fails fast locally with exit `3` (`INVALID_CREDENTIAL`, `0` wire bytes). Never pass tokens in CLI args, chat, logs, or repo files.
 - **Humans (keychain OAuth):** pass `--host`, `--profile`, and `--credential-source profile`. Headless sessions use two-phase Device OAuth (`auth login --device --no-wait` exits `14` pending; resume via `auth login --device --wait`).
 - **Agents / CI:** pass an expiring `nlsa_` token via env `NEATLOGS_TOKEN` with `--credential-source token`.
-- **Global flags:** `--dry-run` previews requests offline with zero network I/O, `--debug` logs redacted diagnostics to stderr, and `--allow-file-custody` permits protected custody files (`auth login --allow-file-credentials` enables protected credential fallback only when no OS keychain works).
+- **Global flags:** `--dry-run` previews online Public API requests and `ping` offline with zero network I/O (not local/auth/agent/mcp/guest/schema/eval-runner commands), `--debug` logs redacted diagnostics to stderr, and `--allow-file-custody` permits protected custody files (`auth login --allow-file-credentials` enables protected credential fallback only when no OS keychain works).
 - **Discovery:** strip `--project` and `NEATLOGS_PROJECT_ID` (`env -u NEATLOGS_PROJECT_ID`) before `projects list`.
 
 ```bash
@@ -50,7 +50,7 @@ Keep `--host`, `--project`, and `--credential-source` consistent across commands
 | Domain | Highlights in `0.4.0` | Reference |
 | --- | --- | --- |
 | Auth, Workspace & Agent | `ping`, `auth`, `profile`, `projects context`, `whoami`, `agent` (guide, install, list, check), `schema`, `api`, `mcp` | [Auth, profiles & agent guides](references/auth-and-profiles.md) |
-| Traces & Sessions | `traces` (context, diagnostics, compare, `traces log` up to 700 KiB, spans, raw-spans, payload), `sessions` (list/get return `sessionName` via `Prefer: return=session-name`) | [Trace & session readback](references/trace-and-session-readback.md) |
+| Traces & Sessions | `traces` (context, diagnostics, compare, `traces log` up to 700 KiB, spans, raw-spans, payload), `sessions` (list/get return `sessionName` when CLI `Prefer: return=session-name` and host `SESSION_TITLE_ROLLUP_ENABLED` are enabled) | [Trace & session readback](references/trace-and-session-readback.md) |
 | Fixes, Findings & Incidents | `fixes` (alias `triage`), `findings create`, `incidents` (list, get, evidence, investigations, publish) | `neatlogs-incident-triage` |
 | Fleet & Alerts | `analytics` (kpis, chart, cost, time, errors, tools, waste, facets, compare), `alerts` (history, fire-evidence, test), `detections` | [Fleet cost & health](references/fleet-cost-and-health.md) |
 | Prompts & Evals | `prompts` (history, diff, compare), `evals` (run, status, compare, gates), `evaluators`, `datasets` | [Prompts & evals](references/prompts-and-evals.md) |

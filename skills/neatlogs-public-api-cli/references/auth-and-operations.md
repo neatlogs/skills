@@ -19,7 +19,7 @@ For a direct HTTP read on the app origin, call `GET /api/v1/public/traces/{trace
 
 ## Authentication, Global Flags & Exit Recovery (`0.4.0`)
 
-- **Global flags:** `--dry-run` previews requests offline (`0` network bytes, `[REDACTED]` auth); `--debug` prints redacted diagnostics to stderr; `--allow-file-custody` permits protected custody files; `auth login --allow-file-credentials` permits protected file credentials only when no OS keychain works.
+- **Global flags:** `--dry-run` previews online Public API requests and `ping` offline (`0` network bytes, `[REDACTED]` auth; not local/auth/agent/mcp/guest/schema/eval-runner commands); `--debug` prints redacted diagnostics to stderr; `--allow-file-custody` permits protected custody files; `auth login --allow-file-credentials` permits protected file credentials only when no OS keychain works.
 - `MISSING_HOST` / `MISSING_PROJECT_ID` (exit `2`): pass the regional dashboard origin via `--host`; discover `--project` with `env -u NEATLOGS_PROJECT_ID neatlogs ... projects list --json`.
 - `UNAUTHORIZED` / `INVALID_CREDENTIAL` (exit `3`): confirm `--credential-source profile` or `token` is explicit so `nli_*` (`NEATLOGS_API_KEY`) never interferes; refresh via `auth login --device` or mint a fresh `nlsa_` token.
 - `FORBIDDEN` (exit `4`): inspect `whoami --json` (`data.credential.scopes`; `auth status` checks credentials without project selection). Re-authenticate if a required scope (`context:read`, `observability:read`, `configuration:read`, `evaluation:read`) is missing; if scopes are present, the project role lacks that permission.

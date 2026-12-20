@@ -50,8 +50,8 @@ Alternatively register `"plugin": ["neatlogs/opencode"]` in `opencode.json` (alw
 Distinct from session-tracing hooks above, install or verify bundled NeatLogs CLI instructions inside a workspace with `neatlogs-cli@0.4.0`:
 ```bash
 neatlogs agent list --json
-neatlogs agent guide claude
-neatlogs agent install claude --dir .
+neatlogs agent guide claude-code
+neatlogs agent install claude-code --dir .
 neatlogs agent check --dir . --json
 ```
 

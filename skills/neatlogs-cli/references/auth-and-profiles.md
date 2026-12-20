@@ -36,7 +36,7 @@ neatlogs profile set neatlogs-eu --host 'https://eu.app.neatlogs.com' --project 
 | Unattended agent / CI | Expiring `nlsa_` service-account token in `NEATLOGS_TOKEN` | `--credential-source token` (minimum scopes & project bindings) |
 | App telemetry export | `nli_*` SDK ingest key in `NEATLOGS_API_KEY` | **Never used by CLI reads** — `0.4.0` fails fast locally with exit `3` (`INVALID_CREDENTIAL`, `0` wire bytes) |
 
-Key `0.4.0` global flags: `--dry-run` (offline request preview, `0` network bytes, `[REDACTED]` auth), `--debug` (redacted stderr diagnostics), and `--allow-file-custody` (protected execution custody files when keychain custody is unavailable). Pass explicit `--credential-source profile` or `token` so an app shell's `NEATLOGS_API_KEY` never wins `auto` selection.
+Key `0.4.0` global flags: `--dry-run` (offline preview of online Public API requests and `ping`, `0` network bytes, `[REDACTED]` auth; not local/auth/agent/mcp/guest/schema/eval-runner commands), `--debug` (redacted stderr diagnostics), and `--allow-file-custody` (protected execution custody files when keychain custody is unavailable). Pass explicit `--credential-source profile` or `token` so an app shell's `NEATLOGS_API_KEY` never wins `auto` selection.
 
 ## 3. Minimal Scopes, Project Context & Agent Guides
 
@@ -49,8 +49,8 @@ Inspect active scopes with project-scoped `whoami --json` (`data.credential.scop
 
 ```bash
 neatlogs agent list --json
-neatlogs agent guide claude
-neatlogs agent install claude --dir .
+neatlogs agent guide claude-code
+neatlogs agent install claude-code --dir .
 neatlogs agent check --dir . --json
 ```
 

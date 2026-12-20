@@ -105,6 +105,48 @@ def test_escaping_reference_style_markdown_link_is_rejected(
     assert any("escapes its published skill directory" in err for err in errors)
 
 
+def test_markdown_footnotes_and_fenced_ref_links_are_ignored_while_bad_ref_link_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    ok_skill = _write_minimal_skill(
+        tmp_path,
+        skill_id="neatlogs-footnote-ok",
+        body=(
+            "# Example\n\n"
+            "See note[^1].\n\n"
+            "[^1]: see notes\n\n"
+            "```markdown\n"
+            "[fenced]: ../outside.md\n"
+            "```\n\n"
+            "~~~text\n"
+            "[tilde-fenced]: ../outside.md\n"
+            "~~~\n"
+        ),
+    )
+    ok_errors: list[str] = []
+    VALIDATOR.validate_skill(ok_skill, ok_errors)
+    assert ok_errors == []
+
+    bad_skill = _write_minimal_skill(
+        tmp_path,
+        skill_id="neatlogs-ref-bad",
+        body=(
+            "# Example\n\n"
+            "See note[^1] and [bad].\n\n"
+            "[^1]: see notes\n"
+            "[bad]: ../outside.md\n"
+        ),
+    )
+    bad_errors: list[str] = []
+    VALIDATOR.validate_skill(bad_skill, bad_errors)
+    assert any(
+        "local link '../outside.md' escapes its published skill directory" in err
+        for err in bad_errors
+    )
+    assert not any("see" in err for err in bad_errors)
+
+
 @pytest.mark.parametrize(
     "description_block",
     [
@@ -250,6 +292,27 @@ def test_nonexistent_session_custom_fields_identifiers_are_rejected(
         "```bash\nneatlogs fixes list --hallucinated-flag --json\n```\n",
         '```bash\nBASE=(neatlogs --quiet --host "$NEATLOGS_CLI_HOST")\n```\n',
         '```bash\n"${BASE[@]}" fixes list --unknown-flag\n```\n',
+        "```bash\nneatlogs agent guide claude\n```\n",
+        "```bash\nneatlogs agent install claude --dir .\n```\n",
+        '```bash\nneatlogs agent install "claude" --dir .\n```\n',
+        "```bash\nneatlogs agent install --dir . claude\n```\n",
+        "```bash\nneatlogs fixes list --allow-file-credentials --json\n```\n",
+        "```bash\nneatlogs auth status --allow-file-credentials\n```\n",
+        "```bash\nneatlogs --dry-run auth login --device\n```\n",
+        "```bash\nneatlogs auth login --device --dry-run\n```\n",
+        "```bash\nneatlogs --dry-run profile list\n```\n",
+        "```bash\nneatlogs --dry-run agent install claude-code --dir .\n```\n",
+        "```bash\nneatlogs --dry-run guest context\n```\n",
+        "```bash\nneatlogs --dry-run mcp status\n```\n",
+        "```bash\nneatlogs --dry-run schema list\n```\n",
+        "```bash\nneatlogs --dry-run completion\n```\n",
+        "```bash\nneatlogs --dry-run version\n```\n",
+        "```bash\nneatlogs --dry-run local connect\n```\n",
+        "```bash\nneatlogs --dry-run evals run task.ts --dataset ds_1 --label v1\n```\n",
+        "```bash\ncat x | neatlogs fixes delete\n```\n",
+        "```bash\ncat x|neatlogs fixes delete\n```\n",
+        "cat x | neatlogs fixes delete\n",
+        "Run `cat x | neatlogs fixes delete` in the shell.\n",
     ],
 )
 def test_disallowed_non_040_cli_commands_and_flags_are_rejected(
@@ -276,6 +339,7 @@ def test_disallowed_non_040_cli_commands_and_flags_are_rejected(
     [
         "```bash\nneatlogs --version\n```\n",
         '```bash\nneatlogs --host "$NEATLOGS_CLI_HOST" ping\n```\n',
+        '```bash\nneatlogs --dry-run --host "$NEATLOGS_CLI_HOST" ping\n```\n',
         '```bash\nneatlogs --dry-run --host "$NEATLOGS_CLI_HOST" --project "$P" fixes list --status open --json\n```\n',
         '```bash\nneatlogs --debug --allow-file-custody --host "$NEATLOGS_CLI_HOST" mcp status --json\n```\n',
         '```bash\nneatlogs --host "$NEATLOGS_CLI_HOST" --profile "$P" auth login --device --no-wait --allow-file-credentials\n```\n',
@@ -283,7 +347,8 @@ def test_disallowed_non_040_cli_commands_and_flags_are_rejected(
         '```bash\nneatlogs --host "$NEATLOGS_CLI_HOST" --project "$P" triage set-status "<id>" resolved --note "ok" --idempotency-key "<uuid>" --json\n```\n',
         '```bash\nneatlogs --host "$NEATLOGS_CLI_HOST" --project "$P" findings create --title "t" --summary "s" --fingerprint "f" --source "agent" --idempotency-key "<uuid>" --json\n```\n',
         '```bash\nneatlogs --host "$NEATLOGS_CLI_HOST" --project "$P" traces log --body-stdin --idempotency-key "<uuid>" --json\n```\n',
-        '```bash\nneatlogs agent list --json\nneatlogs agent guide claude\nneatlogs agent install claude --dir .\nneatlogs agent check --dir . --json\n```\n',
+        '```bash\ncat trace.json | neatlogs --host "$NEATLOGS_CLI_HOST" --project "$P" traces log --body-stdin --idempotency-key "<uuid>" --json\n```\n',
+        '```bash\nneatlogs agent list --json\nneatlogs agent guide claude-code\nneatlogs agent guide cursor\nneatlogs agent guide codex\nneatlogs agent guide generic\nneatlogs agent guide [target]\nneatlogs agent install claude-code --dir .\nneatlogs agent install <target> --dir .\nneatlogs agent install "$TARGET" --dir .\nneatlogs agent check --dir . --json\n```\n',
         '```bash\n"${BASE[@]}" incidents list --stage Confirmed --limit 20 --json\n```\n',
         '```bash\n"${BASE[@]}" incidents get "<id>" --json\n```\n',
         '```bash\n"${BASE[@]}" alerts fire-evidence "<event-id>" --max-traces 10 --json\n```\n',

@@ -23,10 +23,10 @@ EXPECTED_MANIFEST_V1_SHA256 = (
     "f8a917f3f948297604331b7a7733a6d88fb5c508c9e17da754ca2f3ca157ad91"
 )
 EXPECTED_MANIFEST_V2_SHA256 = (
-    "34b22ae8ab5ec26fd5630e7fd15ba752f2c58f5ccc660fce81f373938cfe6c4a"
+    "b43dd726c9af9d86989377178d90a5a020f0ca7d3470f45fcff798588b5553b7"
 )
 EXPECTED_MANIFEST_V2_SCENARIO_SET_SHA256 = (
-    "ae063e915b7718ecc0f94a7941aac7bb0e4d33c90ebd8d64cbbb6050591169f1"
+    "0185ffcfe865bd09b575f9dc0bb4e8306f8c11fcec79ab6b3da89ab1052bd867"
 )
 
 # Load canonical validator patterns so graders stay synchronized with PR gates.
@@ -73,7 +73,7 @@ FIXED_GENERIC_ROOT_RE = re.compile(
 )
 ESCAPING_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]*\.\./[^)]*)\)")
 ESCAPING_REF_LINK_RE = re.compile(
-    r"(?m)^[ \t]{0,3}\[[^\]]+\]:[ \t]*<?([^\s>]*\.\./[^\s>]*)>?"
+    r"(?m)^[ \t]{0,3}\[(?!\^)[^\]]+\]:[ \t]*<?([^\s>]*\.\./[^\s>]*)>?"
 )
 
 ALL_HYGIENE_RULES = frozenset(
@@ -180,9 +180,10 @@ def grade_output_hygiene(
             violations.append(("fixed_generic_root_title", m.group(0)))
 
     if "escaping_markdown_link" not in disabled_rules:
+        outside_fences = VALIDATOR._strip_fenced_code_blocks(text)
         for target in (
             *ESCAPING_LINK_RE.findall(text),
-            *ESCAPING_REF_LINK_RE.findall(text),
+            *ESCAPING_REF_LINK_RE.findall(outside_fences),
         ):
             if not target.strip().startswith(("http://", "https://")):
                 violations.append(("escaping_markdown_link", target))
@@ -566,6 +567,26 @@ def test_able_to_fail_mutation_on_real_skill_triggers_scenario_and_token_failure
             "```console\n$ neatlogs --quiet ping\n```\n",
             "disallowed_cli_040_command",
         ),
+        (
+            "invalid_agent_install_target_claude",
+            "neatlogs agent install claude --dir .\n",
+            "disallowed_cli_040_command",
+        ),
+        (
+            "piped_hallucinated_fixes_delete",
+            "cat x | neatlogs fixes delete\n",
+            "disallowed_cli_040_command",
+        ),
+        (
+            "post_command_allow_file_credentials_outside_auth_login",
+            "neatlogs fixes list --allow-file-credentials --json\n",
+            "disallowed_cli_040_command",
+        ),
+        (
+            "dry_run_on_disallowed_auth_command",
+            "neatlogs --dry-run auth login --device\n",
+            "disallowed_cli_040_command",
+        ),
     ],
 )
 def test_hardened_hygiene_patterns_have_able_to_fail_proof(
@@ -577,3 +598,14 @@ def test_hardened_hygiene_patterns_have_able_to_fail_proof(
     )
     released = grade_output_hygiene(sample, disabled_rules={expected_rule})
     assert released == [], f"{label}: disabling {expected_rule!r} left {released!r}"
+
+
+def test_footnote_and_fenced_ref_definitions_do_not_trigger_escaping_link_rule() -> None:
+    sample = (
+        "See note[^1].\n\n"
+        "[^1]: see ../notes for context\n\n"
+        "```markdown\n"
+        "[example]: ../outside.md\n"
+        "```\n"
+    )
+    assert grade_output_hygiene(sample) == []
