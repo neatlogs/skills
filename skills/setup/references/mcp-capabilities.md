@@ -40,28 +40,14 @@ Use the plugin's NeatLogs MCP server, which runs through the CLI's sign-in. If i
 
 ## Verification needs
 
-Use `get_api_v1_public_traces_traceId_inspect_setup` as the verification action through the existing user-MCP catalog and `run_read_action`. Its current contract returns a bounded canonical finalized page, the recorded end-user and SDK-session IDs on the first page, and an optional selected-span preview at the same revision. Full input or output comes from `get_api_v1_public_traces_traceId_spans_spanId_payload` with `revision` set to the inspected finalized revision, which keeps the archive checks and read quota of that action. Extend this action to return the remaining verification evidence below. The backend should reuse its existing trace, payload, pricing and diagnostic readers. These rows describe evidence within the verification flow.
+Take the trace IDs from [real-run capture](verification-run.md). Each turn has its own trace ID.
 
-Use the trace IDs from [real-run capture](verification-run.md). Each turn needs its own trace ID.
-
-The normal setup verification contract includes the finalized trace link, paginated hierarchy, identity, trace-list row and pricing evidence for the same revision. The current snapshot already returns the workflow label, tree, kinds, parentage, status, timings, rolled-up cost and native IDs. Existing span previews return recorded display metadata, including typed span fields and root end-user details where available. Use the existing session detail action to confirm that the exact trace IDs appear under the same native session.
-
-Add a `traceList` object to `inspect-setup` with `input`, `output`, `inputTruncated` and `outputTruncated` from the same projection as the UI trace table. Use its catalog values and existing presentation fallback for blank fields. Check the list row and the workflow drawer's hydrated input and output separately. Keep the SDK version, application version and environment distinct.
-
-Pricing verification uses the `pricing` page returned by `inspect-setup`. It identifies eligible spans, saved costs, recorded pricing outcomes and visibility in the finalized tree. Follow `pricing.nextAfterSpanId` using `pricingAfterSpanId` and the same finalized revision. Compare these stored results with the span display and `snapshot.totalTokensCost`.
-
-For a mismatch, reuse `get_api_v1_public_traces_traceId_raw_spans` and the existing payload reads. The raw action shows the latest stored normalized spans. It does not pin them to a finalized revision or return omission decisions. Use any available revision and processing evidence before assigning an omission reason. If it cannot establish a cause, report the missing evidence.
-
-| Evidence | Required result |
+| To check | Action |
 | --- | --- |
-| Run and coverage | Project/trace/run identity, native user/session data, processing state/revision, relevant integration versions, diagnostic availability, pagination and field completeness. |
-| Canonical UI view | Workflow/trace labels, list/summary I/O and metrics, complete topology, span kinds/names, supported code locations, canonical detail sections/metadata and hydrated selected payloads. Include user metadata, session custom fields and per-turn metadata where captured. |
-| Usage and pricing display | Actual model/provider and observed usage, persisted pricing outcome and span cost, trace total and hidden billable contribution, and the values used by the UI. |
-| Source comparison | For affected operations/fields, available capture/source identity, normalized versus finalized values, recorded mapping/omission/merge/reparent/I/O-selection reasons and whether changes satisfy the behavior contract. Indicate absent evidence explicitly. |
-| Findings | Expected/observed result, span/field evidence, affected layer, attribution certainty, user-safe explanation, next action and opaque diagnostic ID. Private implementation stays server-side. |
+| Tree, kinds, status, timings, workflow, identity | `get_api_v1_public_traces_traceId_inspect_setup`. Page with its `revision`; the first page has the end-user and session IDs. |
+| Saved costs and pricing | The same action's `pricing` page. Continue with `pricing.nextAfterSpanId` as `pricingAfterSpanId` at the same revision, and compare with the span display and `snapshot.totalTokensCost`. |
+| Full input or output | `get_api_v1_public_traces_traceId_spans_spanId_payload` with `revision` set to the inspected one. |
+| What the app sent | `get_api_v1_public_traces_traceId_raw_spans`. It shows the latest stored spans, not a pinned revision, and gives no reason for an omission. |
+| Turns grouped in one session | `get_api_v1_public_sessions_sessionId`. |
 
-Basic trace/span/payload reads, canonical UI readers and pricing results already exist in backend source. Report the coverage actually returned by the deployed catalog. Consider short-lived diagnostic capture for a real run only when an unresolved mismatch requires boundary evidence the backend does not already record. Preserve workflow names and native identities during that run.
-
-Read all required pages at one processing revision. Keep missing, redacted, truncated, expired and unavailable evidence distinct; do not claim cause from a post-normalization raw view alone. Reuse already recorded canonical capture provenance/conflicts where available; record only missing boundary evidence rather than duplicating full payloads at every stage.
-
-If inspection is unavailable, use authorized UI inspection or supported existing reads for the checks they actually establish. Report the remaining required checks as missing. A complete UI check can verify presentation without MCP; diagnosing a suspected pipeline/SDK cause still needs evidence for that attribution. No unavailable tool should be replaced by guessed data, private database access or an automatic customer-code workaround.
+Report only what these actions return. If they cannot establish a cause, say which evidence is missing.
