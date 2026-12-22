@@ -11,7 +11,7 @@ A trace is one run. A session groups the turns of one conversation. Follow [prod
 
 - **Trace or session ID given:** read it directly.
 - **Words from the conversation:** use keyword search. Use semantic search when the user describes a meaning rather than exact words.
-- **"The failing ones", "yesterday":** list traces with status, workflow and a time range. Turn relative dates into exact times in the user's time zone.
+- **"The failing ones", "yesterday":** list traces with status, workflow and a time range. Turn relative dates into exact times in the user's time zone. One request covers at most 30 days.
 - **A whole conversation:** read the session, then its traces in order.
 
 If several runs fit, show the candidates with time, workflow and status instead of picking one silently.
@@ -32,20 +32,20 @@ If several runs fit, show the candidates with time, workflow and status instead 
 |---|---|---|
 | List | `get_api_v1_public_traces` | `traces list` |
 | Keyword search | `post_api_v1_public_search_traces` | `traces search` |
-| Search by meaning | `post_api_v1_public_search_traces_semantic` | `api run` |
+| Search by meaning | `post_api_v1_public_search_traces_semantic` | `traces search --meaning` |
 | Read one | `get_api_v1_public_traces_traceId` | `traces get` |
-| Failing and slowest spans | `get_api_v1_public_traces_traceId_diagnostics` | `api run` |
+| Failing and slowest spans | `get_api_v1_public_traces_traceId_diagnostics` | `traces explain` |
 | Spans | `get_api_v1_public_traces_traceId_spans` | `traces spans` |
 | Full input, output or error | `get_api_v1_public_traces_traceId_spans_spanId_payload` | `traces payload` |
-| Compare two runs | `post_api_v1_public_traces_compare` | `api run` |
+| Compare two runs | `post_api_v1_public_traces_compare` | `traces compare` |
 | Sessions | `get_api_v1_public_sessions`, `get_api_v1_public_sessions_sessionId` | `sessions list`, `sessions get` |
-| Export | `get_api_v1_public_traces_traceId_export` | `api run` |
-| Rate or comment on a run | `post_api_v1_public_traces_traceId_feedback` | `api run` |
+| Export | `get_api_v1_public_traces_traceId_export` | `traces export` |
+| Rate a run | `post_api_v1_public_traces_traceId_feedback` | `traces rate` |
 
 **Comparing:** pick a baseline from the same workflow with a similar input. The comparison reports time, cost, tokens, tools and errors. Read both outputs yourself to judge the answers.
 
 ## Next
 
 - One bad run does not show a pattern. Search for more before you call it common, and check [incidents](../incidents/SKILL.md) for the same problem.
-- For a repeating pattern, offer a [detection](../detections/SKILL.md).
+- For a repeating pattern, offer a [detection](../detections/SKILL.md). To keep runs as test cases, offer a [dataset](../datasets/SKILL.md).
 - When spans are missing, or names and tokens are wrong, offer [verify](../verify/SKILL.md).

@@ -10,7 +10,7 @@ Follow [product actions](../setup/references/product-actions.md). Two different 
 - An **evaluator** is a judge, AI or code, that scores a trace or span.
 - An **evaluation** is a review of many traces using a form, by people, AI evaluators or both.
 
-Use an evaluator to score a few traces now. Use an evaluation for a set of traces, for future traffic, or when people must review. To compare two versions of the app, use [local testing](../neatlogs-local-testing/SKILL.md).
+Use an evaluator to score a few traces now. Use an evaluation for a set of traces, for future traffic, or when people must review. To compare two versions of the app, use an [experiment](../experiments/SKILL.md).
 
 ## Score with an evaluator
 
@@ -35,18 +35,18 @@ AI evaluator previews and runs use credits. Confirm the number of traces before 
 
 | Need | Action | CLI |
 |---|---|---|
-| List or read evaluators | `get_api_v1_public_evaluators`, `get_api_v1_public_evaluators_evaluatorId` | `api run` |
-| Preview an evaluator | `post_api_v1_public_evaluators_preview` | `api run` |
-| Create or change an evaluator | `post_api_v1_public_evaluators`, `patch_api_v1_public_evaluators_evaluatorId` | `api run` |
-| Score a trace | `post_api_v1_public_evaluators_evaluatorId_runs` | `evals run` |
-| Read the score | `get_api_v1_public_evaluators_evaluatorId_runs_runId` | `evals run-status` |
+| List or read evaluators | `get_api_v1_public_evaluators`, `get_api_v1_public_evaluators_evaluatorId` | `evaluators list`, `evaluators get` |
+| Preview an evaluator | `post_api_v1_public_evaluators_preview` | `evaluators preview` |
+| Create or change an evaluator | `post_api_v1_public_evaluators`, `patch_api_v1_public_evaluators_evaluatorId` | `evaluators create`, `evaluators update` |
+| Score a trace | `post_api_v1_public_evaluators_evaluatorId_runs` | `evaluators run --wait` |
+| Read the score | `get_api_v1_public_evaluators_evaluatorId_runs_runId` | `evaluators run-status` |
 | List or read evaluations | `get_api_v1_public_evaluations`, `get_api_v1_public_evaluations_evaluationId` | `evals list`, `evals get` |
 | Create a draft | `post_api_v1_public_evaluations` | `evals create` |
-| Set the form | `put_api_v1_public_evaluations_evaluationId_form` | `api run` |
-| Preview, then add traces | `post_api_v1_public_evaluations_evaluationId_cohort_preview`, `post_api_v1_public_evaluations_evaluationId_cohort_items_batch_add` | `api run` |
-| Add members or AI evaluators | `post_api_v1_public_evaluations_evaluationId_reviewers_members`, `post_api_v1_public_evaluations_evaluationId_reviewers_ai` | `api run` |
-| Activate | `post_api_v1_public_evaluations_evaluationId_activate` | `api run` |
-| Progress and responses | `get_api_v1_public_evaluations_evaluationId_progress`, `get_api_v1_public_evaluations_evaluationId_responses` | `api run` |
+| Set the form | `put_api_v1_public_evaluations_evaluationId_form` | `evals set-form` |
+| Preview, then add traces | `post_api_v1_public_evaluations_evaluationId_cohort_preview`, `post_api_v1_public_evaluations_evaluationId_cohort_items_batch_add` | `evals add-traces` |
+| Add members or AI evaluators | `post_api_v1_public_evaluations_evaluationId_reviewers_members`, `post_api_v1_public_evaluations_evaluationId_reviewers_ai` | `evals add-reviewers` |
+| Activate | `post_api_v1_public_evaluations_evaluationId_activate` | `evals launch` |
+| Progress and responses | `get_api_v1_public_evaluations_evaluationId_progress`, `get_api_v1_public_evaluations_evaluationId_responses` | `evals progress`, `evals responses` |
 | Scores already on a trace | `get_api_v1_public_traces_traceId_evaluations` | `api run` |
 
 Never submit a review on a person's behalf.

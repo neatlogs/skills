@@ -26,7 +26,7 @@ A detection checks new traces and records each match. Follow [product actions](.
    `classifier` and `decision` run a model on each target. Prefer the others when they can do the job.
 
 4. **Choose what it runs on:** the trace, the session, or spans of a given type or name. Use the session only when the behavior needs several turns.
-5. **Preview it** on a recent window. Read the matches and some of the non-matches. Check `evaluated`, `failed`, `skipped` and `countComplete` before you quote a rate: zero matches out of zero evaluated proves nothing. Adjust and preview again until both examples come out right.
+5. **Preview it** on up to 7 days. Read the matches and some of the non-matches. Check `evaluated`, `failed`, `skipped` and `countComplete` before you quote a rate: zero matches out of zero evaluated proves nothing. Adjust and preview again until both examples come out right.
 6. **Show the rule and the preview result, then create it.** Creation needs a group, so list the groups and pick the fitting one. A new detection is active by default. Send `isActive: false` if the user wants to review it first.
 
 An active detection checks new traces and also re-checks about the last 14 days, both when it is created and when its rule changes. Say so before you ask for a yes, because `classifier` and `decision` use AI credits for it. For a longer period, offer a backfill with a clear limit on days, traces and budget.
@@ -38,13 +38,13 @@ An active detection checks new traces and also re-checks about the last 14 days,
 | List | `get_api_v1_public_detections` | `detections list` |
 | Read one | `get_api_v1_public_detections_detectionId` | `detections get` |
 | Matches | `get_api_v1_public_detections_detectionId_results` | `detections results` |
-| Trend | `get_api_v1_public_detections_detectionId_trends` | `api run` |
-| Groups | `get_api_v1_public_detection_groups` | `api run` |
+| Trend | `get_api_v1_public_detections_detectionId_trends` | `detections trend` |
+| Groups | `get_api_v1_public_detection_groups` | `detections groups` |
 | Preview | `post_api_v1_public_detections_preview` | `detections preview` |
 | Create | `post_api_v1_public_detections` | `detections create` |
-| Change the rule | `patch_api_v1_public_detections_detectionId` | `api run` |
-| Enable, pause or disable | `patch_api_v1_public_detections_detectionId_status` | `detections status` |
-| Check past traces | `post_api_v1_public_detections_detectionId_backfills` | `api run` |
+| Change the rule | `patch_api_v1_public_detections_detectionId` | `detections update` |
+| Enable, pause or disable | `patch_api_v1_public_detections_detectionId_status` | `detections enable`, `detections pause`, `detections disable` |
+| Check past traces | `post_api_v1_public_detections_detectionId_backfills` | `detections backfill` |
 | Compare before and after a change | `post_api_v1_public_detections_detectionId_compare` | `api run` |
 
 - **Too many false matches:** read the results and their reasons, change the rule, preview it, then update it. Do not only raise the threshold.

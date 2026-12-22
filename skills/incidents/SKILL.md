@@ -31,6 +31,7 @@ Read the numbers carefully:
 | Past investigations | `get_api_v1_public_incidents_incidentId_investigations` | `incidents investigations` |
 | Investigate (AI credits) | `post_api_v1_public_incidents_incidentId_investigations` | `incidents investigate` |
 | Answer an open question | `post_api_v1_public_incidents_incidentId_answers` | `incidents answer` |
+| Create a Linear or Jira issue | `post_api_v1_public_integrations_providerId_issue_runs` | `incidents push` |
 | Set the owner | `patch_api_v1_public_incidents_incidentId_owner` | `incidents assign` |
 | Set the category | `patch_api_v1_public_incidents_incidentId_category` | `incidents categorize` |
 | Close or reopen | `patch_api_v1_public_incidents_incidentId_status` | `incidents close`, `incidents reopen` |
@@ -48,4 +49,5 @@ Read the numbers carefully:
 ## Next
 
 - Offer to fix the cause in this repository. Check that the traces came from this app first.
+- To prove the fix, save the evidence traces as a [dataset](../datasets/SKILL.md) and run an [experiment](../experiments/SKILL.md).
 - To catch it sooner next time, offer a [detection](../detections/SKILL.md) for the pattern or an [alert](../alerts/SKILL.md) for the incident.
