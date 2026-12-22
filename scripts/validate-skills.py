@@ -910,13 +910,13 @@ def validate_preview_plugin(skill_names: set[str], errors: list[str]) -> None:
         errors.append("the unified plugin needs the setup and verify skills")
     claude = json.loads((PLUGIN_DIR / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
     codex_plugin = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
-    hooks = {
-        "claude": PLUGIN_DIR / str(claude.get("hooks", "")),
-        "codex": PLUGIN_DIR / str(codex_plugin.get("extensions", {}).get("com.openai", {}).get("hooks", "")),
-    }
-    for host, path in hooks.items():
-        if not path.is_file():
-            errors.append(f"plugins/neatlogs: the {host} hooks manifest is missing")
+    codex_hooks = PLUGIN_DIR / str(codex_plugin.get("extensions", {}).get("com.openai", {}).get("hooks", ""))
+    if "hooks" in claude:
+        errors.append("plugins/neatlogs: Claude Code hooks run in every project; the CLI adds them to the sessions it opens")
+    if not codex_hooks.is_file():
+        errors.append("plugins/neatlogs: the codex hooks manifest is missing")
+    elif set(json.loads(codex_hooks.read_text(encoding="utf-8"))["hooks"]) != {"Stop"}:
+        errors.append("plugins/neatlogs: Codex hooks run in every project; keep only the end-of-turn setup gate")
     if (PLUGIN_DIR / "hooks" / "hooks.json").exists():
         errors.append("plugins/neatlogs/hooks/hooks.json would load in both hosts; keep per-host hook files")
     if not (PLUGIN_DIR / ".mcp.json").is_file():
