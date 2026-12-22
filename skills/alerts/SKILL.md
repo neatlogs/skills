@@ -24,7 +24,7 @@ An alert rule watches a condition and notifies people. Follow [product actions](
 | No traces arrive for a while | `ingestion_health` |
 
 3. Pick the threshold from real numbers. The API stores rates as fractions, so 5% is `0.05`; sending `5` means 500% and never fires. Latency is in milliseconds and cost in US dollars. The CLI takes `5%` and `10s`. Look at recent [traces](../traces/SKILL.md) or detection results, and say how often the rule would have fired.
-4. Set a channel. Email, Slack and webhook are all off unless you turn them on, so a rule without one reaches nobody. If Slack or a webhook is not connected, send the user to the project's integration settings.
+4. Set a channel. To hear about every new incident, use the incident channel instead of a rule. Email, Slack and webhook are all off unless you turn them on, so a rule without one reaches nobody. If Slack or a webhook is not connected, send the user to the project's integration settings.
 5. Set a cooldown, so one problem does not send a stream of messages. For `ingestion_health`, `silenceMinutes` is how long without traces counts as a problem. It does not mute the alert.
 6. Show the rule in plain words, including who gets notified, then create it.
 7. Test it with `dry_run`.
@@ -41,6 +41,8 @@ An alert rule watches a condition and notifies people. Follow [product actions](
 | Test | `post_api_v1_public_alert_rules_alertRuleId_test` | `alerts test` |
 | When it fired | `get_api_v1_public_alert_history` | `alerts history` |
 | Traces behind a firing | `get_api_v1_public_alert_history_eventId_evidence` | `alerts evidence` |
+| Where notifications go | `get_api_v1_public_alert_delivery`, `patch_api_v1_public_alert_delivery` | `alerts delivery`, `alerts set-delivery` |
+| Slack channel for new incidents | `get_api_v1_public_incident_alert_settings`, `put_api_v1_public_incident_alert_settings` | `alerts incident-channel`, `alerts set-incident-channel` |
 | Who changed the rule | `get_api_v1_public_alert_rules_alertRuleId_history` | `alerts changes` |
 
 - **Testing:** `dry_run` sends nothing. `deliver` messages real people, so use it only after the user says yes to that. `queued` means accepted, not delivered. Ask the user whether it arrived.

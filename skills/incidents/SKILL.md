@@ -32,6 +32,14 @@ Read the numbers carefully:
 | Investigate (AI credits) | `post_api_v1_public_incidents_incidentId_investigations` | `incidents investigate` |
 | Answer an open question | `post_api_v1_public_incidents_incidentId_answers` | `incidents answer` |
 | Create a Linear or Jira issue | `post_api_v1_public_integrations_providerId_issue_runs` | `incidents push` |
+| Comment or reply | `post_api_v1_public_incidents_incidentId_comments` | `incidents comment` |
+| Set the priority | `patch_api_v1_public_incidents_incidentId_priority` | `incidents prioritize` |
+| Set aside, or bring back | `patch_api_v1_public_incidents_incidentId_parked` | `incidents park`, `incidents unpark` |
+| Related incidents, and what happened | `get_api_v1_public_incidents_incidentId_related`, `get_api_v1_public_incidents_incidentId_activity` | `incidents related`, `incidents history` |
+| Change up to 50 at once | `post_api_v1_public_incidents_bulk` | `incidents bulk` |
+| Mark read or unread | `put_api_v1_public_incidents_incidentId_seen` | `incidents mark-read`, `incidents mark-unread` |
+| Report versions, and restore one | `get_api_v1_public_incident_reports_reportId_versions`, `post_api_v1_public_incident_reports_reportId_versions_versionNo_restore` | `incidents report-versions`, `incidents restore` |
+| Hand to a cloud coding agent | `post_api_v1_public_incidents_incidentId_cloud_agent_tasks` | `incidents send-to-agent` |
 | Set the owner | `patch_api_v1_public_incidents_incidentId_owner` | `incidents assign` |
 | Set the category | `patch_api_v1_public_incidents_incidentId_category` | `incidents categorize` |
 | Close or reopen | `patch_api_v1_public_incidents_incidentId_status` | `incidents close`, `incidents reopen` |
@@ -44,6 +52,9 @@ Read the numbers carefully:
 - **Investigate:** use the latest completed investigation when there is one. A new one keeps running after the call returns, so read the investigations list until it finishes.
 - **Check now:** show the estimate first.
 - **Answer a question:** send the user's own answer, never a guess. NeatLogs records it under their name.
+- **Comment:** post the user's words, or show your draft and get a yes. Mentioned people are notified.
+- **Bulk:** list the incidents and the change before you ask. Report each one that was refused, not only the total.
+- **Cloud agent:** it works in the user's repository and may cost money. Offer to fix the cause here first.
 - **Close:** ask for the reason: fixed, expected behaviour, not a real problem, or duplicate. `resolved` is for a fix, and it reopens if the problem returns. `archived` is for the rest. A fix that exists only on this machine is not fixed in production, so keep the incident open until it is deployed.
 
 ## Next

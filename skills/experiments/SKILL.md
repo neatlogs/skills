@@ -25,7 +25,7 @@ More detail on source capture, retries and saving rounds is in [local testing](.
 
 ## Or in a NeatLogs sandbox
 
-When the user already has a sandbox experiment, read it first: its goal, the files you may change, and its limits. Check the test contract before you submit it, measure the original app, then submit candidates. `finalize` uses the held-out cases, and that works only once, so pick the candidate first. Opening the pull request needs a separate yes.
+List the environments first. If the project has none, the user sets one up on the website, because it needs their repository and secrets. Starting an experiment spends money up to its budget, so show the goal and budget and get a yes. NeatLogs then proposes a goal check and a test: show both and pass on the user's decision. To work on an existing experiment, read its goal, the files you may change, and its limits. Check the test contract before you submit it, measure the original app, then submit candidates. `finalize` uses the held-out cases, and that works only once, so pick the candidate first. Opening the pull request needs a separate yes.
 
 ## Decide
 
@@ -47,6 +47,11 @@ Quote the number of cases behind every result. A few cases can show that a fix w
 | Compare with a baseline | `get_api_v1_public_runs_runId_comparison` | `experiments compare` |
 | Grade again | `post_api_v1_public_runs_runId_regrade` | `experiments regrade` |
 | Pass or fail for CI | `post_api_v1_public_runs_runId_gate` | `experiments gate` |
+| Environments, and starting an experiment | `get_api_v1_public_sandbox_environments`, `post_api_v1_public_sandbox_environments_environmentId_experiments` | `experiments environments`, `experiments start` |
+| Pause, resume or stop | `post_api_v1_public_sandbox_experiments_experimentId_control` | `experiments pause`, `experiments resume`, `experiments stop` |
+| Decide on the goal check and the test | `post_api_v1_public_sandbox_experiments_experimentId_goal_check`, `post_api_v1_public_sandbox_experiments_experimentId_test_decision` | `experiments decide-goal`, `experiments decide-test` |
+| Code each attempt ran | `get_api_v1_public_sandbox_experiments_experimentId_rounds_round_changes` | `experiments changes` |
+| Delete one | `delete_api_v1_public_sandbox_experiments_experimentId` | `experiments delete` |
 | Read a sandbox experiment | `get_api_v1_public_sandbox_experiments_experimentId`, `get_api_v1_public_sandbox_experiments_experimentId_status` | `experiments sandbox`, `experiments sandbox-status` |
 | Check or submit the contract | `post_api_v1_public_sandbox_experiments_experimentId_contract_validate`, `post_api_v1_public_sandbox_experiments_experimentId_contract` | `experiments contract` |
 | Measure the original | `post_api_v1_public_sandbox_experiments_experimentId_baseline` | `experiments baseline` |

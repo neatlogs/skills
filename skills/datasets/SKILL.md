@@ -14,7 +14,7 @@ A dataset is a saved set of cases to test an app against. Every change makes a n
 3. **Choose what to save.** Save the whole trace to test the app end to end. Save one span to test a single step.
 4. **Show the list before saving.** Traces can hold personal data, and a dataset keeps its copy even after the traces expire.
 5. **Create it**, then read a few cases to check that the input and output are the ones you meant.
-6. **Set expected answers** where the recorded answer was wrong. Ask the user for the right answer. Never use the model's own output as the expected answer without their yes.
+6. **Set expected answers** where the recorded answer was wrong. Ask the user for the right answer, or draft one with `suggest-expected` and have them check it. Never use the model's own output as the expected answer without their yes.
 
 Saving from traces can run in the background. If the result has a capture ID, read the capture until it completes, and report failed items.
 
@@ -27,10 +27,13 @@ Saving from traces can run in the background. If the result has a capture ID, re
 | List cases (needs `versionId`) | `get_api_v1_public_datasets_datasetId_cases` | `datasets cases` |
 | Read one case in full | `get_api_v1_public_datasets_datasetId_cases_caseId` | `datasets case` |
 | Create from traces or spans | `post_api_v1_public_datasets_from_traces` | `datasets create --trace` |
+| Create from whole conversations | `post_api_v1_public_datasets_from_sessions` | `datasets create --session` |
 | Create from your own cases | `post_api_v1_public_datasets` | `datasets create --input` |
 | Add traces or spans | `post_api_v1_public_datasets_datasetId_traces` | `datasets add-traces` |
 | Set expected answers, or remove cases | `post_api_v1_public_datasets_datasetId_versions` | `datasets edit` |
 | Follow a capture | `get_api_v1_public_dataset_capture_jobs_jobId` | `datasets capture` |
+| Stop a capture | `post_api_v1_public_dataset_capture_jobs_jobId_cancel` | `datasets capture-stop` |
+| Draft an expected answer (AI credits) | `post_api_v1_public_datasets_datasetId_cases_caseId_suggest_expected` | `datasets suggest-expected` |
 | Retry failed items | `post_api_v1_public_dataset_captures_captureId_retry` | `datasets capture-retry` |
 
 - Changes start from the version you read. If someone changed the dataset since, read it again before you retry.

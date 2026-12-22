@@ -40,7 +40,13 @@ If several runs fit, show the candidates with time, workflow and status instead 
 | Compare two runs | `post_api_v1_public_traces_compare` | `traces compare` |
 | Sessions | `get_api_v1_public_sessions`, `get_api_v1_public_sessions_sessionId` | `sessions list`, `sessions get` |
 | Export | `get_api_v1_public_traces_traceId_export` | `traces export` |
+| Comment on a run | `post_api_v1_public_traces_traceId_comment_threads` | `traces start-comment` |
+| Public link, on or off | `post_api_v1_public_traces_traceId_public_link`, `delete_api_v1_public_traces_traceId_public_link` | `traces share`, `traces unshare` |
+| Remove from the list | `post_api_v1_public_traces_archive` | `traces archive` |
+| End users | `get_api_v1_public_end_users` | `traces users` |
 | Rate a run | `post_api_v1_public_traces_traceId_feedback` | `traces rate` |
+
+**Sharing:** a public link shows every input and output to anyone who has it. Check the trace for personal data and secrets first, and get a yes.
 
 **Comparing:** pick a baseline from the same workflow with a similar input. The comparison reports time, cost, tokens, tools and errors. Read both outputs yourself to judge the answers.
 
