@@ -94,14 +94,14 @@ Token usage is read from both LangChain's standard `usage_metadata` and provider
 5. **Optionally add an app-owned WORKFLOW for real surrounding orchestration** → `references/5-add-workflow.md`
 6. **Verify handler-owned LLM calls are not manually wrapped** → `references/6-wrap-llm-calls.md`
 7. **Verify tool functions are untouched** → `references/7-verify-tools.md`
-7.5. **Embeddings: decorate ONLY custom ones** → `references/7.5-embeddings.md`
+7.5. **Embeddings: the handler does not see them — capture each one** → `references/7.5-embeddings.md`
 8. **Add flush/shutdown** → `references/8-flush-shutdown.md`
 
 ## Rules (apply to ALL steps)
 
 - `neatlogs.init()` MUST execute BEFORE any LangChain library imports.
 - If `load_dotenv()` exists, it MUST run BEFORE `neatlogs.init()`.
-- This skill uses the **callback handler**; if you go that route, do NOT ALSO pass `instrumentations=["langchain"]` to `init()` — running both double-traces. (`instrumentations=["langchain"]` is a valid standalone alternative — see the intro — just don't combine the two. Provider instrumentors for embeddings are a separate concern — see step 7.5.)
+- This skill uses the **callback handler**; if you go that route, do NOT ALSO pass `instrumentations=["langchain"]` to `init()` — running both double-traces. (`instrumentations=["langchain"]` is a valid standalone alternative — see the intro — just don't combine the two. Embeddings are a separate concern — see step 7.5; never add a provider instrumentor for a provider the chat models use.)
 - Create ONE `neatlogs.langchain_handler()` and pass it via `config={"callbacks": [handler]}`. For plain LangChain (LCEL chains / bare model calls) attach per model/chain call. For LangGraph attach at the graph invocation (`app.invoke(..., config={"callbacks": [handler]})`), NOT the per-node `llm.invoke()`.
 - Never hardcode API keys in source. Use `os.getenv()`.
 - For EU projects, set `endpoint="https://eu.ingest.neatlogs.com"` in `neatlogs.init()`; for other managed projects, omit `endpoint` and `NEATLOGS_ENDPOINT`.
@@ -111,7 +111,7 @@ Token usage is read from both LangChain's standard `usage_metadata` and provider
 - `@neatlogs.span()` goes BELOW framework decorators, closest to `def`.
 - Minimal edits only. Add the handler + decorators + imports. Do not reformat or refactor.
 - NEVER add `@neatlogs.span()` to `@tool` functions or LangGraph node functions.
-- The handler self-roots a parentless supported call. Add at most one app-owned `@span(kind="WORKFLOW")` on a user-facing entry only when it performs meaningful pre/post work or coordinates multiple calls. `@span(kind="EMBEDDING")` is added only for a custom embedder (step 7.5).
+- The handler self-roots a parentless supported call. Add at most one app-owned `@span(kind="WORKFLOW")` on a user-facing entry only when it performs meaningful pre/post work or coordinates multiple calls. Embeddings follow step 7.5: wrapped clients for `OpenAIEmbeddings` / `AzureOpenAIEmbeddings`, `@span(kind="EMBEDDING")` only for a custom embedder.
 - NEVER put `neatlogs.trace(kind="LLM")`, `@neatlogs.span`, or another provider instrumentor around `invoke`/`stream`, graph nodes, tools, or retrievers captured by the handler.
 
 ## Safety gate
