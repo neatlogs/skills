@@ -1,6 +1,6 @@
 ---
 name: setup
-description: Set up or repair NeatLogs tracing for a selected application workflow, using the matching existing SDK or ingest skill and verifying its real finalized trace. Use for /neatlogs:setup; not for changing application behavior or evaluating answer quality.
+description: Set up or repair NeatLogs tracing for a selected application workflow, using the matching existing SDK or ingest skill and verifying its real finalized trace. Use for /neatlogs:setup or when the user wants tracing or observability for an AI app. Not for changing application behavior or evaluating answer quality.
 metadata:
   status: draft
 ---
@@ -36,6 +36,13 @@ To run a phase, open its file and follow it, keeping the arguments. In Claude Co
 2. [Route](../setup-route/SKILL.md): choose SDK, OpenTelemetry or direct HTTP, then configure the project key.
 3. [Instrument](../setup-instrument/SKILL.md): apply the smallest complete change and check it.
 4. [Verify](../verify/SKILL.md): run the real workflow and check the finalized trace.
+
+After Verify passes, ask once: **Add a short note so coding agents keep this tracing working?** On a yes, add this to the project's existing `CLAUDE.md` or `AGENTS.md`, or create the one this coding agent reads:
+
+```markdown
+## Tracing
+This app sends traces to NeatLogs. When a change touches model calls, agents, tools, retrieval, streaming, entry points or sessions, use the `neatlogs:maintain` skill before finishing.
+```
 
 ## Update the SDK
 

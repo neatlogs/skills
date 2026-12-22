@@ -5,6 +5,7 @@
     "detections",
     "evaluations",
     "incidents",
+    "maintain",
     "setup",
     "setup-discover",
     "setup-instrument",
