@@ -4,7 +4,7 @@ Every feature skill uses these rules.
 
 ## Connect
 
-- Use the plugin's NeatLogs MCP server. Follow [project selection](project-selection.md), keep one confirmed project for the whole task, and name it in your answer.
+- Use the plugin's NeatLogs MCP server. Use the project the user named. Otherwise run `neatlogs projects current` in the terminal: it prints the project they already selected, so do not ask again or look in other projects. Only when neither gives one, follow [project selection](project-selection.md). Keep one project for the whole task and name it in your answer.
 - The action IDs in the feature skills are NeatLogs operations. Call `describe_action` for the exact fields before the first use, `prepare_action`, then the read or write runner it names. When a skill does not list what you need, use `search_actions` with one or two words.
 - In a terminal with the new NeatLogs CLI signed in, the listed `neatlogs` commands do the same thing. Check the command's `--help` first. Time flags take `24h`, `7d` or a timestamp, long jobs take `--wait`, and commands that delete, message people or cannot be undone need `--yes`: pass it only after the user agreed. `neatlogs api describe <action-id>` and `neatlogs api run <action-id>` reach any action without its own command.
 
