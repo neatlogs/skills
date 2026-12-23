@@ -61,5 +61,5 @@ If several runs fit, show the candidates with time, workflow and status instead 
 ## Next
 
 - One bad run does not show a pattern. Search for more before you call it common, and check [incidents](../incidents/SKILL.md) for the same problem.
-- For a repeating pattern, offer a [detection](../detections/SKILL.md). To keep runs as test cases, offer a [dataset](../datasets/SKILL.md).
+- When many traces share a problem, or one is clearly serious, [offer a detection](../detections/SKILL.md#offer-one-yourself). To keep runs as test cases, offer a [dataset](../datasets/SKILL.md).
 - When spans are missing, or names and tokens are wrong, offer [verify](../verify/SKILL.md).
