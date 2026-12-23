@@ -42,7 +42,7 @@ Ask once per change and group everything into that one question. When the user a
 
 ## 3. Adapt it
 
-Follow the [instrument rules](../setup-instrument/SKILL.md) and the app's existing tracing style. Change only the capture points this change affects. Never alter what the app does.
+Follow the [instrument rules](../setup-instrument/SKILL.md) and the app's existing tracing style. For a new kind of step, see [the trace structure](../setup/references/trace-structure.md). Change only the capture points this change affects. Never alter what the app does.
 
 When a workflow or step name has to change, tell the user which saved filters, detections or alerts use the old name, if you can read them.
 

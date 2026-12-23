@@ -26,7 +26,7 @@ def build(out: Path) -> Path:
     for manifest in (".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"):
         (out / manifest).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(PREVIEW / manifest, out / manifest)
-    shutil.copytree(PLUGIN, out / "neatlogs", symlinks=False)
+    shutil.copytree(PLUGIN, out / "neatlogs", symlinks=False, ignore=shutil.ignore_patterns("evals"))
     for path in (out / "neatlogs").rglob("*"):
         if path.is_symlink():
             raise SystemExit(f"preview plugin still contains a link: {path}")
