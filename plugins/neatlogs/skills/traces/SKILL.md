@@ -9,7 +9,7 @@ A trace is one run. A session groups the turns of one conversation. Follow [prod
 
 ## Answer about traffic
 
-- **How many runs, how many failed, up or down:** `neatlogs analytics kpis`. It compares with the period before. A change from zero has no percentage.
+- **How many runs, how many failed, up or down:** `neatlogs analytics kpis`. It compares with the period before. A rise from zero shows as 100%.
 - **Cost by workflow:** `neatlogs analytics cost`. **By model, or a trend no command gives:** ask Neat AI.
 - **How many users:** the `total` of `neatlogs traces users`. For up or down, run it again for the period before.
 - **Did data stop arriving:** compare the newest trace's time with how often this workflow normally runs. If it stopped, check the app first, then offer an [alert](../alerts/SKILL.md) for missing data.
