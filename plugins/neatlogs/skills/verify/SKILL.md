@@ -7,7 +7,7 @@ metadata:
 
 # NeatLogs verify
 
-Check what the selected application actually did against what NeatLogs shows. Use setup's expected trace when there is one; otherwise read the entry point and its callers first. Do not assume a fixed tree or require every span kind.
+Check what the selected application actually did against what NeatLogs shows. Use setup's expected trace when there is one; otherwise read the entry point and its callers first, then [choose the structure](../setup/references/trace-structure.md) from what the code does. Do not assume a fixed tree or require every span kind.
 
 Read shared [trace semantics](../setup/references/trace-semantics.md) and [the verification actions](../setup/references/mcp-capabilities.md#verification-needs).
 

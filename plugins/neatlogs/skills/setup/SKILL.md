@@ -1,6 +1,6 @@
 ---
 name: setup
-description: Set up or repair NeatLogs tracing for a selected application workflow, using the matching existing SDK or ingest skill and verifying its real finalized trace. Use for /neatlogs:setup or when the user wants tracing or observability for an AI app. Not for changing application behavior or evaluating answer quality.
+description: Set up or repair NeatLogs tracing for a selected application workflow, using the matching existing SDK or ingest skill and verifying its real finalized trace. Use for /neatlogs:setup, when the user wants tracing or observability for an AI app, or when they ask what its traces, spans or sessions should look like. Not for changing application behavior or evaluating answer quality.
 metadata:
   status: draft
 ---
@@ -27,6 +27,7 @@ Read the first word of the arguments:
 | Mode | Run |
 |---|---|
 | (none) or a workflow name | Discover → Route → Instrument → Verify |
+| A question about what a trace should look like | Answer it with [the trace structure](references/trace-structure.md) only. Change nothing |
 | `inspect` | Verify only |
 | `update-sdk` | Update the declared NeatLogs SDK below, then stop |
 
@@ -41,8 +42,10 @@ After Verify passes, ask once: **Add a short note so coding agents keep this tra
 
 ```markdown
 ## Tracing
-This app sends traces to NeatLogs. When a change touches model calls, agents, tools, retrieval, streaming, entry points or sessions, use the `neatlogs:maintain` skill before finishing.
+This app sends traces to NeatLogs. When a change touches model calls, agents, tools, retrieval, streaming, entry points or sessions, use the `neatlogs:maintain` skill before finishing. For questions about real runs, failures or answer quality, use the `neatlogs:traces`, `neatlogs:incidents` and `neatlogs:evaluations` skills.
 ```
+
+Then give the link to the verified trace and suggest one next step: [a first quality check](../evaluations/SKILL.md#get-a-first-check-working) on real answers. Start it only on a yes.
 
 ## Update the SDK
 

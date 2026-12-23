@@ -5,13 +5,13 @@ description: Prove that a change to an AI app is better before shipping it, with
 
 # NeatLogs experiments
 
-An experiment runs the current app (A) and a changed one (B) on the same cases, with the same checks. Follow [product actions](../setup/references/product-actions.md).
+An experiment runs the current app (A) and a changed one (B) on the same cases, with the same checks. On this machine, the user's app produces the answers and NeatLogs grades them. Follow [product actions](../setup/references/product-actions.md).
 
 ## Before you run anything
 
 1. **Agree on the goal** in one sentence, such as "refund answers cite the policy". Ask when it is missing. Never invent a target number.
 2. **Pick the cases.** Use a [dataset](../datasets/SKILL.md) with both failing and working runs. Keep its version fixed for A and B.
-3. **Pick the checks.** Use an [evaluation form and evaluators](../evaluations/SKILL.md) that measure the goal. Test each evaluator on a known good and a known bad answer first.
+3. **Pick the checks.** Use an [evaluation form and evaluators](../evaluations/SKILL.md) that measure the goal. With none yet, [make a first check](../evaluations/SKILL.md#get-a-first-check-working). Test each evaluator on a known good and a known bad answer first.
 4. **Say what it will cost:** cases × trials × 2 runs of the app, plus judging. Get a yes. Also ask before the run writes to shared data, messages people or uses real accounts.
 
 ## Run it on this machine
