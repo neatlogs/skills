@@ -25,8 +25,10 @@ An alert rule watches a condition and notifies people. Follow [product actions](
 
 3. Pick the threshold from real numbers. The API stores rates as fractions, so 5% is `0.05`; sending `5` means 500% and never fires. Latency is in milliseconds and cost in US dollars. The CLI takes `5%` and `10s`. Look at recent [traces](../traces/SKILL.md) or detection results, and say how often the rule would have fired.
 4. Set a channel. To hear about every new incident, use the incident channel instead of a rule. Email, Slack and webhook are all off unless you turn them on, so a rule without one reaches nobody. If Slack or a webhook is not connected, send the user to the project's integration settings.
+   **Slack needs a channel.** Without one, each person gets a direct message instead. Ask which channel, find its ID with `get_api_v1_public_slack_channels` (follow `nextCursor`), and send it as `slackChannelId` with `channelMask.slack` on. The CLI takes the name: `--slack-channel alerts`. A private channel is listed only after someone invites the NeatLogs app to it. Say which channel you chose, because everyone in it sees the alert.
+
    **Email needs one more check.** Each person's own settings decide what reaches them, and by default only `critical` alerts are emailed; `warning` and `info` go to the app and Slack. When the user asks for an email, offer two choices: make the alert `critical`, or turn on email for "Non-critical alerts" in Settings → Notifications in the web app. Never say an email will arrive for a `warning` or `info` alert unless they confirm that setting is on.
-5. Set a cooldown, so one problem does not send a stream of messages. For `ingestion_health`, `silenceMinutes` is how long without traces counts as a problem. It does not mute the alert.
+5. Set a cooldown, so one problem does not send a stream of messages. While a problem goes on, the same alert repeats after an hour at the earliest, even with a shorter cooldown. So a second match soon after the first sends nothing, and that is not a fault. For `ingestion_health`, `silenceMinutes` is how long without traces counts as a problem. It does not mute the alert.
 6. Show the rule in plain words, including who gets notified, then create it.
 7. Test it with `dry_run`. A real test sends a message, so get a yes first. Its `queued` result means handed over for sending, not delivered: ask the user whether it arrived.
 
@@ -35,6 +37,7 @@ An alert rule watches a condition and notifies people. Follow [product actions](
 | Need | Action | CLI |
 |---|---|---|
 | List | `get_api_v1_public_alert_rules` | `alerts list` |
+| Find a Slack channel | `get_api_v1_public_slack_channels` | `alerts slack-channels` |
 | Read one | `get_api_v1_public_alert_rules_alertRuleId` | `alerts get` |
 | Create | `post_api_v1_public_alert_rules` | `alerts create` |
 | Change | `patch_api_v1_public_alert_rules_alertRuleId` | `alerts update` |
