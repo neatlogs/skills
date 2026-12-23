@@ -7,7 +7,7 @@
    - pip: `pip install --upgrade neatlogs`
    - uv: `uv add --upgrade neatlogs`  (or `uv pip install --upgrade neatlogs`)
    - poetry: `poetry add neatlogs@latest`
-3. The LangChain callback handler needs `langchain-core` (already present in any LangChain/LangGraph project). The only extra worth adding is the **embedding provider** instrumentor IF the project produces embeddings through a provider class (`OpenAIEmbeddings` → `neatlogs[openai]`, `CohereEmbeddings` → `neatlogs[cohere]`) — see step 7.5. The handler itself needs no extras bracket.
+3. The LangChain callback handler needs `langchain-core` (already present in any LangChain/LangGraph project). The handler itself needs no extras bracket. LangChain embedding classes are not seen by the handler: step 7.5 says how to capture them (for `OpenAIEmbeddings` / `AzureOpenAIEmbeddings`, wrapped clients need no extra either).
 4. Start installation as a background task. Do not wait for it.
 
 ## Verification

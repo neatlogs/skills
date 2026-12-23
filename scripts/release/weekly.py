@@ -8,11 +8,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from versions import group_versions, set_group_version  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 PLUGIN = ROOT / ".claude-plugin/plugin.json"
-MARKETPLACE = ROOT / ".claude-plugin/marketplace.json"
-SUPPORT = ROOT / "contracts/launch-support-manifest.json"
 RELEASE_PATHS = ("skills", "contracts", ".claude-plugin", "README.md", "CHANGELOG.md")
+GROUP = "skills"
 VERSION = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 
 
@@ -22,10 +24,6 @@ def git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
 
 def read_json(path: Path) -> dict:
     return json.loads(path.read_text())
-
-
-def write_json(path: Path, data: dict) -> None:
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
 
 def latest_tag() -> tuple[str, str]:
@@ -43,16 +41,12 @@ def latest_tag() -> tuple[str, str]:
 
 
 def plan(apply: bool) -> dict:
-    plugin = read_json(PLUGIN)
-    marketplace = read_json(MARKETPLACE)
-    support = read_json(SUPPORT)
-    current = plugin["version"]
+    current = read_json(PLUGIN)["version"]
     if not VERSION.fullmatch(current):
         raise ValueError("plugin version must be major.minor.patch")
-    if any(item.get("version") != current for item in marketplace["plugins"]):
-        raise ValueError("marketplace versions differ from the plugin")
-    if support.get("skills_version") != current:
-        raise ValueError("launch support manifest version differs from the plugin")
+    for path, version in group_versions(ROOT, GROUP):
+        if version != current:
+            raise ValueError(f"{path} version {version!r} differs from the plugin version {current}")
     previous, tag = latest_tag()
     current_parts, previous_parts = tuple(map(int, current.split("."))), tuple(map(int, previous.split(".")))
     if current_parts < previous_parts:
@@ -67,13 +61,7 @@ def plan(apply: bool) -> dict:
             return {"action": "skip", "version": current, "baseline": tag}
         target, bump = f"{current_parts[0]}.{current_parts[1]}.{current_parts[2] + 1}", True
     if apply and bump:
-        plugin["version"] = target
-        for item in marketplace["plugins"]:
-            item["version"] = target
-        support["skills_version"] = target
-        write_json(PLUGIN, plugin)
-        write_json(MARKETPLACE, marketplace)
-        write_json(SUPPORT, support)
+        set_group_version(ROOT, GROUP, target)
     return {"action": "publish", "version": target, "bump": bump, "commit": bump, "baseline": tag}
 
 

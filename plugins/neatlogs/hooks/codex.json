@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"$NEATLOGS_SETUP_KEY_DIR\" ]; then \"$NEATLOGS_SETUP_CLI_NODE\" \"$NEATLOGS_SETUP_CLI_ENTRY\" setup-gate; fi",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

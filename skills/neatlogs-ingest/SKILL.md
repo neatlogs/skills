@@ -7,9 +7,9 @@ description: Use when sending traces to Neatlogs from a language without a suppo
 
 Choose the transport before changing code:
 
-1. For Python, TypeScript/Node.js, or Go, use the corresponding Neatlogs SDK skill unless the user explicitly requests a direct transport.
-2. For any other language, default to the dependency-free HTTP ingest endpoint `POST https://ingest.neatlogs.com/v1/trace`. Read [`references/http-ingest.md`](references/http-ingest.md).
-3. If the application already emits OpenTelemetry spans or uses an OpenTelemetry Collector, it may send OTLP over gRPC instead. Read [`references/grpc-ingest.md`](references/grpc-ingest.md).
+1. If the selected workflow already emits OpenTelemetry, retain that capture and route its exporter or Collector to NeatLogs. Read [`references/grpc-ingest.md`](references/grpc-ingest.md) for OTLP and its key configuration.
+2. For Python, TypeScript/Node.js, or Go, use the corresponding NeatLogs SDK skill when it covers the selected workflow.
+3. Use the direct HTTP API at `POST /v1/trace` when the selected path needs direct JSON ingest. Read [`references/http-ingest.md`](references/http-ingest.md).
 
 Keep the endpoints distinct:
 

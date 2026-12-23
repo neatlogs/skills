@@ -1,6 +1,6 @@
 # OTLP/gRPC ingest
 
-Use OTLP/gRPC when an unsupported-language application already has OpenTelemetry instrumentation, or when an OpenTelemetry Collector is available. For an unsupported language with no OpenTelemetry setup, prefer the simpler HTTP ingest endpoint `POST /v1/trace`.
+Use the app's existing OTLP exporter or Collector when the selected workflow already emits OpenTelemetry. Keep its protocol when supported. For a workflow with no SDK coverage or OpenTelemetry setup, use the direct HTTP API at `POST /v1/trace`.
 
 For other managed projects, configure a standard OTLP trace exporter with:
 
@@ -13,7 +13,7 @@ Service: opentelemetry.proto.collector.trace.v1.TraceService/Export
 
 For EU projects, use `eu.ingest.neatlogs.com:443` with TLS and `x-api-key` gRPC metadata.
 
-Do not put the project key in `Authorization: Bearer ...` for gRPC; use `x-api-key` metadata.
+Send the selected project key or managed project ingest key (`nli_…`) in `x-api-key` metadata for gRPC. For OTLP/HTTP, send the same credential in the `x-api-key` header.
 
 OpenTelemetry environment variables for other managed projects:
 

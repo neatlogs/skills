@@ -1,0 +1,20 @@
+{
+  "name": "neatlogs",
+  "interface": {
+    "displayName": "NeatLogs"
+  },
+  "plugins": [
+    {
+      "name": "neatlogs",
+      "source": {
+        "source": "local",
+        "path": "./neatlogs"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}
