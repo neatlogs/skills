@@ -31,6 +31,7 @@ If several runs fit, show the candidates with time, workflow and status instead 
 | Need | Action | CLI |
 |---|---|---|
 | List | `get_api_v1_public_traces` | `traces list` |
+| Read many questions and answers at once | `get_api_v1_public_traces` with `include: content` | `traces list --answers` |
 | Keyword search | `post_api_v1_public_search_traces` | `traces search` |
 | Search by meaning | `post_api_v1_public_search_traces_semantic` | `traces search --meaning` |
 | Read one | `get_api_v1_public_traces_traceId` | `traces get` |
