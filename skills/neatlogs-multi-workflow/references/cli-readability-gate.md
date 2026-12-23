@@ -12,14 +12,14 @@ Complete the language skill's `## Safety gate` first (`neatlogs-ingest` direct H
 
 ## Step 2 — CLI Auth Boundary (`neatlogs-cli` `0.4.0`)
 
-Terminal readback uses standalone **`neatlogs-cli` (`>= 0.4.0`)** against the **dashboard/app host** (`https://app.neatlogs.com`, `https://eu.app.neatlogs.com`, `https://staging.neatlogs.com`, or `https://dev.neatlogs.com`). Confirm via `npx neatlogs-cli@0.4.0 --version`—standalone `neatlogs-cli` is distinct from the TS SDK's `neatlogs` Doctor binary.
+Terminal readback uses standalone **`neatlogs-cli` (`>= 0.4.0`)** (distinct from the TS SDK's `neatlogs` Doctor binary) against the **dashboard/app host** (`https://{app,eu.app,staging,dev}.neatlogs.com`). Check `npm view neatlogs-cli@0.4.0 version` before installing or invoking `neatlogs-cli`; if unpublished and no local `0.4.0` binary exists, report CLI `0.4.0` commands **blocked** pending npm publication rather than claiming an upgrade or failing blindly.
 
 - **Never send an SDK ingest key (`nli_*` / `NEATLOGS_API_KEY`) to CLI reads.** `0.4.0` fails fast locally with exit `3` (`INVALID_CREDENTIAL`, `0` wire bytes).
-- **Never edit `.env`** for CLI credentials, and never put tokens in args, logs, or output.
+- **Never edit `.env`** for CLI credentials or put tokens in args, logs, or output.
 - Pass one explicit source: `--credential-source profile --profile "$NEATLOGS_CLI_PROFILE"` (keychain OAuth; headless uses `auth login --device --no-wait` / `--wait`, exit `14` pending) or `--credential-source token` with `NEATLOGS_TOKEN`.
 - **If only `NEATLOGS_API_KEY` exists**, stop and report **`blocked` (waiting on human OAuth login)** without editing `.env`; ask the user to log in or check the dashboard.
 
-Confirm binary, unauthenticated host reachability (`ping`), and project access first:
+Confirm binary, unauthenticated `ping`, and project access first:
 
 ```bash
 neatlogs --version
@@ -29,7 +29,7 @@ BASE=(neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
 "${BASE[@]}" whoami --json
 ```
 
-*(For token runs, use `--credential-source token` instead of `--profile ... --credential-source profile`.)*
+*(Token runs: pass `--credential-source token` without `--profile`.)*
 
 ## Step 3 — 4-Case Readability Verification
 

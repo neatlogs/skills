@@ -54,7 +54,7 @@ Core API: `neatlogs.Init`, `neatlogs.Trace`, `neatlogs.StartSpan`, `neatlogs.Ide
 - **One capture owner per call**: never add `StartLLMSpan` or `WrapModel` around `WrapGenAI` or `nladk.InstrumentConfig`.
 - **Private provider & context**: propagate `ctx` returned by `Identify`, `Trace`, or `StartSpan` down every call and goroutine.
 - **Region endpoint**: set `Endpoint: "https://eu.ingest.neatlogs.com"` for EU projects; omit `Endpoint` and `NEATLOGS_ENDPOINT` for other managed projects; preserve explicit self-hosted endpoints.
-- **Multiple workflows & 6-level naming**: keep `neatlogs.workflow.name` low-cardinality (`2–25`/project) and give each trace a distinct per-turn title via `neatlogs.StartSpan(ctx, turnTitle, "workflow", attribute.String("neatlogs.workflow.name", workflowLabel), attribute.String("neatlogs.session.name", safeTitle))`. See `neatlogs-multi-workflow`.
+- **Multiple workflows & 6-level naming**: keep `WorkflowName` low-cardinality (`2–25`/project) via `Init` or a per-feature `neatlogs.NewClient(ctx, neatlogs.Config{WorkflowName: workflowLabel, ...})` + `client.Context(ctx)` (span `neatlogs.workflow.name` does not override `Init`), and set a distinct per-turn title + PII-safe session title via `neatlogs.StartSpan(ctx, turnTitle, "workflow", attribute.String("neatlogs.session.name", safeTitle))`. See `neatlogs-multi-workflow`.
 
 ## Safety gate
 

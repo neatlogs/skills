@@ -9,12 +9,11 @@ Use this skill for **cloud project readback, triage, and operations** via standa
 
 ## 1. Binary Disambiguation & Reachability
 
-Two npm packages ship a `neatlogs` binary; verify which resolves first, then check host reachability with unauthenticated `neatlogs ping` (`0` headers, `GET /api/v1/public/ping`):
-- **`neatlogs-cli` (`0.4.0`)**: standalone Public API CLI (`npx neatlogs-cli@0.4.0 --version` or `npm install --global neatlogs-cli@0.4.0`).
-- **`neatlogs` (TypeScript SDK)**: provides `neatlogs doctor` only, not Public API reads.
+Two npm packages ship `neatlogs`: standalone **`neatlogs-cli@0.4.0`** (Public API CLI) and **`neatlogs`** (TypeScript SDK, `neatlogs doctor` only). Before installing or invoking `neatlogs-cli`, check `npm view neatlogs-cli@0.4.0 version`; if unpublished and no local `0.4.0` binary exists, report CLI `0.4.0` commands **blocked** pending npm publication rather than claiming an upgrade or failing blindly. Verify reachability with unauthenticated `ping` (`0` headers, `GET /api/v1/public/ping`):
 
 ```bash
 command -v neatlogs && neatlogs --version
+npm view neatlogs-cli@0.4.0 version
 npx neatlogs-cli@0.4.0 --version
 neatlogs --host 'https://app.neatlogs.com' ping
 ```

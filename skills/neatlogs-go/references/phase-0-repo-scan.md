@@ -49,7 +49,7 @@ Exclude non-AI traffic so dashboards stay clean:
 Write down your planned hierarchy using [the 6-level naming contract](naming-6-level-contract.md) before editing:
 
 1. **Project:** target Neatlogs project and region (`US` default vs `EU`).
-2. **Workflows (`2–25`/project):** exact low-cardinality `neatlogs.workflow.name` per feature bucket.
+2. **Workflows (`2–25`/project):** exact low-cardinality `workflow_name` per feature bucket via `init()` or per-feature `Client` (span `neatlogs.workflow.name` applies to direct HTTP/OTLP ingest only and never overrides SDK `init()`/`Client`).
 3. **Session ID & Title:** immutable `neatlogs.session.id` source and PII-safe `neatlogs.session.name` (`<= 255` scalars; never raw user prompts).
 4. **Trace Title:** per-turn/per-run root `span.name` pattern (never verbatim `workflow_name` or `"turn"`).
 5. **Agents & Leaves:** child span names, cross-service propagation sites, and single capture owner per leaf.
