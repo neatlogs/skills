@@ -745,8 +745,12 @@ def test_main_invokes_validate_shared_references_and_fails_on_drift(
 
     monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
     monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", tmp_path / "skills")
+    monkeypatch.setattr(VALIDATOR, "PLUGIN_SKILLS_DIR", tmp_path / "skills")
     for fn_name in (
         "validate_plugin_metadata",
+        "validate_version_groups",
+        "validate_standalone_boundaries",
+        "validate_preview_plugin",
         "validate_contract",
         "validate_doctor_contract",
         "validate_launch_support_manifest",
@@ -820,6 +824,90 @@ def test_validate_contract_rejects_session_name_and_compat_regressions(
     errors: list[str] = []
     VALIDATOR.validate_contract(errors)
     assert any(expected_error in err for err in errors)
+
+
+def test_plugin_only_skill_links_stay_inside_plugin_skills_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", tmp_path / "skills")
+    plugin_skills = tmp_path / "plugins" / "neatlogs" / "skills"
+    monkeypatch.setattr(VALIDATOR, "PLUGIN_SKILLS_DIR", plugin_skills)
+
+    pub_dir = _write_minimal_skill(tmp_path, skill_id="neatlogs-example")
+    (plugin_skills / "setup").mkdir(parents=True)
+    (plugin_skills / "setup" / "SKILL.md").write_text(
+        "---\nname: setup\ndescription: Setup.\n---\n\n# Setup\n",
+        encoding="utf-8",
+    )
+    (plugin_skills / "neatlogs-example").symlink_to(pub_dir)
+    (tmp_path / "outside.md").write_text("# Outside\n", encoding="utf-8")
+
+    ok_dir = plugin_skills / "verify"
+    ok_dir.mkdir(parents=True)
+    (ok_dir / "SKILL.md").write_text(
+        "---\nname: verify\ndescription: Preview verify skill.\n---\n\n"
+        "# Verify\n\nSee [setup](../setup/SKILL.md) and [pub](../neatlogs-example/SKILL.md).\n",
+        encoding="utf-8",
+    )
+    ok_errors: list[str] = []
+    VALIDATOR.validate_skill(ok_dir, ok_errors)
+    assert ok_errors == []
+
+    bad_dir = plugin_skills / "bad-preview"
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "SKILL.md").write_text(
+        "---\nname: bad-preview\ndescription: Escaping preview skill.\n---\n\n"
+        "# Bad\n\nSee [escape](../../../../outside.md).\n",
+        encoding="utf-8",
+    )
+    bad_errors: list[str] = []
+    VALIDATOR.validate_skill(bad_dir, bad_errors)
+    assert any(
+        "escapes the unified plugin skills directory" in err for err in bad_errors
+    )
+
+
+def test_preview_skill_combined_cap_is_ratcheted_and_isolated_from_standalone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", tmp_path / "skills")
+    plugin_skills = tmp_path / "plugins" / "neatlogs" / "skills"
+    monkeypatch.setattr(VALIDATOR, "PLUGIN_SKILLS_DIR", plugin_skills)
+
+    # Plugin-only verify allows up to 16,000 B combined and rejects > 16,000 B.
+    preview_verify = plugin_skills / "verify"
+    (preview_verify / "references").mkdir(parents=True)
+    skill_body = (
+        "---\nname: verify\ndescription: Preview verify skill.\n---\n\n"
+        "# Verify\n\nSee [ref](references/detail.md).\n\n" + ("a" * 6000) + "\n"
+    )
+    (preview_verify / "SKILL.md").write_text(skill_body, encoding="utf-8")
+    (preview_verify / "references" / "detail.md").write_text(
+        "# Detail\n\n" + ("b" * 9000) + "\n", encoding="utf-8"
+    )
+    ok_errors: list[str] = []
+    VALIDATOR.validate_skill(preview_verify, ok_errors)
+    assert ok_errors == []
+
+    (preview_verify / "references" / "detail.md").write_text(
+        "# Detail\n\n" + ("b" * 10200) + "\n", encoding="utf-8"
+    )
+    over_preview_errors: list[str] = []
+    VALIDATOR.validate_skill(preview_verify, over_preview_errors)
+    assert any("exceeds 16000 B" in err for err in over_preview_errors)
+
+    # Standalone skill in skills/ never inherits the preview combined cap.
+    standalone_verify = _write_minimal_skill(
+        tmp_path,
+        skill_id="verify",
+        body="# Verify\n\nSee [ref](references/detail.md).\n\n" + ("a" * 6000) + "\n",
+        references={"detail.md": "# Detail\n\n" + ("b" * 9000) + "\n"},
+    )
+    standalone_errors: list[str] = []
+    VALIDATOR.validate_skill(standalone_verify, standalone_errors)
+    assert any("exceeds 13000 B" in err for err in standalone_errors)
 
 
 def test_repo_passes_full_s1_validator_and_sync_check() -> None:

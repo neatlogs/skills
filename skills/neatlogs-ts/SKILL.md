@@ -5,7 +5,7 @@ description: Instrument TypeScript and Node.js LLM or agent applications with Ne
 
 # NeatLogs TypeScript SDK — Agent Skill
 
-NeatLogs auto-instruments LLM calls, agent frameworks, and custom code with core exports: `init()`, `flush()`, `shutdown()`, `span()`, `Span()`, `trace()`, `identify()`, and `log()`.
+NeatLogs auto-instruments LLM calls, agent frameworks, and custom code with core exports: `init()`, `flush()`, `shutdown()`, `span()`, `Span()`, `trace()`, `identify()`, `setTraceInput()`, `setTraceOutput()`, and `log()`.
 
 ## Installation
 
@@ -25,7 +25,7 @@ Requires Node.js >= 18.
 3. **Async lifecycle**: `init()`, `flush()`, and `shutdown()` are async and must be awaited. Scripts call `await flush()` then `await shutdown()` at exit; servers call `await init()` once at startup and flush/shutdown once at shutdown.
 4. **One capture owner per operation**: Wrappers/handlers/hooks/processors own the spans they capture. Use `span()` for your own orchestration; use `trace()` for custom attributes or raw/unsupported calls only.
 5. **Private OTel isolation & single-shot `init()`**: `init()` configures a private `TracerProvider` (never registered globally) and is single-shot — see [isolation & sessions](references/isolation-and-sessions.md). Always use named imports from `'neatlogs'`.
-6. **6-level naming**: Follow [6-level naming contract](references/naming-6-level-contract.md) (`2–25` workflows/project, immutable `sessionId`, PII-safe `neatlogs.session.name` `<= 255` scalars, distinct per-turn root titles).
+6. **6-level naming & trace I/O**: Follow [6-level naming contract](references/naming-6-level-contract.md) (`2–25` workflows/project, immutable `sessionId` + optional `parentSessionId`, PII-safe `neatlogs.session.name` `<= 255` scalars, distinct per-turn root titles). Use `setTraceInput(value)` and `setTraceOutput(value)` inside `trace()`, `span()`, LangGraph `langchainHandler()`, or OpenAI Agents `openaiAgentsProcessor()` when raw arguments or status objects aren't readable (check the installed SDK exports `setTraceInput`; otherwise wrap in `trace()` and use `setTraceOutput` — see [isolation & sessions](references/isolation-and-sessions.md)).
 7. **Region & transport**: For EU projects set `endpoint: 'https://eu.ingest.neatlogs.com'`; omit `endpoint`, `baseUrl`, and `NEATLOGS_ENDPOINT` for other managed projects; preserve explicit self-hosted endpoints. For unsupported languages use `neatlogs-ingest` (`POST /v1/trace` JSON or OTLP/gRPC — never confuse `/v1/trace` with OTLP/HTTP `/v1/traces`).
 
 ## Quick Start
@@ -152,7 +152,7 @@ After local Doctor passes and instrumentation is in place:
 
 1. Show exact build, test, and real-workflow commands and obtain explicit user approval before running them.
 2. Restart long-running processes, exercise a representative real workflow, and await flush/shutdown cleanly.
-3. Verify readability and hierarchy via [`references/cli-readability-gate.md`](references/cli-readability-gate.md) (`neatlogs-cli` `0.3.0` with `--credential-source profile` or `NEATLOGS_TOKEN` — never send `nli_*` ingest keys to CLI reads) or the dashboard; report CLI readback **blocked** waiting on human OAuth login if only an SDK key exists.
+3. Verify readability and hierarchy via [`references/cli-readability-gate.md`](references/cli-readability-gate.md) (`neatlogs-cli` `0.4.0` with `--credential-source profile` or `NEATLOGS_TOKEN` — never send `nli_*` ingest keys to CLI reads) or the dashboard; report CLI readback **blocked** waiting on human OAuth login if only an SDK key exists.
 4. Never infer success from installation, local logs, exporter flush, HTTP 2xx, or Doctor alone.
 
 Keep credentials in the process environment only (never in commands, files, or output), run only approved idempotent checks without legacy marker-discovery, and report blockers with rollback/manual recovery steps instead of claiming completion on failure.
@@ -163,7 +163,7 @@ Keep credentials in the process environment only (never in commands, files, or o
 - 6-level naming contract & root-span `neatlogs.session.name` → [`references/naming-6-level-contract.md`](references/naming-6-level-contract.md)
 - Post-instrumentation CLI readability gate → [`references/cli-readability-gate.md`](references/cli-readability-gate.md)
 - `init()` reference, env vars & PII masking → [`references/init-and-privacy.md`](references/init-and-privacy.md)
-- OTel isolation, trace output & sessions → [`references/isolation-and-sessions.md`](references/isolation-and-sessions.md)
+- OTel isolation, `setTraceInput`/`setTraceOutput` & sessions → [`references/isolation-and-sessions.md`](references/isolation-and-sessions.md)
 - Supported instrumentations → [`references/supported-instrumentations.md`](references/supported-instrumentations.md)
 - Custom `span()` / `Span()` / `trace()` → [`references/decorators-and-traces.md`](references/decorators-and-traces.md)
 - Raw HTTP LLM calls (`fetch`/undici/axios) → [`references/raw-http-llm.md`](references/raw-http-llm.md)

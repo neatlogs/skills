@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,27 @@ SPEC = importlib.util.spec_from_file_location(
 assert SPEC and SPEC.loader
 VALIDATOR = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(VALIDATOR)
+
+
+def test_plugin_hooks_do_nothing_outside_a_setup_session(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    plugin = ROOT / "plugins/neatlogs"
+    assert "hooks" not in json.loads((plugin / ".claude-plugin/plugin.json").read_text())
+    events = json.loads((plugin / "hooks/codex.json").read_text())["hooks"]
+    assert set(events) == {"Stop"}
+    ((group,),) = events.values()
+    (hook,) = group["hooks"]
+
+    marker = tmp_path / "ran"
+    entry = tmp_path / "cli"
+    entry.write_text(f'printf "%s" "$1" > "{marker}"')
+    monkeypatch.setenv("NEATLOGS_SETUP_CLI_NODE", "/bin/sh")
+    monkeypatch.setenv("NEATLOGS_SETUP_CLI_ENTRY", str(entry))
+    monkeypatch.delenv("NEATLOGS_SETUP_KEY_DIR", raising=False)
+    subprocess.run(["/bin/sh", "-c", hook["command"]], check=True)
+    assert not marker.exists()
+    monkeypatch.setenv("NEATLOGS_SETUP_KEY_DIR", str(tmp_path))
+    subprocess.run(["/bin/sh", "-c", hook["command"]], check=True)
+    assert marker.read_text() == "setup-gate"
 
 
 def guidance(language: str) -> str:
@@ -306,3 +328,81 @@ def test_go_skill_uses_private_provider_adk_integration() -> None:
     assert "nladk.Run" in combined
     assert "These helpers do not create HTTP spans" in combined
     assert "deprecated and non-functional" not in combined
+
+
+def test_version_groups_are_explicit_and_consistent() -> None:
+    import sys
+    sys.path.insert(0, str(ROOT / "scripts" / "release"))
+    from versions import VERSION_GROUPS, group_versions
+
+    assert set(VERSION_GROUPS) == {"skills", "neatlogs-plugin-preview"}
+    for group in VERSION_GROUPS:
+        assert len({value for _, value in group_versions(ROOT, group)}) == 1, group
+    released = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text())
+    assert "neatlogs" not in {entry["name"] for entry in released["plugins"]}
+
+
+def test_set_group_version_updates_every_file_in_the_group(tmp_path: Path) -> None:
+    import shutil
+    import sys
+    sys.path.insert(0, str(ROOT / "scripts" / "release"))
+    from versions import VERSION_GROUPS, group_versions, set_group_version
+
+    for relative in VERSION_GROUPS["skills"]:
+        (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / relative, tmp_path / relative)
+    set_group_version(tmp_path, "skills", "9.8.7")
+    assert {value for _, value in group_versions(tmp_path, "skills")} == {"9.8.7"}
+
+
+def test_public_installs_load_only_the_public_skills() -> None:
+    """Public marketplace entries use the repository root, whose manifest loads all of skills/."""
+    public = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text())["plugins"]
+    assert {entry["source"] for entry in public} == {"."} and not any("skills" in entry for entry in public)
+    assert json.loads((ROOT / ".claude-plugin/plugin.json").read_text())["skills"] == "./skills"
+    loaded = {path.parent.name for path in (ROOT / "skills").glob("*/SKILL.md")}
+    assert loaded and all(name.startswith("neatlogs-") for name in loaded)
+    assert {"setup", "verify", "maintain", "incidents"} <= VALIDATOR.plugin_only_skills()
+
+
+def test_preview_skill_in_the_public_folder_is_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    public, plugin = tmp_path / "skills", tmp_path / "plugin"
+    for folder in (public / "neatlogs-py", public / "setup", plugin / "setup"):
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text("x")
+    (plugin / "neatlogs-py").symlink_to(public / "neatlogs-py")
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", public)
+    monkeypatch.setattr(VALIDATOR, "PLUGIN_SKILLS_DIR", plugin)
+    errors: list[str] = []
+    VALIDATOR.validate_plugin_skills(errors)
+    assert any("skills/setup: a preview skill" in error for error in errors)
+
+
+def test_standalone_packages_exclude_plugin_only_skills() -> None:
+    standalone = set(VALIDATOR.standalone_skills())
+    plugin_only = VALIDATOR.plugin_only_skills()
+    assert standalone and not standalone & plugin_only
+    for name in standalone:
+        assert not VALIDATOR.links_outside(ROOT / "skills" / name), name
+    assert VALIDATOR.links_outside(ROOT / "plugins/neatlogs/skills/verify")
+
+
+def test_codex_manifests_match_the_published_agent_plugin_schemas() -> None:
+    for manifest, schema in (("mcp.json", "agent-plugins-mcp-1.0.0.json"), ("plugin.json", "agent-plugins-plugin-1.0.0.json")):
+        validator = Draft202012Validator(json.loads((ROOT / "contracts/schemas" / schema).read_text()))
+        assert not list(validator.iter_errors(json.loads((ROOT / "plugins/neatlogs" / manifest).read_text())))
+    server = json.loads((ROOT / "plugins/neatlogs/mcp.json").read_text())["mcpServers"]["NeatLogs"]
+    assert server["type"] == "stdio"
+
+
+def test_preview_marketplace_build_is_self_contained(tmp_path: Path) -> None:
+    out = tmp_path / "preview"
+    subprocess.run(["python3", str(ROOT / "scripts/build-preview-marketplace.py"), "--out", str(out)], check=True)
+    plugin = out / "neatlogs"
+    assert not [path for path in plugin.rglob("*") if path.is_symlink()]
+    assert (plugin / "skills/setup/SKILL.md").is_file() and (plugin / "skills/verify/SKILL.md").is_file()
+    for name in ("plugin.json", "mcp.json", ".mcp.json", ".claude-plugin/plugin.json", "hooks/codex.json", "hooks/codex.json"):
+        assert (plugin / name).is_file(), name
+    assert json.loads((out / ".claude-plugin/marketplace.json").read_text())["plugins"][0]["source"] == "./neatlogs"
+    # Rebuilding replaces only a folder this script created.
+    subprocess.run(["python3", str(ROOT / "scripts/build-preview-marketplace.py"), "--out", str(out)], check=True)

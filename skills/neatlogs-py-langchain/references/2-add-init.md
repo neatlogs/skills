@@ -5,7 +5,7 @@
 1. Find the application entry point (`main.py`, `app.py`, `run.py`, or `if __name__ == "__main__":`)
 2. Read the entry point file.
 3. Add `import os` and `import neatlogs` near the top.
-4. Add the init call. For LangChain, `init()` takes NO `instrumentations=["langchain"]` — tracing is done by the callback handler (Step 4). Only add a provider instrumentor for embeddings (e.g. `instrumentations=["openai"]`) if the project embeds through a provider class — see step 7.5.
+4. Add the init call. For LangChain, `init()` takes NO `instrumentations=["langchain"]` — tracing is done by the callback handler (Step 4). Do not add a provider instrumentor for a provider the chat models use (e.g. `instrumentations=["openai"]` with `ChatOpenAI`): it records every chat call a second time. Embeddings are captured as step 7.5 says.
 
 ## Pattern
 
@@ -45,8 +45,8 @@ neatlogs.init(
 # listing "langchain" here would double-fire chain/LLM spans alongside the handler.
 neatlogs.init(api_key=..., workflow_name="myapp", instrumentations=["langchain", "openai"])
 
-# ✅ RIGHT — no "langchain"; attach the handler in Step 4. (Keep "openai" ONLY if you
-# need provider-level embedding capture — see step 7.5.)
+# ✅ RIGHT — no "langchain" and no "openai"; attach the handler in Step 4 and
+# capture embeddings as step 7.5 says.
 neatlogs.init(api_key=..., workflow_name="myapp")
 ```
 
@@ -69,4 +69,4 @@ The SDK CAN read NEATLOGS_API_KEY from env internally, but only if `load_dotenv(
 ## Verify BEFORE moving to step 3
 
 1. Grep the file for `api_key=os.getenv("NEATLOGS_API_KEY")`. If this string does not appear inside `neatlogs.init(...)`, you did this step wrong. Fix it now.
-2. Confirm `init()` has NO `"langchain"` in `instrumentations=` — LangChain is traced by the handler (Step 4). A provider key (`"openai"`/`"cohere"`) is allowed ONLY for embedding capture (step 7.5).
+2. Confirm `init()` has NO `"langchain"` in `instrumentations=` — LangChain is traced by the handler (Step 4). A provider key is allowed ONLY for embedding capture through a provider the chat models do not use (step 7.5).

@@ -8,100 +8,109 @@ metadata:
 
 # NeatLogs — Multiple Workflows in One Codebase
 
-Most real services run multiple independent features (copilot, summarizer, report generator, background job). Apply this language-agnostic skill alongside `neatlogs-py`, `neatlogs-ts`, or `neatlogs-go` so each feature appears as a separate, filterable workflow.
+Apply this skill alongside `neatlogs-py`, `neatlogs-ts`, or `neatlogs-go` when one service runs multiple independent features (copilot, summarizer, background job) so each appears as a distinct, filterable workflow.
 
-Complete [`references/phase-0-repo-scan.md`](references/phase-0-repo-scan.md) first to list all AI entry points (`file:line`), exclude `/health` and non-AI CRUD routes, and design your low-cardinality workflow set (`2–25` per project) per [`references/naming-6-level-contract.md`](references/naming-6-level-contract.md). For EU projects set the SDK init endpoint to `https://eu.ingest.neatlogs.com`; omit endpoint options for other managed projects. Canonical docs: https://docs.neatlogs.com/sdk/multiple-workflows
+Complete [`references/phase-0-repo-scan.md`](references/phase-0-repo-scan.md) first (`file:line` entry points, exclude `/health` and non-AI CRUD) and size your workflow set (`2–25`/project) per [`references/naming-6-level-contract.md`](references/naming-6-level-contract.md). Use `https://eu.ingest.neatlogs.com` for EU projects; omit `init()` endpoint overrides for other managed projects. Docs: https://docs.neatlogs.com/sdk/multiple-workflows
 
 ## Core rule
 
-**`init()` is process-wide and single-shot.** Its `workflow_name` is ONE default label for the whole process; calling `init()` again is a no-op.
+**`init()` is process-wide and single-shot.** NeatLogs derives Workflow from the SDK's `neatlogs.workflow_name`, set by `init()` or the active client on all its spans. A `neatlogs.workflow.name` span attribute does **not** override an active `init()`/client `neatlogs.workflow_name` (it applies only when no SDK `neatlogs.workflow_name` is present).
 
-- **Separate process / boot path → separate `init()`.** An HTTP server and a standalone worker each call `init()` with their own default `workflow_name`.
-- **One process, many features → one `init()`, a named `WORKFLOW` root per feature.** Open a `WORKFLOW` root at each feature's entry point and override `neatlogs.workflow.name` on that root.
+1. **Separate boot path → separate `init()`.** Independent processes or mounted sub-apps each call `init(workflow_name=...)`.
+2. **One process, many features → one `Client` per feature.** Keep one `init()` fallback, create one NeatLogs client per feature at startup, and activate it at the feature's entry point (handler, job, queue callback) before opening its root. Unactivated features roll up under `init()`.
 
-## Workflow bucket vs. Trace title (distinct dimensions)
+## Dimensions
 
 | Dimension | Purpose | Set by | Rules |
 | --- | --- | --- | --- |
-| **Workflow** | Low-cardinality **group** (dashboard Workflow column / filter) | Process default from `init()`, overridden per-root via `neatlogs.workflow.name` | `2–25` stable labels per project (`"Support Copilot"`, `"Report Generation"`) |
-| **Session title** | Optional human-readable conversation label | Root attribute `neatlogs.session.name` (paired with immutable `neatlogs.session.id`) | PII-safe, `<= 255` scalars; **never** default to raw user prompts |
-| **Trace title** | Distinct title of **one turn or run** | Root `span.name` passed when opening the root | e.g. `"Billing inquiry #4821 · Turn 2"` — **never** echo `neatlogs.workflow.name` verbatim and **never** use bare `"turn"` |
+| **Workflow** | Low-cardinality **group** | `workflow_name` on `init()` or active `Client` (`neatlogs.workflow_name`; span `neatlogs.workflow.name` cannot override it) | `2–25` stable labels/project (`"Support Copilot"`) |
+| **Session title** | Optional conversation label | Root `neatlogs.session.name` + immutable `neatlogs.session.id` (`parentSessionId` / `ParentSessionID` where supported) | PII-safe, `<= 255` scalars; **never** raw user prompts |
+| **Trace title** | Distinct title per **turn/run** | Root `span.name` | e.g. `"Billing inquiry #4821 · Turn 2"` — **never** echo `workflow_name` or bare `"turn"` |
 
-> **Never equate root `span.name` with `neatlogs.workflow.name`.** The span name distinguishes individual turns/runs; `neatlogs.workflow.name` groups them under one stable feature bucket. If a feature only renames the root without setting `neatlogs.workflow.name`, it stays under the single `init()` default workflow.
+> **Renaming the root or setting span `neatlogs.workflow.name` never overrides an active SDK `init()` workflow** — only activating a feature `Client` changes it.
 
 ## Pattern per language
 
-Open the root at the first line of the feature's work, set a distinct per-turn/per-run trace title as `span.name`, override `neatlogs.workflow.name` to the feature bucket, and optionally pass PII-safe `neatlogs.session.name` (`<= 255` scalars):
+Create each client once at startup only when `NEATLOGS_API_KEY` is set (tracing stays optional), pass `endpoint` explicitly (clients do not read `NEATLOGS_ENDPOINT` in every SDK version), activate at entry, bind identity + per-turn `WORKFLOW` root + PII-safe `neatlogs.session.name`, and shut down with the process.
 
 ### Python
 
 ```python
-import neatlogs
+import contextlib, os, neatlogs
 
-neatlogs.init(api_key=..., workflow_name="AI Service")  # process-wide fallback
+neatlogs.init(api_key=os.getenv("NEATLOGS_API_KEY"), workflow_name="AI Service")
+copilot = (
+    neatlogs.Client(
+        api_key=os.environ["NEATLOGS_API_KEY"],
+        endpoint=os.environ.get("NEATLOGS_ENDPOINT", "https://ingest.neatlogs.com"),
+        workflow_name="Support Copilot",
+    ) if os.getenv("NEATLOGS_API_KEY") else None
+)
 
 @app.post("/copilot/chat")
 async def copilot_chat(req):
-    safe_title = req.safe_topic[:255]  # safe metadata, never raw prompt
-    with neatlogs.identify(session_id=req.session_id, end_user_id=req.user_id):
-        with neatlogs.trace(f"{safe_title} · Turn {req.turn}", kind="WORKFLOW") as root:
-            root.set_attribute("neatlogs.workflow.name", "Support Copilot")
-            root.set_attribute("neatlogs.session.name", safe_title)
-            return await run_copilot(req)
+    title = req.safe_topic[:255]  # safe metadata, never raw prompt
+    with copilot.activate() if copilot else contextlib.nullcontext():
+        with neatlogs.identify(session_id=req.session_id, end_user_id=req.user_id):
+            with neatlogs.trace(f"{title} · Turn {req.turn}", kind="WORKFLOW") as root:
+                root.set_attribute("neatlogs.session.name", title)
+                return await run_copilot(req)
+# shutdown: if copilot: copilot.shutdown()
 ```
 
 ### TypeScript
 
 ```typescript
-import { trace } from 'neatlogs';
+import { Client, trace } from 'neatlogs';
 
-const safeTitle = Array.from(req.safeTopic).slice(0, 255).join('');
-await trace(
-  {
-    name: `${safeTitle} · Turn ${req.turn}`,
-    kind: 'WORKFLOW',
-    sessionId: req.sessionId,
-    endUserId: req.userId,
-    attributes: {
-      'neatlogs.workflow.name': 'Support Copilot',
-      'neatlogs.session.name': safeTitle,
+const copilot = process.env.NEATLOGS_API_KEY
+  ? new Client({
+      apiKey: process.env.NEATLOGS_API_KEY,
+      endpoint: process.env.NEATLOGS_ENDPOINT ?? 'https://ingest.neatlogs.com',
+      workflowName: 'Support Copilot',
+    })
+  : undefined;
+
+const title = Array.from(req.safeTopic).slice(0, 255).join('');
+const runTurn = () =>
+  trace(
+    {
+      name: `${title} · Turn ${req.turn}`, kind: 'WORKFLOW',
+      sessionId: req.sessionId, parentSessionId: req.parentSessionId, endUserId: req.userId,
+      attributes: { 'neatlogs.session.name': title },
     },
-  },
-  async () => runCopilot(req),
-);
+    async () => runCopilot(req),
+  );
+const result = await (copilot ? copilot.activate(runTurn) : runTurn());
+// shutdown: await copilot?.shutdown();
 ```
 
 ### Go
 
 ```go
-import "go.opentelemetry.io/otel/attribute"
-
+copilot, err := neatlogs.NewClient(ctx, neatlogs.Config{
+    APIKey: os.Getenv("NEATLOGS_API_KEY"), Endpoint: os.Getenv("NEATLOGS_ENDPOINT"), WorkflowName: "Support Copilot",
+})
+if err != nil { copilot = nil } // tracing stays optional
+defer func() { if copilot != nil { _ = copilot.Shutdown(context.Background()) } }()
+if copilot != nil { ctx = copilot.Context(ctx) }
 runes := []rune(req.SafeTopic) // safe metadata, never raw prompt
-safeTitle := string(runes[:min(len(runes), 255)])
+title := string(runes[:min(len(runes), 255)])
 turnCtx := neatlogs.Identify(ctx, neatlogs.IdentifyOptions{
-    SessionID: req.SessionID,
-    EndUserID: req.UserID,
+    SessionID: req.SessionID, ParentSessionID: req.ParentSessionID, EndUserID: req.UserID,
 })
 turnCtx, root, end := neatlogs.StartSpan(
-    turnCtx,
-    fmt.Sprintf("%s · Turn %d", safeTitle, req.Turn),
-    "workflow",
-    attribute.String("neatlogs.workflow.name", "Support Copilot"),
-    attribute.String("neatlogs.session.name", safeTitle),
+    turnCtx, fmt.Sprintf("%s · Turn %d", title, req.Turn), "workflow",
+    attribute.String("neatlogs.session.name", title),
 )
-defer end()
-_ = root
+defer end(); _ = root
 ```
 
-## Choosing workflow boundaries
+## Boundaries & Completion gate
 
-Create one workflow bucket (`2–25`/project) for each distinct product feature, trigger type (synchronous API vs. background queue), or worker job. Never put request IDs, user IDs, file paths, or environment names in `neatlogs.workflow.name` — use tags for environment/version and `identify()` for sessions/end-users.
+Keep `2–25` workflow buckets/project (one per product feature, trigger, or worker job); never put request/user IDs, paths, or env names in workflow names (use tags and `identify()`).
 
-## Completion gate
-
-1. Show every build, test, restart, and workflow command and obtain explicit user approval before running it.
-2. Restart the process that loads the changed boundaries and exercise each changed workflow entry point with safe representative input.
-3. Verify every workflow through [`references/cli-readability-gate.md`](references/cli-readability-gate.md) (`neatlogs-cli` `0.3.0` with `--credential-source profile` or `NEATLOGS_TOKEN` — never send `nli_*` ingest keys to CLI reads) or the dashboard: distinct workflow buckets, distinct per-turn trace titles, single meaningful root, and zero duplicate spans.
-4. Do not infer success from installation, local logs, exporter flush, or HTTP acceptance. If any workflow cannot be inspected, report its blocker and leave verification incomplete.
-
-Keep credentials in the process environment only (never in commands, files, or output), run only approved idempotent checks without legacy marker-discovery, and provide rollback/manual recovery steps instead of claiming completion on failure.
+1. Show every build, test, restart, and workflow command and get explicit user approval before running it.
+2. Restart the process loading the changed clients and exercise each changed workflow entry point with safe representative input.
+3. Verify every workflow via [`references/cli-readability-gate.md`](references/cli-readability-gate.md) (`neatlogs-cli` `0.4.0` with `--credential-source profile` or `NEATLOGS_TOKEN` — never `nli_*` keys) or the dashboard: distinct workflow buckets, distinct per-turn titles, single meaningful root, zero duplicate spans.
+4. Never infer success from installation, logs, exporter flush, or HTTP 2xx; keep credentials in process env only, run only approved idempotent checks without legacy marker-discovery, and give rollback/manual recovery steps on failure.

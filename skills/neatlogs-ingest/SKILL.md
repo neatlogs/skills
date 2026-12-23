@@ -7,9 +7,9 @@ description: Use when sending traces to Neatlogs from a language without a suppo
 
 Choose the transport before changing code (after completing the read-only [Phase 0 repo scan](references/phase-0-repo-scan.md) and [6-level naming blueprint](references/naming-6-level-contract.md)):
 
-1. For Python, TypeScript/Node.js, or Go, use the corresponding Neatlogs SDK skill unless the user explicitly requests a direct transport.
-2. For any other language, default to the dependency-free HTTP ingest endpoint `POST https://ingest.neatlogs.com/v1/trace`. Read [`references/http-ingest.md`](references/http-ingest.md).
-3. If the application already emits OpenTelemetry spans or uses an OpenTelemetry Collector, it may send OTLP over gRPC instead. Read [`references/grpc-ingest.md`](references/grpc-ingest.md).
+1. If the selected workflow already emits OpenTelemetry, retain that capture and route its exporter or Collector to NeatLogs. Read [`references/grpc-ingest.md`](references/grpc-ingest.md) for OTLP and its key configuration.
+2. For Python, TypeScript/Node.js, or Go, use the corresponding NeatLogs SDK skill when it covers the selected workflow.
+3. Use the direct HTTP API at `POST /v1/trace` when the selected path needs direct JSON ingest. Read [`references/http-ingest.md`](references/http-ingest.md).
 
 Keep the endpoints distinct:
 
@@ -42,7 +42,7 @@ lifecycle.
 
 Verify the exact resulting trace through the target project's normal product
 trace view or [`references/cli-readability-gate.md`](references/cli-readability-gate.md)
-(`neatlogs-cli` `0.3.0` with `--credential-source profile` or `NEATLOGS_TOKEN` —
+(`neatlogs-cli` `0.4.0` with `--credential-source profile` or `NEATLOGS_TOKEN` —
 never send `nli_*` ingest keys to CLI reads). Require a finalized trace with one
 meaningful root, the expected semantic hierarchy, and no duplicate operations.
 For full Public API usage, see the separate `neatlogs-public-api-cli` skill; its

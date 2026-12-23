@@ -1,4 +1,4 @@
-# OTel Isolation, Trace Output & Sessions (`neatlogs-ts`)
+# OTel Isolation, Trace Input/Output & Sessions (`neatlogs-ts`)
 
 ## OTel Isolation
 
@@ -21,15 +21,20 @@ await extractTraceContext(request.headers, () =>
 
 ---
 
-## Trace Output
+## Trace Input and Output
 
-`setTraceOutput(value)` stamps `neatlogs.trace.output` on the active trace's ROOT span, so the dashboard shows a meaningful output instead of a raw status object (e.g. an agent that suspends awaiting input). No-op outside a trace; never throws.
+`setTraceInput(value)` and `setTraceOutput(value)` set what the trace shows as its INPUT and OUTPUT, on the ROOT span. Use them when the app's own arguments or result are not readable, such as a request object or a status object. Pass the user's message, not the whole payload.
+
+They work inside `trace()`, inside `span()` functions, in LangGraph nodes traced by `langchainHandler()`, and in OpenAI Agents tools and guardrails traced by `openaiAgentsProcessor()`. Outside a running trace they do nothing and never throw, so call them before the run ends, not after it returns.
+
+`setTraceInput`, and both of them inside LangGraph or OpenAI Agents callbacks, need an SDK version that exports `setTraceInput`. Check the installed package first; if it does not, wrap the run in `trace()` and use `setTraceOutput` there.
 
 ```typescript
-import { trace, setTraceOutput } from 'neatlogs';
+import { trace, setTraceInput, setTraceOutput } from 'neatlogs';
 await trace({ name: 'Onboarding plan · Turn 1', kind: 'WORKFLOW', sessionId }, async () => {
-  const plan = await proposePlan();
-  setTraceOutput(plan.title); // show the plan, not the raw status object
+  setTraceInput(request.message); // the question, not the whole request
+  const plan = await proposePlan(request);
+  setTraceOutput(plan.title); // the plan, not the raw status object
 });
 ```
 
