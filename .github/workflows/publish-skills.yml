@@ -122,7 +122,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Plugin-only skills (contracts/plugin-only-skills.json) need sibling skills and the plugin's MCP.
+          # Only the public skills in skills/. Preview skills live in plugins/neatlogs/skills.
           python scripts/validate-skills.py --list-standalone > "$RUNNER_TEMP/standalone-skills.txt"
           test -s "$RUNNER_TEMP/standalone-skills.txt"
           cd skills

@@ -26,7 +26,7 @@ A detection checks new traces and records each match. Follow [product actions](.
    `classifier` and `decision` run a model on each target. Prefer the others when they can do the job.
 
 4. **Choose what it runs on:** the trace, the session, or spans of a given type or name. Use the session only when the behavior needs several turns.
-5. **Preview it** on up to 7 days. Read the matches and some of the non-matches. Check `evaluated`, `failed`, `skipped` and `countComplete` before you quote a rate: zero matches out of zero evaluated proves nothing. Adjust and preview again until both examples come out right.
+5. **Preview it** on up to 7 days. For `classifier` and `decision`, first say how many traces or spans the model will read and that it uses AI credits, and get a yes. Read the matches and some of the non-matches. Check `evaluated`, `failed`, `skipped` and `countComplete` before you quote a rate: zero matches out of zero evaluated proves nothing. Adjust and preview again until both examples come out right.
 6. **Show the rule and the preview result, then create it.** Creation needs a group, so list the groups and pick the fitting one. A new detection is active by default. Send `isActive: false` if the user wants to review it first.
 
 An active detection checks new traces and also re-checks about the last 14 days, both when it is created and when its rule changes. Say so before you ask for a yes, because `classifier` and `decision` use AI credits for it. For a longer period, offer a backfill with a clear limit on days, traces and budget.

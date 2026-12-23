@@ -3,8 +3,10 @@
 Use this to sort each difference between what the app sent and what NeatLogs shows into one of three buckets:
 
 - **Expected:** processing does this by design. Nothing to fix.
-- **Gap:** the instrumentation didn't send what the trace needs. Fix the capture point.
+- **Gap:** the instrumentation didn't send what the trace needs. Fix the capture point once the code on that path confirms it.
 - **Processing issue:** correct data was received and then lost or changed. Report it with the evidence. Leave the app's code alone.
+
+A difference alone does not say which of the last two it is. Until separate evidence from the same run does, report it as undetermined and change nothing.
 
 ## 1. How received attributes map onto a span
 

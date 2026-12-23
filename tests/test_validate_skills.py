@@ -355,13 +355,36 @@ def test_set_group_version_updates_every_file_in_the_group(tmp_path: Path) -> No
     assert {value for _, value in group_versions(tmp_path, "skills")} == {"9.8.7"}
 
 
+def test_public_installs_load_only_the_public_skills() -> None:
+    """Public marketplace entries use the repository root, whose manifest loads all of skills/."""
+    public = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text())["plugins"]
+    assert {entry["source"] for entry in public} == {"."} and not any("skills" in entry for entry in public)
+    assert json.loads((ROOT / ".claude-plugin/plugin.json").read_text())["skills"] == "./skills"
+    loaded = {path.parent.name for path in (ROOT / "skills").glob("*/SKILL.md")}
+    assert loaded and all(name.startswith("neatlogs-") for name in loaded)
+    assert {"setup", "verify", "maintain", "incidents"} <= VALIDATOR.plugin_only_skills()
+
+
+def test_preview_skill_in_the_public_folder_is_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    public, plugin = tmp_path / "skills", tmp_path / "plugin"
+    for folder in (public / "neatlogs-py", public / "setup", plugin / "setup"):
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text("x")
+    (plugin / "neatlogs-py").symlink_to(public / "neatlogs-py")
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", public)
+    monkeypatch.setattr(VALIDATOR, "PLUGIN_SKILLS_DIR", plugin)
+    errors: list[str] = []
+    VALIDATOR.validate_plugin_skills(errors)
+    assert any("skills/setup: a preview skill" in error for error in errors)
+
+
 def test_standalone_packages_exclude_plugin_only_skills() -> None:
     standalone = set(VALIDATOR.standalone_skills())
     plugin_only = VALIDATOR.plugin_only_skills()
     assert standalone and not standalone & plugin_only
     for name in standalone:
         assert not VALIDATOR.links_outside(ROOT / "skills" / name), name
-    assert VALIDATOR.links_outside(ROOT / "skills" / "setup")
+    assert VALIDATOR.links_outside(ROOT / "plugins/neatlogs/skills/verify")
 
 
 def test_codex_manifests_match_the_published_agent_plugin_schemas() -> None:

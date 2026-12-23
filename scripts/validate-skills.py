@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import sys
 from pathlib import Path
@@ -28,8 +29,8 @@ AWS_ACCESS_KEY = re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")
 CONTRACT_DIR = ROOT / "contracts" / "v2"
 DOCTOR_CONTRACT_DIR = ROOT / "contracts" / "doctor" / "v2"
 SUPPORT_MANIFEST = ROOT / "contracts" / "launch-support-manifest.json"
-PLUGIN_ONLY_SKILLS = ROOT / "contracts" / "plugin-only-skills.json"
 PLUGIN_DIR = ROOT / "plugins" / "neatlogs"
+PLUGIN_SKILLS_DIR = PLUGIN_DIR / "skills"
 PREVIEW_DIR = ROOT / "preview"
 SCHEMA_DIR = ROOT / "contracts" / "schemas"
 
@@ -384,7 +385,6 @@ def validate_plugin_metadata(skill_names: set[str], errors: list[str]) -> None:
                 errors.append(f"neatlogs plugin version {expected_version!r} is not x.y.z")
             if (
                 entry.get("source") != "./plugins/neatlogs"
-                or (source / "skills").resolve() != ROOT / "skills"
                 or not {"setup", "verify"} <= skill_names
                 or not (source / ".mcp.json").is_file()
             ):
@@ -843,7 +843,12 @@ def validate_publishing_workflow(errors: list[str]) -> None:
 
 
 def plugin_only_skills() -> set[str]:
-    return set(json.loads(PLUGIN_ONLY_SKILLS.read_text(encoding="utf-8"))["skills"])
+    """Skills that ship only inside the unified plugin.
+
+    They live in the plugin's own folder. Every public marketplace entry loads the whole root
+    skills/ folder, so a preview skill placed there would reach existing installs.
+    """
+    return {path.name for path in PLUGIN_SKILLS_DIR.iterdir() if path.is_dir() and not path.is_symlink()}
 
 
 def links_outside(skill_dir: Path) -> set[str]:
@@ -852,32 +857,34 @@ def links_outside(skill_dir: Path) -> set[str]:
     for path in skill_dir.rglob("*.md"):
         for target in MARKDOWN_LINK.findall(path.read_text(encoding="utf-8")):
             resolved = local_link_target(path, target)
-            if resolved is not None and not resolved.resolve().is_relative_to(skill_dir.resolve()):
-                outside.add(str(resolved.resolve().relative_to(SKILLS_DIR.resolve())))
+            if resolved is not None and not resolved.is_relative_to(skill_dir.resolve()):
+                outside.add(os.path.relpath(resolved, ROOT.resolve()))
     return outside
 
 
 def standalone_skills() -> list[str]:
-    """Skill folders published as standalone ZIPs and listed in the skill menu."""
-    excluded = plugin_only_skills()
-    return sorted(
-        path.name for path in SKILLS_DIR.iterdir()
-        if path.is_dir() and (path / "SKILL.md").is_file() and path.name not in excluded
-    )
+    """Public skill folders, published as standalone ZIPs and listed in the skill menu."""
+    return sorted(path.name for path in SKILLS_DIR.iterdir() if (path / "SKILL.md").is_file())
 
 
 def validate_standalone_boundaries(errors: list[str]) -> None:
-    listed = plugin_only_skills()
-    skills = {path.name for path in SKILLS_DIR.iterdir() if (path / "SKILL.md").is_file()}
-    for name in sorted(listed - skills):
-        errors.append(f"{PLUGIN_ONLY_SKILLS.relative_to(ROOT)}: {name!r} is not a skill")
-    for name in sorted(skills - listed):
+    for name in standalone_skills():
         outside = links_outside(SKILLS_DIR / name)
         if outside:
-            errors.append(
-                f"skills/{name}: a standalone ZIP would omit {sorted(outside)}; list it in "
-                f"{PLUGIN_ONLY_SKILLS.relative_to(ROOT)} or bundle what it needs"
-            )
+            errors.append(f"skills/{name}: a standalone ZIP would omit {sorted(outside)}; bundle what it needs")
+
+
+def validate_plugin_skills(errors: list[str]) -> None:
+    """The plugin holds its own skills plus a link to every public one, and none of its own are public."""
+    public = set(standalone_skills())
+    linked = {path.name for path in PLUGIN_SKILLS_DIR.iterdir() if path.is_symlink()}
+    for name in sorted(public ^ linked):
+        errors.append(f"plugins/neatlogs/skills/{name}: link exactly the skills in skills/")
+    for name in sorted(linked & public):
+        if (PLUGIN_SKILLS_DIR / name).resolve() != (SKILLS_DIR / name).resolve():
+            errors.append(f"plugins/neatlogs/skills/{name}: must link to skills/{name}")
+    for name in sorted(public & plugin_only_skills()):
+        errors.append(f"skills/{name}: a preview skill in skills/ would reach every public install")
 
 
 def validate_version_groups(errors: list[str]) -> None:
@@ -904,8 +911,7 @@ def validate_preview_plugin(skill_names: set[str], errors: list[str]) -> None:
     if [entry.get("source") for entry in preview.get("plugins", [])] != ["./neatlogs"] or \
             [entry.get("source") for entry in codex.get("plugins", [])] != [{"source": "local", "path": "./neatlogs"}]:
         errors.append("preview marketplaces must each list only ./neatlogs")
-    if (PLUGIN_DIR / "skills").resolve() != SKILLS_DIR.resolve():
-        errors.append("plugins/neatlogs/skills must point at the shared skills; the preview build copies them")
+    validate_plugin_skills(errors)
     if not {"setup", "verify"} <= skill_names:
         errors.append("the unified plugin needs the setup and verify skills")
     claude = json.loads((PLUGIN_DIR / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
@@ -933,7 +939,7 @@ def main() -> int:
         return 0
     errors: list[str] = []
     names: list[str] = []
-    for skill_dir in sorted(path for path in SKILLS_DIR.iterdir() if path.is_dir()):
+    for skill_dir in sorted(path for path in PLUGIN_SKILLS_DIR.iterdir() if path.is_dir()):
         name = validate_skill(skill_dir, errors)
         if name:
             names.append(name)

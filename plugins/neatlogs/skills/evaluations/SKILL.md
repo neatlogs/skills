@@ -16,11 +16,11 @@ Use an evaluator to score a few traces now. Use an evaluation for a set of trace
 
 1. List the evaluators and reuse one that measures the same thing.
 2. For a new one, agree on what good and bad mean, using real traces of both. Judge one quality per output field and prefer pass or fail or a few named choices over a 1–10 score. Use code when the check is exact, such as valid JSON.
-3. Preview the draft on a known good and a known bad trace. If it gets either wrong, fix the instructions before saving.
+3. Preview the draft on a known good and a known bad trace. An AI preview uses credits, so show those two traces and get a yes before the first one. If it gets either wrong, fix the instructions before saving.
 4. Create it, then start a run with a trace ID, and a span ID to judge one step.
 5. Read the run until `status` is `succeeded`, `failed` or `cancelled`. Report the score with its reasoning. A failed run is not a failing score.
 
-AI evaluator previews and runs use credits. Confirm the number of traces before you start more than a few.
+Every AI evaluator preview, test and run uses credits, including the first. Before it, confirm which traces, how many, and that credits are used. A code evaluator uses none.
 
 ## Run an evaluation
 
