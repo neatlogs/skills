@@ -141,11 +141,11 @@ the dashboard. A controlled probe is not proof of the real workflow.
 
 For terminal readback, follow [`references/cli-readability-gate.md`](references/cli-readability-gate.md),
 the `neatlogs-public-api-cli` skill, or https://docs.neatlogs.com/cli. Use
-`neatlogs-cli` `>= 0.3.0` with an explicit dashboard host, OAuth profile or
+`neatlogs-cli` `>= 0.4.0` with an explicit dashboard host, OAuth profile or
 service-token selection (`--credential-source`), and project discovery before
 project-scoped reads. Keep the SDK key available to the app; it must not
 override CLI authentication. Confirm `neatlogs --version` before running
-`0.3.0` commands (`sessions list`, `sessions get`, `traces context`).
+`0.4.0` commands (`sessions list`, `sessions get`, `traces context`).
 
 ## Completion gate
 
@@ -161,7 +161,7 @@ After local Doctor passes and the requested instrumentation is in place:
    read path, verify that exact run is finalized, has one meaningful root and
    the expected semantic hierarchy, and contains no duplicate operation spans.
    Follow [`references/cli-readability-gate.md`](references/cli-readability-gate.md)
-   (`neatlogs-cli` `0.3.0` with `--credential-source profile` or `NEATLOGS_TOKEN`
+   (`neatlogs-cli` `0.4.0` with `--credential-source profile` or `NEATLOGS_TOKEN`
    — never send `nli_*` ingest keys to CLI reads; report `blocked` waiting on human
    OAuth login if only an SDK key exists).
 
@@ -177,7 +177,7 @@ rollback/manual recovery instructions without claiming completion.
 
 - Phase 0 pre-edit scan (`file:line` census, `A1–A8`, exclusions) → [`references/phase-0-repo-scan.md`](references/phase-0-repo-scan.md)
 - 6-level semantic naming contract & `neatlogs.session.name` passthrough → [`references/naming-6-level-contract.md`](references/naming-6-level-contract.md)
-- Post-instrumentation CLI readability gate (`neatlogs-cli` `0.3.0`) → [`references/cli-readability-gate.md`](references/cli-readability-gate.md)
+- Post-instrumentation CLI readability gate (`neatlogs-cli` `0.4.0`) → [`references/cli-readability-gate.md`](references/cli-readability-gate.md)
 - Build the component inventory BEFORE instrumenting → [`references/understand-first.md`](references/understand-first.md)
 - Sessions & end-users (group multi-turn conversations, per-customer analytics) → `references/sessions-and-end-users.md`
 - Span kinds and when to use each → `references/span-kinds.md`
