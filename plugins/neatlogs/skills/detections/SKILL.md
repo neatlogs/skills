@@ -19,19 +19,14 @@ A detection checks new traces and records each match. Follow [product actions](.
 
 ## Offer one yourself
 
-While you read traces, offer a detection when no existing one covers the problem and either is true:
-
-- at least 20 traces show the same problem, counted with a search, not guessed; or
-- one trace shows something clearly serious, such as leaked personal data or an unsafe answer.
-
-Offer at most once per session. Choose every setting yourself and ask one question the user can answer with yes:
+[When to offer](../setup/references/product-actions.md#offer-the-next-piece) is shared. For a detection it looks like this:
 
 > 24 of this week's 310 answers promise a refund date, and no detection catches this. Want me to create one?
 > **Promises a refund date** · Negative · checks each whole trace
 > Uses AI credits: a test on 50 recent traces, then the last 14 days (about 600 traces) and every new one.
 > Yes / Change something / No
 
-The numbers are examples: count the real traces, or say you don't know. Leave out the credits line for types that run no model. After a yes, follow the steps below from the preview. The yes covers creating it if the preview catches what you described and little else. If it does not, show the result and ask again.
+The numbers are examples: count the real traces, or say you don't know. Leave out the credits line for types that run no model. After a yes, start from the preview below, and create it if the preview catches what you described and little else.
 
 ## Create one
 
@@ -79,4 +74,4 @@ An active detection checks new traces and also re-checks about the last 14 days,
 
 ## Next
 
-Offer an [alert](../alerts/SKILL.md) when someone must know about a match quickly.
+Right after you create one, [offer the alert for it](../alerts/SKILL.md#offer-one-with-a-detection).

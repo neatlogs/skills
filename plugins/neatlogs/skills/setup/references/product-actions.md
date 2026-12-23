@@ -15,6 +15,26 @@ Explain these in one line, the first time the user needs one:
 - **Project:** where one app's data lives. **Workflow:** one feature of that app.
 - **Trace:** one run of a workflow. **Span:** one step in it. **Session:** the traces of one conversation.
 
+## How the pieces connect
+
+A [trace](../../traces/SKILL.md) is what happened. A [detection](../../detections/SKILL.md) spots a behavior in traces. An [alert](../../alerts/SKILL.md) tells people when a detection matches or a number crosses a limit. An [incident](../../incidents/SKILL.md) groups traces with the same problem. A [dataset](../../datasets/SKILL.md) keeps traces as test cases, an [evaluation](../../evaluations/SKILL.md) judges answers, and an [experiment](../../experiments/SKILL.md) proves a fix on them.
+
+## Offer the next piece
+
+Offer it yourself when you see the need. The user should not have to know it exists.
+
+| You see | Offer |
+|---|---|
+| No detection covers a problem that at least 20 traces share (count with a search, do not guess), or that is clearly serious even once, such as leaked personal data | a detection |
+| A detection that catches a real problem and has no active alert, or that you just created | an alert |
+| An alert that fires far more than the others, or did not arrive | the one fix for it |
+| A workflow that normally runs has stopped sending traces | an alert for missing data |
+| A fix that needs proof | a dataset and an experiment |
+
+- Make each kind of offer at most once per session, after you answered what the user asked.
+- Choose every setting yourself and check first that it can work. Ask one question the user can answer with yes: a short reason with real numbers, the name and settings in one line, what it costs if it uses AI credits, then **Yes / Change something / No**.
+- A yes covers exactly what you showed. Ask again if the result or cost turns out different.
+
 ## Read
 
 - Reading stored data needs no confirmation. **A preview, test or draft that runs a model is not a read,** even when the catalog marks its action as one. Before the first one, name the exact traces or cases, how many model calls it makes and that it uses AI credits, then get a yes. Ask again when the sample grows or the rule changes what it costs.
