@@ -37,7 +37,9 @@ Use one when the app cannot run here, or when the user wants NeatLogs to write a
    - GitHub access: it opens the page where the user installs the NeatLogs GitHub App. A connected personal GitHub account is not enough.
    - State `building`, `reading` or `github`: run the same command again to keep waiting.
    - State `failed`: read `error`, fix the cause in the repository and tell the user. The build uses the code on GitHub, so ask before you push, then run it again.
-3. **Start it** with the goal and a budget. It can spend up to that budget, so show both and get a yes. It reads the code for a few minutes first, and until then `experiments get` finds nothing: use `start --wait 5`, or `ready` with `--environment-id` and `--start-id`. NeatLogs then proposes a goal check and a test: show each and pass on the user's answer with `experiments decide`.
+3. **Start it** with the goal and a budget. It can spend up to that budget, so show both and get a yes. It reads the code for a few minutes first, and until then `experiments get` finds nothing: use `start --wait 5`, or `ready` with `--environment-id` and `--start-id`. To be asked before a test is used, pass `{"policy":{"agreeTest":"ask"}}` as `--input`.
+4. **Follow it** with `experiments get <id>`. When `needsYou` is set, show the user the cases and the scoring rule in plain words, then pass on their answer with `experiments decide`. First compare the rule with the app's own code: a rule that marks correct behavior as failing makes every result wrong, so suggest a change.
+5. **Check `appRunsOn`.** An experiment can run the app on NeatLogs' model instead of its own. Say so: a result on another model does not prove the app got better in production.
 
 To write the fix yourself, read its goal, the files you may change and its limits. Check the test contract, submit it, measure the original app, then submit candidates. `finalize` works only once, so pick the candidate first. The pull request needs its own yes.
 
@@ -62,8 +64,8 @@ Say how many cases are behind every result. A few cases show that a fix works on
 | Need | Action | CLI |
 |---|---|---|
 | List all | `get_api_v1_public_experiments` | `experiments list` |
-| Read one your app ran | `get_api_v1_public_local_experiments_experimentId` | `experiments get` |
-| Read a sandbox one | `get_api_v1_public_sandbox_experiments_experimentId`, and its `_status` and `_report` | `experiments get --sandbox goal`, `status` or `report` |
+| Read any one | `get_api_v1_public_experiments` with `experimentId` | `experiments get` |
+| Read one you work on yourself | `get_api_v1_public_sandbox_experiments_experimentId`, and its `_status` and `_report` | `experiments get --sandbox goal`, `status` or `report` |
 | Create, add a round, save setup or decision | `post_api_v1_public_local_experiments`, and its `_experimentId_rounds` and `_experimentId_checkpoints` | `experiments create`, `round`, `checkpoint` |
 | Follow or end a run | `get_api_v1_public_runs_runId`, `post_api_v1_public_runs_runId_complete`, `post_api_v1_public_runs_runId_cancel` | `experiments run-status`, `run-end` |
 | Compare, grade again, pass or fail for CI | `get_api_v1_public_runs_runId_comparison`, `post_api_v1_public_runs_runId_regrade`, `post_api_v1_public_runs_runId_gate` | `experiments compare`, `regrade`, `gate` |
