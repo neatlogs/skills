@@ -29,7 +29,7 @@ Offer it yourself when you see the need. The user should not have to know it exi
 | A detection that catches a real problem and has no active alert, or that you just created | an alert |
 | An alert that fires far more than the others, or did not arrive | the one fix for it |
 | A workflow that normally runs has stopped sending traces | an alert for missing data |
-| A fix that needs proof | a dataset and an experiment |
+| A detection, incident or cost problem whose likely cause is in this repository, or a fix you just made for one | an experiment that proves the fix on failing and working cases |
 
 - Make each kind of offer at most once per session, after you answered what the user asked.
 - Choose every setting yourself and check first that it can work. Ask one question the user can answer with yes: a short reason with real numbers, the name and settings in one line, what it costs if it uses AI credits, then **Yes / Change something / No**.

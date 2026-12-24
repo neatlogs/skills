@@ -1,11 +1,15 @@
 ---
 name: experiments
-description: Prove that a change to an AI app is better before shipping it, with NeatLogs experiments. Use when the user wants to compare two prompts, models or versions, check that a fix works and breaks nothing else, run a regression test or CI gate on an AI app, or have NeatLogs test a fix in a sandbox and open a pull request.
+description: Prove that a change to an AI app is better before shipping it, with NeatLogs experiments. Use when the user wants to compare two prompts, models or versions, check that a fix works and breaks nothing else, run a regression test or CI gate on an AI app, or have NeatLogs test a fix in a sandbox and open a pull request. Also for what experiments exist, who started them and whether they helped, and for where to run one or adding a runner.
 ---
 
 # NeatLogs experiments
 
 An experiment runs the current app (A) and a changed one (B) on the same cases, with the same checks. On this machine, the user's app produces the answers and NeatLogs grades them. Follow [product actions](../setup/references/product-actions.md).
+
+## Answer questions about them
+
+`experiments list` shows every experiment as the website does: status, who started it, rounds, result and date. For "did it improve?", open the experiment and compare its last finished run with the baseline. Say how many cases it is based on and which ones newly fail. No result yet means not proven, not failed.
 
 ## Before you run anything
 
@@ -21,11 +25,28 @@ An experiment runs the current app (A) and a changed one (B) on the same cases, 
 3. Run A before you edit the code, then make the change and run B with the same cases, trials and checks.
 4. Compare B with A. Read the cases that newly fail, not only the average.
 
-More detail on source capture, retries and saving rounds is in [local testing](../neatlogs-local-testing/SKILL.md). It describes the older CLI, so take the method from there and the commands from this page.
+More detail on source capture, retries and saving rounds is in [local testing](../neatlogs-local-testing/SKILL.md). Take the method from there and the commands from this page.
 
-## Or in a NeatLogs sandbox
+## Or in a sandbox
 
-List the environments first. If the project has none, the user sets one up on the website, because it needs their repository and secrets. Starting an experiment spends money up to its budget, so show the goal and budget and get a yes. NeatLogs then proposes a goal check and a test: show both and pass on the user's decision. To work on an existing experiment, read its goal, the files you may change, and its limits. Check the test contract before you submit it, measure the original app, then submit candidates. `finalize` uses the held-out cases, and that works only once, so pick the candidate first. Opening the pull request needs a separate yes.
+Use one when the app cannot run here, or when the user wants NeatLogs to write and test the fix.
+
+1. **Check `experiments ready`.** Fix what is missing, one item at a time, then check again:
+   - GitHub: give `connectUrl`. The user approves it in the browser.
+   - No environment: give `newEnvironmentUrl`. The user picks the repository and branch and enters secrets there, never in the chat.
+   - `canRun` or `canAddRunner` is false: say which project role is needed and who can give it.
+2. **Settle where it runs.** An environment's `runsIn` decides. Suggest the Neatlogs sandbox unless something speaks against it, such as code or data that must stay with the user.
+3. **Start it** with the goal and a budget. It can spend up to that budget, so show both and get a yes. NeatLogs then proposes a goal check and a test: show each and pass on the user's answer with `experiments decide`.
+
+To write the fix yourself, read its goal, the files you may change and its limits. Check the test contract, submit it, measure the original app, then submit candidates. `finalize` works only once, so pick the candidate first. The pull request needs its own yes.
+
+### The user's own runner
+
+A runner is a machine that runs the experiments. Recommend one place and at most one alternative, starting from what the user already has: Docker here, or a cloud account among the available `places`. Check current prices on the provider's site and link them.
+
+- **On this machine, or another one signed in to NeatLogs:** `experiments add-runner --name <name>`, after a yes. It says what is missing, or adds and starts the runner, which runs until stopped.
+- **A new account or a paid server:** the user signs up, sets the password and pays. Create a server only after they agree to its cost, and offer to remove it when the experiment is done.
+- Then the user sets the environment's "Runs in" to that runner on its page. Check `ready` again.
 
 ## Decide
 
@@ -33,30 +54,24 @@ List the environments first. If the project has none, the user sets one up on th
 - **Trade-off:** it improves the goal but costs more, is slower or breaks something. Show both sides and let the user choose.
 - **Not proven:** too few cases, unfinished grading or failed runs. Say so. A failed grader is not a failing answer.
 
-Quote the number of cases behind every result. A few cases can show that a fix works on them, not how often it works.
+Say how many cases are behind every result. A few cases show that a fix works on them, not how often it works.
 
 ## Actions
 
 | Need | Action | CLI |
 |---|---|---|
-| List or read experiments | `get_api_v1_public_local_experiments`, `get_api_v1_public_local_experiments_experimentId` | `experiments list`, `experiments get` |
-| Create an experiment | `post_api_v1_public_local_experiments` | `experiments create` |
-| Add a round | `post_api_v1_public_local_experiments_experimentId_rounds` | `experiments round` |
-| Save setup or decision | `post_api_v1_public_local_experiments_experimentId_checkpoints` | `experiments checkpoint` |
-| Follow a run | `get_api_v1_public_runs_runId` | `experiments run-status` |
-| Compare with a baseline | `get_api_v1_public_runs_runId_comparison` | `experiments compare` |
-| Grade again | `post_api_v1_public_runs_runId_regrade` | `experiments regrade` |
-| Pass or fail for CI | `post_api_v1_public_runs_runId_gate` | `experiments gate` |
-| Environments, and starting an experiment | `get_api_v1_public_sandbox_environments`, `post_api_v1_public_sandbox_environments_environmentId_experiments` | `experiments environments`, `experiments start` |
-| Pause, resume or stop | `post_api_v1_public_sandbox_experiments_experimentId_control` | `experiments pause`, `experiments resume`, `experiments stop` |
-| Decide on the goal check and the test | `post_api_v1_public_sandbox_experiments_experimentId_goal_check`, `post_api_v1_public_sandbox_experiments_experimentId_test_decision` | `experiments decide-goal`, `experiments decide-test` |
-| Code each attempt ran | `get_api_v1_public_sandbox_experiments_experimentId_rounds_round_changes` | `experiments changes` |
-| Delete one | `delete_api_v1_public_sandbox_experiments_experimentId` | `experiments delete` |
-| Read a sandbox experiment | `get_api_v1_public_sandbox_experiments_experimentId`, `get_api_v1_public_sandbox_experiments_experimentId_status` | `experiments sandbox`, `experiments sandbox-status` |
-| Check or submit the contract | `post_api_v1_public_sandbox_experiments_experimentId_contract_validate`, `post_api_v1_public_sandbox_experiments_experimentId_contract` | `experiments contract` |
-| Measure the original | `post_api_v1_public_sandbox_experiments_experimentId_baseline` | `experiments baseline` |
-| Submit a candidate | `post_api_v1_public_sandbox_experiments_experimentId_candidates` | `experiments submit` |
-| Final test, evidence, pull request | `post_api_v1_public_sandbox_experiments_experimentId_finalize`, `get_api_v1_public_sandbox_experiments_experimentId_report`, `post_api_v1_public_sandbox_experiments_experimentId_pull_request` | `experiments finalize`, `experiments report`, `experiments pr` |
+| List all | `get_api_v1_public_experiments` | `experiments list` |
+| Read one your app ran | `get_api_v1_public_local_experiments_experimentId` | `experiments get` |
+| Read a sandbox one | `get_api_v1_public_sandbox_experiments_experimentId`, and its `_status` and `_report` | `experiments get --sandbox goal`, `status` or `report` |
+| Create, add a round, save setup or decision | `post_api_v1_public_local_experiments`, and its `_experimentId_rounds` and `_experimentId_checkpoints` | `experiments create`, `round`, `checkpoint` |
+| Follow or end a run | `get_api_v1_public_runs_runId`, `post_api_v1_public_runs_runId_complete`, `post_api_v1_public_runs_runId_cancel` | `experiments run-status`, `run-end` |
+| Compare, grade again, pass or fail for CI | `get_api_v1_public_runs_runId_comparison`, `post_api_v1_public_runs_runId_regrade`, `post_api_v1_public_runs_runId_gate` | `experiments compare`, `regrade`, `gate` |
+| Can it run, and where | `get_api_v1_public_sandbox_environments` | `experiments ready` |
+| Add a runner | CLI only | `experiments add-runner` |
+| Start, or pause, resume and stop | `post_api_v1_public_sandbox_environments_environmentId_experiments`, `post_api_v1_public_sandbox_experiments_experimentId_control` | `experiments start`, `control` |
+| Answer its goal check or test | `post_api_v1_public_sandbox_experiments_experimentId_goal_check`, `post_api_v1_public_sandbox_experiments_experimentId_test_decision` | `experiments decide` |
+| Work on it yourself | `post_api_v1_public_sandbox_experiments_experimentId_` with `contract_validate`, `contract`, `baseline`, `candidates`, `finalize` | `experiments contract`, `baseline`, `submit`, `finalize` |
+| Code of each attempt, pull request, delete | `get_api_v1_public_sandbox_experiments_experimentId_rounds_round_changes`, `post_api_v1_public_sandbox_experiments_experimentId_pull_request`, `delete_api_v1_public_sandbox_experiments_experimentId` | `experiments changes`, `pr`, `delete` |
 
 ## Next
 
