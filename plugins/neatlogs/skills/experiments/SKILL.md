@@ -1,6 +1,6 @@
 ---
 name: experiments
-description: Prove that a change to an AI app is better before shipping it, with NeatLogs experiments. Use when the user wants to compare two prompts, models or versions, check that a fix works and breaks nothing else, run a regression test or CI gate on an AI app, or have NeatLogs test a fix in a sandbox and open a pull request. Also for what experiments exist, who started them and whether they helped, and for where to run one or adding a runner.
+description: Prove that a change to an AI app is better before shipping it, with NeatLogs experiments. Start here for any experiment: when the user wants to test their bot, agent or app with one, compare two prompts, models or versions, check that a fix works and breaks nothing else, run a regression test or CI gate on an AI app, or have NeatLogs test a fix in a sandbox and open a pull request. Also for what experiments exist, who started them and whether they helped, and for where to run one or adding a runner.
 ---
 
 # NeatLogs experiments
@@ -31,11 +31,12 @@ More detail on source capture, retries and saving rounds is in [local testing](.
 
 Use one when the app cannot run here, or when the user wants NeatLogs to write and test the fix.
 
-1. **Check `experiments ready`.** Fix what is missing, one item at a time, then check again:
-   - GitHub: give `connectUrl`. The user installs the NeatLogs GitHub App for the organization, on the repositories to test. A connected personal GitHub account is not enough.
-   - No environment: give `newEnvironmentUrl`. The user picks the repository and branch and enters secrets there, never in the chat.
-   - `canRun` or `canAddRunner` is false: say which project role is needed and who can give it.
-2. **Settle where it runs.** An environment's `runsIn` decides. Suggest the Neatlogs sandbox unless something speaks against it, such as code or data that must stay with the user.
+1. **Check `experiments ready`.** With a ready environment for this repository, go to step 3. For one that failed, `--environment-id` shows why. If `canRun` or `canAddRunner` is false, say which project role is needed and who can give it.
+2. **Set the repository up** with `experiments setup`, run inside its clone. Without `--yes` it changes nothing and says what it would build and save. Tell the user, get a yes, then add `--yes`.
+   - Add `--env-file` for each file the app needs. Its values go straight to NeatLogs. Never open the file or ask for a value. When a key is missing, ask the user to put it in the file themselves.
+   - GitHub access: it opens the page where the user installs the NeatLogs GitHub App. A connected personal GitHub account is not enough.
+   - State `building`, `reading` or `github`: run the same command again to keep waiting.
+   - State `failed`: read `error`, fix the cause in the repository and tell the user. The build uses the code on GitHub, so ask before you push, then run it again.
 3. **Start it** with the goal and a budget. It can spend up to that budget, so show both and get a yes. NeatLogs then proposes a goal check and a test: show each and pass on the user's answer with `experiments decide`.
 
 To write the fix yourself, read its goal, the files you may change and its limits. Check the test contract, submit it, measure the original app, then submit candidates. `finalize` works only once, so pick the candidate first. The pull request needs its own yes.
@@ -46,7 +47,7 @@ Only for code or data that must stay with the user. A GitHub repository builds i
 
 - **On this machine, or another one signed in to NeatLogs:** `experiments add-runner --name <name>`, after a yes. It says what is missing, or adds and starts the runner, which runs until stopped.
 - **A new account or a paid server:** the user signs up, sets the password and pays. Create a server only after they agree to its cost, and offer to remove it when the experiment is done.
-- The user picks it when creating the environment: "Runs in", then "Your cloud". Check `ready` again.
+- Then set the repository up with `--runner <name>`. An existing environment must be removed on its page first.
 
 ## Decide
 
@@ -67,6 +68,7 @@ Say how many cases are behind every result. A few cases show that a fix works on
 | Follow or end a run | `get_api_v1_public_runs_runId`, `post_api_v1_public_runs_runId_complete`, `post_api_v1_public_runs_runId_cancel` | `experiments run-status`, `run-end` |
 | Compare, grade again, pass or fail for CI | `get_api_v1_public_runs_runId_comparison`, `post_api_v1_public_runs_runId_regrade`, `post_api_v1_public_runs_runId_gate` | `experiments compare`, `regrade`, `gate` |
 | Can it run, and where | `get_api_v1_public_sandbox_environments` | `experiments ready` |
+| Set up a repository | `post_api_v1_public_sandbox_environments` | `experiments setup` |
 | Add a runner | CLI only | `experiments add-runner` |
 | Start, or pause, resume and stop | `post_api_v1_public_sandbox_environments_environmentId_experiments`, `post_api_v1_public_sandbox_experiments_experimentId_control` | `experiments start`, `control` |
 | Answer its goal check or test | `post_api_v1_public_sandbox_experiments_experimentId_goal_check`, `post_api_v1_public_sandbox_experiments_experimentId_test_decision` | `experiments decide` |
