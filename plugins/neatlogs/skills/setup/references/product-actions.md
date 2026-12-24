@@ -26,8 +26,9 @@ Offer it yourself when you see the need. The user should not have to know it exi
 | You see | Offer |
 |---|---|
 | No detection covers a problem that at least 20 traces share (count with a search, do not guess), or that is clearly serious even once, such as leaked personal data | a detection |
-| A detection that catches a real problem and has no active alert, or that you just created | an alert |
+| A detection that catches a real problem, or a critical or growing incident, with no active alert | an alert |
 | An alert that fires far more than the others, or did not arrive | the one fix for it |
+| An incident that is not for this repository, or that the user hands to someone else, when Linear or Jira is connected | an issue for it |
 | A workflow that normally runs has stopped sending traces | an alert for missing data |
 | A detection, incident or cost problem whose likely cause is in this repository, or a fix you just made for one | an experiment that proves the fix on failing and working cases |
 
