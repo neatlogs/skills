@@ -32,7 +32,7 @@ More detail on source capture, retries and saving rounds is in [local testing](.
 Use one when the app cannot run here, or when the user wants NeatLogs to write and test the fix.
 
 1. **Check `experiments ready`.** Fix what is missing, one item at a time, then check again:
-   - GitHub: give `connectUrl`. The user approves it in the browser.
+   - GitHub: give `connectUrl`. The user installs the NeatLogs GitHub App for the organization, on the repositories to test. A connected personal GitHub account is not enough.
    - No environment: give `newEnvironmentUrl`. The user picks the repository and branch and enters secrets there, never in the chat.
    - `canRun` or `canAddRunner` is false: say which project role is needed and who can give it.
 2. **Settle where it runs.** An environment's `runsIn` decides. Suggest the Neatlogs sandbox unless something speaks against it, such as code or data that must stay with the user.
@@ -42,11 +42,11 @@ To write the fix yourself, read its goal, the files you may change and its limit
 
 ### The user's own runner
 
-A runner is a machine that runs the experiments. Recommend one place and at most one alternative, starting from what the user already has: Docker here, or a cloud account among the available `places`. Check current prices on the provider's site and link them.
+Only for code or data that must stay with the user. A GitHub repository builds in the Neatlogs sandbox or on an E2B runner, not on a Docker runner or the user's own provider key. An E2B runner is a small program on a machine that stays on, and the app runs in the user's E2B account. Check current prices on E2B's site and link them.
 
 - **On this machine, or another one signed in to NeatLogs:** `experiments add-runner --name <name>`, after a yes. It says what is missing, or adds and starts the runner, which runs until stopped.
 - **A new account or a paid server:** the user signs up, sets the password and pays. Create a server only after they agree to its cost, and offer to remove it when the experiment is done.
-- Then the user sets the environment's "Runs in" to that runner on its page. Check `ready` again.
+- The user picks it when creating the environment: "Runs in", then "Your cloud". Check `ready` again.
 
 ## Decide
 

@@ -65,4 +65,4 @@ Offer it yourself when you see the need. The user should not have to know it exi
 
 Give the finding first, then the proof, then one suggested next step.
 
-**Link every trace and session you mention.** Copy the `url` returned with it, so the user can open it and judge for themselves. After any run you make, give its link even when everything passed. If there is no `url`, give the ID and never build a link yourself.
+**Link every trace and session you mention.** Copy the `url` returned with it, so the user can open it and judge for themselves. Put it on its own line with nothing around it, because a terminal can add a closing bracket to the address. After any run you make, give its link even when everything passed. If there is no `url`, give the ID and never build a link yourself.
