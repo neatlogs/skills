@@ -917,8 +917,11 @@ def validate_preview_plugin(skill_names: set[str], errors: list[str]) -> None:
     claude = json.loads((PLUGIN_DIR / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
     codex_plugin = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
     codex_hooks = PLUGIN_DIR / str(codex_plugin.get("extensions", {}).get("com.openai", {}).get("hooks", ""))
-    if "hooks" in claude:
-        errors.append("plugins/neatlogs: Claude Code hooks run in every project; the CLI adds them to the sessions it opens")
+    claude_hooks = json.loads((PLUGIN_DIR / "hooks" / "claude.json").read_text(encoding="utf-8"))["hooks"]
+    commands = [hook.get("command", "") for groups in claude_hooks.values() for group in groups for hook in group["hooks"]]
+    script = 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/digest.sh" '
+    if claude.get("hooks") != "./hooks/claude.json" or sorted(commands) != [script + "fetch", script + "show"]:
+        errors.append("plugins/neatlogs: Claude Code hooks run in every project; keep only the daily digest, which the user can turn off")
     if not codex_hooks.is_file():
         errors.append("plugins/neatlogs: the codex hooks manifest is missing")
     elif set(json.loads(codex_hooks.read_text(encoding="utf-8"))["hooks"]) != {"Stop"}:

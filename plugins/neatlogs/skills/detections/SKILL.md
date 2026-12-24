@@ -1,11 +1,32 @@
 ---
 name: detections
-description: Automatically flag traces that show a specific behavior, using NeatLogs detections. Use when the user wants to catch or count something across runs, such as leaked personal data, refusals, a wrong tool order, a phrase, or slow runs, wants to know how often it happens, or wants to preview, create, change, pause or review a detection.
+description: Automatically flag traces that show a specific behavior, using NeatLogs detections. Use when the user wants to catch or count something across runs, such as leaked personal data, refusals, a wrong tool order, a phrase, or slow runs, wants to know how often it happens, asks which detections exist or help, or wants to preview, create, change, pause or review a detection. Also use it whenever you or the user find the same problem in many traces, or one serious problem, even if nobody mentions detections: it has the offer to make.
 ---
 
 # NeatLogs detections
 
 A detection checks new traces and records each match. Follow [product actions](../setup/references/product-actions.md).
+
+## Answer questions about them
+
+`detections list` (over MCP, the list action with `include=activity`) answers most questions in one call: status, group (Negative, Neutral or Positive), type, scope, origin, active alerts, and what each one flagged. It is ordered by most matches and covers 7 days unless you pass `--since`, up to 45 days.
+
+- **More or fewer than before:** compare `matches` with `previousMatches`, the equal period before. If traffic changed too, say so. A match counts on the day it was found, so a detection created or changed in this period also shows older traces it re-checked: that is not a rise.
+- **Matches and traces:** several steps of one trace can match, so report `traces` as "flagged traces".
+- **Last flagged:** `lastFlaggedAt` covers only the chosen period. Null means nothing in that period, not never.
+- **Are they helping:** name what each one caught, those that caught nothing, and those that catch real problems but have no alert. Read a few matches before you call a detection right or wrong.
+- **Suggested ones:** `detections suggestions`. If there are none, offer to generate one, which uses AI credits.
+
+## Offer one yourself
+
+[When to offer](../setup/references/product-actions.md#offer-the-next-piece) is shared. For a detection it looks like this:
+
+> 24 of this week's 310 answers promise a refund date, and no detection catches this. Want me to create one?
+> **Promises a refund date** · Negative · checks each whole trace
+> Uses AI credits: a test on 50 recent traces, then the last 14 days (about 600 traces) and every new one.
+> Yes / Change something / No
+
+The numbers are examples: count the real traces, or say you don't know. Leave out the credits line for types that run no model. After a yes, start from the preview below, and create it if the preview catches what you described and little else.
 
 ## Create one
 
@@ -27,7 +48,7 @@ A detection checks new traces and records each match. Follow [product actions](.
 
 4. **Choose what it runs on:** the trace, the session, or spans of a given type or name. Use the session only when the behavior needs several turns.
 5. **Preview it** on up to 7 days. For `classifier` and `decision`, first say how many traces or spans the model will read and that it uses AI credits, and get a yes. Read the matches and some of the non-matches. Check `evaluated`, `failed`, `skipped` and `countComplete` before you quote a rate: zero matches out of zero evaluated proves nothing. Adjust and preview again until both examples come out right.
-6. **Show the rule and the preview result, then create it.** Creation needs a group, so list the groups and pick the fitting one. A new detection is active by default. Send `isActive: false` if the user wants to review it first.
+6. **Show the rule and the preview result, then create it.** Ask first, unless the user already said yes to your offer. Creation needs a group, so list the groups and pick the fitting one. A new detection is active by default. Send `isActive: false` if the user wants to review it first.
 
 An active detection checks new traces and also re-checks about the last 14 days, both when it is created and when its rule changes. Say so before you ask for a yes, because `classifier` and `decision` use AI credits for it. For a longer period, offer a backfill with a clear limit on days, traces and budget.
 
@@ -53,4 +74,4 @@ An active detection checks new traces and also re-checks about the last 14 days,
 
 ## Next
 
-Offer an [alert](../alerts/SKILL.md) when someone must know about a match quickly.
+Right after you create one, [offer the alert for it](../alerts/SKILL.md#offer-one-with-a-detection).

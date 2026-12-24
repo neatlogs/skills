@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -20,7 +21,6 @@ SPEC.loader.exec_module(VALIDATOR)
 
 def test_plugin_hooks_do_nothing_outside_a_setup_session(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     plugin = ROOT / "plugins/neatlogs"
-    assert "hooks" not in json.loads((plugin / ".claude-plugin/plugin.json").read_text())
     events = json.loads((plugin / "hooks/codex.json").read_text())["hooks"]
     assert set(events) == {"Stop"}
     ((group,),) = events.values()
@@ -37,6 +37,34 @@ def test_plugin_hooks_do_nothing_outside_a_setup_session(monkeypatch: pytest.Mon
     monkeypatch.setenv("NEATLOGS_SETUP_KEY_DIR", str(tmp_path))
     subprocess.run(["/bin/sh", "-c", hook["command"]], check=True)
     assert marker.read_text() == "setup-gate"
+
+
+def test_daily_digest_hook_runs_the_cli_only_when_a_digest_may_be_due(tmp_path: Path) -> None:
+    plugin = ROOT / "plugins/neatlogs"
+    assert json.loads((plugin / ".claude-plugin/plugin.json").read_text())["hooks"] == "./hooks/claude.json"
+    events = json.loads((plugin / "hooks/claude.json").read_text())["hooks"]
+    assert set(events) == {"SessionStart", "UserPromptSubmit"}
+    commands = {event: group["hooks"][0]["command"] for event, (group,) in events.items()}
+    config = tmp_path / "neatlogs"
+    config.mkdir()
+    ran = tmp_path / "ran"
+
+    def run(event: str) -> tuple[str, list[str]]:
+        ran.unlink(missing_ok=True)
+        environment = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path), "CLAUDE_PLUGIN_ROOT": str(plugin)}
+        done = subprocess.run(["/bin/sh", "-c", commands[event]], check=True, capture_output=True, text=True, env=environment)
+        time.sleep(0.3)
+        return done.stdout, sorted(ran.read_text().split()) if ran.exists() else []
+
+    assert run("UserPromptSubmit") == ("", [])
+    entry = tmp_path / "cli"
+    entry.write_text(f'echo "$3" >> "{ran}"; [ "$3" = --hook ] && echo digest; exit 0\n')
+    (config / "cli-entry").write_text(f"/bin/sh\n{entry}\n")
+    assert run("SessionStart") == ("", ["--fetch"])
+    assert run("UserPromptSubmit") == ("digest\n", ["--fetch", "--hook"])
+    for day in (time.strftime("%Y-%m-%d"), "off"):
+        (config / "digest-day").write_text(day)
+        assert run("UserPromptSubmit") == ("", [])
 
 
 def guidance(language: str) -> str:

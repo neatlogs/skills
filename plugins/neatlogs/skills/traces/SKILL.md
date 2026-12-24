@@ -7,6 +7,13 @@ description: Find and explain real runs of an AI app in NeatLogs. Use when the u
 
 A trace is one run. A session groups the turns of one conversation. Follow [product actions](../setup/references/product-actions.md). To check whether tracing itself is correct, use [verify](../verify/SKILL.md).
 
+## Answer about traffic
+
+- **How many runs, how many failed, up or down:** `neatlogs analytics kpis`. It compares with the period before. A rise from zero shows as 100%.
+- **Cost by workflow:** `neatlogs analytics cost`. **By model, or a trend no command gives:** ask Neat AI.
+- **How many users:** the `total` of `neatlogs traces users`. For up or down, run it again for the period before.
+- **Did data stop arriving:** compare the newest trace's time with how often this workflow normally runs. If it stopped, check the app first, then offer an [alert](../alerts/SKILL.md) for missing data.
+
 ## Find the run
 
 - **Trace or session ID given:** read it directly.
@@ -31,6 +38,7 @@ If several runs fit, show the candidates with time, workflow and status instead 
 | Need | Action | CLI |
 |---|---|---|
 | List | `get_api_v1_public_traces` | `traces list` |
+| Read many questions and answers at once | `get_api_v1_public_traces` with `include: content` | `traces list --answers` |
 | Keyword search | `post_api_v1_public_search_traces` | `traces search` |
 | Search by meaning | `post_api_v1_public_search_traces_semantic` | `traces search --meaning` |
 | Read one | `get_api_v1_public_traces_traceId` | `traces get` |
@@ -53,5 +61,5 @@ If several runs fit, show the candidates with time, workflow and status instead 
 ## Next
 
 - One bad run does not show a pattern. Search for more before you call it common, and check [incidents](../incidents/SKILL.md) for the same problem.
-- For a repeating pattern, offer a [detection](../detections/SKILL.md). To keep runs as test cases, offer a [dataset](../datasets/SKILL.md).
+- When many traces share a problem, or one is clearly serious, [offer the next piece](../setup/references/product-actions.md#offer-the-next-piece).
 - When spans are missing, or names and tokens are wrong, offer [verify](../verify/SKILL.md).

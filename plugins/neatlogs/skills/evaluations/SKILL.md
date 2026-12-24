@@ -16,7 +16,7 @@ Use an evaluator to score a few traces now. Use an evaluation for a set of trace
 
 Use this when the project has no evaluator that fits, or the user does not know what to measure. Do the reading and the proposal yourself. The user should only have to answer "is this one good or bad?" and say yes.
 
-1. **Read real answers.** List recent traces of one workflow and read the input and final answer of about 20, or all of them if there are fewer. With no traces, run [setup](../setup/SKILL.md) first.
+1. **Read real answers.** Get about 20 from one workflow in a single call, or all of them if there are fewer: `neatlogs traces list --workflow-name "<name>" --since 14d --limit 20 --answers`. With MCP, list the traces with `include: content`. Open a single trace only when its text is cut or missing, or when you need the documents or tool results behind an answer. With no traces, run [setup](../setup/SKILL.md) first.
 2. **Name what goes wrong.** Write one line per bad answer, then group them. Choose the group that hurts the user most, not a general quality such as "helpfulness". If every answer looks fine, choose the promise that would hurt most if broken, and say you saw no failure.
 3. **Show the user one good and one bad answer** with links, and ask if they agree. Their answer defines the check. With no bad one, agree on an invented example and say it is invented.
 4. **Write one pass-or-fail check.** Use code when a rule can decide it: valid JSON, a required phrase, a number that must match. Code is free and gives the same answer every time. Use an AI judge only when it takes reading to decide.

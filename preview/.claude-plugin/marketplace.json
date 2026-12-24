@@ -12,7 +12,7 @@
       "name": "neatlogs",
       "source": "./neatlogs",
       "description": "Set up and verify NeatLogs tracing with the bundled SDK and ingest skills and NeatLogs MCP.",
-      "version": "1.2.44",
+      "version": "1.2.55",
       "category": "observability"
     }
   ]
