@@ -34,12 +34,13 @@ Use one when the app cannot run here, or when the user wants NeatLogs to write a
 1. **Check `experiments ready`.** With a ready environment for this repository, go to step 3. For one that failed, `--environment-id` shows why. If `canRun` or `canAddRunner` is false, say which project role is needed and who can give it.
 2. **Set the repository up** with `experiments setup`, run inside its clone. Without `--yes` it changes nothing and says what it would build and save. Tell the user, get a yes, then add `--yes`.
    - Add `--env-file` for each file the app needs. Its values go straight to NeatLogs. Never open the file or ask for a value. When a key is missing, ask the user to put it in the file themselves.
+   - Tools: by default NeatLogs makes up the app's tool outputs, and a made-up "success" hides the checks in the real tool. When the tools are safe to run many times, such as reads or test data, suggest `--tools live`. Never do so for tools that message people, spend money or change real data.
    - GitHub access: it opens the page where the user installs the NeatLogs GitHub App. A connected personal GitHub account is not enough.
    - State `building`, `reading` or `github`: run the same command again to keep waiting.
    - State `failed`: read `error`, fix the cause in the repository and tell the user. The build uses the code on GitHub, so ask before you push, then run it again.
 3. **Start it** with the goal and a budget. It can spend up to that budget, so show both and get a yes. It reads the code for a few minutes first, and until then `experiments get` finds nothing: use `start --wait 5`, or `ready` with `--environment-id` and `--start-id`. To be asked before a test is used, pass `{"policy":{"agreeTest":"ask"}}` as `--input`.
 4. **Follow it** with `experiments get <id>`. When `needsYou` is set, show the user the cases and the scoring rule in plain words, then pass on their answer with `experiments decide`. First compare the rule with the app's own code: a rule that marks correct behavior as failing makes every result wrong, so suggest a change.
-5. **Check `appRunsOn`.** An experiment can run the app on NeatLogs' model instead of its own. Say so: a result on another model does not prove the app got better in production.
+5. **Check `appRunsOn` and `appTools`** before you report a result. On another model, or with tools that were not real, a pass or a failure may not happen in production. Say so.
 
 To write the fix yourself, read its goal, the files you may change and its limits. Check the test contract, submit it, measure the original app, then submit candidates. `finalize` works only once, so pick the candidate first. The pull request needs its own yes.
 
