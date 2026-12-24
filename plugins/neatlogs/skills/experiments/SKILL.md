@@ -37,7 +37,7 @@ Use one when the app cannot run here, or when the user wants NeatLogs to write a
    - GitHub access: it opens the page where the user installs the NeatLogs GitHub App. A connected personal GitHub account is not enough.
    - State `building`, `reading` or `github`: run the same command again to keep waiting.
    - State `failed`: read `error`, fix the cause in the repository and tell the user. The build uses the code on GitHub, so ask before you push, then run it again.
-3. **Start it** with the goal and a budget. It can spend up to that budget, so show both and get a yes. NeatLogs then proposes a goal check and a test: show each and pass on the user's answer with `experiments decide`.
+3. **Start it** with the goal and a budget. It can spend up to that budget, so show both and get a yes. It reads the code for a few minutes first, and until then `experiments get` finds nothing: use `start --wait 5`, or `ready` with `--environment-id` and `--start-id`. NeatLogs then proposes a goal check and a test: show each and pass on the user's answer with `experiments decide`.
 
 To write the fix yourself, read its goal, the files you may change and its limits. Check the test contract, submit it, measure the original app, then submit candidates. `finalize` works only once, so pick the candidate first. The pull request needs its own yes.
 
