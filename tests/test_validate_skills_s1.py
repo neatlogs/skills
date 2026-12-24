@@ -910,6 +910,109 @@ def test_preview_skill_combined_cap_is_ratcheted_and_isolated_from_standalone(
     assert any("exceeds 13000 B" in err for err in standalone_errors)
 
 
+def test_preview_skill_byte_cap_is_ratcheted_and_isolated_from_standalone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", tmp_path / "skills")
+    plugin_skills = tmp_path / "plugins" / "neatlogs" / "skills"
+    monkeypatch.setattr(VALIDATOR, "PLUGIN_SKILLS_DIR", plugin_skills)
+
+    # Plugin-only evaluations allows up to 7,500 B SKILL.md and rejects > 7,500 B.
+    preview_evals = plugin_skills / "evaluations"
+    preview_evals.mkdir(parents=True)
+    header = "---\nname: evaluations\ndescription: Preview evaluations skill.\n---\n\n# Evaluations\n\n"
+    (preview_evals / "SKILL.md").write_text(
+        header + ("a" * 6950) + "\n", encoding="utf-8"
+    )
+    ok_errors: list[str] = []
+    VALIDATOR.validate_skill(preview_evals, ok_errors)
+    assert ok_errors == []
+
+    (preview_evals / "SKILL.md").write_text(
+        header + ("a" * 7500) + "\n", encoding="utf-8"
+    )
+    over_preview_errors: list[str] = []
+    VALIDATOR.validate_skill(preview_evals, over_preview_errors)
+    assert any("exceeds skill cap of 7500 B" in err for err in over_preview_errors)
+
+    # Standalone skill in skills/ (even with the same name or accessed via plugin symlink)
+    # never inherits the preview byte cap and still fails closed above 6,800 B.
+    standalone_evals = _write_minimal_skill(
+        tmp_path,
+        skill_id="evaluations",
+        body="# Evaluations\n\n" + ("a" * 6800) + "\n",
+    )
+    standalone_errors: list[str] = []
+    VALIDATOR.validate_skill(standalone_evals, standalone_errors)
+    assert any("exceeds skill cap of 6800 B" in err for err in standalone_errors)
+
+    standalone_pub = _write_minimal_skill(
+        tmp_path,
+        skill_id="neatlogs-over-6800",
+        body="# Over cap\n\n" + ("a" * 6800) + "\n",
+    )
+    symlinked_pub = plugin_skills / "neatlogs-over-6800"
+    symlinked_pub.symlink_to(standalone_pub)
+    symlink_errors: list[str] = []
+    VALIDATOR.validate_skill(symlinked_pub, symlink_errors)
+    assert any("exceeds skill cap of 6800 B" in err for err in symlink_errors)
+
+
+def test_preview_cli_flags_isolated_from_standalone_040_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", tmp_path / "skills")
+    plugin_skills = tmp_path / "plugins" / "neatlogs" / "skills"
+    monkeypatch.setattr(VALIDATOR, "PLUGIN_SKILLS_DIR", plugin_skills)
+
+    preview_cli_snippet = (
+        "```sh\n"
+        'neatlogs evaluators preview --code check.py --pass-fail "Names a time limit" --trace <trace-id>\n'
+        'neatlogs evaluators create --name "Names a time limit" --code check.py --pass-fail "Names a time limit"\n'
+        "```\n"
+    )
+
+    # Plugin-only preview skills target the unreleased preview CLI, so preview CLI flags pass.
+    preview_evals = plugin_skills / "evaluations"
+    preview_evals.mkdir(parents=True)
+    (preview_evals / "SKILL.md").write_text(
+        "---\nname: evaluations\ndescription: Preview evaluations skill.\n---\n\n"
+        f"# Evaluations\n\n{preview_cli_snippet}",
+        encoding="utf-8",
+    )
+    preview_errors: list[str] = []
+    VALIDATOR.validate_skill(preview_evals, preview_errors)
+    assert preview_errors == []
+
+    # Plugin-only preview skills still fail closed on non-existent SDK identifiers.
+    (preview_evals / "SKILL.md").write_text(
+        "---\nname: evaluations\ndescription: Preview evaluations skill.\n---\n\n"
+        "# Evaluations\n\nAvoid `session_custom_fields`.\n",
+        encoding="utf-8",
+    )
+    sdk_errors: list[str] = []
+    VALIDATOR.validate_skill(preview_evals, sdk_errors)
+    assert any("non-existent SDK identifier" in err for err in sdk_errors)
+
+    # Standalone skills (direct or via plugin symlink) still fail closed against neatlogs-cli@0.4.0.
+    standalone_pub = _write_minimal_skill(
+        tmp_path,
+        skill_id="neatlogs-eval-test",
+        body=f"# Standalone\n\n{preview_cli_snippet}",
+    )
+    standalone_errors: list[str] = []
+    VALIDATOR.validate_skill(standalone_pub, standalone_errors)
+    assert any("unshipped CLI command or flag" in err for err in standalone_errors)
+
+    symlinked_pub = plugin_skills / "neatlogs-eval-test"
+    symlinked_pub.symlink_to(standalone_pub)
+    symlink_errors: list[str] = []
+    VALIDATOR.validate_skill(symlinked_pub, symlink_errors)
+    assert any("unshipped CLI command or flag" in err for err in symlink_errors)
+
+
 def test_repo_passes_full_s1_validator_and_sync_check() -> None:
     count, sync_errors = SYNCER.sync_shared_references(ROOT, check=True)
     assert sync_errors == []

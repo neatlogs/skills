@@ -61,6 +61,9 @@ LEGACY_NON_DOCTOR_SKILL_BYTE_CAPS: dict[str, int] = {
 LEGACY_NON_DOCTOR_COMBINED_BYTE_CAPS: dict[str, int] = {
     "neatlogs-local-testing": 18000,
 }
+PREVIEW_NON_DOCTOR_SKILL_BYTE_CAPS: dict[str, int] = {
+    "evaluations": 7500,
+}
 PREVIEW_NON_DOCTOR_COMBINED_BYTE_CAPS: dict[str, int] = {
     "verify": 16000,
 }
@@ -1437,16 +1440,21 @@ def find_disallowed_cli_040_commands(text: str) -> list[str]:
 
 
 def validate_forbidden_markdown_content(
-    text: str, errors: list[str], label: str
+    text: str,
+    errors: list[str],
+    label: str,
+    *,
+    check_cli_040: bool = True,
 ) -> None:
     for match in FORBIDDEN_SDK_IDENTIFIERS.finditer(text):
         errors.append(
             f"{label}: contains non-existent SDK identifier {match.group(0)!r}"
         )
-    for detail in find_disallowed_cli_040_commands(text):
-        errors.append(
-            f"{label}: references unshipped CLI command or flag {detail!r}"
-        )
+    if check_cli_040:
+        for detail in find_disallowed_cli_040_commands(text):
+            errors.append(
+                f"{label}: references unshipped CLI command or flag {detail!r}"
+            )
 
 
 def validate_skill_size_budgets(
@@ -1502,7 +1510,10 @@ def validate_skill_size_budgets(
         return
 
     max_skill_bytes = LEGACY_NON_DOCTOR_SKILL_BYTE_CAPS.get(
-        name, MAX_NON_DOCTOR_SKILL_BYTES
+        name,
+        PREVIEW_NON_DOCTOR_SKILL_BYTE_CAPS.get(name, MAX_NON_DOCTOR_SKILL_BYTES)
+        if is_plugin_only
+        else MAX_NON_DOCTOR_SKILL_BYTES,
     )
     max_combined_bytes = LEGACY_NON_DOCTOR_COMBINED_BYTE_CAPS.get(
         name,
@@ -1804,7 +1815,11 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
         if path.suffix.lower() not in {".md", ".markdown"}:
             continue
         text = data.decode("utf-8")
-        validate_forbidden_markdown_content(text, errors, path_label)
+        # Plugin-only preview skills target the unreleased preview CLI (see validate_preview_plugin),
+        # whereas standalone public skills and shared/ stay pinned strictly to neatlogs-cli@0.4.0.
+        validate_forbidden_markdown_content(
+            text, errors, path_label, check_cli_040=not is_plugin_only
+        )
         for target in extract_markdown_links(text):
             resolved = local_link_target(path, target)
             if resolved is None:

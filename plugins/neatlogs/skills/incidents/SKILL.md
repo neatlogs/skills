@@ -20,6 +20,16 @@ Read the numbers carefully:
 - `limitations` and evidence with `complete: false` belong in your answer.
 - An investigation's root cause is a finding to check against the code, not a fact.
 
+## Is it still happening?
+
+An open incident may describe a problem that is already gone. Before you call one urgent or propose a fix:
+
+1. Take the newest `observedAt` in its evidence as the date it was last seen. `updatedAt` only says the record changed.
+2. List traces of the same workflow since then and read the ones that take the same path. Say in how many the problem came back.
+3. With no such runs, say you cannot tell yet. When a deployed change explains why it stopped, offer to close it as fixed.
+
+In a list, put the ones still happening first and give the others' last-seen date.
+
 ## Act
 
 | Need | Action | CLI |
