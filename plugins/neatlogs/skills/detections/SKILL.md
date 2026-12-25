@@ -26,7 +26,7 @@ A detection checks new traces and records each match. Follow [product actions](.
    `classifier` and `decision` run a model on each target. Prefer the others when they can do the job. For `trace_rules`, `neatlogs schema show` leaves `$ref` components unexpanded; use this `trace-rules.v1` JSON shape:
 
    ```json
-   {"combine":"all","rows":[{"kind":"match",
+   {"schema_version":"trace-rules.v1","combine":"all","rows":[{"kind":"match",
      "span":{"tests":[{"field":"error","op":"contains","value":"timeout"}]},
      "quantifier":{"kind":"at_least","count":1}}]}
    ```

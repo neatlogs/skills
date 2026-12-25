@@ -38,6 +38,12 @@ interface SpanOptions {
   parameters?: Record<string, any>;  // TOOL: tool parameters
   toolJsonSchema?: Record<string, any>;  // MCP_TOOL: JSON schema
 
+  // Session & end-user (root WORKFLOW span)
+  sessionId?: string;
+  parentSessionId?: string;
+  endUserId?: string;
+  endUserMetadata?: Record<string, string | number | boolean>;
+
   // Embedding-specific
   model?: string;           // EMBEDDING: model name
   dimension?: number;       // EMBEDDING: embedding dimension
@@ -280,7 +286,6 @@ interface TraceOptions {
   parentSessionId?: string;      // Optional parent session identifier
   endUserId?: string;            // End-user identifier
   endUserMetadata?: Record<string, any>; // Optional end-user metadata
-  parentContext?: unknown;       // Extracted W3C trace context
 }
 ```
 

@@ -42,12 +42,12 @@ If several runs fit, show the candidates with time, workflow and status instead 
 | Sessions | `get_api_v1_public_sessions`, `get_api_v1_public_sessions_sessionId` | `sessions list`, `sessions get` |
 | Export | `get_api_v1_public_traces_traceId_export` | `traces export` |
 | Comment on a run | `post_api_v1_public_traces_traceId_comment_threads` | `comments start-thread` |
-| Public link, on or off | `post_api_v1_public_traces_traceId_public_link`, `delete_api_v1_public_traces_traceId_public_link` | `api run` |
-| Remove from the list | `post_api_v1_public_traces_archive` | `api run` |
-| End users | `get_api_v1_public_end_users` | `api run` |
+| Public link, on or off | `post_api_v1_public_traces_traceId_public_link`, `delete_api_v1_public_traces_traceId_public_link` | `api --live` |
+| Remove from the list | `post_api_v1_public_traces_archive` | `api --live` |
+| End users | `get_api_v1_public_end_users` | `api --live` |
 | Rate a run | `post_api_v1_public_traces_traceId_feedback` | `feedback create` |
 
-**Sharing:** a public link shows every input and output to anyone who has it. Check the trace for personal data and secrets first, and get a yes. Use `api run` to toggle public links (`sharing traces get` reads a shared trace).
+**Sharing:** a public link shows every input and output to anyone who has it. Check the trace for personal data and secrets first, and get a yes. Use `api --live` (`neatlogs api <action-id> --live`) to toggle public links (`sharing traces get` checks a trace's sharing status).
 
 **Comparing:** pick a baseline from the same workflow with a similar input. The comparison reports time, cost, tokens, tools and errors. Read both outputs yourself to judge the answers.
 

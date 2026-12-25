@@ -63,7 +63,7 @@ if __name__ == "__main__":
     neatlogs.shutdown()
 ```
 
-This produces `WORKFLOW → AGENT → LLM` with one canonical LLM span. Place `@neatlogs.span()` **below** (closest to `def`) framework decorators that replace the callable (`@function_tool`, `@task`), **except** never add `@neatlogs.span()` to LangChain `@tool` functions or LangGraph nodes captured by `NeatlogsCallbackHandler` or `instrumentations=["langchain"]` (see `neatlogs-py-langchain`).
+This produces `WORKFLOW → AGENT → LLM` with one canonical LLM span. Place `@neatlogs.span()` **below** (closest to `def`) non-AI route, CLI, or worker entry-point decorators that wrap or register the callable (`@app.post(...)`, `@cli.command()`, `@celery.task`). Never add `@neatlogs.span()` to framework-traced tool/task callables: LangChain `@tool` functions or LangGraph nodes captured by `NeatlogsCallbackHandler` or `instrumentations=["langchain"]` (`neatlogs-py-langchain`), OpenAI Agents `@function_tool` (`neatlogs-py-openai-agents`), or CrewAI `@tool` / tasks (`neatlogs-py-crewai`).
 
 ## Instrumentation Workflow
 

@@ -31,7 +31,7 @@ Complete [`references/phase-0-repo-scan.md`](references/phase-0-repo-scan.md) (`
 
 ## Pattern per language
 
-Create each `Client` once at startup when `NEATLOGS_API_KEY` is set (tracing stays optional). Omit `endpoint` on `Client` for non-EU managed projects unless an EU, `NEATLOGS_ENDPOINT`, or self-hosted override is needed (matching `neatlogs-py`). In Python, `neatlogs.wrap(...)` and `neatlogs.langchain_handler()` resolve the active `Client` dynamically at **call time** inside `with client.activate():`. At shutdown, call each `client.shutdown()` before global `neatlogs.flush()` and `neatlogs.shutdown()`.
+Create each `Client` once at startup when `NEATLOGS_API_KEY` is set (tracing stays optional). Omit `endpoint` on `Client` for non-EU managed projects unless an EU, `NEATLOGS_ENDPOINT`, or self-hosted override is needed (matching `neatlogs-py`). In Python, `neatlogs.wrap(...)` and `neatlogs.langchain_handler()` resolve the active `Client` dynamically at **call time** inside `with client.activate():`. At shutdown, call each `client.shutdown()` before global `neatlogs.flush()` and `neatlogs.shutdown()` (settle multiple clients independently via `try/finally` or `Promise.allSettled`).
 
 ### Python
 
@@ -59,7 +59,7 @@ async def copilot_chat(req):
 ### TypeScript
 
 ```typescript
-import { Client, trace } from 'neatlogs';
+import { Client, trace, flush, shutdown } from 'neatlogs';
 
 const copilot = process.env.NEATLOGS_API_KEY
   ? new Client({
@@ -80,7 +80,7 @@ const runTurn = () =>
     async () => runCopilot(req),
   );
 const result = await (copilot ? copilot.activate(runTurn) : runTurn());
-// shutdown: await copilot?.shutdown(); await flush(); await shutdown();
+// shutdown: try { await Promise.allSettled([copilot?.shutdown()]); await flush(); } finally { await shutdown(); }
 ```
 
 ### Go

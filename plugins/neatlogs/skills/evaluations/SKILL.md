@@ -22,7 +22,7 @@ Use this when the project has no evaluator that fits, or the user does not know 
 4. **Write one pass-or-fail check.** Use code when a rule can decide it: valid JSON, a required phrase, a number that must match. Code is free and gives the same answer every time. Use an AI judge only when it takes reading to decide.
 5. **Try it on those two answers.** It must pass the good one and fail the bad one. Then score a few more and show the results with links.
 
-A code check is a file with one function. It returns each question's key, which is the `--pass-fail` label in lower case with underscores:
+A code check returns each pass/fail `outputSpec` key:
 
 ```python
 def evaluate(item):
@@ -31,9 +31,11 @@ def evaluate(item):
 ```
 
 ```sh
-neatlogs evaluators preview --code check.py --pass-fail "Names a time limit" --trace <trace-id>
-neatlogs evaluators create --name "Names a time limit" --code check.py --pass-fail "Names a time limit"
+neatlogs evaluators preview --request-stdin < preview.json
+neatlogs evaluators create --body-stdin < evaluator.json
 ```
+
+Pass `item.traceId`, `type: "code"`, `codeLanguage: "python"`, `codeSource`, and `outputSpec` in JSON (`neatlogs schema show post_api_v1_public_evaluators_preview`).
 
 For an AI judge, write what passes, what fails, and one example of each, taken from step 3. Ask one question per field. Avoid 1–10 scores: nobody can say what separates a 6 from a 7.
 

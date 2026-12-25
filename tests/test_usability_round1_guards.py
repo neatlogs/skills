@@ -22,13 +22,23 @@ def _load_validator():
 
 
 VALIDATOR = _load_validator()
-ALLOWED_PLUGIN_CLI_FLAGS: frozenset[str] = VALIDATOR.SHIPPED_CLI_040_FLAGS | {
-    "--code",
-    "--pass-fail",
-}
+ALLOWED_PLUGIN_CLI_FLAGS: set[str] = set(VALIDATOR.SHIPPED_CLI_040_FLAGS)
+RECONCILED_PLUGIN_SKILLS: tuple[str, ...] = (
+    "alerts",
+    "datasets",
+    "detections",
+    "evaluations",
+    "experiments",
+    "incidents",
+    "traces",
+)
 ARGV_SECRET_HEADER_RE = re.compile(
-    r"""(?:^|\s)(?:-H|--header)\s+["']?[^"'\n]*\$(?:\{)?(?:NEATLOGS_INGEST_KEY|NEATLOGS_API_KEY)(?:\})?""",
+    r"""(?:^|\s)(?:-H\s*|--header(?:\s+|=))["']?[^"'\n]*\$(?:\{)?(?:NEATLOGS_INGEST_KEY|NEATLOGS_API_KEY|NEATLOGS_TOKEN)\b""",
     re.MULTILINE,
+)
+INLINE_NEGATION_RE = re.compile(
+    r"(?:\b(?:not(?:\s+a|\s+an)?|no|never)\s+(?:`[^`\n]+`\s+or\s+(?:bare\s+)?)?)$",
+    re.IGNORECASE,
 )
 
 
@@ -75,14 +85,6 @@ def _validate_plugin_skill_cli_table(label: str, text: str) -> tuple[int, list[s
                 and VALIDATOR.CLI_FLAG_TOKEN_RE.fullmatch(tok.split("=", 1)[0])
             ]
 
-            if tokens[:2] == ["api", "run"]:
-                for flag in flags:
-                    if flag not in ALLOWED_PLUGIN_CLI_FLAGS:
-                        errors.append(
-                            f"{label}:{line_no}: unshipped flag {flag!r} in {raw_cmd!r}"
-                        )
-                continue
-
             subcmd_toks: list[str] = []
             for tok in tokens:
                 if tok.startswith("-") or VALIDATOR._is_cli_placeholder(tok):
@@ -118,6 +120,67 @@ def _find_argv_secret_headers(text: str) -> list[str]:
     return [match.group(0).strip() for match in ARGV_SECRET_HEADER_RE.finditer(text)]
 
 
+def _find_unshipped_plugin_cli_usage(text: str) -> list[str]:
+    """Check plugin markdown against neatlogs-cli@0.4.0 commands, `api run`, and inline `--flag` tokens."""
+    findings: list[str] = []
+    seen: set[str] = set()
+
+    def _record(detail: str) -> None:
+        if detail not in seen:
+            seen.add(detail)
+            findings.append(detail)
+
+    for detail in VALIDATOR.find_disallowed_cli_040_commands(text):
+        _record(detail)
+
+    for block in VALIDATOR.CLI_SHELL_FENCE_RE.finditer(text):
+        if block.group(1).lower() not in VALIDATOR.CLI_SHELL_LANGS:
+            continue
+        for raw_line in block.group(2).splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if re.search(r"\bapi\s+run\b", stripped):
+                _record(f"api run (in `{stripped}`)")
+
+    stripped_text = VALIDATOR._strip_fenced_code_blocks(text)
+    for match in re.finditer(r"`([^`\n]+)`", stripped_text):
+        inner = match.group(1).strip()
+        if not inner:
+            continue
+        prefix = stripped_text[stripped_text.rfind("\n", 0, match.start()) + 1 : match.start()]
+        is_negated = bool(INLINE_NEGATION_RE.search(prefix))
+
+        cleaned = VALIDATOR._strip_shell_env_prefix(inner)
+        tokens = re.findall(r'"[^"]*"|\'[^\']*\'|\S+', cleaned)
+        if not tokens:
+            continue
+
+        # Catch unshipped `api run` in prose (validator treats `run` as `<operationId>`).
+        if re.search(r"\bapi\s+run\b", cleaned) and not is_negated:
+            _record(f"api run (in `{inner}`)")
+
+        is_neatlogs_span = tokens[0] in ("neatlogs", "neatlogs-cli") or (
+            tokens[0] == "npx" and len(tokens) > 1 and tokens[1].startswith("neatlogs-cli")
+        )
+        is_flag_or_cli_span = (
+            is_neatlogs_span
+            or tokens[0].startswith("--")
+            or tokens[0] in VALIDATOR.SHIPPED_CLI_040_GROUPS
+        )
+        if not is_flag_or_cli_span or is_negated:
+            continue
+
+        for tok in tokens:
+            if not tok.startswith("-"):
+                continue
+            flag = tok.split("=", 1)[0].rstrip(".,;)]}")
+            if VALIDATOR.CLI_FLAG_TOKEN_RE.fullmatch(flag) and flag not in ALLOWED_PLUGIN_CLI_FLAGS:
+                _record(f"unshipped flag {flag!r} in `{inner}`")
+
+    return findings
+
+
 def _extract_json_fences(text: str) -> list[dict]:
     parsed: list[dict] = []
     for match in re.finditer(r"```json\s*\n(.*?)```", text, re.S):
@@ -133,15 +196,7 @@ def _extract_json_fences(text: str) -> list[dict]:
 
 
 def test_plugin_skill_cli_tables_match_cli_040() -> None:
-    expected_plugin_skills = {
-        "alerts",
-        "datasets",
-        "detections",
-        "evaluations",
-        "experiments",
-        "incidents",
-        "traces",
-    }
+    expected_plugin_skills = set(RECONCILED_PLUGIN_SKILLS)
     checked_skills: set[str] = set()
     total_rows = 0
     errors: list[str] = []
@@ -162,6 +217,54 @@ def test_plugin_skill_cli_tables_match_cli_040() -> None:
     )
     assert total_rows >= 80, f"Expected >= 80 action rows across plugin skills, got {total_rows}"
     assert errors == [], "\n".join(errors)
+
+    datasets_text = (PLUGIN_SKILLS_DIR / "datasets" / "SKILL.md").read_text(encoding="utf-8")
+    assert (
+        "| Stop a trace capture | `post_api_v1_public_dataset_capture_jobs_jobId_cancel` | `api --live` |"
+        in datasets_text
+    )
+    assert (
+        "| Abort an SDK recording | `post_api_v1_public_dataset_capture_jobs_jobId_abort` | `datasets captures abort` |"
+        in datasets_text
+    )
+    traces_text = (PLUGIN_SKILLS_DIR / "traces" / "SKILL.md").read_text(encoding="utf-8")
+    assert "`sharing traces get` checks a trace's sharing status" in traces_text
+
+
+def test_reconciled_plugin_skills_and_product_actions_cli_040_strict() -> None:
+    targets = [PLUGIN_SKILLS_DIR / name / "SKILL.md" for name in RECONCILED_PLUGIN_SKILLS] + [
+        PLUGIN_SKILLS_DIR / "setup" / "references" / "product-actions.md",
+    ]
+    errors: list[str] = []
+    for path in targets:
+        text = path.read_text(encoding="utf-8")
+        rel = str(path.relative_to(ROOT))
+        for finding in _find_unshipped_plugin_cli_usage(text):
+            errors.append(f"{rel}: {finding}")
+        if "api run" in text:
+            errors.append(f"{rel}: contains unshipped 'api run'")
+
+    assert errors == [], "\n".join(errors)
+
+    product_actions = (
+        PLUGIN_SKILLS_DIR / "setup" / "references" / "product-actions.md"
+    ).read_text(encoding="utf-8")
+    assert "neatlogs api <action-id>" in product_actions
+    assert "neatlogs api <action-id> --live" in product_actions
+    assert "neatlogs schema show <action-id>" in product_actions
+
+    evaluations_text = (PLUGIN_SKILLS_DIR / "evaluations" / "SKILL.md").read_text(encoding="utf-8")
+    assert "neatlogs evaluators preview --request-stdin < preview.json" in evaluations_text
+    assert "neatlogs evaluators create --body-stdin < evaluator.json" in evaluations_text
+    assert "neatlogs schema show post_api_v1_public_evaluators_preview" in evaluations_text
+    assert "evaluators preview --trace" not in evaluations_text
+    assert "--code" not in evaluations_text
+    assert "--pass-fail" not in evaluations_text
+
+    alerts_text = (PLUGIN_SKILLS_DIR / "alerts" / "SKILL.md").read_text(encoding="utf-8")
+    assert "`--slack-channel alerts`" not in alerts_text
+    assert "`alerts create`" in alerts_text and "`alerts update`" in alerts_text
+    assert "`--body-stdin`" in alerts_text
 
 
 # ---------------------------------------------------------------------------
@@ -215,9 +318,12 @@ def test_trace_rules_v1_example_matches_schema() -> None:
                 f"{rel}: expected top-level 'rule' object in validation body"
             )
             rule = candidate["rule"]
-            assert rule.get("schema_version") == "trace-rules.v1"
         else:
             rule = candidate
+
+        assert rule.get("schema_version") == "trace-rules.v1", (
+            f"{rel}: trace-rules.v1 example must declare schema_version"
+        )
 
         assert rule.get("combine") in {"all", "any"}, f"{rel}: invalid combine"
         rows = rule.get("rows")
@@ -254,14 +360,29 @@ def test_alerts_dry_run_mode_spelling() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_no_cross_skill_langchain_tool_contradiction() -> None:
+def test_py_tool_decorator_contradiction_resolved() -> None:
     path = SKILLS_DIR / "neatlogs-py" / "SKILL.md"
     text = path.read_text(encoding="utf-8")
     assert "(`@function_tool`, `@tool`, `@task`)" not in text
-    assert "LangChain `@tool`" in text
-    assert "NeatlogsCallbackHandler" in text
-    assert 'instrumentations=["langchain"]' in text
-    assert "neatlogs-py-langchain" in text
+    assert "(`@function_tool`, `@task`)" not in text
+    assert "@app.post(...)" in text
+    assert "@cli.command()" in text
+    assert "@celery.task" in text
+
+    placement_idx = text.index("Place `@neatlogs.span()` **below**")
+    exclusion_idx = text.index("Never add `@neatlogs.span()` to framework-traced tool/task callables:")
+    assert placement_idx < exclusion_idx
+    placement_clause = text[placement_idx:exclusion_idx]
+    exclusion_clause = text[exclusion_idx : text.index("\n", exclusion_idx)]
+
+    assert "@function_tool" not in placement_clause
+    assert "@function_tool" in exclusion_clause
+    assert "LangChain `@tool`" in exclusion_clause
+    assert "NeatlogsCallbackHandler" in exclusion_clause
+    assert 'instrumentations=["langchain"]' in exclusion_clause
+    assert "neatlogs-py-langchain" in exclusion_clause
+    assert "neatlogs-py-openai-agents" in exclusion_clause
+    assert "neatlogs-py-crewai" in exclusion_clause
     assert "with neatlogs.identify(" in text
     assert 'root.set_attribute("neatlogs.session.name"' in text
     assert "[:255]" in text
@@ -283,6 +404,8 @@ def test_multi_workflow_call_time_and_shutdown_clarity() -> None:
     assert 'endpoint=os.environ.get("NEATLOGS_ENDPOINT", "https://ingest.neatlogs.com")' not in text
     assert "endpoint: process.env.NEATLOGS_ENDPOINT ?? 'https://ingest.neatlogs.com'" not in text
     assert "client.shutdown()` before global `neatlogs.flush()` and `neatlogs.shutdown()`" in text
+    assert "import { Client, trace, flush, shutdown } from 'neatlogs';" in text
+    assert "try/finally" in text and "Promise.allSettled" in text
 
 
 # ---------------------------------------------------------------------------
@@ -322,23 +445,25 @@ def test_ts_trace_options_and_child_session_reset() -> None:
     ts_ref = (
         SKILLS_DIR / "neatlogs-ts" / "references" / "decorators-and-traces.md"
     ).read_text(encoding="utf-8")
-    match = re.search(r"interface TraceOptions\s*\{(.*?)\}", ts_ref, re.S)
-    assert match is not None, "interface TraceOptions block not found"
-    body = match.group(1)
-    for field in (
-        "sessionId",
-        "parentSessionId",
-        "endUserId",
-        "endUserMetadata",
-        "parentContext",
-    ):
-        assert f"{field}?:" in body, f"TraceOptions missing optional field {field!r}"
+    span_match = re.search(r"interface SpanOptions\s*\{(.*?)\}", ts_ref, re.S)
+    assert span_match is not None, "interface SpanOptions block not found"
+    span_body = span_match.group(1)
+    for field in ("sessionId", "parentSessionId", "endUserId", "endUserMetadata"):
+        assert f"{field}?:" in span_body, f"SpanOptions missing optional field {field!r}"
+
+    trace_match = re.search(r"interface TraceOptions\s*\{(.*?)\}", ts_ref, re.S)
+    assert trace_match is not None, "interface TraceOptions block not found"
+    trace_body = trace_match.group(1)
+    for field in ("sessionId", "parentSessionId", "endUserId", "endUserMetadata"):
+        assert f"{field}?:" in trace_body, f"TraceOptions missing optional field {field!r}"
+    assert "parentContext" not in ts_ref, "decorators-and-traces.md must not document nonexistent parentContext"
 
     ts_skill = (SKILLS_DIR / "neatlogs-ts" / "SKILL.md").read_text(encoding="utf-8")
+    assert "parentContext" not in ts_skill, "neatlogs-ts/SKILL.md must not reference nonexistent parentContext"
     assert "Array.from(" in ts_skill
     assert "255" in ts_skill
     assert "'neatlogs.session.name'" in ts_skill
-    assert "extractTraceContext(headers)" in ts_skill
+    assert "extractTraceContext(headers, () => trace(" in ts_skill
     assert "child `WORKFLOW` root" in ts_skill
 
 
@@ -408,7 +533,14 @@ def test_l1_untrusted_trace_payload_and_mixed_env_guidance() -> None:
         assert "env -u NEATLOGS_PROJECT_ID" in text, (
             f"{label}: missing env -u NEATLOGS_PROJECT_ID before projects list"
         )
-    assert '--host "$NEATLOGS_HOST"' in cli_skill
+    assert "$NEATLOGS_HOST" not in cli_skill, "neatlogs-cli/SKILL.md must not reference undefined $NEATLOGS_HOST"
+    assert '--host "$NEATLOGS_CLI_HOST"' in cli_skill
+    assert "--host <url>" in cli_skill
+    assert 'NEATLOGS_CLI_HOST="https://app.neatlogs.com"' in cli_skill
+    assert 'NEATLOGS_CLI_PROFILE="default"' in cli_skill
+    assert 'NEATLOGS_CLI_PROJECT="<project-uuid>"' in cli_skill
+    assert "# After browser approval:" in cli_skill
+    assert "never invent commands outside 0.4.0" in cli_skill
 
 
 def test_convergent_blind_disambiguation_cues() -> None:
@@ -452,12 +584,38 @@ def test_guard_helpers_are_able_to_fail_on_reintroduced_regressions() -> None:
         "| Diagnostics | `get_api_v1_public_traces_traceId_diagnostics` | `traces explain` |\n"
         "| Spans | `get_api_v1_public_traces_traceId_spans` | `traces spans` |\n"
         "| Score | `post_api_v1_public_evaluators_evaluatorId_runs` | `evaluators run --wait` |\n"
+        "| Unbundled | `get_api_v1_public_end_users` | `api run` |\n"
     )
     rows, errs = _validate_plugin_skill_cli_table("synthetic.md", bad_table)
-    assert rows == 3
+    assert rows == 4
     assert any("traces explain" in e for e in errs)
     assert any("traces spans" in e for e in errs)
     assert any("evaluators run" in e and "--wait" in e for e in errs)
+    assert any("api run" in e for e in errs), "Must reject unshipped 'api run' in CLI tables"
 
-    bad_curl = 'curl -X POST "$NEATLOGS_INGEST_URL/v1/trace" -H "x-api-key: $NEATLOGS_INGEST_KEY" -d \'{}\''
-    assert _find_argv_secret_headers(bad_curl), "Must catch -H argv secret leak"
+    assert _find_unshipped_plugin_cli_usage("The CLI takes the name: `--slack-channel alerts`."), (
+        "Must reject unshipped inline --slack-channel flag"
+    )
+    assert _find_unshipped_plugin_cli_usage(
+        '```sh\nneatlogs alerts create --slack-channel alerts\n```\n'
+    ), "Must reject unshipped --slack-channel on neatlogs command"
+    assert _find_unshipped_plugin_cli_usage(
+        '```sh\nneatlogs evaluators create --pass-fail "Names a time limit"\n```\n'
+    ), "Must reject unshipped --pass-fail on neatlogs command"
+    assert _find_unshipped_plugin_cli_usage("Use the `--pass-fail` label in lower case."), (
+        "Must reject unshipped inline --pass-fail flag"
+    )
+    assert _find_unshipped_plugin_cli_usage("Use `neatlogs api run <action-id> --body-stdin`."), (
+        "Must reject unshipped 'api run' in prose"
+    )
+    assert _find_unshipped_plugin_cli_usage(
+        "```sh\nneatlogs api run get_api_v1_public_end_users\n```\n"
+    ), "Must reject unshipped 'api run' in shell fence"
+
+    for bad_curl in (
+        'curl -X POST "$NEATLOGS_INGEST_URL/v1/trace" -H "x-api-key: $NEATLOGS_INGEST_KEY" -d \'{}\'',
+        'curl -X POST "$NEATLOGS_INGEST_URL/v1/trace" -H"x-api-key: $NEATLOGS_INGEST_KEY" -d \'{}\'',
+        'curl -X POST "$NEATLOGS_INGEST_URL/v1/trace" --header="Authorization: Bearer $NEATLOGS_TOKEN" -d \'{}\'',
+        "curl -X POST \"$NEATLOGS_INGEST_URL/v1/trace\" --header 'x-api-key: ${NEATLOGS_API_KEY}' -d '{}'",
+    ):
+        assert _find_argv_secret_headers(bad_curl), f"Must catch argv secret leak: {bad_curl}"
