@@ -33,7 +33,14 @@ Core API: `neatlogs.Init`, `neatlogs.Trace`, `neatlogs.StartSpan`, `neatlogs.Ide
    if err != nil { log.Fatal(err) }
    defer shutdown(ctx)
    ```
-3. **Gemini (`contrib/genai`)**: `gc := nlgenai.WrapGenAI(client)` owns the canonical `llm` span — do not wrap calls through `gc` with `Trace` or `StartLLMSpan`.
+3. **Gemini (`contrib/genai`)**: `gc := nlgenai.WrapGenAI(client)` returns `*nlgenai.GenAIModels` (not `*genai.Client`), so call **`gc.GenerateContent(turnCtx, ...)` directly (NOT `gc.Models.GenerateContent`)**. It owns the canonical `llm` span — do not wrap calls through `gc` with `Trace` or `StartLLMSpan`.
+   ```go
+   runes := []rune(safeTopic)
+   title := string(runes[:min(len(runes), 255)])
+   turnCtx := neatlogs.Identify(ctx, neatlogs.IdentifyOptions{SessionID: sessionID, EndUserID: userID})
+   turnCtx, _, end := neatlogs.StartSpan(turnCtx, fmt.Sprintf("%s · Turn %d", title, turn), "workflow", attribute.String("neatlogs.session.name", title))
+   defer end()
+   ```
 4. **Google ADK (`contrib/adk`)**: combine `nladk.InstrumentConfig(llmagent.Config{...})` (model/tool spans) and `nladk.Run(ctx, runner, userID, sessionID, message, agent.RunConfig{})` (workflow root, identity, I/O, private context). For remote ADK A2A agents, use `A2AHTTPClient`, `A2AHandler`, `A2ABeforeRequest`, and `A2AAfterRequest`. These helpers do not create HTTP spans.
 5. **Direct calls & custom boundaries**: use `neatlogs.StartLLMSpan`, `neatlogs.StartRetrieverSpan` (canonical `neatlogs.retriever.*`), `neatlogs.StartSpan`, or `neatlogs.Trace`.
 
@@ -66,7 +73,7 @@ SDK module version without changing dependencies:
 go list -m -f '{{.Version}}' github.com/neatlogs/neatlogs-go
 ```
 
-A Go module dependency does not install its CLI. If the `neatlogs` binary is
+A Go module dependency does not install its CLI. `neatlogs doctor` comes from `github.com/neatlogs/neatlogs-go/cmd/neatlogs` (distinct from standalone npm `neatlogs-cli@0.4.0`). If the `neatlogs` binary is
 missing, check the canonical module tags for the latest published stable
 release. If the project uses an older release that lacks Doctor v2, show the
 exact module-upgrade command and obtain explicit user approval before running

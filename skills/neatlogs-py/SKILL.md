@@ -49,18 +49,21 @@ def researcher(query: str) -> str:
     return response.choices[0].message.content
 
 
-def run(query: str, turn: int = 1) -> str:
-    with neatlogs.trace(f"Quantum overview · Turn {turn}", kind="WORKFLOW"):
-        return researcher(query)
+def run(query: str, session_id: str, user_id: str, safe_topic: str, turn: int = 1) -> str:
+    title = safe_topic[:255]  # safe metadata, never raw prompt
+    with neatlogs.identify(session_id=session_id, end_user_id=user_id):
+        with neatlogs.trace(f"{title} · Turn {turn}", kind="WORKFLOW") as root:
+            root.set_attribute("neatlogs.session.name", safe_topic[:255])
+            return researcher(query)
 
 
 if __name__ == "__main__":
-    print(run("Explain quantum computing briefly.", turn=1))
+    print(run("Explain quantum computing briefly.", "ses_4821", "usr_42", "Quantum overview", turn=1))
     neatlogs.flush()
     neatlogs.shutdown()
 ```
 
-This produces `WORKFLOW → AGENT → LLM` with one canonical LLM span. Place `@neatlogs.span()` **below** (closest to `def`) framework decorators that replace the callable (`@function_tool`, `@tool`, `@task`).
+This produces `WORKFLOW → AGENT → LLM` with one canonical LLM span. Place `@neatlogs.span()` **below** (closest to `def`) framework decorators that replace the callable (`@function_tool`, `@task`), **except** never add `@neatlogs.span()` to LangChain `@tool` functions or LangGraph nodes captured by `NeatlogsCallbackHandler` or `instrumentations=["langchain"]` (see `neatlogs-py-langchain`).
 
 ## Instrumentation Workflow
 

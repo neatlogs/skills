@@ -25,7 +25,7 @@ BASE=(neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
 # 1. Inspect existing detections & groups to avoid duplicates
 "${BASE[@]}" detections list --limit 50 --json
 
-# 2. Check exact stdin schemas offline before crafting JSON bodies
+# 2. Search schemas offline (note: neatlogs schema show leaves $ref components unexpanded)
 neatlogs schema search detections
 
 # 3. Validate rule syntax / code detections before saving
@@ -45,6 +45,12 @@ neatlogs schema search detections
 
 # 6. Evaluate on specific known-good and known-bad traces (--mode evaluate|inspect is required)
 "${BASE[@]}" detections trace '<detection-id>' --trace-id '<trace-id>' --mode evaluate --json
+```
+
+Because `neatlogs schema show` leaves `$ref` components unexpanded, use this valid `trace-rules.v1` JSON body for `detections trace-rules validate --request-stdin`:
+
+```json
+{"rule":{"schema_version":"trace-rules.v1","combine":"all","rows":[{"kind":"match","span":{"tests":[{"field":"error","op":"contains","value":"Timeout"}]},"quantifier":{"kind":"at_least","count":1}}]}}
 ```
 
 ## 3. Backtesting, Calibration & Alert Dry-Run

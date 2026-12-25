@@ -276,6 +276,11 @@ interface TraceOptions {
   kind?: SpanKind;               // Span kind (default: 'CHAIN')
   mask?: MaskFunction;           // Per-trace mask function
   attributes?: Record<string, any>;  // Custom span attributes
+  sessionId?: string;            // Immutable session identifier
+  parentSessionId?: string;      // Optional parent session identifier
+  endUserId?: string;            // End-user identifier
+  endUserMetadata?: Record<string, any>; // Optional end-user metadata
+  parentContext?: unknown;       // Extracted W3C trace context
 }
 ```
 

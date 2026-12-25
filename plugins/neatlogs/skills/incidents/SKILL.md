@@ -41,23 +41,23 @@ In a list, put the ones still happening first and give the others' last-seen dat
 | Past investigations | `get_api_v1_public_incidents_incidentId_investigations` | `incidents investigations` |
 | Investigate (AI credits) | `post_api_v1_public_incidents_incidentId_investigations` | `incidents investigate` |
 | Answer an open question | `post_api_v1_public_incidents_incidentId_answers` | `incidents answer` |
-| Create a Linear or Jira issue | `post_api_v1_public_integrations_providerId_issue_runs` | `incidents push` |
-| Comment or reply | `post_api_v1_public_incidents_incidentId_comments` | `incidents comment` |
-| Set the priority | `patch_api_v1_public_incidents_incidentId_priority` | `incidents prioritize` |
-| Set aside, or bring back | `patch_api_v1_public_incidents_incidentId_parked` | `incidents park`, `incidents unpark` |
-| Related incidents, and what happened | `get_api_v1_public_incidents_incidentId_related`, `get_api_v1_public_incidents_incidentId_activity` | `incidents related`, `incidents history` |
-| Change up to 50 at once | `post_api_v1_public_incidents_bulk` | `incidents bulk` |
-| Mark read or unread | `put_api_v1_public_incidents_incidentId_seen` | `incidents mark-read`, `incidents mark-unread` |
-| Report versions, and restore one | `get_api_v1_public_incident_reports_reportId_versions`, `post_api_v1_public_incident_reports_reportId_versions_versionNo_restore` | `incidents report-versions`, `incidents restore` |
-| Hand to a cloud coding agent | `post_api_v1_public_incidents_incidentId_cloud_agent_tasks` | `incidents send-to-agent` |
-| Set the owner | `patch_api_v1_public_incidents_incidentId_owner` | `incidents assign` |
-| Set the category | `patch_api_v1_public_incidents_incidentId_category` | `incidents categorize` |
-| Close or reopen | `patch_api_v1_public_incidents_incidentId_status` | `incidents close`, `incidents reopen` |
-| Estimate a check | `get_api_v1_public_incident_checks_estimate` | `incidents check-estimate` |
-| Check now (AI credits) | `post_api_v1_public_incident_checks` | `incidents check` |
-| Running, next and last check | `get_api_v1_public_incident_checks_next` | `incidents check-status` |
-| Stop a check | `post_api_v1_public_incident_checks_checkId_stop` | `incidents check-stop` |
-| Read or change the schedule | `get_api_v1_public_incident_schedule`, `put_api_v1_public_incident_schedule` | `incidents schedule`, `incidents set-schedule` |
+| Create a Linear or Jira issue | `post_api_v1_public_integrations_providerId_issue_runs` | `integrations issue-create` |
+| Comment or reply | `post_api_v1_public_incidents_incidentId_comments` | `api run` |
+| Set the priority | `patch_api_v1_public_incidents_incidentId_priority` | `api run` |
+| Set aside, or bring back | `patch_api_v1_public_incidents_incidentId_parked` | `api run` |
+| Related incidents, and what happened | `get_api_v1_public_incidents_incidentId_related`, `get_api_v1_public_incidents_incidentId_activity` | `api run` |
+| Change up to 50 at once | `post_api_v1_public_incidents_bulk` | `api run` |
+| Mark read or unread | `put_api_v1_public_incidents_incidentId_seen` | `api run` |
+| Report versions, and restore one | `get_api_v1_public_incident_reports_reportId_versions`, `post_api_v1_public_incident_reports_reportId_versions_versionNo_restore` | `api run` |
+| Hand to a cloud coding agent | `post_api_v1_public_incidents_incidentId_cloud_agent_tasks` | `api run` |
+| Set the owner | `patch_api_v1_public_incidents_incidentId_owner` | `incidents owner` |
+| Set the category | `patch_api_v1_public_incidents_incidentId_category` | `incidents category` |
+| Close or reopen | `patch_api_v1_public_incidents_incidentId_status` | `incidents status` |
+| Estimate a check | `get_api_v1_public_incident_checks_estimate` | `api run` |
+| Check now (AI credits) | `post_api_v1_public_incident_checks` | `api run` |
+| Running, next and last check | `get_api_v1_public_incident_checks_next` | `api run` |
+| Stop a check | `post_api_v1_public_incident_checks_checkId_stop` | `api run` |
+| Read or change the schedule | `get_api_v1_public_incident_schedule`, `put_api_v1_public_incident_schedule` | `api run` |
 
 - **Investigate:** use the latest completed investigation when there is one. A new one keeps running after the call returns, so read the investigations list until it finishes.
 - **Check now:** show the estimate first.

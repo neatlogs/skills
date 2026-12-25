@@ -8,16 +8,16 @@ metadata:
 
 # NeatLogs — Multiple Workflows in One Codebase
 
-Apply this skill alongside `neatlogs-py`, `neatlogs-ts`, or `neatlogs-go` when one service runs multiple independent features (copilot, summarizer, background job) so each appears as a distinct, filterable workflow.
+Apply with `neatlogs-py`, `neatlogs-ts`, or `neatlogs-go` when one service runs multiple independent features so each appears as a distinct, filterable workflow.
 
-Complete [`references/phase-0-repo-scan.md`](references/phase-0-repo-scan.md) first (`file:line` entry points, exclude `/health` and non-AI CRUD) and size your workflow set (`2–25`/project) per [`references/naming-6-level-contract.md`](references/naming-6-level-contract.md). Use `https://eu.ingest.neatlogs.com` for EU projects; omit `init()` endpoint overrides for other managed projects. Docs: https://docs.neatlogs.com/sdk/multiple-workflows
+Complete [`references/phase-0-repo-scan.md`](references/phase-0-repo-scan.md) (`file:line` entry points, exclude `/health` and non-AI CRUD) and size workflows (`2–25`/project) per [`references/naming-6-level-contract.md`](references/naming-6-level-contract.md). Use `https://eu.ingest.neatlogs.com` for EU projects; omit `endpoint` overrides for other managed projects. Docs: https://docs.neatlogs.com/sdk/multiple-workflows
 
 ## Core rule
 
-**`init()` is process-wide and single-shot.** NeatLogs derives Workflow from the SDK's `neatlogs.workflow_name`, set by `init()` or the active client on all its spans. A `neatlogs.workflow.name` span attribute does **not** override an active `init()`/client `neatlogs.workflow_name` (it applies only when no SDK `neatlogs.workflow_name` is present).
+**`init()` is process-wide and single-shot.** Workflow comes from SDK `neatlogs.workflow_name`, set by `init()` or the active `Client`; a span `neatlogs.workflow.name` attribute does **not** override it.
 
-1. **Separate boot path → separate `init()`.** Independent processes or mounted sub-apps each call `init(workflow_name=...)`.
-2. **One process, many features → one `Client` per feature.** Keep one `init()` fallback, create one NeatLogs client per feature at startup, and activate it at the feature's entry point (handler, job, queue callback) before opening its root. Unactivated features roll up under `init()`.
+1. **Separate boot path → separate `init()`.** Independent processes or mounted sub-apps call `init(workflow_name=...)`.
+2. **One process, many features → one `Client` per feature.** Keep one `init()` fallback, create one `Client` per feature at startup, and activate it at entry before opening the root. Unactivated features roll up under `init()`.
 
 ## Dimensions
 
@@ -31,7 +31,7 @@ Complete [`references/phase-0-repo-scan.md`](references/phase-0-repo-scan.md) fi
 
 ## Pattern per language
 
-Create each client once at startup only when `NEATLOGS_API_KEY` is set (tracing stays optional), pass `endpoint` explicitly (clients do not read `NEATLOGS_ENDPOINT` in every SDK version), activate at entry, bind identity + per-turn `WORKFLOW` root + PII-safe `neatlogs.session.name`, and shut down with the process.
+Create each `Client` once at startup when `NEATLOGS_API_KEY` is set (tracing stays optional). Omit `endpoint` on `Client` for non-EU managed projects unless an EU, `NEATLOGS_ENDPOINT`, or self-hosted override is needed (matching `neatlogs-py`). In Python, `neatlogs.wrap(...)` and `neatlogs.langchain_handler()` resolve the active `Client` dynamically at **call time** inside `with client.activate():`. At shutdown, call each `client.shutdown()` before global `neatlogs.flush()` and `neatlogs.shutdown()`.
 
 ### Python
 
@@ -39,12 +39,10 @@ Create each client once at startup only when `NEATLOGS_API_KEY` is set (tracing 
 import contextlib, os, neatlogs
 
 neatlogs.init(api_key=os.getenv("NEATLOGS_API_KEY"), workflow_name="AI Service")
+kw = {"endpoint": os.environ["NEATLOGS_ENDPOINT"]} if os.getenv("NEATLOGS_ENDPOINT") else {}
 copilot = (
-    neatlogs.Client(
-        api_key=os.environ["NEATLOGS_API_KEY"],
-        endpoint=os.environ.get("NEATLOGS_ENDPOINT", "https://ingest.neatlogs.com"),
-        workflow_name="Support Copilot",
-    ) if os.getenv("NEATLOGS_API_KEY") else None
+    neatlogs.Client(api_key=os.environ["NEATLOGS_API_KEY"], workflow_name="Support Copilot", **kw)
+    if os.getenv("NEATLOGS_API_KEY") else None
 )
 
 @app.post("/copilot/chat")
@@ -55,7 +53,7 @@ async def copilot_chat(req):
             with neatlogs.trace(f"{title} · Turn {req.turn}", kind="WORKFLOW") as root:
                 root.set_attribute("neatlogs.session.name", title)
                 return await run_copilot(req)
-# shutdown: if copilot: copilot.shutdown()
+# shutdown: if copilot: copilot.shutdown(); neatlogs.flush(); neatlogs.shutdown()
 ```
 
 ### TypeScript
@@ -66,7 +64,7 @@ import { Client, trace } from 'neatlogs';
 const copilot = process.env.NEATLOGS_API_KEY
   ? new Client({
       apiKey: process.env.NEATLOGS_API_KEY,
-      endpoint: process.env.NEATLOGS_ENDPOINT ?? 'https://ingest.neatlogs.com',
+      ...(process.env.NEATLOGS_ENDPOINT ? { endpoint: process.env.NEATLOGS_ENDPOINT } : {}),
       workflowName: 'Support Copilot',
     })
   : undefined;
@@ -82,7 +80,7 @@ const runTurn = () =>
     async () => runCopilot(req),
   );
 const result = await (copilot ? copilot.activate(runTurn) : runTurn());
-// shutdown: await copilot?.shutdown();
+// shutdown: await copilot?.shutdown(); await flush(); await shutdown();
 ```
 
 ### Go

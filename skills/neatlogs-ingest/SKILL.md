@@ -30,6 +30,20 @@ For retrieval attributes set directly by the caller, emit `neatlogs.retriever.*`
 
 Follow [`references/naming-6-level-contract.md`](references/naming-6-level-contract.md): keep workflow labels low-cardinality (`2–25`/project), pass an immutable `neatlogs.session.id` plus optional PII-safe `neatlogs.session.name` (`<= 255` scalars; never raw user prompts), and give each root span a distinct per-turn or per-run trace title (never bare `"turn"` or verbatim `workflow_name`).
 
+Send one nested JSON trace to `POST /v1/trace` using `children` (never `spans` or a manufactured `trace_id`), passing `NEATLOGS_INGEST_KEY` via stdin (`curl --config -`, never in `curl -H` argv):
+
+```bash
+printf 'header = "x-api-key: %s"\n' "$NEATLOGS_INGEST_KEY" | curl --config - -sS -X POST "$NEATLOGS_INGEST_URL/v1/trace" \
+  -H "Content-Type: application/json" -d '{
+  "name": "HTTP ingest inquiry · Turn 1",
+  "attributes": {"neatlogs.workflow.name": "Docs Assistant", "neatlogs.session.id": "ses_101", "neatlogs.session.name": "HTTP ingest inquiry"},
+  "children": [
+    {"name": "retrieve-context", "kind": "RETRIEVER", "query": "What is HTTP ingest?"},
+    {"name": "generate-answer", "kind": "LLM", "model": "my-model", "input": "What is HTTP ingest?", "output": "POST nested JSON to /v1/trace."}
+  ]
+}'
+```
+
 ## Completion gate
 
 Before running a build, validation, restart, or representative workflow, show

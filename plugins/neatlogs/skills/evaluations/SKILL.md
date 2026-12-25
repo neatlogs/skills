@@ -54,9 +54,11 @@ Before anyone relies on its scores, have the user mark about 20 answers as pass 
 1. List the evaluators and reuse one that measures the same thing.
 2. Preview a new or changed one on a known good and a known bad trace. An AI preview uses credits, so show those two traces and get a yes before the first one. If it gets either wrong, fix the instructions before saving.
 3. Create it, then start a run with a trace ID, and a span ID to judge one step.
-4. Read the run until `status` is `succeeded`, `failed` or `cancelled`. Report the score with its reasoning. A failed run is not a failing score.
+4. Read the run until `status` is `succeeded`, `failed` or `cancelled` (`evaluators run` has no `--wait` flag — poll with `evaluators run-status`). Report the score with its reasoning. A failed run is not a failing score.
 
 Every AI evaluator preview, test and run uses credits, including the first. Before it, confirm which traces, how many, and that credits are used. A code evaluator uses none.
+
+**Credentials:** `evaluators preview`, `evaluators validate-code`, `evaluators create`/`update`, and `evals` authoring routes require a user OAuth Bearer token (`--credential-source profile` from `neatlogs auth login` / `nloa_*`); service-account `nlsa_*` tokens fail locally with exit `4` (`UNSUPPORTED_CREDENTIAL`) even when `whoami` lists `evaluation:write`.
 
 ## Run an evaluation
 
@@ -74,16 +76,16 @@ Every AI evaluator preview, test and run uses credits, including the first. Befo
 | List or read evaluators | `get_api_v1_public_evaluators`, `get_api_v1_public_evaluators_evaluatorId` | `evaluators list`, `evaluators get` |
 | Preview an evaluator | `post_api_v1_public_evaluators_preview` | `evaluators preview` |
 | Create or change an evaluator | `post_api_v1_public_evaluators`, `patch_api_v1_public_evaluators_evaluatorId` | `evaluators create`, `evaluators update` |
-| Score a trace | `post_api_v1_public_evaluators_evaluatorId_runs` | `evaluators run --wait` |
+| Score a trace | `post_api_v1_public_evaluators_evaluatorId_runs` | `evaluators run` |
 | Read the score | `get_api_v1_public_evaluators_evaluatorId_runs_runId` | `evaluators run-status` |
 | List or read evaluations | `get_api_v1_public_evaluations`, `get_api_v1_public_evaluations_evaluationId` | `evals list`, `evals get` |
 | Create a draft | `post_api_v1_public_evaluations` | `evals create` |
-| Set the form | `put_api_v1_public_evaluations_evaluationId_form` | `evals set-form` |
-| Preview, then add traces | `post_api_v1_public_evaluations_evaluationId_cohort_preview`, `post_api_v1_public_evaluations_evaluationId_cohort_items_batch_add` | `evals add-traces` |
-| Add members or AI evaluators | `post_api_v1_public_evaluations_evaluationId_reviewers_members`, `post_api_v1_public_evaluations_evaluationId_reviewers_ai` | `evals add-reviewers` |
-| Activate | `post_api_v1_public_evaluations_evaluationId_activate` | `evals launch` |
+| Set the form | `put_api_v1_public_evaluations_evaluationId_form` | `evals form set` |
+| Preview, then add traces | `post_api_v1_public_evaluations_evaluationId_cohort_preview`, `post_api_v1_public_evaluations_evaluationId_cohort_items_batch_add` | `evals cohort preview`, `evals cohort add` |
+| Add members or AI evaluators | `post_api_v1_public_evaluations_evaluationId_reviewers_members`, `post_api_v1_public_evaluations_evaluationId_reviewers_ai` | `evals add-members`, `evals add-ai` |
+| Activate | `post_api_v1_public_evaluations_evaluationId_activate` | `evals activate` |
 | Progress and responses | `get_api_v1_public_evaluations_evaluationId_progress`, `get_api_v1_public_evaluations_evaluationId_responses` | `evals progress`, `evals responses` |
-| Scores already on a trace | `get_api_v1_public_traces_traceId_evaluations` | `api run` |
+| Scores already on a trace | `get_api_v1_public_traces_traceId_evaluations` | `traces evaluations` |
 
 Never submit a review on a person's behalf.
 

@@ -25,7 +25,7 @@ Requires Node.js >= 18.
 3. **Async lifecycle**: `init()`, `flush()`, and `shutdown()` are async and must be awaited. Scripts call `await flush()` then `await shutdown()` at exit; servers call `await init()` once at startup and flush/shutdown once at shutdown.
 4. **One capture owner per operation**: Wrappers/handlers/hooks/processors own the spans they capture. Use `span()` for your own orchestration; use `trace()` for custom attributes or raw/unsupported calls only.
 5. **Private OTel isolation & single-shot `init()`**: `init()` configures a private `TracerProvider` (never registered globally) and is single-shot — see [isolation & sessions](references/isolation-and-sessions.md). Always use named imports from `'neatlogs'`.
-6. **6-level naming & trace I/O**: Follow [6-level naming contract](references/naming-6-level-contract.md) (`2–25` workflows/project, immutable `sessionId` + optional `parentSessionId`, PII-safe `neatlogs.session.name` `<= 255` scalars, distinct per-turn root titles). Use `setTraceInput(value)` and `setTraceOutput(value)` inside `trace()`, `span()`, LangGraph `langchainHandler()`, or OpenAI Agents `openaiAgentsProcessor()` when raw arguments or status objects aren't readable (check the installed SDK exports `setTraceInput`; otherwise wrap in `trace()` and use `setTraceOutput` — see [isolation & sessions](references/isolation-and-sessions.md)).
+6. **6-level naming & trace I/O**: Follow [6-level naming contract](references/naming-6-level-contract.md) (`2–25` workflows/project, immutable `sessionId` + optional `parentSessionId`, PII-safe `neatlogs.session.name` `<= 255` scalars, distinct per-turn root titles). When opening a new child `sessionId` under `parentContext: extractTraceContext(headers)`, set a fresh `neatlogs.session.name` on the child `WORKFLOW` root. Use `setTraceInput(value)` and `setTraceOutput(value)` inside `trace()`, `span()`, LangGraph `langchainHandler()`, or OpenAI Agents `openaiAgentsProcessor()` when raw arguments or status objects aren't readable (check the installed SDK exports `setTraceInput`; otherwise wrap in `trace()` and use `setTraceOutput` — see [isolation & sessions](references/isolation-and-sessions.md)).
 7. **Region & transport**: For EU projects set `endpoint: 'https://eu.ingest.neatlogs.com'`; omit `endpoint`, `baseUrl`, and `NEATLOGS_ENDPOINT` for other managed projects; preserve explicit self-hosted endpoints. For unsupported languages use `neatlogs-ingest` (`POST /v1/trace` JSON or OTLP/gRPC — never confuse `/v1/trace` with OTLP/HTTP `/v1/traces`).
 
 ## Quick Start
@@ -41,17 +41,27 @@ await init({
 
 const client = wrapOpenAI(new OpenAI());
 
-async function handleTurn(query: string, turn: number) {
-  return trace({ kind: 'WORKFLOW', name: `Support inquiry · Turn ${turn}` }, async () => {
-    const response = await client.chat.completions.create({
-      model: 'gpt-4o',
-      messages: [{ role: 'user', content: query }],
-    });
-    return response.choices[0].message.content;
-  });
+async function handleTurn(query: string, sessionId: string, userId: string, safeTopic: string, turn: number) {
+  const title = Array.from(safeTopic).slice(0, 255).join('');
+  return trace(
+    {
+      kind: 'WORKFLOW',
+      name: `${title} · Turn ${turn}`,
+      sessionId,
+      endUserId: userId,
+      attributes: { 'neatlogs.session.name': title },
+    },
+    async () => {
+      const response = await client.chat.completions.create({
+        model: 'gpt-4o',
+        messages: [{ role: 'user', content: query }],
+      });
+      return response.choices[0].message.content;
+    },
+  );
 }
 
-await handleTurn('Hello!', 1);
+await handleTurn('Hello!', 'ses_4821', 'usr_42', 'Support inquiry', 1);
 await flush();
 await shutdown();
 ```
@@ -78,8 +88,7 @@ Yarn: yarn run neatlogs doctor --local --json
 Bun:  bun --no-install run neatlogs doctor --local --json
 ```
 
-These commands let the package manager select the platform-specific local
-executable, including the Windows shim. Do not substitute `npx`, `pnpm dlx`,
+These commands run `neatlogs doctor` from the project-local `neatlogs` TS SDK package (not standalone `neatlogs-cli@0.4.0`) and let the package manager select the platform-specific local executable, including the Windows shim. Do not substitute `npx`, `pnpm dlx`,
 `yarn dlx`, `bunx`, a Wizard command, or another downloaded Doctor. Local
 mode must be read-only and network-free. It requires no credential and must not
 change source or configuration. Require `format_version:
