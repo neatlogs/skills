@@ -37,7 +37,7 @@ An alert rule watches a condition and notifies people. Follow [product actions](
 | Need | Action | CLI |
 |---|---|---|
 | List | `get_api_v1_public_alert_rules` | `alerts list` |
-| Find a Slack channel | `get_api_v1_public_slack_channels` | `api --live` |
+| Find a Slack channel | `get_api_v1_public_slack_channels` | — |
 | Read one | `get_api_v1_public_alert_rules_alertRuleId` | `alerts get` |
 | Create | `post_api_v1_public_alert_rules` | `alerts create` |
 | Change | `patch_api_v1_public_alert_rules_alertRuleId` | `alerts update` |
@@ -45,8 +45,8 @@ An alert rule watches a condition and notifies people. Follow [product actions](
 | Test | `post_api_v1_public_alert_rules_alertRuleId_test` | `alerts test` |
 | When it fired | `get_api_v1_public_alert_history` | `alerts history` |
 | Traces behind a firing | `get_api_v1_public_alert_history_eventId_evidence` | `alerts fire-evidence` |
-| Where notifications go | `get_api_v1_public_alert_delivery`, `patch_api_v1_public_alert_delivery` | `api --live` |
-| Slack channel for new incidents | `get_api_v1_public_incident_alert_settings`, `put_api_v1_public_incident_alert_settings` | `api --live` |
+| Where notifications go | `get_api_v1_public_alert_delivery`, `patch_api_v1_public_alert_delivery` | — |
+| Slack channel for new incidents | `get_api_v1_public_incident_alert_settings`, `put_api_v1_public_incident_alert_settings` | — |
 | Who changed the rule | `get_api_v1_public_alert_rules_alertRuleId_history` | `alerts changes` |
 
 - **Testing:** `--mode dry-run` (API JSON `dry_run`; not `--mode dry_run` or bare `--dry-run`) sends nothing. `--mode deliver` messages real people, so use it only after the user says yes to that. `queued` means accepted, not delivered. Ask the user whether it arrived.

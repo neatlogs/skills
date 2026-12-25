@@ -47,11 +47,11 @@ Quote the number of cases behind every result. A few cases can show that a fix w
 | Compare with a baseline | `get_api_v1_public_runs_runId_comparison` | `evals compare` |
 | Grade again | `post_api_v1_public_runs_runId_regrade` | `evals regrade` |
 | Pass or fail for CI | `post_api_v1_public_runs_runId_gate` | `evals gates` |
-| Environments, and starting an experiment | `get_api_v1_public_sandbox_environments`, `post_api_v1_public_sandbox_environments_environmentId_experiments` | `api --live` |
-| Pause, resume or stop | `post_api_v1_public_sandbox_experiments_experimentId_control` | `api --live` |
-| Decide on the goal check and the test | `post_api_v1_public_sandbox_experiments_experimentId_goal_check`, `post_api_v1_public_sandbox_experiments_experimentId_test_decision` | `api --live` |
-| Code each attempt ran | `get_api_v1_public_sandbox_experiments_experimentId_rounds_round_changes` | `api --live` |
-| Delete one | `delete_api_v1_public_sandbox_experiments_experimentId` | `api --live` |
+| Environments, and starting an experiment | `get_api_v1_public_sandbox_environments`, `post_api_v1_public_sandbox_environments_environmentId_experiments` | — |
+| Pause, resume or stop | `post_api_v1_public_sandbox_experiments_experimentId_control` | — |
+| Decide on the goal check and the test | `post_api_v1_public_sandbox_experiments_experimentId_goal_check`, `post_api_v1_public_sandbox_experiments_experimentId_test_decision` | — |
+| Code each attempt ran | `get_api_v1_public_sandbox_experiments_experimentId_rounds_round_changes` | — |
+| Delete one | `delete_api_v1_public_sandbox_experiments_experimentId` | — |
 | Read a sandbox experiment | `get_api_v1_public_sandbox_experiments_experimentId`, `get_api_v1_public_sandbox_experiments_experimentId_status` | `sandbox show`, `sandbox status` |
 | Check or submit the contract | `post_api_v1_public_sandbox_experiments_experimentId_contract_validate`, `post_api_v1_public_sandbox_experiments_experimentId_contract` | `sandbox contract validate`, `sandbox contract submit` |
 | Measure the original | `post_api_v1_public_sandbox_experiments_experimentId_baseline` | `sandbox baseline` |

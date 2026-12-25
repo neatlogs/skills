@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import re
@@ -65,8 +66,10 @@ def _validate_plugin_skill_cli_table(label: str, text: str) -> tuple[int, list[s
     for line_no, _action_col, cli_col in rows:
         commands = re.findall(r"`([^`\n]+)`", cli_col)
         if not commands:
+            if cli_col.strip() == "—":
+                continue
             errors.append(
-                f"{label}:{line_no}: CLI column has no backticked command: {cli_col!r}"
+                f"{label}:{line_no}: CLI column must contain a backticked command or '—': {cli_col!r}"
             )
             continue
         for raw_cmd in commands:
@@ -171,6 +174,36 @@ def _find_unshipped_plugin_cli_usage(text: str) -> list[str]:
         if not is_flag_or_cli_span or is_negated:
             continue
 
+        if (
+            not is_neatlogs_span
+            and tokens[0] in VALIDATOR.SHIPPED_CLI_040_GROUPS
+            and len(tokens) >= 2
+            and re.fullmatch(r"[a-z][a-z0-9-]*", tokens[1])
+        ):
+            subcmd_toks: list[str] = []
+            for tok in tokens:
+                if tok.startswith("-") or VALIDATOR._is_cli_placeholder(tok):
+                    break
+                if re.fullmatch(r"[a-z][a-z0-9-]*", tok):
+                    subcmd_toks.append(tok)
+                else:
+                    break
+            has_help = "--help" in tokens or "-h" in tokens
+            if has_help:
+                if " ".join(subcmd_toks) not in VALIDATOR.SHIPPED_CLI_040_PREFIXES:
+                    _record(
+                        f"unshipped CLI command {' '.join(subcmd_toks)!r} in `{inner}`"
+                    )
+            else:
+                matched_cmd = any(
+                    " ".join(subcmd_toks[:k]) in VALIDATOR.SHIPPED_CLI_040_COMMANDS
+                    for k in range(len(subcmd_toks), 1, -1)
+                )
+                if not matched_cmd:
+                    _record(
+                        f"unshipped CLI command {' '.join(subcmd_toks)!r} in `{inner}`"
+                    )
+
         for tok in tokens:
             if not tok.startswith("-"):
                 continue
@@ -210,6 +243,11 @@ def test_plugin_skill_cli_tables_match_cli_040() -> None:
         if row_count > 0:
             checked_skills.add(skill_md.parent.name)
             total_rows += row_count
+            for line_no, _action_col, cli_col in _iter_plugin_action_cli_rows(text):
+                if "api --live" in cli_col:
+                    errors.append(
+                        f"{rel}:{line_no}: reconciled table row must not use 'api --live': {cli_col!r}"
+                    )
         errors.extend(row_errors)
 
     assert expected_plugin_skills <= checked_skills, (
@@ -220,15 +258,17 @@ def test_plugin_skill_cli_tables_match_cli_040() -> None:
 
     datasets_text = (PLUGIN_SKILLS_DIR / "datasets" / "SKILL.md").read_text(encoding="utf-8")
     assert (
-        "| Stop a trace capture | `post_api_v1_public_dataset_capture_jobs_jobId_cancel` | `api --live` |"
+        "| Stop a trace capture | `post_api_v1_public_dataset_capture_jobs_jobId_cancel` | — |"
         in datasets_text
     )
+    assert "(MCP only in 0.4.0)" in datasets_text
     assert (
         "| Abort an SDK recording | `post_api_v1_public_dataset_capture_jobs_jobId_abort` | `datasets captures abort` |"
         in datasets_text
     )
     traces_text = (PLUGIN_SKILLS_DIR / "traces" / "SKILL.md").read_text(encoding="utf-8")
     assert "`sharing traces get` checks a trace's sharing status" in traces_text
+    assert "(MCP only in 0.4.0)" in traces_text
 
 
 def test_reconciled_plugin_skills_and_product_actions_cli_040_strict() -> None:
@@ -243,6 +283,10 @@ def test_reconciled_plugin_skills_and_product_actions_cli_040_strict() -> None:
             errors.append(f"{rel}: {finding}")
         if "api run" in text:
             errors.append(f"{rel}: contains unshipped 'api run'")
+        if "run_action" in text:
+            errors.append(f"{rel}: contains nonexistent MCP tool 'run_action'")
+        if "api --live" in text:
+            errors.append(f"{rel}: contains non-bundled 'api --live'")
 
     assert errors == [], "\n".join(errors)
 
@@ -250,8 +294,10 @@ def test_reconciled_plugin_skills_and_product_actions_cli_040_strict() -> None:
         PLUGIN_SKILLS_DIR / "setup" / "references" / "product-actions.md"
     ).read_text(encoding="utf-8")
     assert "neatlogs api <action-id>" in product_actions
-    assert "neatlogs api <action-id> --live" in product_actions
     assert "neatlogs schema show <action-id>" in product_actions
+    assert "Rows marked `—` have no `0.4.0` CLI path" in product_actions
+    for mcp_tool in ("describe_action", "prepare_action", "run_read_action", "run_write_action"):
+        assert mcp_tool in product_actions, f"product-actions.md missing MCP tool {mcp_tool!r}"
 
     evaluations_text = (PLUGIN_SKILLS_DIR / "evaluations" / "SKILL.md").read_text(encoding="utf-8")
     assert "neatlogs evaluators preview --request-stdin < preview.json" in evaluations_text
@@ -291,6 +337,41 @@ def test_oauth_only_credential_boundary_documented() -> None:
         assert re.search(r"exit\s+`?4`?", text), f"{rel}: missing exit 4 documentation"
         if path.name == "SKILL.md":
             assert "nloa_" in text, f"{rel}: missing nloa_* user OAuth token cue"
+
+    split_targets = (
+        SKILLS_DIR / "neatlogs-cli" / "SKILL.md",
+        SKILLS_DIR / "neatlogs-local-testing" / "SKILL.md",
+        PLUGIN_SKILLS_DIR / "evaluations" / "SKILL.md",
+    )
+    for path in split_targets:
+        text = path.read_text(encoding="utf-8")
+        rel = str(path.relative_to(ROOT))
+        assert "evaluators preview/validate-code/create" not in text, (
+            f"{rel}: must not mark evaluators create as OAuth-only"
+        )
+        assert "`evaluators create`/`update`, and `evals` authoring routes require" not in text, (
+            f"{rel}: must not mark evaluators create/update as OAuth-only"
+        )
+        for token in (
+            "evaluators preview",
+            "validate-code",
+            "playground",
+            "run-status",
+            "run-cancel",
+            "evals activate",
+            "classifiers",
+            "experiments",
+            "sandbox",
+            "evaluators list",
+            "datasets",
+            "traces",
+            "detections",
+            "alerts",
+            "incidents",
+            "fixes list",
+            "versions",
+        ):
+            assert token in text, f"{rel}: missing 0.4.0 OAuth/nlsa split cue {token!r}"
 
 
 # ---------------------------------------------------------------------------
@@ -378,6 +459,7 @@ def test_py_tool_decorator_contradiction_resolved() -> None:
     assert "@function_tool" not in placement_clause
     assert "@function_tool" in exclusion_clause
     assert "LangChain `@tool`" in exclusion_clause
+    assert "neatlogs.langchain_handler()" in exclusion_clause
     assert "NeatlogsCallbackHandler" in exclusion_clause
     assert 'instrumentations=["langchain"]' in exclusion_clause
     assert "neatlogs-py-langchain" in exclusion_clause
@@ -406,6 +488,31 @@ def test_multi_workflow_call_time_and_shutdown_clarity() -> None:
     assert "client.shutdown()` before global `neatlogs.flush()` and `neatlogs.shutdown()`" in text
     assert "import { Client, trace, flush, shutdown } from 'neatlogs';" in text
     assert "try/finally" in text and "Promise.allSettled" in text
+
+    py_match = re.search(r"```python\s*\n(.*?)```", text, re.S)
+    assert py_match is not None, "neatlogs-multi-workflow/SKILL.md missing Python fenced block"
+    py_code = py_match.group(1)
+    assert "try:" in py_code and "finally:" in py_code, (
+        "Python multi-workflow snippet must use explicit try/finally for shutdown"
+    )
+    for raw_line in py_code.splitlines():
+        if "if copilot:" in raw_line:
+            assert "; neatlogs.flush()" not in raw_line, (
+                f"Python snippet must not chain '; neatlogs.flush()' on 'if copilot:' line: {raw_line!r}"
+            )
+    py_tree = ast.parse(py_code)
+    try_nodes = [node for node in py_tree.body if isinstance(node, ast.Try)]
+    assert try_nodes, "Python multi-workflow snippet must contain a top-level try/finally block"
+    final_src = ast.unparse(try_nodes[-1].finalbody)
+    assert "neatlogs.flush()" in final_src and "neatlogs.shutdown()" in final_src, (
+        f"finally block must call neatlogs.flush() and neatlogs.shutdown(), got: {final_src!r}"
+    )
+
+    go_match = re.search(r"```go\s*\n(.*?)```", text, re.S)
+    assert go_match is not None, "neatlogs-multi-workflow/SKILL.md missing Go fenced block"
+    go_code = go_match.group(1)
+    assert "// at startup:" in go_code
+    assert go_code.index("// at startup:") < go_code.index("copilot, err := neatlogs.NewClient(")
 
 
 # ---------------------------------------------------------------------------
@@ -527,6 +634,9 @@ def test_l1_untrusted_trace_payload_and_mixed_env_guidance() -> None:
         assert "NEATLOGS_API_KEY" in text and "NEATLOGS_TOKEN" in text, (
             f"{label}: missing mixed-env guidance"
         )
+        assert "both set to different values" in text, (
+            f"{label}: must clarify mixed-env error occurs when both are set to different values"
+        )
         assert "--credential-source profile" in text and "--credential-source token" in text, (
             f"{label}: missing explicit --credential-source choices"
         )
@@ -585,13 +695,32 @@ def test_guard_helpers_are_able_to_fail_on_reintroduced_regressions() -> None:
         "| Spans | `get_api_v1_public_traces_traceId_spans` | `traces spans` |\n"
         "| Score | `post_api_v1_public_evaluators_evaluatorId_runs` | `evaluators run --wait` |\n"
         "| Unbundled | `get_api_v1_public_end_users` | `api run` |\n"
+        "| No CLI | `get_api_v1_public_slack_channels` | — |\n"
+        "| Empty | `post_api_v1_public_traces_archive` |  |\n"
+        "| Bare text | `get_api_v1_public_traces` | traces list |\n"
     )
     rows, errs = _validate_plugin_skill_cli_table("synthetic.md", bad_table)
-    assert rows == 4
+    assert rows == 7
     assert any("traces explain" in e for e in errs)
     assert any("traces spans" in e for e in errs)
     assert any("evaluators run" in e and "--wait" in e for e in errs)
     assert any("api run" in e for e in errs), "Must reject unshipped 'api run' in CLI tables"
+    assert not any("synthetic.md:7:" in e for e in errs), "Must accept explicit '—' no-CLI marker"
+    assert any("synthetic.md:8:" in e for e in errs), "Must reject empty CLI cell"
+    assert any("synthetic.md:9:" in e for e in errs), "Must reject unbackticked CLI cell"
+
+    assert _find_unshipped_plugin_cli_usage("Use `traces explain <id>` to inspect a run."), (
+        "Must reject unshipped bare '<group> <subcmd>' command in prose"
+    )
+    assert _find_unshipped_plugin_cli_usage("Run `traces spans` to list spans."), (
+        "Must reject non-leaf bare '<group> <subcmd>' command in prose"
+    )
+    assert (
+        _find_unshipped_plugin_cli_usage(
+            "Start with `traces diagnostics` (not `traces inspect` or `traces explain`)."
+        )
+        == []
+    ), "Must allow explicitly negated unshipped commands in prose"
 
     assert _find_unshipped_plugin_cli_usage("The CLI takes the name: `--slack-channel alerts`."), (
         "Must reject unshipped inline --slack-channel flag"

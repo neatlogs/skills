@@ -8,7 +8,7 @@ metadata:
 
 # NeatLogs — Multiple Workflows in One Codebase
 
-Apply with `neatlogs-py`, `neatlogs-ts`, or `neatlogs-go` when one service runs multiple independent features so each appears as a distinct, filterable workflow.
+Use with `neatlogs-py`, `neatlogs-ts`, or `neatlogs-go` when one service runs multiple independent workflows.
 
 Complete [`references/phase-0-repo-scan.md`](references/phase-0-repo-scan.md) (`file:line` entry points, exclude `/health` and non-AI CRUD) and size workflows (`2–25`/project) per [`references/naming-6-level-contract.md`](references/naming-6-level-contract.md). Use `https://eu.ingest.neatlogs.com` for EU projects; omit `endpoint` overrides for other managed projects. Docs: https://docs.neatlogs.com/sdk/multiple-workflows
 
@@ -27,11 +27,11 @@ Complete [`references/phase-0-repo-scan.md`](references/phase-0-repo-scan.md) (`
 | **Session title** | Optional conversation label | Root `neatlogs.session.name` + immutable `neatlogs.session.id` (`parentSessionId` / `ParentSessionID` where supported) | PII-safe, `<= 255` scalars; **never** raw user prompts |
 | **Trace title** | Distinct title per **turn/run** | Root `span.name` | e.g. `"Billing inquiry #4821 · Turn 2"` — **never** echo `workflow_name` or bare `"turn"` |
 
-> **Renaming the root or setting span `neatlogs.workflow.name` never overrides an active SDK `init()` workflow** — only activating a feature `Client` changes it.
+> **Span `neatlogs.workflow.name` or root renames never override `init()`** — activate a feature `Client` instead.
 
 ## Pattern per language
 
-Create each `Client` once at startup when `NEATLOGS_API_KEY` is set (tracing stays optional). Omit `endpoint` on `Client` for non-EU managed projects unless an EU, `NEATLOGS_ENDPOINT`, or self-hosted override is needed (matching `neatlogs-py`). In Python, `neatlogs.wrap(...)` and `neatlogs.langchain_handler()` resolve the active `Client` dynamically at **call time** inside `with client.activate():`. At shutdown, call each `client.shutdown()` before global `neatlogs.flush()` and `neatlogs.shutdown()` (settle multiple clients independently via `try/finally` or `Promise.allSettled`).
+Create each `Client` once at startup if `NEATLOGS_API_KEY` is set. Omit `endpoint` on `Client` for non-EU managed projects unless an EU, `NEATLOGS_ENDPOINT`, or self-hosted override is needed. In Python, `neatlogs.wrap(...)` and `neatlogs.langchain_handler()` resolve the active `Client` at **call time** inside `with client.activate():`. At shutdown, call each `client.shutdown()` before global `neatlogs.flush()` and `neatlogs.shutdown()` (use `try/finally` or `Promise.allSettled`).
 
 ### Python
 
@@ -53,7 +53,13 @@ async def copilot_chat(req):
             with neatlogs.trace(f"{title} · Turn {req.turn}", kind="WORKFLOW") as root:
                 root.set_attribute("neatlogs.session.name", title)
                 return await run_copilot(req)
-# shutdown: if copilot: copilot.shutdown(); neatlogs.flush(); neatlogs.shutdown()
+# shutdown:
+try:
+    if copilot:
+        copilot.shutdown()
+finally:
+    neatlogs.flush()
+    neatlogs.shutdown()
 ```
 
 ### TypeScript
@@ -86,11 +92,13 @@ const result = await (copilot ? copilot.activate(runTurn) : runTurn());
 ### Go
 
 ```go
+// at startup:
 copilot, err := neatlogs.NewClient(ctx, neatlogs.Config{
     APIKey: os.Getenv("NEATLOGS_API_KEY"), Endpoint: os.Getenv("NEATLOGS_ENDPOINT"), WorkflowName: "Support Copilot",
 })
 if err != nil { copilot = nil } // tracing stays optional
 defer func() { if copilot != nil { _ = copilot.Shutdown(context.Background()) } }()
+// per request:
 if copilot != nil { ctx = copilot.Context(ctx) }
 runes := []rune(req.SafeTopic) // safe metadata, never raw prompt
 title := string(runes[:min(len(runes), 255)])

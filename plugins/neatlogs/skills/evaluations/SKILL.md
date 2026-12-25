@@ -14,7 +14,7 @@ Use an evaluator to score a few traces now. Use an evaluation for a set of trace
 
 ## Get a first check working
 
-Use this when the project has no evaluator that fits, or the user does not know what to measure. Do the reading and the proposal yourself. The user should only have to answer "is this one good or bad?" and say yes.
+Use when no evaluator fits or the user is unsure what to measure. Read and propose yourself so they only answer "good or bad?" and confirm.
 
 1. **Read real answers.** List recent traces of one workflow and read the input and final answer of about 20, or all of them if there are fewer. With no traces, run [setup](../setup/SKILL.md) first.
 2. **Name what goes wrong.** Write one line per bad answer, then group them. Choose the group that hurts the user most, not a general quality such as "helpfulness". If every answer looks fine, choose the promise that would hurt most if broken, and say you saw no failure.
@@ -49,7 +49,7 @@ Then stop and show the result. Add a second check only for another problem you a
 
 ## Trust an AI judge
 
-Before anyone relies on its scores, have the user mark about 20 answers as pass or fail, with both kinds present, without seeing the judge's result. Run the judge on the same ones. Report how many bad answers it caught and how many good ones it passed, as two numbers. One average hides a judge that passes everything. Fix the instructions where they differ, then check on answers you did not use for fixing.
+Before relying on its scores, have the user mark ~20 mixed answers pass/fail blind. Run the judge on them and report caught bad and passed good separately (one average hides a judge that passes everything). Fix disagreements, then recheck on unseen answers.
 
 ## Score with an evaluator
 
@@ -60,7 +60,7 @@ Before anyone relies on its scores, have the user mark about 20 answers as pass 
 
 Every AI evaluator preview, test and run uses credits, including the first. Before it, confirm which traces, how many, and that credits are used. A code evaluator uses none.
 
-**Credentials:** `evaluators preview`, `evaluators validate-code`, `evaluators create`/`update`, and `evals` authoring routes require a user OAuth Bearer token (`--credential-source profile` from `neatlogs auth login` / `nloa_*`); service-account `nlsa_*` tokens fail locally with exit `4` (`UNSUPPORTED_CREDENTIAL`) even when `whoami` lists `evaluation:write`.
+**Credentials:** OAuth-only (`--credential-source profile` / `nloa_*`; `nlsa_*` fails locally with exit `4` `UNSUPPORTED_CREDENTIAL`): `evaluators preview`, `evaluators validate-code`, `evaluators playground`, `evaluators run`/`run-status`/`run-cancel`, `evals activate`, `classifiers`, `experiments`, and `sandbox`. Service-account `nlsa_*` tokens work on `evaluators list`/`get`/`create`/`update`, `datasets`, `traces`, `detections`, `alerts`, `incidents`, and `fixes list`/`get`/`versions`.
 
 ## Run an evaluation
 
