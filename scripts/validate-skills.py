@@ -23,6 +23,8 @@ from jsonschema import Draft202012Validator
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS_DIR = ROOT / "skills"
 MARKDOWN_LINK = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+# A Markdown link target may be followed by a title: [text](path "Title").
+LINK_TITLE = re.compile(r"""\s+(?:"[^"]*"|'[^']*')\s*$""")
 VALID_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
 AWS_ACCESS_KEY = re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")
@@ -263,6 +265,8 @@ def local_link_target(markdown: Path, raw_target: str) -> Path | None:
         ("#", "http://", "https://", "mailto:", "app://")
     ):
         return None
+    # The optional CommonMark title is not part of the path: [setup](setup.md "Setup").
+    target = LINK_TITLE.sub("", target)
     target = unquote(target.split("#", 1)[0].split("?", 1)[0])
     if not target:
         return None
