@@ -8,23 +8,36 @@ plugin metadata, and archive boundaries must be correct before publication.
 
 from __future__ import annotations
 
+import os
+import sys
+
+if __name__ == "__main__" and sys.argv[1:] == ["--list-standalone"]:
+    _skills_dir = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "skills"
+    )
+    with os.scandir(_skills_dir) as _skill_entries:
+        _standalone = sorted(
+            _entry.name
+            for _entry in _skill_entries
+            if os.path.isfile(f"{_entry.path}/SKILL.md")
+        )
+    sys.stdout.write("\n".join(_standalone) + "\n")
+    raise SystemExit(0)
+
 import collections
 import functools
 import hashlib
 import json
 import math
-import os
 import re
-import sys
 from collections import OrderedDict
 from pathlib import Path
 from urllib.parse import unquote
 
-from jsonschema import Draft202012Validator
-
-
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS_DIR = ROOT / "skills"
+
+
 MARKDOWN_LINK = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 MARKDOWN_REF_LINK = re.compile(r"(?m)^[ \t]{0,3}\[(?!\^)[^\]]+\]:[ \t]*<?([^\s>]+)>?")
 VALID_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -2109,9 +2122,79 @@ def validate_doctor_result_semantics(
 # in-process while capping memory and never caching failures.
 _MAX_PASSED_SCHEMA_DIGESTS = 64
 _MAX_PASSED_SCHEMA_FIXTURE_DIGESTS = 256
+_MAX_COMPILED_SCHEMA_CLOSURES = 16
 _PASSED_SCHEMA_DIGESTS: OrderedDict[str, None] = OrderedDict()
 _TELEMETRY_SCHEMA_DIGESTS_PASSED = _PASSED_SCHEMA_DIGESTS
 _PASSED_SCHEMA_FIXTURE_DIGESTS: OrderedDict[tuple[str, str], None] = OrderedDict()
+_COMPILED_SCHEMA_CLOSURES: OrderedDict[str, object] = OrderedDict()
+_RAW_TO_VALIDATION_SCHEMA_DIGESTS: OrderedDict[str, str] = OrderedDict()
+
+_LAZY_DRAFT202012_VALIDATOR = None
+_LAZY_OFFLINE_REGISTRY = None
+_UNCOMPILED = object()
+_SIMPLE_SCHEMA_TYPES = frozenset("array boolean integer null number object string".split())
+_CONCRETE_JSON_TYPES = (dict, list, str, int, float, bool, type(None))
+_SCALAR_JSON_TYPES = (str, int, float, bool, type(None))
+_STD_JSON_NON_NUM = (bool, str, list, dict, type(None))
+_BUCKET_TO_TYPES = {
+    "null": (type(None),),
+    "boolean": (bool,),
+    "number": (int, float),
+    "string": (str,),
+    "array": (list,),
+    "object": (dict,),
+}
+_META_ID_RE = re.compile(r"^[^#]*#?$")
+_META_ANCHOR_RE = re.compile(r"^[A-Za-z_][-A-Za-z0-9._]*$")
+_META_BAILOUT_KEYS = frozenset(
+    "$vocabulary $dynamicAnchor $dynamicRef $recursiveAnchor $recursiveRef dependencies".split()
+)
+_META_SINGLE_SUBSCHEMA_KEYS = frozenset(
+    "items contains additionalProperties propertyNames if then else not "
+    "unevaluatedItems unevaluatedProperties contentSchema".split()
+)
+_META_NONEMPTY_SCHEMA_ARRAY_KEYS = frozenset("allOf anyOf oneOf prefixItems".split())
+_META_NONNEG_INT_KEYS = frozenset(
+    "maxLength minLength maxItems minItems maxContains minContains maxProperties minProperties".split()
+)
+_META_NUM_KEYS = frozenset("maximum exclusiveMaximum minimum exclusiveMinimum".split())
+_META_BOOL_KEYS = frozenset("uniqueItems deprecated readOnly writeOnly".split())
+_META_STR_KEYS = frozenset(
+    "$comment title description format contentEncoding contentMediaType".split()
+)
+_PURE_REF_ALLOWED_KEYS = frozenset("$ref $comment title description".split())
+_SUPPORTED_COMPILE_KEYS = frozenset(
+    "$schema $id $defs $comment title description default deprecated readOnly writeOnly "
+    "examples format contentEncoding contentMediaType contentSchema then else minContains "
+    "maxContains $ref type const enum minimum maximum exclusiveMinimum exclusiveMaximum "
+    "multipleOf minLength maxLength pattern minItems maxItems uniqueItems prefixItems items "
+    "contains minProperties maxProperties required dependentRequired dependentSchemas "
+    "propertyNames properties patternProperties additionalProperties allOf anyOf oneOf not if".split()
+)
+
+
+def _get_draft202012_validator():
+    global _LAZY_DRAFT202012_VALIDATOR
+    if _LAZY_DRAFT202012_VALIDATOR is None:
+        from jsonschema import Draft202012Validator as _V
+
+        _LAZY_DRAFT202012_VALIDATOR = _V
+    return _LAZY_DRAFT202012_VALIDATOR
+
+
+def _get_offline_registry():
+    global _LAZY_OFFLINE_REGISTRY
+    if _LAZY_OFFLINE_REGISTRY is None:
+        import referencing
+
+        _LAZY_OFFLINE_REGISTRY = referencing.Registry()
+    return _LAZY_OFFLINE_REGISTRY
+
+
+def __getattr__(name: str):
+    if name == "Draft202012Validator":
+        return _get_draft202012_validator()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _lru_contains(cache: OrderedDict, key: object) -> bool:
@@ -2128,6 +2211,933 @@ def _lru_record(cache: OrderedDict, key: object, maxsize: int) -> None:
         cache.popitem(last=False)
 
 
+def _lru_get(cache: OrderedDict, key: object, default: object = _UNCOMPILED) -> object:
+    if key not in cache:
+        return default
+    cache.move_to_end(key)
+    return cache[key]
+
+
+def _lru_put(cache: OrderedDict, key: object, value: object, maxsize: int) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > maxsize:
+        cache.popitem(last=False)
+
+
+@functools.lru_cache(maxsize=512)
+def _compile_cached_regex(pattern: str) -> re.Pattern[str] | None:
+    try:
+        return re.compile(pattern)
+    except re.error:
+        return None
+
+
+def _is_json_int(x: object) -> bool:
+    tx = type(x)
+    if tx is int:
+        return True
+    if tx is float:
+        return x.is_integer()
+    return not isinstance(x, bool) and (
+        isinstance(x, int) or (isinstance(x, float) and x.is_integer())
+    )
+
+
+def _is_json_num(x: object) -> bool:
+    tx = type(x)
+    if tx is int or tx is float:
+        return True
+    if isinstance(x, _STD_JSON_NON_NUM):
+        return False
+    import numbers
+
+    return isinstance(x, numbers.Number)
+
+
+def _is_finite_schema_num(val: object) -> bool:
+    return not isinstance(val, bool) and (
+        isinstance(val, int) or (isinstance(val, float) and math.isfinite(val))
+    )
+
+
+def _is_non_neg_schema_int(val: object) -> bool:
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return val >= 0
+    return isinstance(val, float) and math.isfinite(val) and val.is_integer() and val >= 0
+
+
+def _is_unique_str_array(val: object) -> bool:
+    return (
+        isinstance(val, list)
+        and all(isinstance(item, str) for item in val)
+        and len(set(val)) == len(val)
+    )
+
+
+def _fast_is_valid_draft202012_schema(schema: object, _depth: int = 0) -> bool:
+    """Return True only when ``schema`` is provably valid under Draft 2020-12."""
+    if _depth > 128:
+        return False
+    if isinstance(schema, bool):
+        return True
+    if not isinstance(schema, dict):
+        return False
+    nd = _depth + 1
+    for k, v in schema.items():
+        if not isinstance(k, str) or k in _META_BAILOUT_KEYS:
+            return False
+        if k in _META_STR_KEYS:
+            ok = isinstance(v, str)
+        elif k in _META_BOOL_KEYS:
+            ok = isinstance(v, bool)
+        elif k in _META_NONNEG_INT_KEYS:
+            ok = _is_non_neg_schema_int(v)
+        elif k in _META_NUM_KEYS:
+            ok = _is_finite_schema_num(v)
+        elif k == "multipleOf":
+            ok = _is_finite_schema_num(v) and v > 0
+        elif k == "type":
+            ok = (v in _SIMPLE_SCHEMA_TYPES if isinstance(v, str) else False) or (
+                isinstance(v, list)
+                and bool(v)
+                and all(isinstance(t, str) and t in _SIMPLE_SCHEMA_TYPES for t in v)
+                and len(set(v)) == len(v)
+            )
+        elif k == "pattern":
+            ok = isinstance(v, str) and _compile_cached_regex(v) is not None
+        elif k == "required":
+            ok = _is_unique_str_array(v)
+        elif k == "dependentRequired":
+            ok = isinstance(v, dict) and all(
+                isinstance(dk, str) and _is_unique_str_array(dv) for dk, dv in v.items()
+            )
+        elif k in ("const", "default"):
+            ok = True
+        elif k in ("enum", "examples"):
+            ok = isinstance(v, list)
+        elif k in _META_SINGLE_SUBSCHEMA_KEYS:
+            ok = _fast_is_valid_draft202012_schema(v, nd)
+        elif k in _META_NONEMPTY_SCHEMA_ARRAY_KEYS:
+            ok = (
+                isinstance(v, list)
+                and bool(v)
+                and all(_fast_is_valid_draft202012_schema(el, nd) for el in v)
+            )
+        elif k in ("properties", "$defs", "definitions", "dependentSchemas"):
+            ok = isinstance(v, dict) and all(
+                isinstance(pk, str) and _fast_is_valid_draft202012_schema(pv, nd)
+                for pk, pv in v.items()
+            )
+        elif k == "patternProperties":
+            ok = isinstance(v, dict) and all(
+                isinstance(pk, str)
+                and _compile_cached_regex(pk) is not None
+                and _fast_is_valid_draft202012_schema(pv, nd)
+                for pk, pv in v.items()
+            )
+        elif k == "$id":
+            ok = (
+                isinstance(v, str)
+                and not any(ch.isspace() for ch in v)
+                and _META_ID_RE.search(v) is not None
+            )
+        elif k == "$schema":
+            ok = isinstance(v, str) and "://" in v and not any(ch.isspace() for ch in v)
+        elif k == "$ref":
+            ok = isinstance(v, str) and not any(ch.isspace() for ch in v)
+        elif k == "$anchor":
+            ok = (
+                isinstance(v, str)
+                and "\n" not in v
+                and _META_ANCHOR_RE.search(v) is not None
+            )
+        else:
+            ok = k.startswith("x-")
+        if not ok:
+            return False
+    return True
+
+
+def _fast_check_schema(schema: object) -> None:
+    if not _fast_is_valid_draft202012_schema(schema):
+        _get_draft202012_validator().check_schema(schema)
+
+
+def _always_true(_x: object) -> bool:
+    return True
+
+
+def _always_false(_x: object) -> bool:
+    return False
+
+
+def _fast_json_value(x: object) -> bool:
+    tx = type(x)
+    if tx in _SCALAR_JSON_TYPES:
+        return True
+    if tx is dict:
+        for v in x.values():
+            if type(v) not in _SCALAR_JSON_TYPES and not _fast_json_value(v):
+                return False
+        return True
+    if tx is list:
+        for el in x:
+            if type(el) not in _SCALAR_JSON_TYPES and not _fast_json_value(el):
+                return False
+        return True
+    if isinstance(x, (str, bool)) or _is_json_num(x):
+        return True
+    if isinstance(x, dict):
+        return all(_fast_json_value(v) for v in x.values())
+    if isinstance(x, list):
+        return all(_fast_json_value(el) for el in x)
+    return False
+
+
+def _is_recursive_json_value_def(node: object, def_name: str) -> bool:
+    if not isinstance(node, dict):
+        return False
+    core = {k: v for k, v in node.items() if k not in ("$comment", "title", "description")}
+    comb = core.get("oneOf") if core.keys() == {"oneOf"} else core.get("anyOf") if core.keys() == {"anyOf"} else None
+    if not isinstance(comb, list) or len(comb) != 6:
+        return False
+    self_ref = {"$ref": f"#/$defs/{def_name}"}
+    expected = [
+        {"type": "null"},
+        {"type": "boolean"},
+        {"type": "number"},
+        {"type": "string"},
+        {"type": "array", "items": self_ref},
+        {"type": "object", "additionalProperties": self_ref},
+    ]
+    cleaned = [
+        {k: v for k, v in arm.items() if k not in ("$comment", "title", "description")}
+        for arm in comb
+        if isinstance(arm, dict)
+    ]
+    return len(cleaned) == 6 and all(req in cleaned for req in expected)
+
+
+def _json_equal(one: object, two: object) -> bool:
+    if one is two:
+        return True
+    t1, t2 = type(one), type(two)
+    if t1 is bool or t2 is bool:
+        return t1 is t2 and one == two
+    if t1 is str or t2 is str:
+        return isinstance(one, str) and isinstance(two, str) and one == two
+    if isinstance(one, list) and isinstance(two, list):
+        return len(one) == len(two) and all(_json_equal(a, b) for a, b in zip(one, two))
+    if isinstance(one, dict) and isinstance(two, dict):
+        return (
+            len(one) == len(two)
+            and one.keys() == two.keys()
+            and all(_json_equal(one[k], two[k]) for k in one)
+        )
+    return not (isinstance(one, bool) or isinstance(two, bool)) and one == two
+
+
+def _uniq_key(val: object) -> object:
+    if val is None:
+        return ("n", None)
+    if isinstance(val, bool):
+        return ("b", val)
+    if isinstance(val, (int, float)):
+        return ("nan", id(val)) if (isinstance(val, float) and math.isnan(val)) else ("d", val)
+    if isinstance(val, str):
+        return ("s", val)
+    if isinstance(val, list):
+        return ("a", tuple(_uniq_key(el) for el in val))
+    if isinstance(val, dict) and all(isinstance(k, str) for k in val):
+        return ("o", tuple((k, _uniq_key(val[k])) for k in sorted(val)))
+    raise TypeError
+
+
+def _json_uniq(seq: list) -> bool:
+    if len(seq) <= 1:
+        return True
+    try:
+        seen = set()
+        for item in seq:
+            key = _uniq_key(item)
+            if key in seen:
+                return False
+            seen.add(key)
+        return True
+    except TypeError:
+        prior: list[object] = []
+        for item in seq:
+            if any(_json_equal(prev, item) for prev in prior):
+                return False
+            prior.append(item)
+        return True
+
+
+def _check_type_predicate(ts: str | list[str]):
+    if isinstance(ts, str):
+        if ts == "string":
+            return lambda x: isinstance(x, str)
+        if ts == "object":
+            return lambda x: isinstance(x, dict)
+        if ts == "array":
+            return lambda x: isinstance(x, list)
+        if ts == "boolean":
+            return lambda x: isinstance(x, bool)
+        if ts == "null":
+            return lambda x: x is None
+        return _is_json_int if ts == "integer" else _is_json_num
+    preds = tuple(_check_type_predicate(t) for t in ts)
+    return lambda x, _p=preds: any(fn(x) for fn in _p)
+
+
+def _inferred_type_buckets(
+    sub: object, root_defs: dict[str, object], depth: int = 0
+) -> set[str] | None:
+    if depth > 8 or not isinstance(sub, dict):
+        return None
+    if "type" in sub:
+        tv = sub["type"]
+        raw = {tv} if isinstance(tv, str) else set(tv)
+        return {"number" if t in ("integer", "number") else t for t in raw}
+    if "const" in sub:
+        c = sub["const"]
+        for py_t, b in (
+            (type(None), "null"),
+            (bool, "boolean"),
+            ((int, float), "number"),
+            (str, "string"),
+            (list, "array"),
+            (dict, "object"),
+        ):
+            if isinstance(c, py_t):
+                return {b}
+    ref = sub.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/$defs/") and ref[8:] in root_defs:
+        return _inferred_type_buckets(root_defs[ref[8:]], root_defs, depth + 1)
+    return None
+
+
+def _build_discriminator_one_of(
+    one_subs: list[object], one_fns: list[object], root_defs: dict[str, object]
+):
+    resolved: list[dict[str, object]] = []
+    for sub in one_subs:
+        cur = sub
+        for _ in range(4):
+            if (
+                isinstance(cur, dict)
+                and "$ref" in cur
+                and cur.keys() <= _PURE_REF_ALLOWED_KEYS
+                and isinstance(cur["$ref"], str)
+                and cur["$ref"].startswith("#/$defs/")
+            ):
+                cur = root_defs.get(cur["$ref"][8:])
+            else:
+                break
+        if (
+            not isinstance(cur, dict)
+            or cur.get("type") != "object"
+            or not isinstance(cur.get("required"), list)
+            or not isinstance(cur.get("properties"), dict)
+        ):
+            return None
+        resolved.append(cur)
+    if not resolved:
+        return None
+    common = set(resolved[0]["required"]) & set(resolved[0]["properties"].keys())  # type: ignore[index]
+    for r in resolved[1:]:
+        common &= set(r["required"]) & set(r["properties"].keys())  # type: ignore[index]
+    for disc_key in sorted(common):
+        table: dict[str, object] = {}
+        ok = True
+        for r, fn in zip(resolved, one_fns):
+            prop = r["properties"].get(disc_key)  # type: ignore[union-attr]
+            if not isinstance(prop, dict):
+                ok = False
+                break
+            if "const" in prop and type(prop["const"]) is str:
+                vals = (prop["const"],)
+            elif "enum" in prop and prop["enum"] and all(type(v) is str for v in prop["enum"]):
+                vals = tuple(prop["enum"])
+            else:
+                ok = False
+                break
+            if any(v in table for v in vals):
+                ok = False
+                break
+            for v in vals:
+                table[v] = fn
+        if ok and table:
+
+            def _disc_check(x: object, _k: str = disc_key, _t: dict = table) -> bool:
+                if not isinstance(x, dict):
+                    return False
+                dv = x.get(_k)
+                if not isinstance(dv, str):
+                    return False
+                fn = _t.get(dv)
+                return fn is not None and fn(x)  # type: ignore[operator]
+
+            return _disc_check
+    return None
+
+
+def _compile_fast_draft202012(schema: object, *, _prevalidated: bool = False):
+    """Compile self-contained Draft 2020-12 ``schema`` into a fast bool closure."""
+    if not _prevalidated and not _fast_is_valid_draft202012_schema(schema):
+        return None
+    if isinstance(schema, bool):
+        return _always_true if schema else _always_false
+    if not isinstance(schema, dict):
+        return None
+    if schema.get("$schema") not in (
+        None,
+        "https://json-schema.org/draft/2020-12/schema",
+        "https://json-schema.org/draft/2020-12/schema#",
+    ):
+        return None
+    raw_defs = schema.get("$defs")
+    root_defs: dict[str, object] = raw_defs if isinstance(raw_defs, dict) else {}
+    root_slot: list[object] = [None]
+    def_slots: dict[str, list[object]] = {}
+
+    def _compile_ref(ref: str):
+        if ref == "#":
+            return root_slot[0] or (lambda x, _s=root_slot: _s[0](x))
+        if not ref.startswith("#/$defs/"):
+            return None
+        dn = ref[8:]
+        if "/" in dn or "~" in dn or "%" in dn or dn not in root_defs:
+            return None
+        if dn in def_slots:
+            s = def_slots[dn]
+            return s[0] or (lambda x, _s=s: _s[0](x))
+        slot: list[object] = [None]
+        def_slots[dn] = slot
+        if _is_recursive_json_value_def(root_defs[dn], dn):
+            slot[0] = _fast_json_value
+            return _fast_json_value
+        c_def = _compile_node(root_defs[dn], is_root=False)
+        if c_def is None:
+            return None
+        slot[0] = c_def
+        return c_def
+
+    def _compile_node(node: object, *, is_root: bool):
+        if isinstance(node, bool):
+            return _always_true if node else _always_false
+        if not isinstance(node, dict):
+            return None
+        if not is_root and ("$id" in node or "$schema" in node or "$defs" in node):
+            return None
+        if any(k not in _SUPPORTED_COMPILE_KEYS and not k.startswith("x-") for k in node):
+            return None
+
+        checks = []
+        closed_obj = False
+        if (
+            node.get("type") == "object"
+            and node.get("additionalProperties") is False
+            and "patternProperties" not in node
+        ):
+            pm = node.get("properties", {})
+            req_s = frozenset(node.get("required", ()))
+            all_s = frozenset(pm.keys())
+            if req_s <= all_s:
+                cps = []
+                for pk, pv in pm.items():
+                    pf = _compile_node(pv, is_root=False)
+                    if pf is None:
+                        return None
+                    if pf is not _always_true:
+                        cps.append((pk, pf))
+                closed_obj = True
+                if req_s == all_s:
+                    pt = tuple(cps)
+                    checks.append(
+                        lambda x, _ks=all_s, _ps=pt: isinstance(x, dict)
+                        and x.keys() == _ks
+                        and all(fn(x[k]) for k, fn in _ps)
+                    )
+                else:
+                    rp = tuple((pk, fn) for pk, fn in cps if pk in req_s)
+                    op = tuple((pk, fn) for pk, fn in cps if pk not in req_s)
+                    checks.append(
+                        lambda x, _rq=req_s, _al=all_s, _rp=rp, _op=op: isinstance(x, dict)
+                        and (_rq <= x.keys() <= _al)
+                        and all(fn(x[k]) for k, fn in _rp)
+                        and all(fn(x[k]) for k, fn in _op if k in x)
+                    )
+
+        if "$ref" in node:
+            rf = _compile_ref(node["$ref"])
+            if rf is None:
+                return None
+            if rf is not _always_true:
+                checks.append(rf)
+        if not closed_obj and "type" in node:
+            checks.append(_check_type_predicate(node["type"]))
+        if "const" in node:
+            cv = node["const"]
+            if cv is None:
+                checks.append(lambda x: x is None)
+            elif isinstance(cv, bool):
+                checks.append(lambda x, _c=cv: isinstance(x, bool) and x == _c)
+            elif isinstance(cv, str):
+                checks.append(lambda x, _c=cv: isinstance(x, str) and x == _c)
+            elif type(cv) in (int, float):
+                checks.append(lambda x, _c=cv: _is_json_num(x) and x == _c)
+            else:
+                checks.append(lambda x, _c=cv: _json_equal(x, _c))
+        if "enum" in node:
+            ev = node["enum"]
+            if ev and all(type(v) is str for v in ev):
+                ss = frozenset(ev)
+                checks.append(lambda x, _s=ss: isinstance(x, str) and x in _s)
+            else:
+                vt = tuple(ev)
+                checks.append(lambda x, _vs=vt: any(_json_equal(x, v) for v in _vs))
+
+        if "minimum" in node:
+            checks.append(lambda x, _m=node["minimum"]: (not _is_json_num(x)) or not (x < _m))
+        if "maximum" in node:
+            checks.append(lambda x, _m=node["maximum"]: (not _is_json_num(x)) or not (x > _m))
+        if "exclusiveMinimum" in node:
+            checks.append(
+                lambda x, _m=node["exclusiveMinimum"]: (not _is_json_num(x)) or not (x <= _m)
+            )
+        if "exclusiveMaximum" in node:
+            checks.append(
+                lambda x, _m=node["exclusiveMaximum"]: (not _is_json_num(x)) or not (x >= _m)
+            )
+        if "multipleOf" in node:
+            div = node["multipleOf"]
+            if isinstance(div, float):
+
+                def _mult_f(x: object, _d: float = div) -> bool:
+                    if not _is_json_num(x):
+                        return True
+                    q = x / _d
+                    try:
+                        return int(q) == q
+                    except OverflowError:
+                        from fractions import Fraction
+
+                        return (Fraction(x) / Fraction(_d)).denominator == 1
+
+                checks.append(_mult_f)
+            else:
+                checks.append(lambda x, _d=div: (not _is_json_num(x)) or (x % _d) == 0)
+
+        if "minLength" in node and int(node["minLength"]) > 0:
+            checks.append(
+                lambda x, _n=int(node["minLength"]): (not isinstance(x, str)) or len(x) >= _n
+            )
+        if "maxLength" in node:
+            checks.append(
+                lambda x, _n=int(node["maxLength"]): (not isinstance(x, str)) or len(x) <= _n
+            )
+        if "pattern" in node:
+            rx = _compile_cached_regex(node["pattern"])
+            if rx is None:
+                return None
+            checks.append(lambda x, _rx=rx: (not isinstance(x, str)) or _rx.search(x) is not None)
+
+        if "minItems" in node and int(node["minItems"]) > 0:
+            checks.append(
+                lambda x, _n=int(node["minItems"]): (not isinstance(x, list)) or len(x) >= _n
+            )
+        if "maxItems" in node:
+            checks.append(
+                lambda x, _n=int(node["maxItems"]): (not isinstance(x, list)) or len(x) <= _n
+            )
+        if node.get("uniqueItems") is True:
+            checks.append(lambda x: (not isinstance(x, list)) or _json_uniq(x))
+
+        plen = 0
+        if "prefixItems" in node:
+            pfs = [_compile_node(ps, is_root=False) for ps in node["prefixItems"]]
+            if any(f is None for f in pfs):
+                return None
+            plen = len(pfs)
+            checks.append(
+                lambda x, _pf=tuple(pfs): (not isinstance(x, list))
+                or all(fn(el) for fn, el in zip(_pf, x))
+            )
+        if "items" in node:
+            isub = node["items"]
+            if isub is False:
+                checks.append(lambda x, _p=plen: (not isinstance(x, list)) or len(x) <= _p)
+            elif isub is not True:
+                ifn = _compile_node(isub, is_root=False)
+                if ifn is None:
+                    return None
+                if ifn is not _always_true:
+                    checks.append(
+                        (lambda x, _fn=ifn: (not isinstance(x, list)) or all(_fn(el) for el in x))
+                        if plen == 0
+                        else (
+                            lambda x, _fn=ifn, _p=plen: (not isinstance(x, list))
+                            or all(_fn(x[i]) for i in range(_p, len(x)))
+                        )
+                    )
+        if "contains" in node:
+            cfn = _compile_node(node["contains"], is_root=False)
+            if cfn is None:
+                return None
+            min_c = int(node.get("minContains", 1))
+            max_c = int(node["maxContains"]) if "maxContains" in node else None
+
+            def _contains_fn(x: object, _fn=cfn, _min=min_c, _max=max_c) -> bool:
+                if not isinstance(x, list):
+                    return True
+                cnt = 0
+                for el in x:
+                    if _fn(el):
+                        cnt += 1
+                        if _max is not None and cnt > _max:
+                            return False
+                        if _max is None and cnt >= _min:
+                            return True
+                return cnt >= _min and (_max is None or cnt <= _max)
+
+            checks.append(_contains_fn)
+
+        if "minProperties" in node and int(node["minProperties"]) > 0:
+            checks.append(
+                lambda x, _n=int(node["minProperties"]): (not isinstance(x, dict)) or len(x) >= _n
+            )
+        if "maxProperties" in node:
+            checks.append(
+                lambda x, _n=int(node["maxProperties"]): (not isinstance(x, dict)) or len(x) <= _n
+            )
+        if not closed_obj and "required" in node and node["required"]:
+            checks.append(
+                lambda x, _r=tuple(node["required"]): (not isinstance(x, dict))
+                or all(k in x for k in _r)
+            )
+        if "dependentRequired" in node:
+            dr = tuple((dk, tuple(dv)) for dk, dv in node["dependentRequired"].items() if dv)
+            if dr:
+                checks.append(
+                    lambda x, _dr=dr: (not isinstance(x, dict))
+                    or all(all(rk in x for rk in deps) for dk, deps in _dr if dk in x)
+                )
+        if "dependentSchemas" in node:
+            ds = []
+            for dk, dv in node["dependentSchemas"].items():
+                dfn = _compile_node(dv, is_root=False)
+                if dfn is None:
+                    return None
+                if dfn is not _always_true:
+                    ds.append((dk, dfn))
+            if ds:
+                checks.append(
+                    lambda x, _ds=tuple(ds): (not isinstance(x, dict))
+                    or all(fn(x) for dk, fn in _ds if dk in x)
+                )
+        if "propertyNames" in node:
+            pnf = _compile_node(node["propertyNames"], is_root=False)
+            if pnf is None:
+                return None
+            if pnf is not _always_true:
+                checks.append(lambda x, _fn=pnf: (not isinstance(x, dict)) or all(_fn(k) for k in x))
+
+        if not closed_obj:
+            pm = node.get("properties")
+            if isinstance(pm, dict) and pm:
+                pl = []
+                for pk, pv in pm.items():
+                    pf = _compile_node(pv, is_root=False)
+                    if pf is None:
+                        return None
+                    if pf is not _always_true:
+                        pl.append((pk, pf))
+                if pl:
+                    checks.append(
+                        lambda x, _pt=tuple(pl): (not isinstance(x, dict))
+                        or all(fn(x[k]) for k, fn in _pt if k in x)
+                    )
+            patm = node.get("patternProperties")
+            prxs: tuple[re.Pattern[str], ...] = ()
+            if isinstance(patm, dict) and patm:
+                patl, rxl = [], []
+                for pk, pv in patm.items():
+                    rx = _compile_cached_regex(pk)
+                    pf = _compile_node(pv, is_root=False)
+                    if rx is None or pf is None:
+                        return None
+                    rxl.append(rx)
+                    if pf is not _always_true:
+                        patl.append((rx, pf))
+                prxs = tuple(rxl)
+                if patl:
+                    checks.append(
+                        lambda x, _pp=tuple(patl): (not isinstance(x, dict))
+                        or all(fn(v) for rx, fn in _pp for k, v in x.items() if rx.search(k))
+                    )
+            if "additionalProperties" in node:
+                ap = node["additionalProperties"]
+                kk = frozenset(pm.keys()) if isinstance(pm, dict) else frozenset()
+                if ap is False:
+                    checks.append(
+                        (lambda x, _kk=kk: (not isinstance(x, dict)) or x.keys() <= _kk)
+                        if not prxs
+                        else (
+                            lambda x, _kk=kk, _rxs=prxs: (not isinstance(x, dict))
+                            or all(k in _kk or any(rx.search(k) for rx in _rxs) for k in x)
+                        )
+                    )
+                elif isinstance(ap, dict):
+                    apf = _compile_node(ap, is_root=False)
+                    if apf is None:
+                        return None
+                    if apf is not _always_true:
+                        checks.append(
+                            (
+                                lambda x, _kk=kk, _fn=apf: (not isinstance(x, dict))
+                                or all(_fn(v) for k, v in x.items() if k not in _kk)
+                            )
+                            if not prxs
+                            else (
+                                lambda x, _kk=kk, _rxs=prxs, _fn=apf: (not isinstance(x, dict))
+                                or all(
+                                    _fn(v)
+                                    for k, v in x.items()
+                                    if k not in _kk and not any(rx.search(k) for rx in _rxs)
+                                )
+                            )
+                        )
+
+        if "allOf" in node:
+            afns = [_compile_node(s, is_root=False) for s in node["allOf"]]
+            if any(f is None for f in afns):
+                return None
+            afns = [f for f in afns if f is not _always_true]
+            if len(afns) == 1:
+                checks.append(afns[0])
+            elif afns:
+                checks.append(lambda x, _fns=tuple(afns): all(fn(x) for fn in _fns))
+        if "anyOf" in node:
+            yfns = [_compile_node(s, is_root=False) for s in node["anyOf"]]
+            if any(f is None for f in yfns):
+                return None
+            checks.append(lambda x, _fns=tuple(yfns): any(fn(x) for fn in _fns))
+        if "oneOf" in node:
+            osubs = node["oneOf"]
+            ofns = [_compile_node(s, is_root=False) for s in osubs]
+            if any(f is None for f in ofns):
+                return None
+            seen_b: set[str] = set()
+            tmap: dict[type, object] = {}
+            disjoint = True
+            for sub, fn in zip(osubs, ofns):
+                bs = _inferred_type_buckets(sub, root_defs) if disjoint else None
+                if not bs or (bs & seen_b):
+                    disjoint = False
+                else:
+                    seen_b |= bs
+                    for b in bs:
+                        for py_t in _BUCKET_TO_TYPES[b]:
+                            tmap[py_t] = fn
+            ot = tuple(ofns)
+            if disjoint:
+
+                def _tmap_one_of(x: object, _tm=tmap, _fns=ot) -> bool:
+                    tx = type(x)
+                    if tx in _CONCRETE_JSON_TYPES:
+                        fn = _tm.get(tx)
+                        return fn is not None and fn(x)  # type: ignore[operator]
+                    m = 0
+                    for fn in _fns:
+                        if fn(x):
+                            m += 1
+                            if m > 1:
+                                return False
+                    return m == 1
+
+                checks.append(_tmap_one_of)
+            else:
+                disc_fn = _build_discriminator_one_of(osubs, ofns, root_defs)
+                if disc_fn is not None:
+                    checks.append(disc_fn)
+                else:
+
+                    def _gen_one_of(x: object, _fns=ot) -> bool:
+                        m = 0
+                        for fn in _fns:
+                            if fn(x):
+                                m += 1
+                                if m > 1:
+                                    return False
+                        return m == 1
+
+                    checks.append(_gen_one_of)
+        if "not" in node:
+            nfn = _compile_node(node["not"], is_root=False)
+            if nfn is None:
+                return None
+            checks.append(lambda x, _fn=nfn: not _fn(x))
+        if "if" in node and ("then" in node or "else" in node):
+            ifn = _compile_node(node["if"], is_root=False)
+            tfn = _compile_node(node["then"], is_root=False) if "then" in node else _always_true
+            efn = _compile_node(node["else"], is_root=False) if "else" in node else _always_true
+            if ifn is None or tfn is None or efn is None:
+                return None
+            if efn is _always_true:
+                checks.append(lambda x, _i=ifn, _t=tfn: (not _i(x)) or _t(x))
+            elif tfn is _always_true:
+                checks.append(lambda x, _i=ifn, _e=efn: _i(x) or _e(x))
+            else:
+                checks.append(lambda x, _i=ifn, _t=tfn, _e=efn: _t(x) if _i(x) else _e(x))
+
+        if not checks:
+            return _always_true
+        return checks[0] if len(checks) == 1 else (lambda x, _cs=tuple(checks): all(fn(x) for fn in _cs))
+
+    compiled_root = _compile_node(schema, is_root=True)
+    if compiled_root is None:
+        return None
+    root_slot[0] = compiled_root
+    return compiled_root
+
+
+def _strip_x_metadata(node: object) -> object:
+    if isinstance(node, dict):
+        changed = False
+        out: dict[object, object] = {}
+        for k, v in node.items():
+            if isinstance(k, str) and k.startswith("x-"):
+                changed = True
+                continue
+            if k in ("const", "enum", "default", "examples"):
+                nv = v
+            elif k in (
+                "properties",
+                "$defs",
+                "definitions",
+                "patternProperties",
+                "dependentSchemas",
+                "dependentRequired",
+            ) and isinstance(v, dict):
+                sub_c = False
+                sub_o: dict[object, object] = {}
+                for mk, mv in v.items():
+                    nmv = _strip_x_metadata(mv)
+                    if nmv is not mv:
+                        sub_c = True
+                    sub_o[mk] = nmv
+                nv = sub_o if sub_c else v
+            else:
+                nv = _strip_x_metadata(v)
+            if nv is not v:
+                changed = True
+            out[k] = nv
+        return out if changed else node
+    if isinstance(node, list):
+        changed = False
+        out_l: list[object] = []
+        for el in node:
+            nel = _strip_x_metadata(el)
+            if nel is not el:
+                changed = True
+            out_l.append(nel)
+        return out_l if changed else node
+    return node
+
+
+def _validation_schema_digest(
+    schema: object, raw_digest: str | None = None
+) -> str | None:
+    if raw_digest is not None:
+        cached = _lru_get(_RAW_TO_VALIDATION_SCHEMA_DIGESTS, raw_digest)
+        if cached is not _UNCOMPILED:
+            return cached  # type: ignore[return-value]
+    try:
+        canonical = json.dumps(
+            _strip_x_metadata(schema),
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError):
+        return None
+    digest = hashlib.sha256(canonical).hexdigest()
+    if raw_digest is not None:
+        _lru_put(_RAW_TO_VALIDATION_SCHEMA_DIGESTS, raw_digest, digest, _MAX_PASSED_SCHEMA_DIGESTS)
+    return digest
+
+
+class _FastDraft202012Validator:
+    """Fast local Draft 2020-12 validator with offline ``jsonschema`` fallback."""
+
+    __slots__ = ("schema", "_fast_fn", "_fallback_validator")
+
+    def __init__(self, schema: object, _compiled_fn: object = _UNCOMPILED) -> None:
+        self.schema = schema
+        self._fast_fn = (
+            _compile_fast_draft202012(schema) if _compiled_fn is _UNCOMPILED else _compiled_fn
+        )
+        self._fallback_validator = None
+
+    @classmethod
+    def check_schema(cls, schema: object) -> None:
+        _fast_check_schema(schema)
+
+    def _get_fallback(self):
+        if self._fallback_validator is None:
+            self._fallback_validator = _get_draft202012_validator()(
+                self.schema,
+                registry=_get_offline_registry(),
+            )
+        return self._fallback_validator
+
+    def is_valid(self, instance: object) -> bool:
+        fn = self._fast_fn
+        if fn is not None:
+            try:
+                if fn(instance):
+                    return True
+            except RecursionError:
+                pass
+        return self._get_fallback().is_valid(instance)
+
+    def iter_errors(self, instance: object):
+        fn = self._fast_fn
+        if fn is not None:
+            try:
+                if fn(instance):
+                    return iter(())
+            except RecursionError:
+                pass
+        return self._get_fallback().iter_errors(instance)
+
+    def validate(self, instance: object) -> None:
+        for error in self.iter_errors(instance):
+            raise error
+
+
+def _get_fast_validator(
+    schema: object, raw_digest: str | None = None
+) -> _FastDraft202012Validator:
+    val_digest = _validation_schema_digest(schema, raw_digest=raw_digest)
+    if val_digest is None:
+        return _FastDraft202012Validator(schema)
+    cached_fn = _lru_get(_COMPILED_SCHEMA_CLOSURES, val_digest)
+    if cached_fn is _UNCOMPILED:
+        cached_fn = _compile_fast_draft202012(schema)
+        _lru_put(
+            _COMPILED_SCHEMA_CLOSURES,
+            val_digest,
+            cached_fn,
+            _MAX_COMPILED_SCHEMA_CLOSURES,
+        )
+    return _FastDraft202012Validator(schema, _compiled_fn=cached_fn)
+
+
 def validate_doctor_contract(errors: list[str]) -> None:
     schema_path = DOCTOR_CONTRACT_DIR / "neatlogs-doctor.schema.json"
     fixture_dir = DOCTOR_CONTRACT_DIR / "fixtures"
@@ -2140,11 +3150,12 @@ def validate_doctor_contract(errors: list[str]) -> None:
     schema_digest = hashlib.sha256(schema_bytes).hexdigest()
     if not _lru_contains(_PASSED_SCHEMA_DIGESTS, schema_digest):
         try:
-            Draft202012Validator.check_schema(schema)
+            _fast_check_schema(schema)
         except Exception as exc:
             errors.append(f"{schema_path.relative_to(ROOT)}: invalid JSON Schema: {exc}")
             return
         _lru_record(_PASSED_SCHEMA_DIGESTS, schema_digest, _MAX_PASSED_SCHEMA_DIGESTS)
+    val_digest = _validation_schema_digest(schema, raw_digest=schema_digest) or schema_digest
     for path in sorted(DOCTOR_CONTRACT_DIR.rglob("*")):
         if path.is_file():
             validate_public_doctor_boundary(
@@ -2160,7 +3171,7 @@ def validate_doctor_contract(errors: list[str]) -> None:
             "Doctor v2 fixtures must be exactly "
             + ", ".join(sorted(EXPECTED_DOCTOR_FIXTURES))
         )
-    validator: Draft202012Validator | None = None
+    validator: _FastDraft202012Validator | None = None
     fixtures: dict[str, dict] = {}
     fixture_digests: dict[str, str] = {}
     for path in fixture_paths:
@@ -2173,10 +3184,10 @@ def validate_doctor_contract(errors: list[str]) -> None:
         fixtures[path.name] = fixture
         fixture_digest = hashlib.sha256(fixture_bytes).hexdigest()
         fixture_digests[path.name] = fixture_digest
-        pair_key = (schema_digest, fixture_digest)
+        pair_key = (val_digest, fixture_digest)
         if not _lru_contains(_PASSED_SCHEMA_FIXTURE_DIGESTS, pair_key):
             if validator is None:
-                validator = Draft202012Validator(schema)
+                validator = _get_fast_validator(schema, raw_digest=schema_digest)
             validation_errors = sorted(
                 validator.iter_errors(fixture), key=lambda item: list(item.path)
             )
@@ -2259,12 +3270,12 @@ def validate_doctor_contract(errors: list[str]) -> None:
     # Reason/remediation codes are open for forward-compatible SDK additions.
     if local_warning.get("checks"):
         fwd_key = (
-            schema_digest,
+            val_digest,
             f"fwd:{fixture_digests.get('local-warning.json', '')}",
         )
         if not _lru_contains(_PASSED_SCHEMA_FIXTURE_DIGESTS, fwd_key):
             if validator is None:
-                validator = Draft202012Validator(schema)
+                validator = _get_fast_validator(schema, raw_digest=schema_digest)
             future = json.loads(json.dumps(local_warning))
             future["checks"][0]["reason_code"] = "FUTURE_REASON_2027"
             future["checks"][0]["remediation_code"] = "FUTURE_REMEDIATION_2027"
@@ -2305,11 +3316,12 @@ def validate_contract(errors: list[str]) -> None:
 
     if not _lru_contains(_PASSED_SCHEMA_DIGESTS, actual_digest):
         try:
-            Draft202012Validator.check_schema(schema)
+            _fast_check_schema(schema)
         except Exception as exc:  # jsonschema includes the failing schema path.
             errors.append(f"{schema_path.relative_to(ROOT)}: invalid JSON Schema: {exc}")
             return
         _lru_record(_PASSED_SCHEMA_DIGESTS, actual_digest, _MAX_PASSED_SCHEMA_DIGESTS)
+    val_digest = _validation_schema_digest(schema, raw_digest=actual_digest) or actual_digest
 
     policy = schema.get("x-neatlogs-policy", {})
     if policy.get("contract_version") != manifest.get("contract_version"):
@@ -2370,7 +3382,7 @@ def validate_contract(errors: list[str]) -> None:
         errors.append("canonical telemetry contract has no golden fixtures")
         return
 
-    validator: Draft202012Validator | None = None
+    validator: _FastDraft202012Validator | None = None
     fixtures: dict[str, dict] = {}
     for fixture_path in golden_paths:
         try:
@@ -2381,10 +3393,10 @@ def validate_contract(errors: list[str]) -> None:
             continue
         fixtures[fixture_path.name] = fixture
         fixture_digest = hashlib.sha256(fixture_bytes).hexdigest()
-        pair_key = (actual_digest, fixture_digest)
+        pair_key = (val_digest, fixture_digest)
         if not _lru_contains(_PASSED_SCHEMA_FIXTURE_DIGESTS, pair_key):
             if validator is None:
-                validator = Draft202012Validator(schema)
+                validator = _get_fast_validator(schema, raw_digest=actual_digest)
             validation_errors = sorted(
                 validator.iter_errors(fixture), key=lambda item: list(item.path)
             )
@@ -2664,7 +3676,11 @@ def validate_preview_plugin(skill_names: set[str], errors: list[str]) -> None:
     if not (PLUGIN_DIR / ".mcp.json").is_file():
         errors.append("plugins/neatlogs/.mcp.json is required for Claude Code")
     for manifest, schema in (("mcp.json", "agent-plugins-mcp-1.0.0.json"), ("plugin.json", "agent-plugins-plugin-1.0.0.json")):
-        validator = Draft202012Validator(json.loads((SCHEMA_DIR / schema).read_text(encoding="utf-8")))
+        schema_bytes = (SCHEMA_DIR / schema).read_bytes()
+        validator = _get_fast_validator(
+            json.loads(schema_bytes),
+            raw_digest=hashlib.sha256(schema_bytes).hexdigest(),
+        )
         for problem in validator.iter_errors(json.loads((PLUGIN_DIR / manifest).read_text(encoding="utf-8"))):
             errors.append(f"plugins/neatlogs/{manifest}: {problem.message}")
 

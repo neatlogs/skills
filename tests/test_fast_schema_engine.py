@@ -1,0 +1,555 @@
+from __future__ import annotations
+
+import copy
+import importlib.util
+import json
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+import pytest
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT_PATH = ROOT / "scripts" / "validate-skills.py"
+
+
+def _load_validator():
+    spec = importlib.util.spec_from_file_location("validate_skills_fast_engine", SCRIPT_PATH)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+VALIDATOR = _load_validator()
+
+
+def _error_signature(errors) -> list[tuple[tuple[object, ...], tuple[object, ...], str, str]]:
+    ordered = sorted(
+        errors,
+        key=lambda item: (
+            [str(p) for p in item.absolute_path],
+            [str(p) for p in item.absolute_schema_path],
+            item.message,
+        ),
+    )
+    return [
+        (
+            tuple(err.absolute_path),
+            tuple(err.absolute_schema_path),
+            str(err.validator),
+            err.message,
+        )
+        for err in ordered
+    ]
+
+
+def test_list_standalone_fast_path_matches_standalone_skills_byte_for_byte() -> None:
+    expected = "\n".join(VALIDATOR.standalone_skills()) + "\n"
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT_PATH), "--list-standalone"],
+        capture_output=True,
+        check=True,
+    )
+    assert proc.stdout == expected.encode("utf-8")
+    assert proc.stderr == b""
+
+
+def test_cold_passing_validator_and_list_standalone_do_not_import_jsonschema() -> None:
+    probe = (
+        "import runpy, sys\n"
+        "from io import StringIO\n"
+        "from contextlib import redirect_stdout\n"
+        "sys.argv = sys.argv[1:]\n"
+        "with redirect_stdout(StringIO()):\n"
+        "    try:\n"
+        "        runpy.run_path(sys.argv[0], run_name='__main__')\n"
+        "    except SystemExit as exc:\n"
+        "        assert exc.code in (0, None), exc.code\n"
+        "assert 'jsonschema' not in sys.modules, 'jsonschema imported eagerly'\n"
+    )
+    subprocess.run(
+        [sys.executable, "-c", probe, str(SCRIPT_PATH), "--list-standalone"],
+        check=True,
+    )
+    subprocess.run(
+        [sys.executable, "-c", probe, str(SCRIPT_PATH)],
+        check=True,
+    )
+
+
+def test_lazy_module_getattr_exposes_real_draft202012_validator() -> None:
+    assert VALIDATOR.Draft202012Validator is Draft202012Validator
+    with pytest.raises(AttributeError):
+        _ = VALIDATOR.NonExistentValidatorSymbol
+
+
+@pytest.mark.parametrize(
+    "valid_schema",
+    [
+        True,
+        False,
+        {},
+        {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://schemas.neatlogs.com/test/example.schema.json#",
+            "title": "Valid meta-schema case",
+            "description": "Covers float integers, enums, patterns, prefixItems, and dependentRequired.",
+            "type": ["object", "null"],
+            "minProperties": 0.0,
+            "maxProperties": 10.0,
+            "required": ["a"],
+            "dependentRequired": {"a": ["b"]},
+            "properties": {
+                "a": {"type": "string", "minLength": 1.0, "maxLength": 8.0, "pattern": "^[a-z]+$"},
+                "b": {"type": "number", "multipleOf": 0.5, "minimum": -1.5, "exclusiveMaximum": 9.5},
+                "arr": {
+                    "type": "array",
+                    "prefixItems": [{"type": "integer"}],
+                    "items": False,
+                    "minItems": 0.0,
+                    "maxItems": 2.0,
+                    "uniqueItems": True,
+                },
+            },
+            "patternProperties": {"^x_": {"type": "boolean"}},
+            "additionalProperties": False,
+            "x-custom-extension": {"nested": [1, True, None]},
+        },
+        # Vocabulary and $dynamicAnchor bail out cleanly to stock check_schema without error
+        {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$dynamicAnchor": "node",
+            "type": "object",
+            "properties": {"child": {"$dynamicRef": "#node"}},
+        },
+    ],
+)
+def test_fast_check_schema_accepts_valid_draft202012_schemas(valid_schema: object) -> None:
+    Draft202012Validator.check_schema(valid_schema)
+    VALIDATOR._fast_check_schema(valid_schema)
+
+
+def test_all_repo_schemas_pass_fast_meta_schema_and_compile_to_closures() -> None:
+    schema_paths = [
+        ROOT / "contracts" / "v2" / "neatlogs-telemetry.schema.json",
+        ROOT / "contracts" / "doctor" / "v2" / "neatlogs-doctor.schema.json",
+        ROOT / "contracts" / "schemas" / "agent-plugins-mcp-1.0.0.json",
+        ROOT / "contracts" / "schemas" / "agent-plugins-plugin-1.0.0.json",
+    ]
+    for path in schema_paths:
+        schema = json.loads(path.read_text(encoding="utf-8"))
+        assert VALIDATOR._fast_is_valid_draft202012_schema(schema) is True, path
+        VALIDATOR._fast_check_schema(schema)
+        compiled = VALIDATOR._compile_fast_draft202012(schema)
+        assert callable(compiled), f"expected compiled closure for {path}"
+
+
+@pytest.mark.parametrize(
+    "invalid_schema",
+    [
+        None,
+        1,
+        0,
+        "object",
+        ["object"],
+        {"type": "not-a-type"},
+        {"type": []},
+        {"type": ["string", "string"]},
+        {"type": [123]},
+        {"minLength": True},
+        {"maxLength": False},
+        {"minLength": -1},
+        {"minLength": 1.5},
+        {"minItems": True},
+        {"maxItems": -2},
+        {"minProperties": False},
+        {"maxProperties": 2.25},
+        {"minContains": True},
+        {"maxContains": -1},
+        {"minimum": True},
+        {"maximum": False},
+        {"exclusiveMinimum": "0"},
+        {"exclusiveMaximum": True},
+        {"multipleOf": True},
+        {"multipleOf": False},
+        {"multipleOf": 0},
+        {"multipleOf": 0.0},
+        {"multipleOf": -2},
+        {"uniqueItems": 1},
+        {"uniqueItems": 0},
+        {"deprecated": 1},
+        {"readOnly": "true"},
+        {"writeOnly": 0},
+        {"pattern": "[unclosed-regex"},
+        {"pattern": 123},
+        {"patternProperties": {"[unclosed": {"type": "string"}}},
+        {"$id": "https://schemas.neatlogs.com/v2/test.json#nonEmptyFragment"},
+        {"$id": 42},
+        {"$anchor": "123-invalid-start"},
+        {"required": "not-an-array"},
+        {"required": [123]},
+        {"required": ["dup", "dup"]},
+        {"dependentRequired": {"a": ["dup", "dup"]}},
+        {"dependentRequired": {"a": [1]}},
+        {"allOf": []},
+        {"anyOf": []},
+        {"oneOf": []},
+        {"prefixItems": []},
+        {"items": [{"type": "string"}]},
+        {"additionalProperties": 0},
+        {"additionalProperties": 1},
+        {"properties": {"a": 1}},
+        {"$defs": {"bad": "not-a-schema"}},
+        {"enum": "not-a-list"},
+        {"$dynamicAnchor": "123-bad-anchor"},
+    ],
+)
+def test_fast_check_schema_matches_stock_schema_error_bit_for_bit(
+    invalid_schema: object,
+) -> None:
+    assert VALIDATOR._fast_is_valid_draft202012_schema(invalid_schema) is False
+    with pytest.raises(SchemaError) as stock_exc:
+        Draft202012Validator.check_schema(invalid_schema)
+    with pytest.raises(SchemaError) as fast_exc:
+        VALIDATOR._fast_check_schema(invalid_schema)
+    assert fast_exc.value.message == stock_exc.value.message
+    assert list(fast_exc.value.absolute_path) == list(stock_exc.value.absolute_path)
+    assert list(fast_exc.value.absolute_schema_path) == list(
+        stock_exc.value.absolute_schema_path
+    )
+    assert fast_exc.value.validator == stock_exc.value.validator
+
+
+def test_compiled_closure_handles_bool_vs_int_and_draft202012_traps() -> None:
+    trap_schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": ["flag", "count", "ratio", "exact_one", "exact_true", "choices", "uniq", "tup"],
+        "additionalProperties": False,
+        "properties": {
+            "flag": {"type": "boolean"},
+            "count": {"type": "integer", "minimum": 0, "multipleOf": 2},
+            "ratio": {"type": "number", "multipleOf": 0.25, "exclusiveMinimum": 0, "maximum": 10},
+            "exact_one": {"const": 1},
+            "exact_true": {"const": True},
+            "choices": {"enum": [0, "ok", False, [1, True]]},
+            "uniq": {"type": "array", "uniqueItems": True},
+            "tup": {
+                "type": "array",
+                "prefixItems": [{"type": "string"}, {"type": "integer"}],
+                "items": {"type": "boolean"},
+                "contains": {"const": True},
+                "minContains": 1,
+                "maxContains": 2,
+            },
+        },
+    }
+    compiled = VALIDATOR._compile_fast_draft202012(trap_schema)
+    assert callable(compiled)
+    fast_v = VALIDATOR._get_fast_validator(trap_schema)
+    stock_v = Draft202012Validator(trap_schema)
+
+    base_valid = {
+        "flag": True,
+        "count": 4.0,  # Draft 2020-12 integer accepts integral float
+        "ratio": 1.25,
+        "exact_one": 1.0,  # 1 == 1.0 in JSON Schema
+        "exact_true": True,
+        "choices": [1.0, True],
+        "uniq": [1, True, 0, False, {"a": 1}, {"a": True}],
+        "tup": ["head", 2, True, False],
+    }
+
+    mutations = [
+        base_valid,
+        {**base_valid, "flag": 1},
+        {**base_valid, "flag": 0},
+        {**base_valid, "count": True},
+        {**base_valid, "count": False},
+        {**base_valid, "count": 2.5},
+        {**base_valid, "count": 3},
+        {**base_valid, "ratio": True},
+        {**base_valid, "ratio": 0},
+        {**base_valid, "ratio": 1.1},
+        {**base_valid, "exact_one": True},
+        {**base_valid, "exact_true": 1},
+        {**base_valid, "choices": True},  # True != 1 and 1 not in enum
+        {**base_valid, "choices": 1},  # 1 != True
+        {**base_valid, "choices": False},  # False is in enum
+        {**base_valid, "choices": 0},  # 0 is in enum
+        {**base_valid, "choices": [1, 1]},  # [1, 1] != [1, True]
+        {**base_valid, "uniq": [1, 1.0]},  # duplicate in JSON Schema
+        {**base_valid, "uniq": [{"a": 1, "b": 2}, {"b": 2.0, "a": 1.0}]},  # duplicate dict
+        {**base_valid, "tup": ["head", True, True]},  # prefixItems[1] rejects bool as integer
+        {**base_valid, "tup": ["head", 2, 1]},  # items rejects int as boolean
+        {**base_valid, "tup": ["head", 2, False]},  # minContains=1 fails
+        {**base_valid, "tup": ["head", 2, True, True, True]},  # maxContains=2 fails
+        {**base_valid, "extra": None},
+    ]
+
+    for candidate in mutations:
+        expected_valid = stock_v.is_valid(candidate)
+        assert compiled(candidate) is expected_valid, candidate
+        assert fast_v.is_valid(candidate) is expected_valid, candidate
+        assert _error_signature(fast_v.iter_errors(candidate)) == _error_signature(
+            stock_v.iter_errors(candidate)
+        )
+
+
+def test_repo_schemas_valid_and_adversarial_invalid_instances_match_stock_jsonschema() -> None:
+    # 1. Telemetry v2 golden + invalid mutations
+    telemetry_schema = json.loads(
+        (ROOT / "contracts" / "v2" / "neatlogs-telemetry.schema.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    t_compiled = VALIDATOR._compile_fast_draft202012(telemetry_schema)
+    assert callable(t_compiled)
+    t_fast = VALIDATOR._get_fast_validator(telemetry_schema)
+    t_stock = Draft202012Validator(telemetry_schema)
+
+    golden_paths = sorted((ROOT / "contracts" / "v2" / "golden").glob("*.json"))
+    assert golden_paths
+    telemetry_cases = []
+    for gp in golden_paths:
+        doc = json.loads(gp.read_text(encoding="utf-8"))
+        telemetry_cases.append(doc)
+
+    base_llm = copy.deepcopy(telemetry_cases[0])
+    bad_bool_token = copy.deepcopy(base_llm)
+    bad_bool_token["semantic"]["usage"]["input_tokens"] = True
+    bad_trace_id = copy.deepcopy(base_llm)
+    bad_trace_id["trace_id"] = "NOT-HEX-32"
+    bad_kind_mismatch = copy.deepcopy(base_llm)
+    bad_kind_mismatch["kind"] = "TOOL"  # violates allOf if kind==TOOL then toolSemantic
+    bad_session_len = copy.deepcopy(base_llm)
+    bad_session_len["attributes"]["neatlogs.session.name"] = "x" * 256
+    bad_extra_top = copy.deepcopy(base_llm)
+    bad_extra_top["unexpected_top_key"] = 1
+    bad_schema_ver_bool = copy.deepcopy(base_llm)
+    bad_schema_ver_bool["schema_version"] = True
+    telemetry_cases.extend(
+        [
+            bad_bool_token,
+            bad_trace_id,
+            bad_kind_mismatch,
+            bad_session_len,
+            bad_extra_top,
+            bad_schema_ver_bool,
+        ]
+    )
+    for case in telemetry_cases:
+        exp = t_stock.is_valid(case)
+        assert t_compiled(case) is exp
+        assert t_fast.is_valid(case) is exp
+        assert _error_signature(t_fast.iter_errors(case)) == _error_signature(
+            t_stock.iter_errors(case)
+        )
+
+    # 2. Doctor v2 fixtures + invalid mutations
+    doctor_schema = json.loads(
+        (ROOT / "contracts" / "doctor" / "v2" / "neatlogs-doctor.schema.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    d_compiled = VALIDATOR._compile_fast_draft202012(doctor_schema)
+    assert callable(d_compiled)
+    d_fast = VALIDATOR._get_fast_validator(doctor_schema)
+    d_stock = Draft202012Validator(doctor_schema)
+
+    doctor_cases = [
+        json.loads(p.read_text(encoding="utf-8"))
+        for p in sorted((ROOT / "contracts" / "doctor" / "v2" / "fixtures").glob("*.json"))
+    ]
+    d_pass = copy.deepcopy(doctor_cases[0])
+    d_warn_in_pass = copy.deepcopy(d_pass)
+    d_warn_in_pass["checks"][0]["status"] = "warn"  # violates not -> contains
+    d_nested_detail = copy.deepcopy(d_pass)
+    d_nested_detail["checks"][0]["details"] = {"nested": {"bad": 1}}
+    d_bad_prop_name = copy.deepcopy(d_pass)
+    d_bad_prop_name["checks"][0]["details"] = {"UPPER_BAD": "ok"}
+    d_bool_span_count = copy.deepcopy(d_pass)
+    d_bool_span_count["capture"]["span_count"] = True
+    doctor_cases.extend([d_warn_in_pass, d_nested_detail, d_bad_prop_name, d_bool_span_count])
+
+    for case in doctor_cases:
+        exp = d_stock.is_valid(case)
+        assert d_compiled(case) is exp
+        assert d_fast.is_valid(case) is exp
+        assert _error_signature(d_fast.iter_errors(case)) == _error_signature(
+            d_stock.iter_errors(case)
+        )
+
+    # 3. MCP & Plugin schemas + valid/invalid manifests
+    for manifest_name, schema_name, bad_mutator in (
+        (
+            "mcp.json",
+            "agent-plugins-mcp-1.0.0.json",
+            lambda d: d["mcpServers"]["NeatLogs"].update({"env": {"PLUGIN_ROOT": "/bad"}}),
+        ),
+        (
+            "plugin.json",
+            "agent-plugins-plugin-1.0.0.json",
+            lambda d: d.update({"name": "Invalid--DoubleDash"}),
+        ),
+    ):
+        s_obj = json.loads(
+            (ROOT / "contracts" / "schemas" / schema_name).read_text(encoding="utf-8")
+        )
+        m_obj = json.loads(
+            (ROOT / "plugins" / "neatlogs" / manifest_name).read_text(encoding="utf-8")
+        )
+        bad_m = copy.deepcopy(m_obj)
+        bad_mutator(bad_m)
+        comp = VALIDATOR._compile_fast_draft202012(s_obj)
+        assert callable(comp)
+        fv = VALIDATOR._get_fast_validator(s_obj)
+        sv = Draft202012Validator(s_obj)
+        for doc in (m_obj, bad_m):
+            exp = sv.is_valid(doc)
+            assert comp(doc) is exp
+            assert fv.is_valid(doc) is exp
+            assert _error_signature(fv.iter_errors(doc)) == _error_signature(
+                sv.iter_errors(doc)
+            )
+
+
+def test_validation_digest_ignores_x_metadata_but_preserves_x_property_names() -> None:
+    s1 = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {"x-neatlogs-doctor": {"const": "v1"}},
+        "x-neatlogs-policy": {"version": "1"},
+    }
+    s2 = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {"x-neatlogs-doctor": {"const": "v1"}},
+        "x-neatlogs-policy": {"version": "2", "extra": True},
+    }
+    s3 = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {"x-neatlogs-doctor": {"const": "v2"}},
+        "x-neatlogs-policy": {"version": "1"},
+    }
+    assert VALIDATOR._validation_schema_digest(s1) == VALIDATOR._validation_schema_digest(s2)
+    assert VALIDATOR._validation_schema_digest(s1) != VALIDATOR._validation_schema_digest(s3)
+
+
+def test_recursive_json_value_and_sibling_ref_and_conditionals_equivalence() -> None:
+    schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": ["val", "code"],
+        "properties": {
+            "val": {"$ref": "#/$defs/jsonValue"},
+            "code": {"$ref": "#/$defs/hex4", "const": "cafe"},
+            "opt_a": {"type": "string"},
+            "opt_b": {"type": "integer"},
+        },
+        "patternProperties": {"^x_": {"type": "integer"}},
+        "additionalProperties": {"type": "boolean"},
+        "dependentRequired": {"opt_a": ["opt_b"]},
+        "dependentSchemas": {"opt_b": {"properties": {"opt_b": {"minimum": 10}}}},
+        "if": {"properties": {"opt_a": {"const": "strict"}}, "required": ["opt_a"]},
+        "then": {"minProperties": 4},
+        "else": {"maxProperties": 5},
+        "$defs": {
+            "hex4": {"type": "string", "pattern": "^[0-9a-f]{4}$"},
+            "jsonValue": {
+                "oneOf": [
+                    {"type": "null"},
+                    {"type": "boolean"},
+                    {"type": "number"},
+                    {"type": "string"},
+                    {"type": "array", "items": {"$ref": "#/$defs/jsonValue"}},
+                    {"type": "object", "additionalProperties": {"$ref": "#/$defs/jsonValue"}},
+                ]
+            },
+        },
+    }
+    comp = VALIDATOR._compile_fast_draft202012(schema)
+    assert callable(comp)
+    fv = VALIDATOR._get_fast_validator(schema)
+    sv = Draft202012Validator(schema)
+
+    cases = [
+        {"val": {"nested": [None, True, 3.5, "ok", {"k": []}]}, "code": "cafe"},
+        {"val": "ok", "code": "beef"},  # fails sibling const on $ref
+        {"val": (1, 2), "code": "cafe"},  # Python tuple is not JSON array
+        {"val": {"bad": {1, 2}}, "code": "cafe"},  # Python set is not JSON value
+        {"val": [b"bytes"], "code": "cafe"},  # bytes is not JSON string
+        {"val": 1, "code": "cafe", "opt_a": "hi"},  # fails dependentRequired opt_b
+        {"val": 1, "code": "cafe", "opt_a": "hi", "opt_b": 5},  # fails dependentSchemas min 10
+        {"val": 1, "code": "cafe", "opt_a": "hi", "opt_b": 12},  # valid
+        {"val": 1, "code": "cafe", "opt_a": "strict", "opt_b": 12},  # valid (4 props >= 4)
+        {"val": 1, "code": "cafe", "x_num": 7, "extra_bool": True},  # patternProperties + additionalProperties
+        {"val": 1, "code": "cafe", "x_num": True},  # patternProperties rejects bool as int
+        {"val": 1, "code": "cafe", "extra_bool": "nope"},  # additionalProperties rejects str as bool
+    ]
+    for case in cases:
+        exp = sv.is_valid(case)
+        assert comp(case) is exp, case
+        assert fv.is_valid(case) is exp, case
+        assert _error_signature(fv.iter_errors(case)) == _error_signature(
+            sv.iter_errors(case)
+        )
+
+    # Bounded compiled closure cache never exceeds _MAX_COMPILED_SCHEMA_CLOSURES
+    for idx in range(VALIDATOR._MAX_COMPILED_SCHEMA_CLOSURES + 10):
+        mutated = {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "string",
+            "maxLength": idx + 1,
+        }
+        _ = VALIDATOR._get_fast_validator(mutated)
+    assert len(VALIDATOR._COMPILED_SCHEMA_CLOSURES) <= VALIDATOR._MAX_COMPILED_SCHEMA_CLOSURES
+
+
+def test_unbundled_relative_ref_fails_closed_offline_with_zero_urlopen_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import jsonschema.validators as jsv
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(2)
+    urlopen_calls: list[object] = []
+
+    def _forbidden_urlopen(req_or_url, *args, **kwargs):
+        urlopen_calls.append(req_or_url)
+        raise AssertionError(f"unexpected network call via urlopen: {req_or_url!r}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _forbidden_urlopen)
+    monkeypatch.setattr(jsv, "urlopen", _forbidden_urlopen)
+
+    unbundled_schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://schemas.neatlogs.com/telemetry/v2/unbundled.schema.json",
+        "type": "object",
+        "properties": {"child": {"$ref": "external.json"}},
+    }
+    try:
+        assert VALIDATOR._compile_fast_draft202012(unbundled_schema) is None
+        fast_validator = VALIDATOR._get_fast_validator(unbundled_schema)
+        t0 = time.perf_counter()
+        with pytest.raises(Exception) as exc_info:
+            list(fast_validator.iter_errors({"child": {"k": "v"}}))
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert "Unresolvable" in repr(exc_info.value) or "external.json" in str(
+            exc_info.value
+        )
+        assert urlopen_calls == []
+        assert elapsed_ms < 50.0
+    finally:
+        srv.close()

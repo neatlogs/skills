@@ -785,8 +785,14 @@ def test_validate_contract_rejects_session_name_and_compat_regressions(
     mutation: str,
     expected_error: str,
 ) -> None:
+    src_contract_dir = ROOT / "contracts" / "v2"
     tmp_contract_dir = tmp_path / "contracts" / "v2"
-    shutil.copytree(ROOT / "contracts" / "v2", tmp_contract_dir)
+    tmp_contract_dir.mkdir(parents=True)
+    (tmp_contract_dir / "golden").symlink_to(src_contract_dir / "golden")
+    schema_path = tmp_contract_dir / "neatlogs-telemetry.schema.json"
+    manifest_path = tmp_contract_dir / "manifest.json"
+    shutil.copyfile(src_contract_dir / "neatlogs-telemetry.schema.json", schema_path)
+    shutil.copyfile(src_contract_dir / "manifest.json", manifest_path)
     monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
     monkeypatch.setattr(VALIDATOR, "CONTRACT_DIR", tmp_contract_dir)
 
@@ -794,8 +800,6 @@ def test_validate_contract_rejects_session_name_and_compat_regressions(
     VALIDATOR.validate_contract(baseline_errors)
     assert baseline_errors == []
 
-    schema_path = tmp_contract_dir / "neatlogs-telemetry.schema.json"
-    manifest_path = tmp_contract_dir / "manifest.json"
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
