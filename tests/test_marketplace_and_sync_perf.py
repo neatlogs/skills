@@ -19,8 +19,11 @@ BUILDER = load_marketplace_builder()
 SYNCER = load_syncer()
 
 
-def _snapshot_tree(root: Path) -> dict[tuple[str, str], object]:
+def _snapshot_tree_with_inodes(
+    root: Path,
+) -> tuple[dict[tuple[str, str], object], dict[str, int]]:
     snap: dict[tuple[str, str], object] = {}
+    inodes: dict[str, int] = {}
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dirnames.sort()
         filenames.sort()
@@ -40,6 +43,12 @@ def _snapshot_tree(root: Path) -> dict[tuple[str, str], object]:
                 payload = fp.read()
             mtime = None if rel == ".neatlogs-preview" else st.st_mtime_ns
             snap[("file", rel)] = (payload, stat.S_IMODE(st.st_mode), mtime)
+            inodes[rel] = st.st_ino
+    return snap, inodes
+
+
+def _snapshot_tree(root: Path) -> dict[tuple[str, str], object]:
+    snap, _ = _snapshot_tree_with_inodes(root)
     return snap
 
 
@@ -121,17 +130,12 @@ def test_cold_and_warm_build_parity_on_real_plugin_and_zero_write_clean_rebuild(
     assert BUILDER.build(cold_out) == cold_out
     assert BUILDER.build(empty_preexisting_out) == empty_preexisting_out
 
-    cold_snap = _snapshot_tree(cold_out)
+    cold_snap, file_inodes_before = _snapshot_tree_with_inodes(cold_out)
     assert cold_snap == _snapshot_tree(empty_preexisting_out)
     assert len([k for k in cold_snap if k[0] == "file"]) >= 269
 
     marker_path = cold_out / ".neatlogs-preview"
-    marker_ino_before = os.lstat(marker_path).st_ino
-    file_inodes_before = {
-        str(p.relative_to(cold_out)): os.lstat(p).st_ino
-        for p in cold_out.rglob("*")
-        if p.is_file()
-    }
+    marker_ino_before = file_inodes_before[".neatlogs-preview"]
 
     open_calls: list[str] = []
     write_calls: list[int] = []
@@ -172,14 +176,11 @@ def test_cold_and_warm_build_parity_on_real_plugin_and_zero_write_clean_rebuild(
     assert unlink_calls == []
     assert chmod_calls == []
     assert replace_calls == []
-    assert os.lstat(marker_path).st_ino == marker_ino_before
-    assert _snapshot_tree(cold_out) == cold_snap
+    monkeypatch.undo()
 
-    file_inodes_after = {
-        str(p.relative_to(cold_out)): os.lstat(p).st_ino
-        for p in cold_out.rglob("*")
-        if p.is_file()
-    }
+    warm_snap, file_inodes_after = _snapshot_tree_with_inodes(cold_out)
+    assert os.lstat(marker_path).st_ino == marker_ino_before
+    assert warm_snap == cold_snap
     assert file_inodes_after == file_inodes_before
 
 
@@ -534,26 +535,7 @@ def test_cli_fast_paths_skip_argparse_and_preserve_help_and_error_parity(
     assert bad_exc.value.code == 2
     capsys.readouterr()
 
-    probe_build = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import importlib.util, sys; from pathlib import Path; "
-                f"s = importlib.util.spec_from_file_location('m', {str(ROOT / 'scripts/build-preview-marketplace.py')!r}); "
-                "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); "
-                f"m.PREVIEW = Path({str(cli_preview_src)!r}); m.PLUGIN = Path({str(cli_plugin_src)!r}); "
-                f"m.main(['--out', {str(out_dir)!r}]); "
-                "assert 'argparse' not in sys.modules and 'shutil' not in sys.modules"
-            ),
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert probe_build.returncode == 0
-
-    # 2. sync-shared-references CLI parity & lazy argparse/shutil avoidance
+    # 2. sync-shared-references CLI parity & combined lazy argparse/shutil avoidance probe
     sync_repo = tmp_path / "cli_sync_repo"
     _make_shared_sync_repo(sync_repo)
     assert SYNCER.main(["--root", str(sync_repo)]) == 0
@@ -573,15 +555,20 @@ def test_cli_fast_paths_skip_argparse_and_preserve_help_and_error_parity(
     assert sync_help_exc.value.code == 0
     assert "--check" in capsys.readouterr().out
 
-    probe_sync = subprocess.run(
+    probe_both = subprocess.run(
         [
             sys.executable,
             "-c",
             (
-                "import importlib.util, sys; "
-                f"s = importlib.util.spec_from_file_location('s', {str(ROOT / 'scripts/sync-shared-references.py')!r}); "
-                "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); "
-                "assert m.main(['--check']) == 0; "
+                "import importlib.util, sys; from pathlib import Path; "
+                f"sb = importlib.util.spec_from_file_location('b', {str(ROOT / 'scripts/build-preview-marketplace.py')!r}); "
+                "mb = importlib.util.module_from_spec(sb); sb.loader.exec_module(mb); "
+                f"mb.PREVIEW = Path({str(cli_preview_src)!r}); mb.PLUGIN = Path({str(cli_plugin_src)!r}); "
+                f"assert mb.main(['--out', {str(out_dir)!r}]) == 0; "
+                "assert 'argparse' not in sys.modules and 'shutil' not in sys.modules; "
+                f"ss = importlib.util.spec_from_file_location('s', {str(ROOT / 'scripts/sync-shared-references.py')!r}); "
+                "ms = importlib.util.module_from_spec(ss); ss.loader.exec_module(ms); "
+                "assert ms.main(['--check']) == 0; "
                 "assert 'argparse' not in sys.modules and 'shutil' not in sys.modules"
             ),
         ],
@@ -589,7 +576,7 @@ def test_cli_fast_paths_skip_argparse_and_preserve_help_and_error_parity(
         text=True,
         check=True,
     )
-    assert probe_sync.returncode == 0
+    assert probe_both.returncode == 0
 
 
 def test_eloop_shared_discovery_manifest_dir_rejection_and_interior_subdir_cycle(
@@ -798,10 +785,14 @@ def test_cold_clonefile_bulk_donor_permissions_evals_cycles_and_exdev_fallback(
         ):
             BUILDER._is_pure_cloneable_subtree(str(fifo_dir), frozenset(), 0o755)
 
-    # 3. EXDEV cross-device fallback (including partial destination cleanup) matches byte-for-byte.
+    # 3. EXDEV cross-device fallback (including partial destination cleanup and sticky circuit-breaker)
+    # probes clonefile once instead of O(N) times and matches byte-for-byte.
+    exdev_probes: list[tuple[str, str]] = []
+
     def simulated_exdev_clone(
         src: str, dst: str, flags: int = BUILDER.CLONE_NOFOLLOW
     ) -> None:
+        exdev_probes.append((src, dst))
         if os.path.isdir(src):
             os.mkdir(dst, 0o755)
             (Path(dst) / "partial.tmp").write_text("partial", encoding="utf-8")
@@ -813,6 +804,78 @@ def test_cold_clonefile_bulk_donor_permissions_evals_cycles_and_exdev_fallback(
     out_exdev = tmp_path / "out_exdev"
     BUILDER.build(out_exdev)
     assert _snapshot_tree(out_exdev) == _snapshot_tree(out_stream)
+    if BUILDER._DARWIN_CLONEFILE is not None:
+        assert len(exdev_probes) == 1
+
+    # 4. Linux `copy_file_range` EOF-proof single-call copy (`step = remaining + 1`, 0 extra os.read)
+    # and concurrent-growth / empty-file handling.
+    cfr_src = tmp_path / "cfr_src.bin"
+    cfr_payload = b"Linux copy_file_range single-syscall EOF proof\n" * 16
+    cfr_src.write_bytes(cfr_payload)
+
+    cfr_steps: list[int] = []
+    read_fds: list[int] = []
+    real_read = os.read
+    real_write = os.write
+
+    def fake_copy_file_range(fd_in: int, fd_out: int, count: int) -> int:
+        cfr_steps.append(count)
+        chunk = real_read(fd_in, count)
+        return real_write(fd_out, chunk) if chunk else 0
+
+    def tracking_read(fd: int, n: int) -> bytes:
+        read_fds.append(fd)
+        return real_read(fd, n)
+
+    with pytest.MonkeyPatch.context() as mp_cfr:
+        mp_cfr.setattr(BUILDER, "_HAS_COPY_FILE_RANGE", True)
+        mp_cfr.setattr(os, "copy_file_range", fake_copy_file_range, raising=False)
+        mp_cfr.setattr(os, "read", tracking_read)
+
+        # 4a. Normal file (`0 < size_hint < _COPY_CHUNK_BYTES`): 1 copy_file_range(size + 1), 0 os.read!
+        cfr_dst = tmp_path / "cfr_dst.bin"
+        fd_in = os.open(cfr_src, os.O_RDONLY)
+        fd_out = os.open(cfr_dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            BUILDER._copy_fd_bytes_cold(fd_in, fd_out, len(cfr_payload))
+        finally:
+            os.close(fd_out)
+            os.close(fd_in)
+        assert cfr_dst.read_bytes() == cfr_payload
+        assert cfr_steps == [len(cfr_payload) + 1]
+        assert read_fds == []
+
+        # 4b. Concurrently grown file (`actual_len > size_hint`): drains tail cleanly via os.read!
+        cfr_steps.clear()
+        read_fds.clear()
+        cfr_grown_dst = tmp_path / "cfr_grown_dst.bin"
+        fd_in = os.open(cfr_src, os.O_RDONLY)
+        fd_out = os.open(cfr_grown_dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            BUILDER._copy_fd_bytes_cold(fd_in, fd_out, 32)
+        finally:
+            os.close(fd_out)
+            os.close(fd_in)
+        assert cfr_grown_dst.read_bytes() == cfr_payload
+        assert cfr_steps == [33]
+        assert len(read_fds) >= 1
+
+        # 4c. Empty 0-byte file (`size_hint == 0`): verifies 0 bytes and returns early with 0 copy_file_range calls.
+        cfr_steps.clear()
+        read_fds.clear()
+        empty_src = tmp_path / "empty_src.bin"
+        empty_src.write_bytes(b"")
+        empty_dst = tmp_path / "empty_dst.bin"
+        fd_in = os.open(empty_src, os.O_RDONLY)
+        fd_out = os.open(empty_dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            BUILDER._copy_fd_bytes_cold(fd_in, fd_out, 0)
+        finally:
+            os.close(fd_out)
+            os.close(fd_in)
+        assert empty_dst.read_bytes() == b""
+        assert cfr_steps == []
+        assert len(read_fds) == 1
 
 
 def test_sync_shared_references_size_drift_zero_read_and_missing_clonefile_parity(

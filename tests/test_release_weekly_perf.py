@@ -425,20 +425,51 @@ def test_git_gc_packed_objects_zero_spawn_when_equal_and_cli_fallback_when_ahead
     _seed_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     shas = _SEED_FIXTURE_SHAS[_seed_repo]
-    # Must copy `.git/objects` before running `git gc` so `_seed_repo` loose objects stay untouched.
+    # Copy `.git/objects` before packing so `_seed_repo` loose objects stay untouched.
     repo = _clone_seed(_seed_repo, tmp_path, copy_objects=True, name="gc_repo")
-    # Pin reachable branches before `git gc` so non-release, release-bump, and diverged commits get packed too.
-    heads_dir = repo / ".git" / "refs" / "heads"
-    (heads_dir / "_keep_non_rel").write_text(f"{shas['c_non_rel']}\n", encoding="utf-8")
-    (heads_dir / "_keep_rel").write_text(f"{shas['c_rel']}\n", encoding="utf-8")
-    (heads_dir / "_keep_div").write_text(f"{shas['c_2_0_0']}\n", encoding="utf-8")
-    (repo / ".git" / "refs" / "tags" / "_keep_t_2_0_0").write_text(
-        f"{shas['t_2_0_0']}\n", encoding="utf-8"
-    )
-    subprocess.run(["git", "pack-refs", "--all"], cwd=repo, check=True, timeout=30)
-    subprocess.run(["git", "repack", "-adq"], cwd=repo, check=True, timeout=30)
+    git_dir = repo / ".git"
+    heads_dir = git_dir / "refs" / "heads"
+    tags_dir = git_dir / "refs" / "tags"
 
-    pack_dir = repo / ".git" / "objects" / "pack"
+    # Write sorted packed-refs directly (zero `git pack-refs` subprocess spawn) and pack all objects
+    # via 1 lightweight `git pack-objects --delta-base-offset` call preserving full `git` CLI parity.
+    (git_dir / "packed-refs").write_text(
+        "# pack-refs with: peeled fully-peeled sorted \n"
+        f"{shas['c_2_0_0']} refs/heads/_keep_div\n"
+        f"{shas['c_non_rel']} refs/heads/_keep_non_rel\n"
+        f"{shas['c_rel']} refs/heads/_keep_rel\n"
+        f"{shas['c_main']} refs/heads/main\n"
+        f"{shas['t_2_0_0']} refs/tags/_keep_t_2_0_0\n"
+        f"^{shas['c_2_0_0']}\n"
+        f"{shas['t_1_2_3']} refs/tags/skills-v1.2.3\n"
+        f"^{shas['c_main']}\n",
+        encoding="utf-8",
+    )
+    for loose_ref in (*heads_dir.iterdir(), *tags_dir.iterdir()):
+        if loose_ref.is_file():
+            loose_ref.unlink()
+
+    pack_dir = git_dir / "objects" / "pack"
+    pack_dir.mkdir(parents=True, exist_ok=True)
+    loose_oids = [
+        f"{bucket.name}{obj.name}"
+        for bucket in (git_dir / "objects").iterdir()
+        if len(bucket.name) == 2 and bucket.is_dir()
+        for obj in bucket.iterdir()
+        if obj.is_file()
+    ]
+    subprocess.run(
+        ["git", "pack-objects", "--delta-base-offset", "-q", str(pack_dir / "pack")],
+        cwd=repo,
+        input=("\n".join(loose_oids) + "\n").encode("ascii"),
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    for bucket in list((git_dir / "objects").iterdir()):
+        if len(bucket.name) == 2 and bucket.is_dir():
+            shutil.rmtree(bucket)
+
     assert list(pack_dir.glob("*.idx"))
 
     git_calls: list[tuple[str, ...]] = []
@@ -896,3 +927,330 @@ def test_nested_tags_gpgsig_mode_diff_deep_bfs_fallback_and_publish_workflow_cac
         )
         is False
     )
+
+
+def test_monorepo_50k_packed_refs_bsearch_zero_spawn_and_unsorted_fallback_parity(
+    _seed_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shas = _SEED_FIXTURE_SHAS[_seed_repo]
+    repo = _clone_seed(_seed_repo, tmp_path, name="monorepo_50k")
+    git_dir = repo / ".git"
+    _write_version_group_files(repo, version="1.2.10")
+    (repo / "scripts" / "tool.py").write_text("VALUE = 2\n", encoding="utf-8")
+
+    # Remove all loose refs so both HEAD (`refs/heads/main`) and `skills-v*` tags must be
+    # resolved strictly from the 50,000-tag monorepo `packed-refs`.
+    for loose_ref in (
+        *(git_dir / "refs" / "heads").iterdir(),
+        *(git_dir / "refs" / "tags").iterdir(),
+    ):
+        if loose_ref.is_file():
+            loose_ref.unlink()
+
+    records: list[tuple[str, str]] = [
+        ("refs/heads/main", f"{shas['c_1_2_10']} refs/heads/main\n"),
+        (
+            "refs/tags/skills-v1.2.10",
+            f"{shas['t_1_2_10']} refs/tags/skills-v1.2.10\n^{shas['c_1_2_10']}\n",
+        ),
+        (
+            "refs/tags/skills-v1.2.3",
+            f"{shas['t_1_2_3']} refs/tags/skills-v1.2.3\n^{shas['c_main']}\n",
+        ),
+        (
+            "refs/tags/skills-v1.2.99-rc1",
+            f"{shas['c_1_2_10']} refs/tags/skills-v1.2.99-rc1\n",
+        ),
+    ]
+    # Add 400 packed feature branches before `refs/heads/main` so `refs/heads/main` lies past the
+    # initial header probe and exercises O(log N) `os.pread` binary search on the same open fd.
+    for b_idx in range(400):
+        b_ref = f"refs/heads/feat-{b_idx:04d}"
+        records.append((b_ref, f"{shas['c_main']} {b_ref}\n"))
+
+    prefixes = ("app-v", "cli-v", "sdk-go-v", "sdk-py-v", "web-v")
+    for idx in range(50_000):
+        pfx = prefixes[idx % len(prefixes)]
+        t_ref = f"refs/tags/{pfx}{idx // 1000}.{(idx // 20) % 50}.{idx % 20:04d}"
+        records.append((t_ref, f"{shas['t_app_9_9_9']} {t_ref}\n^{shas['c_main']}\n"))
+
+    sorted_records = sorted(records, key=lambda kv: kv[0].encode("ascii"))
+    packed_refs_path = git_dir / "packed-refs"
+    sorted_payload = (
+        b"# pack-refs with: peeled fully-peeled sorted \n"
+        + "".join(line for _, line in sorted_records).encode("ascii")
+    )
+    packed_refs_path.write_bytes(sorted_payload)
+    assert len(sorted_payload) >= 5_000_000
+
+    monkeypatch.setattr(weekly, "ROOT", repo)
+    monkeypatch.setattr(weekly, "PLUGIN", repo / ".claude-plugin" / "plugin.json")
+
+    git_calls: list[tuple[str, ...]] = []
+    real_git = weekly.git
+
+    def counting_git(*args: str, **kwargs):
+        git_calls.append(args)
+        return real_git(*args, **kwargs)
+
+    monkeypatch.setattr(weekly, "git", counting_git)
+
+    # Track `os.pread` bytes read from `packed-refs` to prove O(log N) sub-16 KiB I/O on >5 MiB file.
+    real_open = os.open
+    real_pread = os.pread
+    packed_fds: set[int] = set()
+    pread_bytes = 0
+
+    def tracking_open(path, flags, mode=0o777):
+        fd = real_open(path, flags, mode)
+        if os.fspath(path) == os.fspath(packed_refs_path):
+            packed_fds.add(fd)
+        else:
+            packed_fds.discard(fd)
+        return fd
+
+    def tracking_pread(fd: int, n: int, offset: int) -> bytes:
+        nonlocal pread_bytes
+        chunk = real_pread(fd, n, offset)
+        if fd in packed_fds:
+            pread_bytes += len(chunk)
+        return chunk
+
+    monkeypatch.setattr(os, "open", tracking_open)
+    monkeypatch.setattr(os, "pread", tracking_pread)
+
+    t0 = time.perf_counter()
+    plan_res = weekly.plan(False)
+    elapsed_plan_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert plan_res == {
+        "action": "skip",
+        "version": "1.2.10",
+        "baseline": "skills-v1.2.10",
+    }
+    assert git_calls == []
+    assert elapsed_plan_ms < 200.0
+    assert 0 < pread_bytes < 16384
+
+    t1 = time.perf_counter()
+    discovered = sorted(weekly._discover_skill_tags(repo))
+    elapsed_disc_ms = (time.perf_counter() - t1) * 1000.0
+    assert discovered == [
+        ((1, 2, 3), "skills-v1.2.3"),
+        ((1, 2, 10), "skills-v1.2.10"),
+    ]
+    assert weekly.latest_tag() == ("1.2.10", "skills-v1.2.10")
+    assert git_calls == []
+    assert elapsed_disc_ms < 200.0
+
+    # Unsorted >5 MiB `packed-refs` (no `sorted` trait, reverse-interleaved records) must fall back
+    # to bounded `find`/`rfind` scan with 100% identical outputs and 0 `git` spawns.
+    unsorted_records = list(reversed(sorted_records))
+    unsorted_payload = (
+        b"# pack-refs with: peeled fully-peeled \n"
+        + "".join(line for _, line in unsorted_records).encode("ascii")
+    )
+    packed_refs_path.write_bytes(unsorted_payload)
+
+    assert weekly.plan(False) == {
+        "action": "skip",
+        "version": "1.2.10",
+        "baseline": "skills-v1.2.10",
+    }
+    assert sorted(weekly._discover_skill_tags(repo)) == [
+        ((1, 2, 3), "skills-v1.2.3"),
+        ((1, 2, 10), "skills-v1.2.10"),
+    ]
+    assert weekly.latest_tag() == ("1.2.10", "skills-v1.2.10")
+    assert git_calls == []
+
+    # Multi-kilobyte `skills-v*` block (>60 `skills-v0.0.<k>` tags spanning >6 KiB) + `skills-v*`
+    # positioned at the very end of a >= 64 KiB `sorted` `packed-refs` (exercising the separate
+    # upper-bound binary search and EOF record boundary).
+    eof_records: list[tuple[str, str]] = [
+        ("refs/heads/main", f"{shas['c_1_2_10']} refs/heads/main\n"),
+        (
+            "refs/tags/skills-v1.2.10",
+            f"{shas['t_1_2_10']} refs/tags/skills-v1.2.10\n^{shas['c_1_2_10']}\n",
+        ),
+        (
+            "refs/tags/skills-v1.2.3",
+            f"{shas['t_1_2_3']} refs/tags/skills-v1.2.3\n^{shas['c_main']}\n",
+        ),
+    ]
+    for k in range(64):
+        s_ref = f"refs/tags/skills-v0.0.{k}"
+        eof_records.append((s_ref, f"{shas['t_1_2_3']} {s_ref}\n^{shas['c_main']}\n"))
+    for idx in range(900):
+        a_ref = f"refs/tags/app-v0.0.{idx:04d}"
+        eof_records.append((a_ref, f"{shas['t_app_9_9_9']} {a_ref}\n^{shas['c_main']}\n"))
+    eof_records.sort(key=lambda kv: kv[0].encode("ascii"))
+    eof_payload = (
+        b"# pack-refs with: peeled fully-peeled sorted \n"
+        + "".join(line for _, line in eof_records).encode("ascii")
+    )
+    assert len(eof_payload) >= 65536
+    packed_refs_path.write_bytes(eof_payload)
+
+    assert weekly.plan(False) == {
+        "action": "skip",
+        "version": "1.2.10",
+        "baseline": "skills-v1.2.10",
+    }
+    assert len(weekly._discover_skill_tags(repo)) == 66
+    assert git_calls == []
+
+
+def _encode_pack_entry_header(obj_type: int, size: int) -> bytes:
+    b0 = ((obj_type & 7) << 4) | (size & 0x0F)
+    size >>= 4
+    out = bytearray()
+    while size:
+        out.append(b0 | 0x80)
+        b0 = size & 0x7F
+        size >>= 7
+    out.append(b0)
+    return bytes(out)
+
+
+def _encode_ofs_delta_distance(distance: int) -> bytes:
+    assert distance > 0
+    groups = [distance & 0x7F]
+    distance >>= 7
+    while distance > 0:
+        distance -= 1
+        groups.append(0x80 | (distance & 0x7F))
+        distance >>= 7
+    return bytes(reversed(groups))
+
+
+def test_verify_packed_commit_oid_direct_ofs_delta_commit_vs_non_commit_types(
+    tmp_path: Path,
+) -> None:
+    common_dir = tmp_path / "ofs_delta_git"
+    pack_dir = common_dir / "objects" / "pack"
+    pack_dir.mkdir(parents=True)
+
+    # Build a synthetic `.pack` v2 containing base objects of types 1 (COMMIT), 2 (TREE),
+    # 3 (BLOB), 4 (TAG), plus OBJ_OFS_DELTA (type 6) chains pointing to each base type
+    # (covering both 1-byte `< 128` and multi-byte `>= 128` negative delta offsets, plus
+    # an out-of-bounds corrupt delta offset).
+    dummy_zlib = zlib.compress(b"synthetic")
+    padding_blob = zlib.compress(b"P" * 256 + bytes(range(256)))
+    assert len(padding_blob) >= 140
+
+    pack_buf = bytearray(b"PACK")
+    obj_offsets: dict[str, int] = {}
+
+    def _append_base(oid_hex: str, obj_type: int, payload: bytes = dummy_zlib) -> int:
+        off = len(pack_buf)
+        obj_offsets[oid_hex] = off
+        pack_buf.extend(_encode_pack_entry_header(obj_type, 16))
+        pack_buf.extend(payload)
+        return off
+
+    def _append_ofs_delta(oid_hex: str, base_off: int) -> int:
+        off = len(pack_buf)
+        obj_offsets[oid_hex] = off
+        pack_buf.extend(_encode_pack_entry_header(6, 16))
+        pack_buf.extend(_encode_ofs_delta_distance(off - base_off))
+        pack_buf.extend(dummy_zlib)
+        return off
+
+    oid_base_commit = "10" + ("01" * 19)
+    oid_base_tree = "20" + ("02" * 19)
+    oid_base_blob = "30" + ("03" * 19)
+    oid_base_tag = "40" + ("04" * 19)
+    oid_delta_commit_short = "50" + ("05" * 19)
+    oid_delta_commit_multibyte = "60" + ("06" * 19)
+    oid_delta_commit_chained = "70" + ("07" * 19)
+    oid_delta_tree = "80" + ("08" * 19)
+    oid_delta_blob = "90" + ("09" * 19)
+    oid_delta_tag = "a0" + ("0a" * 19)
+    oid_delta_corrupt_oob = "b0" + ("0b" * 19)
+
+    pack_buf = bytearray(b"PACK\x00\x00\x00\x02" + (11).to_bytes(4, "big"))
+    off_commit = _append_base(oid_base_commit, 1)
+    _append_ofs_delta(oid_delta_commit_short, off_commit)
+    off_tree = _append_base(oid_base_tree, 2)
+    off_blob = _append_base(oid_base_blob, 3, payload=padding_blob)
+    off_tag = _append_base(oid_base_tag, 4)
+
+    assert len(pack_buf) - off_commit >= 128
+    off_delta_commit_mb = _append_ofs_delta(oid_delta_commit_multibyte, off_commit)
+    _append_ofs_delta(oid_delta_commit_chained, off_delta_commit_mb)
+    _append_ofs_delta(oid_delta_tree, off_tree)
+    _append_ofs_delta(oid_delta_blob, off_blob)
+    _append_ofs_delta(oid_delta_tag, off_tag)
+
+    # Corrupt OBJ_OFS_DELTA whose negative distance points before byte 12 of `.pack`.
+    oob_off = len(pack_buf)
+    obj_offsets[oid_delta_corrupt_oob] = oob_off
+    pack_buf.extend(_encode_pack_entry_header(6, 16))
+    pack_buf.extend(_encode_ofs_delta_distance(oob_off - 4))
+    pack_buf.extend(dummy_zlib)
+    pack_buf.extend(hashlib.sha1(pack_buf).digest())
+
+    # Build sorted `.idx` v2 matching `obj_offsets`.
+    sorted_items = sorted(
+        (bytes.fromhex(h), h, off) for h, off in obj_offsets.items()
+    )
+    counts = [0] * 256
+    for raw_oid, _, _ in sorted_items:
+        counts[raw_oid[0]] += 1
+    running = 0
+    fanout = bytearray()
+    for c in counts:
+        running += c
+        fanout.extend(running.to_bytes(4, "big"))
+
+    idx_buf = bytearray(b"\xfftOc\x00\x00\x00\x02")
+    idx_buf.extend(fanout)
+    for raw_oid, _, _ in sorted_items:
+        idx_buf.extend(raw_oid)
+    for _ in sorted_items:
+        idx_buf.extend((0).to_bytes(4, "big"))
+    for _, _, off in sorted_items:
+        idx_buf.extend(off.to_bytes(4, "big"))
+    idx_buf.extend(b"\x00" * 40)
+
+    (pack_dir / "pack-ofs.pack").write_bytes(bytes(pack_buf))
+    (pack_dir / "pack-ofs.idx").write_bytes(bytes(idx_buf))
+
+    idx_cache: list[list[tuple[str, bytes]] | None] = [None]
+    for commit_oid in (
+        oid_base_commit,
+        oid_delta_commit_short,
+        oid_delta_commit_multibyte,
+        oid_delta_commit_chained,
+    ):
+        for guaranteed in (False, True):
+            assert (
+                weekly._verify_packed_commit_oid(
+                    str(common_dir),
+                    commit_oid,
+                    commit_type_guaranteed=guaranteed,
+                    idx_cache=idx_cache,
+                )
+                is True
+            ), (commit_oid, guaranteed)
+
+    for non_commit_oid in (
+        oid_base_tree,
+        oid_base_blob,
+        oid_base_tag,
+        oid_delta_tree,
+        oid_delta_blob,
+        oid_delta_tag,
+        oid_delta_corrupt_oob,
+    ):
+        for guaranteed in (False, True):
+            assert (
+                weekly._verify_packed_commit_oid(
+                    str(common_dir),
+                    non_commit_oid,
+                    commit_type_guaranteed=guaranteed,
+                    idx_cache=idx_cache,
+                )
+                is False
+            ), (non_commit_oid, guaranteed)

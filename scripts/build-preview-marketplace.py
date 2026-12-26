@@ -40,6 +40,16 @@ _COPY_FILE_RANGE_FALLBACK_ERRNOS = frozenset(
     )
     if code is not None
 )
+_CLONEFILE_DISABLE_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "EXDEV", None),
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOSYS", None),
+    )
+    if code is not None
+)
 
 
 def _bind_darwin_clonefile():
@@ -60,9 +70,10 @@ def _bind_darwin_clonefile():
 _DARWIN_CLONEFILE = _bind_darwin_clonefile()
 
 
-def _can_use_clonefile() -> bool:
+def _can_use_clonefile(clone_disabled: list[bool] | None = None) -> bool:
     return (
-        _DARWIN_CLONEFILE is not None
+        (clone_disabled is None or not clone_disabled[0])
+        and _DARWIN_CLONEFILE is not None
         and os.write is _ORIG_OS_WRITE
         and os.open is _ORIG_OS_OPEN
     )
@@ -191,6 +202,13 @@ def _stream_fd_bytes(fd_in: int, fd_out: int, size_hint: int) -> None:
 
 
 def _copy_fd_bytes_cold(fd_in: int, fd_out: int, size_hint: int) -> None:
+    if size_hint == 0:
+        buf = os.read(fd_in, 1)
+        if not buf:
+            return
+        _write_all(fd_out, buf)
+        _stream_fd_bytes(fd_in, fd_out, 0)
+        return
     if (
         _HAS_COPY_FILE_RANGE
         and size_hint > 0
@@ -200,8 +218,9 @@ def _copy_fd_bytes_cold(fd_in: int, fd_out: int, size_hint: int) -> None:
         remaining = size_hint
         copied_any = False
         fallback = False
-        while remaining > 0:
-            step = remaining if remaining <= _COPY_CHUNK_BYTES else _COPY_CHUNK_BYTES
+        eof_proven = False
+        while True:
+            step = min(remaining + 1, _COPY_CHUNK_BYTES)
             try:
                 written = os.copy_file_range(fd_in, fd_out, step)
             except OSError as exc:
@@ -212,11 +231,20 @@ def _copy_fd_bytes_cold(fd_in: int, fd_out: int, size_hint: int) -> None:
                     break
                 raise
             if written == 0:
+                eof_proven = copied_any
                 break
             copied_any = True
+            if written > remaining:
+                remaining = 0
+                break
             remaining -= written
+            if remaining == 0 and written < step:
+                eof_proven = True
+                break
         if fallback:
             _stream_fd_bytes(fd_in, fd_out, remaining)
+            return
+        if eof_proven:
             return
         if copied_any:
             _stream_fd_bytes(fd_in, fd_out, 0)
@@ -224,13 +252,19 @@ def _copy_fd_bytes_cold(fd_in: int, fd_out: int, size_hint: int) -> None:
     _stream_fd_bytes(fd_in, fd_out, size_hint)
 
 
-def _try_clonefile_nofollow(src_path: str, dst_path: str) -> bool:
-    if not _can_use_clonefile():
+def _try_clonefile_nofollow(
+    src_path: str,
+    dst_path: str,
+    clone_disabled: list[bool] | None = None,
+) -> bool:
+    if not _can_use_clonefile(clone_disabled):
         return False
     try:
         _clonefile_syscall(src_path, dst_path, CLONE_NOFOLLOW)
         return True
     except OSError as exc:
+        if clone_disabled is not None and exc.errno in _CLONEFILE_DISABLE_ERRNOS:
+            clone_disabled[0] = True
         if exc.errno != errno.EEXIST:
             try:
                 dst_lst = os.lstat(dst_path)
@@ -277,15 +311,18 @@ def _copy_regular_cold(
 
 
 def _clone_or_copy_top_regular_cold(
-    src_path: str, dst_path: str, unmasked: list[int]
+    src_path: str,
+    dst_path: str,
+    unmasked: list[int],
+    clone_disabled: list[bool] | None = None,
 ) -> None:
-    if _can_use_clonefile():
+    if _can_use_clonefile(clone_disabled):
         try:
             src_lst = os.lstat(src_path)
         except OSError:
             src_lst = None
         if src_lst is not None and stat.S_ISREG(src_lst.st_mode):
-            if _try_clonefile_nofollow(src_path, dst_path):
+            if _try_clonefile_nofollow(src_path, dst_path, clone_disabled):
                 return
     _copy_regular_cold(src_path, dst_path, None, unmasked)
 
@@ -387,6 +424,7 @@ def _try_bulk_clone_donor_dir(
     ancestors: frozenset[tuple[int, int]],
     expected_dir_imode: int,
     pure_cache: dict[str, bool],
+    clone_disabled: list[bool] | None = None,
 ) -> set[str] | None:
     by_parent: dict[
         str, dict[str, tuple[os.stat_result, frozenset[tuple[int, int]]]]
@@ -477,7 +515,7 @@ def _try_bulk_clone_donor_dir(
 
     if matched != len(wanted):
         return None
-    if not _try_clonefile_nofollow(donor_parent, dst_dir):
+    if not _try_clonefile_nofollow(donor_parent, dst_dir, clone_disabled):
         return None
 
     try:
@@ -505,14 +543,14 @@ def _materialize_dir_cold(
     expected_dir_imode: int,
     *,
     dst_exists: bool = False,
+    clone_disabled: list[bool] | None = None,
 ) -> None:
-    use_clone = _can_use_clonefile()
     if (
         not dst_exists
-        and use_clone
+        and _can_use_clonefile(clone_disabled)
         and src_dir_imode == expected_dir_imode
         and _is_pure_cloneable_subtree(src_dir, ancestors, expected_dir_imode)
-        and _try_clonefile_nofollow(src_dir, dst_dir)
+        and _try_clonefile_nofollow(src_dir, dst_dir, clone_disabled)
     ):
         return
 
@@ -578,9 +616,15 @@ def _materialize_dir_cold(
 
     pure_cache: dict[str, bool] = {}
     cloned_names: set[str] | None = None
-    if not dst_exists and use_clone and len(sym_dirs) >= 8:
+    if not dst_exists and _can_use_clonefile(clone_disabled) and len(sym_dirs) >= 8:
         cloned_names = _try_bulk_clone_donor_dir(
-            src_dir, dst_dir, sym_dirs, ancestors, expected_dir_imode, pure_cache
+            src_dir,
+            dst_dir,
+            sym_dirs,
+            ancestors,
+            expected_dir_imode,
+            pure_cache,
+            clone_disabled,
         )
         if cloned_names is not None:
             dst_exists = True
@@ -591,9 +635,9 @@ def _materialize_dir_cold(
     copy_reg = _copy_regular_cold
     for name, fpath, fst, is_sym in reg_files:
         dst_child = f"{dst_dir}{sep}{name}"
-        if use_clone:
+        if _can_use_clonefile(clone_disabled):
             clone_src = os.path.realpath(fpath) if is_sym else fpath
-            if _try_clonefile_nofollow(clone_src, dst_child):
+            if _try_clonefile_nofollow(clone_src, dst_child, clone_disabled):
                 continue
         copy_reg(fpath, dst_child, fst, unmasked)
 
@@ -605,13 +649,14 @@ def _materialize_dir_cold(
             unmasked,
             next_anc,
             expected_dir_imode,
+            clone_disabled=clone_disabled,
         )
 
     for name, spath, sst, next_anc in sym_dirs:
         if cloned_names is not None and name in cloned_names:
             continue
         dst_child = f"{dst_dir}{sep}{name}"
-        if use_clone and s_imode(sst.st_mode) == expected_dir_imode:
+        if _can_use_clonefile(clone_disabled) and s_imode(sst.st_mode) == expected_dir_imode:
             try:
                 real_d = os.path.realpath(spath)
             except OSError:
@@ -623,7 +668,7 @@ def _materialize_dir_cold(
                         real_d, next_anc, expected_dir_imode
                     )
                     pure_cache[real_d] = is_pure
-                if is_pure and _try_clonefile_nofollow(real_d, dst_child):
+                if is_pure and _try_clonefile_nofollow(real_d, dst_child, clone_disabled):
                     continue
         _materialize_dir_cold(
             spath,
@@ -632,6 +677,7 @@ def _materialize_dir_cold(
             unmasked,
             next_anc,
             expected_dir_imode,
+            clone_disabled=clone_disabled,
         )
 
 
@@ -640,6 +686,7 @@ def _copy_plugin_dir_cold(
     dst_dir: str,
     unmasked: list[int],
     ancestors: frozenset[tuple[int, int]],
+    clone_disabled: list[bool] | None = None,
 ) -> None:
     expected_dir_imode = stat.S_IMODE(os.lstat(dst_dir).st_mode)
     _materialize_dir_cold(
@@ -650,7 +697,29 @@ def _copy_plugin_dir_cold(
         ancestors,
         expected_dir_imode,
         dst_exists=True,
+        clone_disabled=clone_disabled,
     )
+
+
+def _read_regular_unchanged_bytes(path: str, sz: int) -> bytes | None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        buf = os.read(fd, sz + 1)
+        if len(buf) == sz:
+            return buf
+        if not buf or len(buf) > sz:
+            return None
+        chunks = [buf]
+        total = len(buf)
+        while total <= sz:
+            chunk = os.read(fd, (sz + 1) - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return b"".join(chunks) if total == sz else None
+    finally:
+        os.close(fd)
 
 
 def _warm_file_unchanged(
@@ -670,9 +739,15 @@ def _warm_file_unchanged(
         abs(now_ns - src_st.st_mtime_ns) < 1_000_000_000
         or (src_st.st_mtime_ns % 1_000_000_000) == 0
     ):
+        sz = src_st.st_size
+        if sz == 0:
+            return True
         try:
-            with open(src_path, "rb") as fa, open(dst_path, "rb") as fb:
-                return fa.read() == fb.read()
+            src_bytes = _read_regular_unchanged_bytes(src_path, sz)
+            if src_bytes is None:
+                return False
+            dst_bytes = _read_regular_unchanged_bytes(dst_path, sz)
+            return dst_bytes is not None and src_bytes == dst_bytes
         except OSError:
             return False
     return True
@@ -745,6 +820,7 @@ def _sync_plugin_dir_warm(
     unmasked: list[int],
     ancestors: frozenset[tuple[int, int]],
     now_ns: int,
+    clone_disabled: list[bool] | None = None,
 ) -> None:
     sep = _SEP
     os_stat = os.stat
@@ -878,12 +954,16 @@ def _sync_plugin_dir_warm(
                     )
 
     for child_src, child_dst, next_ancestors in subdirs_warm:
-        _sync_plugin_dir_warm(child_src, child_dst, unmasked, next_ancestors, now_ns)
+        _sync_plugin_dir_warm(
+            child_src, child_dst, unmasked, next_ancestors, now_ns, clone_disabled
+        )
 
     for child_src, child_dst, name, prev_dst_entry, next_ancestors in subdirs_new:
         tmp_sub = _mkdir_exclusive_tmp(dst_dir, ".neatlogs-tmp-", name)
         try:
-            _copy_plugin_dir_cold(child_src, tmp_sub, unmasked, next_ancestors)
+            _copy_plugin_dir_cold(
+                child_src, tmp_sub, unmasked, next_ancestors, clone_disabled
+            )
             if prev_dst_entry is not None:
                 _unlink_force(prev_dst_entry.path, dst_dir)
             os.replace(tmp_sub, child_dst)
@@ -937,6 +1017,7 @@ def build(out: Path) -> Path:
     preview_str = os.fspath(PREVIEW)
     plugin_str = os.fspath(PLUGIN)
     unmasked = [0]
+    clone_disabled: list[bool] = [False]
 
     try:
         out_lst = os.lstat(out_str)
@@ -1000,13 +1081,17 @@ def build(out: Path) -> Path:
                 os.path.join(preview_str, ".claude-plugin", "marketplace.json"),
                 os.path.join(claude_dir, "marketplace.json"),
                 unmasked,
+                clone_disabled,
             )
             _clone_or_copy_top_regular_cold(
                 os.path.join(preview_str, ".agents", "plugins", "marketplace.json"),
                 os.path.join(agents_plugins_dir, "marketplace.json"),
                 unmasked,
+                clone_disabled,
             )
-            _copy_plugin_dir_cold(plugin_str, plugin_dst_dir, unmasked, initial_ancestors)
+            _copy_plugin_dir_cold(
+                plugin_str, plugin_dst_dir, unmasked, initial_ancestors, clone_disabled
+            )
             if not populate_in_place:
                 os.replace(stage_dir, abs_out)
         except BaseException:
@@ -1075,12 +1160,14 @@ def build(out: Path) -> Path:
     neatlogs_dir = os.path.join(out_str, "neatlogs")
     if neatlogs_entry is not None and neatlogs_entry.is_dir(follow_symlinks=False):
         _sync_plugin_dir_warm(
-            plugin_str, neatlogs_dir, unmasked, initial_ancestors, now_ns
+            plugin_str, neatlogs_dir, unmasked, initial_ancestors, now_ns, clone_disabled
         )
     else:
         tmp_nl = _mkdir_exclusive_tmp(out_str, ".neatlogs-tmp-", "neatlogs")
         try:
-            _copy_plugin_dir_cold(plugin_str, tmp_nl, unmasked, initial_ancestors)
+            _copy_plugin_dir_cold(
+                plugin_str, tmp_nl, unmasked, initial_ancestors, clone_disabled
+            )
             if neatlogs_entry is not None:
                 _unlink_force(neatlogs_entry.path, out_str)
             os.replace(tmp_nl, neatlogs_dir)

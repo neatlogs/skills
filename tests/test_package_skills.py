@@ -12,10 +12,12 @@ import os
 import shutil
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import threading
 import zipfile
+import zlib
 from pathlib import Path
 from types import ModuleType
 
@@ -89,27 +91,44 @@ def _collect_expected_skill_tree(skill_dir: Path, skill_id: str) -> dict[str, by
     return expected
 
 
-def test_real_repo_28_skills_archive_parity_unzip_and_menu_parity(
-    tmp_path: Path,
-) -> None:
+@pytest.fixture(scope="module")
+def _repo_j4_build(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[list[str], Path, Path, str, object]:
+    """Build all 28 real-repo standalone skills once (`jobs=4`) for read-only parity assertions."""
     standalone_ids = VALIDATOR.standalone_skills()
     assert len(standalone_ids) == 28
 
-    skills_file = tmp_path / "standalone-skills.txt"
+    base_dir = tmp_path_factory.mktemp("repo_j4_build")
+    skills_file = base_dir / "standalone-skills.txt"
     skills_file.write_text("\n".join(standalone_ids) + "\n", encoding="utf-8")
 
-    out_dir = tmp_path / "dist"
+    out_dir = base_dir / "dist"
     menu_out = out_dir / "skill-menu.json"
     version = "0.4.0"
 
-    result = PACKAGER.package_skills(
-        skills_dir=SKILLS_DIR,
-        skills_file=skills_file,
-        out_dir=out_dir,
-        menu_out=menu_out,
-        version=version,
-        jobs=4,
-    )
+    prev_sde = os.environ.pop("SOURCE_DATE_EPOCH", None)
+    try:
+        result = PACKAGER.package_skills(
+            skills_dir=SKILLS_DIR,
+            skills_file=skills_file,
+            out_dir=out_dir,
+            menu_out=menu_out,
+            version=version,
+            jobs=4,
+        )
+    finally:
+        if prev_sde is not None:
+            os.environ["SOURCE_DATE_EPOCH"] = prev_sde
+
+    return standalone_ids, out_dir, menu_out, version, result
+
+
+def test_real_repo_28_skills_archive_parity_unzip_and_menu_parity(
+    _repo_j4_build: tuple[list[str], Path, Path, str, object],
+) -> None:
+    standalone_ids, out_dir, menu_out, version, result = _repo_j4_build
+    assert len(standalone_ids) == 28
     assert result.skill_ids == tuple(standalone_ids)
     assert len(result.zip_paths) == 28
     assert result.menu_path == menu_out
@@ -219,25 +238,20 @@ def test_real_repo_28_skills_archive_parity_unzip_and_menu_parity(
 
 
 def test_deterministic_sha256_equality_between_jobs_1_and_jobs_4_and_source_date_epoch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    _repo_j4_build: tuple[list[str], Path, Path, str, object],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _, out_j4, _, version, _ = _repo_j4_build
     monkeypatch.delenv("SOURCE_DATE_EPOCH", raising=False)
     out_j1 = tmp_path / "j1"
-    out_j4 = tmp_path / "j4"
 
     PACKAGER.package_skills(
         skills_dir=SKILLS_DIR,
         out_dir=out_j1,
         menu_out=out_j1 / "skill-menu.json",
-        version="1.2.3",
+        version=version,
         jobs=1,
-    )
-    PACKAGER.package_skills(
-        skills_dir=SKILLS_DIR,
-        out_dir=out_j4,
-        menu_out=out_j4 / "skill-menu.json",
-        version="1.2.3",
-        jobs=4,
     )
 
     files_j1 = sorted(p.name for p in out_j1.iterdir())
@@ -773,6 +787,7 @@ def test_extract_skill_description_yaml_single_quote_unquoting() -> None:
 
 
 def test_native_pkzip_encoder_bit_identical_to_stdlib_zipfile_on_real_and_utf8_trees(
+    _repo_j4_build: tuple[list[str], Path, Path, str, object],
     tmp_path: Path,
 ) -> None:
     # 1. Synthetic archive with directories, ASCII, empty file, executable 0o755, and UTF-8 non-ASCII filenames.
@@ -818,10 +833,9 @@ def test_native_pkzip_encoder_bit_identical_to_stdlib_zipfile_on_real_and_utf8_t
     assert [r[0] for r in raw_entries] == entries
 
     # 2. Verify all 28 real repo skills produce 100% identical SHA-256 bytes to stdlib zipfile.ZipFile.
-    for sid in VALIDATOR.standalone_skills():
-        real_native, _, _ = PACKAGER._build_skill_zip_bytes(
-            str(SKILLS_DIR / sid), sid, PACKAGER.DEFAULT_ZIP_DATETIME
-        )
+    standalone_ids, out_j4, _, _, _ = _repo_j4_build
+    for sid in standalone_ids:
+        real_native = (out_j4 / f"{sid}.zip").read_bytes()
         real_raw: list[tuple[str, bytes | None, int]] = []
         with zipfile.ZipFile(io.BytesIO(real_native), "r") as zf:
             for zi in zf.infolist():
@@ -869,3 +883,197 @@ def test_normal_path_testzip_catches_encoder_crc_or_header_corruption_when_disk_
     with pytest.raises(PACKAGER.PackagingError, match="archive verification failed"):
         PACKAGER.package_skills(skills_dir=skills_root, out_dir=out_hdr, jobs=1)
     assert not out_hdr.exists() or list(out_hdr.iterdir()) == []
+
+
+def _craft_single_file_pkzip(
+    arc_name: str,
+    comp_data: bytes,
+    *,
+    crc: int,
+    uncomp_size: int,
+    method: int = 8,
+    lh_time: int = 0,
+    cd_time: int = 0,
+    lh_name_override: bytes | None = None,
+    leading_pad: bytes = b"",
+    eocd_comment: bytes = b"",
+) -> bytes:
+    cd_name = arc_name.encode("utf-8")
+    lh_name = cd_name if lh_name_override is None else lh_name_override
+    flags = 0 if arc_name.isascii() else 0x800
+    comp_size = len(comp_data)
+    lh_offset = len(leading_pad)
+    lh = struct.pack(
+        "<4s5H3L2H",
+        b"PK\x03\x04",
+        20,
+        flags,
+        method,
+        lh_time,
+        0x5021,
+        crc & 0xFFFFFFFF,
+        comp_size,
+        uncomp_size,
+        len(lh_name),
+        0,
+    )
+    cd_offset = lh_offset + len(lh) + len(lh_name) + comp_size
+    cd = struct.pack(
+        "<4s6H3L5H2L",
+        b"PK\x01\x02",
+        (3 << 8) | 20,
+        20,
+        flags,
+        method,
+        cd_time,
+        0x5021,
+        crc & 0xFFFFFFFF,
+        comp_size,
+        uncomp_size,
+        len(cd_name),
+        0,
+        0,
+        0,
+        0,
+        0o100644 << 16,
+        lh_offset,
+    )
+    cd_bytes = cd + cd_name
+    eocd = (
+        struct.pack(
+            "<4s4H2LH",
+            b"PK\x05\x06",
+            0,
+            0,
+            1,
+            1,
+            len(cd_bytes),
+            cd_offset,
+            len(eocd_comment),
+        )
+        + eocd_comment
+    )
+    return leading_pad + lh + lh_name + comp_data + cd_bytes + eocd
+
+
+def test_independent_pkzip_verifier_rejects_trailing_garbage_lh_cd_mismatch_and_zip_bomb_cap() -> None:
+    entry_name = "bomb-check/SKILL.md"
+    payload = b"---\nname: bomb-check\n---\n# Valid body\n"
+    valid_crc = zlib.crc32(payload) & 0xFFFFFFFF
+    valid_deflate = zlib.compress(payload, 6, wbits=-15)
+
+    # Baseline sanity: valid single-entry archive passes independent C-zlib verification.
+    clean_zip = _craft_single_file_pkzip(
+        entry_name, valid_deflate, crc=valid_crc, uncomp_size=len(payload)
+    )
+    PACKAGER._verify_persisted_zip_bytes(
+        clean_zip, clean_zip, "clean.zip.tmp", [entry_name]
+    )
+
+    # 1. Trailing garbage bytes appended after Z_STREAM_END (dobj.unused_data != b"") must fail closed.
+    trailing_garbage_zip = _craft_single_file_pkzip(
+        entry_name,
+        valid_deflate + b"\xde\xad\xbe\xef",
+        crc=valid_crc,
+        uncomp_size=len(payload),
+    )
+    with pytest.raises(PACKAGER.PackagingError, match="archive verification failed"):
+        PACKAGER._verify_persisted_zip_bytes(
+            trailing_garbage_zip,
+            trailing_garbage_zip,
+            "trailing.zip.tmp",
+            [entry_name],
+        )
+
+    # 2a. LH-vs-CD metadata mismatch (local DOS time != central DOS time) must fail closed.
+    lh_cd_meta_mismatch = _craft_single_file_pkzip(
+        entry_name,
+        valid_deflate,
+        crc=valid_crc,
+        uncomp_size=len(payload),
+        lh_time=1,
+        cd_time=2,
+    )
+    with pytest.raises(PACKAGER.PackagingError, match="archive verification failed"):
+        PACKAGER._verify_persisted_zip_bytes(
+            lh_cd_meta_mismatch,
+            lh_cd_meta_mismatch,
+            "lh_meta.zip.tmp",
+            [entry_name],
+        )
+
+    # 2b. LH-vs-CD raw filename mismatch (same length, spoiled byte in LH) must fail closed.
+    spoiled_lh_name = b"bomb-check/SPOIL.md"
+    assert len(spoiled_lh_name) == len(entry_name)
+    lh_cd_name_mismatch = _craft_single_file_pkzip(
+        entry_name,
+        valid_deflate,
+        crc=valid_crc,
+        uncomp_size=len(payload),
+        lh_name_override=spoiled_lh_name,
+    )
+    with pytest.raises(PACKAGER.PackagingError, match="archive verification failed"):
+        PACKAGER._verify_persisted_zip_bytes(
+            lh_cd_name_mismatch,
+            lh_cd_name_mismatch,
+            "lh_name.zip.tmp",
+            [entry_name],
+        )
+
+    # 2c. Non-contiguous local header offset (`c_local_offset != expected_local_offset`) must fail closed.
+    non_contiguous_zip = _craft_single_file_pkzip(
+        entry_name,
+        valid_deflate,
+        crc=valid_crc,
+        uncomp_size=len(payload),
+        leading_pad=b"\x00\x00\x00\x00",
+    )
+    with pytest.raises(PACKAGER.PackagingError, match="archive verification failed"):
+        PACKAGER._verify_persisted_zip_bytes(
+            non_contiguous_zip,
+            non_contiguous_zip,
+            "gap.zip.tmp",
+            [entry_name],
+        )
+
+    # 3. Zip-bomb `uncomp_size` cap rejection: stream inflates to 65,536 bytes while headers claim 32 B.
+    bomb_deflate = zlib.compress(b"\x00" * 65536, 9, wbits=-15)
+    claimed_len = 32
+    claimed_crc = zlib.crc32(b"\x00" * claimed_len) & 0xFFFFFFFF
+    bomb_zip = _craft_single_file_pkzip(
+        entry_name,
+        bomb_deflate,
+        crc=claimed_crc,
+        uncomp_size=claimed_len,
+    )
+    with pytest.raises(PACKAGER.PackagingError, match="archive verification failed"):
+        PACKAGER._verify_persisted_zip_bytes(
+            bomb_zip, bomb_zip, "bomb.zip.tmp", [entry_name]
+        )
+
+    # 4. Commented EOCD automatically delegates to stdlib ZipFile fallback, passing valid archives
+    # and still enforcing CRC-32 failure contract.
+    commented_valid = _craft_single_file_pkzip(
+        entry_name,
+        valid_deflate,
+        crc=valid_crc,
+        uncomp_size=len(payload),
+        eocd_comment=b"fallback-comment",
+    )
+    PACKAGER._verify_persisted_zip_bytes(
+        commented_valid, commented_valid, "commented.zip.tmp", [entry_name]
+    )
+    commented_bad_crc = _craft_single_file_pkzip(
+        entry_name,
+        valid_deflate,
+        crc=valid_crc ^ 0xFFFFFFFF,
+        uncomp_size=len(payload),
+        eocd_comment=b"fallback-comment",
+    )
+    with pytest.raises(PACKAGER.PackagingError, match="CRC-32 verification failed"):
+        PACKAGER._verify_persisted_zip_bytes(
+            commented_bad_crc,
+            commented_bad_crc,
+            "commented_bad.zip.tmp",
+            [entry_name],
+        )

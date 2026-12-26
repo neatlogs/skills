@@ -210,11 +210,6 @@ def _classify_dest_file(dest_path: str, src_bytes: bytes) -> int:
                 return _STATE_SYMLINK
             raise
         try:
-            fst = os.fstat(fd)
-            if not stat.S_ISREG(fst.st_mode):
-                return _STATE_MISSING
-            if fst.st_size != src_len:
-                return _STATE_DRIFTED
             buf = os.read(fd, src_len + 1)
             if len(buf) == src_len and buf == src_bytes:
                 return _STATE_MATCH
@@ -229,9 +224,18 @@ def _classify_dest_file(dest_path: str, src_bytes: bytes) -> int:
                     total += len(chunk)
                 if total == src_len and b"".join(chunks) == src_bytes:
                     return _STATE_MATCH
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return _STATE_MISSING
             return _STATE_DRIFTED
         except IsADirectoryError:
             return _STATE_MISSING
+        except OSError:
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return _STATE_MISSING
+            except OSError:
+                pass
+            raise
         finally:
             os.close(fd)
 
@@ -352,16 +356,17 @@ def sync_shared_references(root: Path = ROOT, *, check: bool = False) -> tuple[i
             elif stat.S_ISLNK(stale_st.st_mode) or stat.S_ISREG(stale_st.st_mode):
                 os.unlink(stale_dest_str)
 
-    skill_targets: list[tuple[str, str, bool]] = []
+    skill_targets: list[tuple[str, str, str]] = []
     for skill in CONSUMING_SKILLS:
         skill_dir_str = os.path.join(skills_dir_str, skill)
         skill_targets.append(
             (
                 skill,
+                skill_dir_str,
                 os.path.join(skill_dir_str, "references"),
-                os.path.isdir(skill_dir_str),
             )
         )
+    skill_exists_cache: dict[str, bool] = {}
     ensured_refs_dirs: set[str] = set()
     target_imode = 0o644
     if not check:
@@ -387,12 +392,17 @@ def sync_shared_references(root: Path = ROOT, *, check: bool = False) -> tuple[i
                 f"shared/{src_name}: size {len(src_bytes)} B exceeds limit {MAX_SHARED_BYTES} B"
             )
         src_imode = stat.S_IMODE(src_lst.st_mode)
-        for skill, refs_dir_str, skill_exists in skill_targets:
-            if not skill_exists:
-                errors.append(f"skills/{skill}: consuming skill directory is missing")
-                continue
+        for skill, skill_dir_str, refs_dir_str in skill_targets:
             dest_str = os.path.join(refs_dir_str, src_name)
             state = _classify_dest_file(dest_str, src_bytes)
+            if state == _STATE_MISSING:
+                skill_exists = skill_exists_cache.get(skill)
+                if skill_exists is None:
+                    skill_exists = os.path.isdir(skill_dir_str)
+                    skill_exists_cache[skill] = skill_exists
+                if not skill_exists:
+                    errors.append(f"skills/{skill}: consuming skill directory is missing")
+                    continue
             if state == _STATE_MATCH:
                 count += 1
             elif check:

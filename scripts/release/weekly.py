@@ -45,6 +45,16 @@ _MAX_ANCESTOR_BFS_COMMITS = 128
 _LOOSE_HEADER_READ_BYTES = 1024
 _MAX_LOOSE_TREE_DECOMPRESSED_BYTES = 65536
 _MAX_LOOSE_TREE_COMPRESSED_BYTES = 66560
+_PACKED_REFS_BSEARCH_MIN_BYTES = 65536
+_PACKED_REFS_HEADER_PROBE_BYTES = 256
+_PACKED_REFS_PROBE_HALF_WINDOW = 128
+_PACKED_REFS_PROBE_EXPAND_BYTES = 256
+_PACKED_REFS_LEAF_SPAN_BYTES = 512
+_PACKED_REFS_LEAF_EXTRA_BYTES = 512
+_PACKED_REFS_MAX_LINE_SCAN_BYTES = 65536
+_SKILL_TAG_PREFIX_KEY = b"refs/tags/skills-v"
+_SKILL_TAG_UPPER_KEY = b"refs/tags/skills-v\xff"
+_SKILL_TAG_NEEDLE = b" refs/tags/skills-v"
 
 
 def git(*args: str, check: bool = True, timeout: float = 30) -> subprocess.CompletedProcess[str]:
@@ -137,6 +147,483 @@ def _packed_line_oid_before(packed: bytes, space_pos: int) -> bytes | None:
     return None
 
 
+def _packed_skill_tags_scan_window(packed: bytes) -> tuple[int, int] | None:
+    """Bound regex scanning to `[first ' refs/tags/skills-v' .. last + trailing '^' line]`."""
+    first = packed.find(_SKILL_TAG_NEEDLE)
+    if first < 0:
+        return None
+    last = packed.rfind(_SKILL_TAG_NEEDLE)
+    nl = packed.find(b"\n", last + len(_SKILL_TAG_NEEDLE))
+    if nl < 0:
+        return first, len(packed)
+    end = nl + 1
+    n = len(packed)
+    if end < n and packed[end] == 94:  # '^'
+        peel_nl = packed.find(b"\n", end + 1)
+        end = n if peel_nl < 0 else peel_nl + 1
+    return first, end
+
+
+def _pread_exact(fd: int, length: int, offset: int) -> bytes | None:
+    if length <= 0:
+        return b""
+    buf = os.pread(fd, length, offset)
+    if len(buf) == length:
+        return buf
+    if not buf:
+        return None
+    chunks = [buf]
+    got = len(buf)
+    while got < length:
+        chunk = os.pread(fd, length - got, offset + got)
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        got += len(chunk)
+    return b"".join(chunks)
+
+
+def _packed_refs_header_end_and_sorted(head_buf: bytes) -> tuple[int, bool]:
+    if not head_buf.startswith(b"# pack-refs with:"):
+        return 0, False
+    nl = head_buf.find(b"\n")
+    if nl < 0:
+        return len(head_buf), False
+    traits = head_buf[17:nl].split()
+    return nl + 1, (b"sorted" in traits)
+
+
+def _parse_complete_packed_records(
+    chunk: bytes,
+    is_eof: bool,
+) -> list[tuple[int, int, bytes, bytes]] | None:
+    """Parse complete `<oid> <refname>` (+ trailing `^<peeled>`) logical records from `chunk`."""
+    records: list[tuple[int, int, bytes, bytes]] = []
+    pos = 0
+    n = len(chunk)
+    prev_ref: bytes | None = None
+    while pos < n:
+        if chunk[pos] == 94:  # unexpected '^' at record boundary
+            return None
+        nl = chunk.find(b"\n", pos)
+        if nl < 0:
+            if not is_eof:
+                break
+            line_end = n
+            next_pos = n
+        else:
+            line_end = nl
+            next_pos = nl + 1
+
+        if next_pos == n and not is_eof:
+            break
+        incomplete_peel = False
+        while next_pos < n and chunk[next_pos] == 94:
+            peel_nl = chunk.find(b"\n", next_pos + 1)
+            if peel_nl < 0:
+                if not is_eof:
+                    incomplete_peel = True
+                    break
+                next_pos = n
+                break
+            next_pos = peel_nl + 1
+            if next_pos == n and not is_eof:
+                incomplete_peel = True
+                break
+        if incomplete_peel:
+            break
+
+        line = chunk[pos:line_end]
+        if line.endswith(b"\r"):
+            line = line[:-1]
+        sp = line.find(b" ")
+        if sp not in (40, 64) or sp + 1 >= len(line):
+            return None
+        ref_b = line[sp + 1 :]
+        if prev_ref is not None and ref_b < prev_ref:
+            return None
+        prev_ref = ref_b
+        records.append((pos, next_pos, line[:sp], ref_b))
+        pos = next_pos
+    return records
+
+
+def _pread_packed_record_at(
+    fd: int,
+    li_lo: int,
+    li_hi: int,
+    pos: int,
+) -> tuple[int, int, bytes, bytes] | None:
+    """Read the complete logical record containing `pos` inside `[li_lo, li_hi)`, snapping off `^` lines."""
+    back_off = max(li_lo, pos - _PACKED_REFS_PROBE_HALF_WINDOW)
+    fwd_off = min(li_hi, pos + _PACKED_REFS_PROBE_HALF_WINDOW)
+    buf = _pread_exact(fd, fwd_off - back_off, back_off)
+    if buf is None:
+        return None
+
+    while True:
+        rel = pos - back_off
+        nl_before = buf.rfind(b"\n", 0, rel)
+        if nl_before < 0:
+            if back_off > li_lo:
+                if (pos - back_off) >= _PACKED_REFS_MAX_LINE_SCAN_BYTES:
+                    return None
+                new_back = max(li_lo, back_off - _PACKED_REFS_PROBE_EXPAND_BYTES)
+                prefix = _pread_exact(fd, back_off - new_back, new_back)
+                if prefix is None:
+                    return None
+                buf = prefix + buf
+                back_off = new_back
+                continue
+            line_start_rel = 0
+        else:
+            line_start_rel = nl_before + 1
+
+        while line_start_rel < len(buf) and buf[line_start_rel] == 94:
+            if line_start_rel == 0:
+                break
+            prev_nl = buf.rfind(b"\n", 0, line_start_rel - 1)
+            if prev_nl < 0:
+                if back_off == li_lo:
+                    return None
+                line_start_rel = -1
+                break
+            line_start_rel = prev_nl + 1
+
+        if line_start_rel < 0 or (
+            line_start_rel < len(buf) and buf[line_start_rel] == 94
+        ):
+            if back_off == li_lo or (pos - back_off) >= _PACKED_REFS_MAX_LINE_SCAN_BYTES:
+                return None
+            new_back = max(li_lo, back_off - 512)
+            prefix = _pread_exact(fd, back_off - new_back, new_back)
+            if prefix is None:
+                return None
+            buf = prefix + buf
+            back_off = new_back
+            continue
+        break
+
+    while True:
+        line_nl = buf.find(b"\n", line_start_rel)
+        if line_nl < 0:
+            if fwd_off < li_hi:
+                if (fwd_off - (back_off + line_start_rel)) >= _PACKED_REFS_MAX_LINE_SCAN_BYTES:
+                    return None
+                new_fwd = min(li_hi, fwd_off + _PACKED_REFS_PROBE_EXPAND_BYTES)
+                suffix = _pread_exact(fd, new_fwd - fwd_off, fwd_off)
+                if suffix is None:
+                    return None
+                buf = buf + suffix
+                fwd_off = new_fwd
+                continue
+            line_end_rel = len(buf)
+            next_rel = len(buf)
+            break
+
+        line_end_rel = line_nl
+        next_rel = line_nl + 1
+        need_more = False
+        while True:
+            if next_rel == len(buf):
+                if fwd_off < li_hi:
+                    need_more = True
+                break
+            if buf[next_rel] != 94:
+                break
+            peel_nl = buf.find(b"\n", next_rel + 1)
+            if peel_nl < 0:
+                if fwd_off < li_hi:
+                    need_more = True
+                    break
+                next_rel = len(buf)
+                break
+            next_rel = peel_nl + 1
+        if need_more:
+            if (fwd_off - (back_off + line_start_rel)) >= _PACKED_REFS_MAX_LINE_SCAN_BYTES:
+                return None
+            new_fwd = min(li_hi, fwd_off + 512)
+            suffix = _pread_exact(fd, new_fwd - fwd_off, fwd_off)
+            if suffix is None:
+                return None
+            buf = buf + suffix
+            fwd_off = new_fwd
+            continue
+        break
+
+    line = buf[line_start_rel:line_end_rel]
+    if line.endswith(b"\r"):
+        line = line[:-1]
+    sp = line.find(b" ")
+    if sp not in (40, 64) or sp + 1 >= len(line):
+        return None
+    rec_start = back_off + line_start_rel
+    rec_end = back_off + next_rel
+    if rec_start < li_lo or rec_end > li_hi or rec_end <= rec_start:
+        return None
+    return rec_start, rec_end, line[:sp], line[sp + 1 :]
+
+
+def _bsearch_packed_refs_lower_bound(
+    fd: int,
+    st_size: int,
+    lo: int,
+    hi: int,
+    target_key: bytes,
+) -> tuple[int, bytes, int] | None:
+    """Binary-search sorted `packed-refs` in `[lo, hi)` for first record with `ref >= target_key`."""
+    while hi - lo > _PACKED_REFS_LEAF_SPAN_BYTES:
+        mid = (lo + hi) >> 1
+        rec = _pread_packed_record_at(fd, lo, hi, mid)
+        if rec is None:
+            return None
+        rec_start, rec_end, _, ref_b = rec
+        if ref_b < target_key:
+            lo = rec_end
+        else:
+            hi = rec_start
+
+    if lo >= hi:
+        return lo, b"", lo
+
+    leaf_end = min(st_size, hi + _PACKED_REFS_LEAF_EXTRA_BYTES)
+    leaf_buf = _pread_exact(fd, leaf_end - lo, lo)
+    if leaf_buf is None:
+        return None
+    recs = _parse_complete_packed_records(leaf_buf, leaf_end == st_size)
+    if recs is None:
+        return None
+    for r_start, r_end, _, ref_b in recs:
+        abs_start = lo + r_start
+        if abs_start >= hi:
+            return hi, leaf_buf, lo
+        if ref_b >= target_key:
+            return abs_start, leaf_buf, lo
+        if lo + r_end >= hi:
+            return hi, leaf_buf, lo
+
+    if recs:
+        lo += recs[-1][1]
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        rec = _pread_packed_record_at(fd, lo, hi, mid)
+        if rec is None:
+            return None
+        rec_start, rec_end, _, ref_b = rec
+        if ref_b < target_key:
+            lo = rec_end
+        else:
+            hi = rec_start
+    return lo, b"", lo
+
+
+class _PackedRefsReader:
+    """Zero-spawn `packed-refs` reader using O(log N) `os.pread` on `sorted` files >= 64 KiB."""
+
+    __slots__ = (
+        "_path",
+        "_fd",
+        "_st_size",
+        "_data_start",
+        "_is_sorted_bsearch",
+        "_head_chunk",
+        "_full_buf",
+    )
+
+    def __init__(self, common_dir: str) -> None:
+        self._path = os.path.join(common_dir, "packed-refs")
+        self._fd = -1
+        self._st_size = 0
+        self._data_start = 0
+        self._is_sorted_bsearch = False
+        self._head_chunk = b""
+        self._full_buf: bytes | None = None
+
+    def __enter__(self) -> _PackedRefsReader:
+        try:
+            fd = os.open(self._path, os.O_RDONLY)
+        except FileNotFoundError:
+            self._full_buf = b""
+            return self
+        try:
+            st_size = os.fstat(fd).st_size
+            self._st_size = st_size
+            if st_size < _PACKED_REFS_BSEARCH_MIN_BYTES:
+                raw = _pread_exact(fd, st_size, 0)
+                os.close(fd)
+                self._full_buf = raw if raw is not None else b""
+                return self
+
+            probe_len = min(st_size, _PACKED_REFS_HEADER_PROBE_BYTES)
+            head_chunk = _pread_exact(fd, probe_len, 0)
+            if head_chunk is None:
+                os.close(fd)
+                self._full_buf = b""
+                return self
+            data_start, is_sorted = _packed_refs_header_end_and_sorted(head_chunk)
+            if not is_sorted:
+                rest = _pread_exact(fd, st_size - len(head_chunk), len(head_chunk))
+                os.close(fd)
+                if rest is None:
+                    raise OSError("truncated packed-refs during read")
+                self._full_buf = head_chunk + rest
+                return self
+
+            self._fd = fd
+            self._data_start = data_start
+            self._head_chunk = head_chunk
+            self._is_sorted_bsearch = True
+            return self
+        except BaseException:
+            if self._fd < 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            else:
+                self.close()
+            raise
+
+    def close(self) -> None:
+        fd = self._fd
+        if fd >= 0:
+            self._fd = -1
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def _fallback_full_buffer(self) -> bytes:
+        if self._full_buf is not None:
+            return self._full_buf
+        self._is_sorted_bsearch = False
+        if self._fd < 0:
+            self._full_buf = b""
+            return b""
+        raw = _pread_exact(self._fd, self._st_size, 0)
+        self.close()
+        if raw is None:
+            raise OSError("unable to read packed-refs")
+        self._full_buf = raw
+        return raw
+
+    def skill_tags_buffer(self) -> bytes:
+        """Return either the exact `skills-v*` byte slice (`sorted` >= 64 KiB) or full buffer."""
+        if not self._is_sorted_bsearch:
+            return self._full_buf or b""
+        fd = self._fd
+        st_size = self._st_size
+        lb = _bsearch_packed_refs_lower_bound(
+            fd, st_size, self._data_start, st_size, _SKILL_TAG_PREFIX_KEY
+        )
+        if lb is None:
+            return self._fallback_full_buffer()
+        lo_off, leaf_buf, leaf_base = lb
+        if lo_off >= st_size:
+            return b""
+
+        if leaf_buf and leaf_base <= lo_off < leaf_base + len(leaf_buf):
+            sub = leaf_buf[lo_off - leaf_base :]
+            is_eof = (leaf_base + len(leaf_buf)) == st_size
+            recs = _parse_complete_packed_records(sub, is_eof)
+            if recs is None:
+                return self._fallback_full_buffer()
+            for r_start, _, _, ref_b in recs:
+                if ref_b >= _SKILL_TAG_UPPER_KEY:
+                    return sub[:r_start]
+            if is_eof and recs and recs[-1][1] == len(sub):
+                return sub
+            search_hi_from = lo_off + (recs[-1][1] if recs else 0)
+        else:
+            search_hi_from = lo_off
+
+        ub = _bsearch_packed_refs_lower_bound(
+            fd, st_size, search_hi_from, st_size, _SKILL_TAG_UPPER_KEY
+        )
+        if ub is None:
+            return self._fallback_full_buffer()
+        hi_off, _, _ = ub
+        if hi_off <= lo_off:
+            return b""
+        sliced = _pread_exact(fd, hi_off - lo_off, lo_off)
+        if sliced is None:
+            return self._fallback_full_buffer()
+        return sliced
+
+    def lookup_ref_oid(self, ref_name: str) -> str | None:
+        """Resolve `<40-hex-sha1>` for `ref_name` via O(log N) `os.pread` when `sorted` >= 64 KiB."""
+        if not self._is_sorted_bsearch:
+            return _lookup_packed_ref_oid(self._full_buf or b"", ref_name)
+        try:
+            target_b = ref_name.encode("utf-8")
+        except UnicodeEncodeError:
+            return None
+
+        data_start = self._data_start
+        st_size = self._st_size
+        head_sub = self._head_chunk[data_start:]
+        head_recs = _parse_complete_packed_records(
+            head_sub, len(self._head_chunk) == st_size
+        )
+        if head_recs is None:
+            return _lookup_packed_ref_oid(self._fallback_full_buffer(), ref_name)
+
+        if head_recs:
+            for _, _, oid_b, ref_b in head_recs:
+                if ref_b == target_b:
+                    oid_low = oid_b.lower()
+                    if _SHA1_HEX_BYTES_RE.fullmatch(oid_low) is None:
+                        return None
+                    return oid_low.decode("ascii")
+                if ref_b > target_b:
+                    return None
+            start_off = data_start + head_recs[-1][1]
+        else:
+            start_off = data_start
+
+        if start_off >= st_size:
+            return None
+
+        lb = _bsearch_packed_refs_lower_bound(
+            self._fd, st_size, start_off, st_size, target_b
+        )
+        if lb is None:
+            return _lookup_packed_ref_oid(self._fallback_full_buffer(), ref_name)
+        pos, leaf_buf, leaf_base = lb
+        if pos >= st_size:
+            return None
+
+        if leaf_buf and leaf_base <= pos < leaf_base + len(leaf_buf):
+            recs = _parse_complete_packed_records(
+                leaf_buf[pos - leaf_base :],
+                (leaf_base + len(leaf_buf)) == st_size,
+            )
+            if recs is None:
+                return _lookup_packed_ref_oid(self._fallback_full_buffer(), ref_name)
+            if recs:
+                _, _, oid_b, ref_b = recs[0]
+                if ref_b != target_b:
+                    return None
+                oid_low = oid_b.lower()
+                if _SHA1_HEX_BYTES_RE.fullmatch(oid_low) is None:
+                    return None
+                return oid_low.decode("ascii")
+
+        rec = _pread_packed_record_at(self._fd, pos, st_size, pos)
+        if rec is None:
+            return _lookup_packed_ref_oid(self._fallback_full_buffer(), ref_name)
+        rec_start, _, oid_b, ref_b = rec
+        if rec_start != pos or ref_b != target_b:
+            return None
+        oid_low = oid_b.lower()
+        if _SHA1_HEX_BYTES_RE.fullmatch(oid_low) is None:
+            return None
+        return oid_low.decode("ascii")
+
+
 def _discover_skill_tags(root: Path) -> list[tuple[tuple[int, int, int], str]]:
     common_dir = _resolve_git_common_dir(root)
     versions: list[tuple[tuple[int, int, int], str]] = []
@@ -161,15 +648,14 @@ def _discover_skill_tags(root: Path) -> list[tuple[tuple[int, int, int], str]]:
 
         if common_dir is not None:
             try:
-                with open(os.path.join(common_dir, "packed-refs"), "rb") as fh:
-                    packed = fh.read()
-            except FileNotFoundError:
-                packed = b""
+                with _PackedRefsReader(common_dir) as packed_reader:
+                    packed = packed_reader.skill_tags_buffer()
             except OSError:
                 versions.clear()
                 packed = b""
-            if b" refs/tags/skills-v" in packed:
-                for match in _PACKED_SKILL_TAG_RE.finditer(packed):
+            bounds = _packed_skill_tags_scan_window(packed) if packed else None
+            if bounds is not None:
+                for match in _PACKED_SKILL_TAG_RE.finditer(packed, bounds[0], bounds[1]):
                     if _packed_line_oid_before(packed, match.start()) is None:
                         continue
                     name = match.group(1).decode("ascii")
@@ -252,7 +738,7 @@ def _lookup_packed_ref_oid(packed: bytes, ref_name: str) -> str | None:
 def _resolve_ref_to_oid(
     git_dir: str,
     common_dir: str,
-    packed: bytes,
+    packed: bytes | _PackedRefsReader,
     initial_path: str,
     *,
     initial_via_heads: bool = False,
@@ -268,7 +754,11 @@ def _resolve_ref_to_oid(
                 raw = fh.read(512).strip()
         except FileNotFoundError:
             if cur_ref is not None:
-                packed_oid = _lookup_packed_ref_oid(packed, cur_ref)
+                packed_oid = (
+                    packed.lookup_ref_oid(cur_ref)
+                    if isinstance(packed, _PackedRefsReader)
+                    else _lookup_packed_ref_oid(packed, cur_ref)
+                )
                 if packed_oid is not None:
                     return packed_oid, via_heads
             return None
@@ -719,7 +1209,12 @@ def _resolve_release_tag_state(
     best_is_packed = False
     best_packed_oid = ""
     best_packed_next_pos = -1
-    packed = b""
+    packed_tags_buf = b""
+    head_commit: str | None = None
+    tag_commit: str | None = None
+    head_meta: tuple[str, tuple[str, ...]] | None = None
+    tag_meta: tuple[str, tuple[str, ...]] | None = None
+    head_is_loose = False
 
     if dirs is not None:
         git_dir, common_dir = dirs
@@ -747,38 +1242,110 @@ def _resolve_release_tag_state(
 
         if dirs is not None:
             try:
-                with open(os.path.join(common_dir, "packed-refs"), "rb") as fh:
-                    packed = fh.read()
-            except FileNotFoundError:
-                packed = b""
+                with _PackedRefsReader(common_dir) as packed_reader:
+                    packed_tags_buf = packed_reader.skill_tags_buffer()
+                    bounds = (
+                        _packed_skill_tags_scan_window(packed_tags_buf)
+                        if packed_tags_buf
+                        else None
+                    )
+                    if bounds is not None:
+                        best_tag_b = b""
+                        best_oid_b = b""
+                        for match in _PACKED_SKILL_TAG_RE.finditer(
+                            packed_tags_buf, bounds[0], bounds[1]
+                        ):
+                            tag_b = match.group(1)
+                            if seen_bytes and tag_b in seen_bytes:
+                                continue
+                            parts = (
+                                int(match.group(2)),
+                                int(match.group(3)),
+                                int(match.group(4)),
+                            )
+                            if best_parts is None or parts > best_parts:
+                                oid_b = _packed_line_oid_before(
+                                    packed_tags_buf, match.start()
+                                )
+                                if oid_b is None:
+                                    continue
+                                best_parts = parts
+                                best_tag_b = tag_b
+                                best_oid_b = oid_b
+                                best_packed_next_pos = match.end()
+                                best_is_packed = True
+                        if best_is_packed:
+                            best_tag = best_tag_b.decode("ascii")
+                            best_packed_oid = best_oid_b.decode("ascii")
+
+                    if best_parts is not None:
+                        idx_cache: list[list[tuple[str, bytes]] | None] = [None]
+                        head_peeled = None
+                        head_resolved = _resolve_ref_to_oid(
+                            git_dir,
+                            common_dir,
+                            packed_reader,
+                            os.path.join(git_dir, "HEAD"),
+                        )
+                        if head_resolved is not None:
+                            head_oid, head_via_heads = head_resolved
+                            head_peeled = _peel_oid_to_commit(
+                                common_dir,
+                                head_oid,
+                                commit_type_guaranteed=head_via_heads,
+                                idx_cache=idx_cache,
+                            )
+                            if head_peeled is not None:
+                                head_commit, head_meta, head_is_loose = head_peeled
+
+                        if head_peeled is not None:
+                            tag_peeled = None
+                            if best_is_packed:
+                                peel_ok, packed_peeled_oid = _extract_packed_peeled_at(
+                                    packed_tags_buf, best_packed_next_pos
+                                )
+                                if peel_ok:
+                                    if packed_peeled_oid is not None:
+                                        tag_peeled = _peel_oid_to_commit(
+                                            common_dir,
+                                            packed_peeled_oid,
+                                            commit_type_guaranteed=False,
+                                            idx_cache=idx_cache,
+                                            known_commit=head_peeled,
+                                        )
+                                    elif len(best_packed_oid) == 40:
+                                        tag_peeled = _peel_oid_to_commit(
+                                            common_dir,
+                                            best_packed_oid,
+                                            commit_type_guaranteed=False,
+                                            idx_cache=idx_cache,
+                                            known_commit=head_peeled,
+                                        )
+                            else:
+                                tag_resolved = _resolve_ref_to_oid(
+                                    git_dir,
+                                    common_dir,
+                                    packed_reader,
+                                    os.path.join(common_dir, "refs", "tags", best_tag),
+                                )
+                                if tag_resolved is not None:
+                                    tag_peeled = _peel_oid_to_commit(
+                                        common_dir,
+                                        tag_resolved[0],
+                                        commit_type_guaranteed=False,
+                                        idx_cache=idx_cache,
+                                        known_commit=head_peeled,
+                                    )
+                            if tag_peeled is not None:
+                                tag_commit, tag_meta, _ = tag_peeled
             except OSError:
                 best_parts = None
                 dirs = None
-            else:
-                if b" refs/tags/skills-v" in packed:
-                    best_tag_b = b""
-                    best_oid_b = b""
-                    for match in _PACKED_SKILL_TAG_RE.finditer(packed):
-                        tag_b = match.group(1)
-                        if seen_bytes and tag_b in seen_bytes:
-                            continue
-                        parts = (
-                            int(match.group(2)),
-                            int(match.group(3)),
-                            int(match.group(4)),
-                        )
-                        if best_parts is None or parts > best_parts:
-                            oid_b = _packed_line_oid_before(packed, match.start())
-                            if oid_b is None:
-                                continue
-                            best_parts = parts
-                            best_tag_b = tag_b
-                            best_oid_b = oid_b
-                            best_packed_next_pos = match.end()
-                            best_is_packed = True
-                    if best_is_packed:
-                        best_tag = best_tag_b.decode("ascii")
-                        best_packed_oid = best_oid_b.decode("ascii")
+                head_commit = None
+                tag_commit = None
+                head_meta = None
+                tag_meta = None
+                head_is_loose = False
 
     if best_parts is None:
         versions: list[tuple[tuple[int, int, int], str]] = []
@@ -793,73 +1360,6 @@ def _resolve_release_tag_state(
         dirs = None
 
     tag = best_tag
-    head_commit: str | None = None
-    tag_commit: str | None = None
-    head_meta: tuple[str, tuple[str, ...]] | None = None
-    tag_meta: tuple[str, tuple[str, ...]] | None = None
-    head_is_loose = False
-
-    if dirs is not None:
-        git_dir, common_dir = dirs
-        idx_cache: list[list[tuple[str, bytes]] | None] = [None]
-        head_peeled = None
-        head_resolved = _resolve_ref_to_oid(
-            git_dir,
-            common_dir,
-            packed,
-            os.path.join(git_dir, "HEAD"),
-        )
-        if head_resolved is not None:
-            head_oid, head_via_heads = head_resolved
-            head_peeled = _peel_oid_to_commit(
-                common_dir,
-                head_oid,
-                commit_type_guaranteed=head_via_heads,
-                idx_cache=idx_cache,
-            )
-            if head_peeled is not None:
-                head_commit, head_meta, head_is_loose = head_peeled
-
-        if head_peeled is not None:
-            tag_peeled = None
-            if best_is_packed:
-                peel_ok, packed_peeled_oid = _extract_packed_peeled_at(
-                    packed, best_packed_next_pos
-                )
-                if peel_ok:
-                    if packed_peeled_oid is not None:
-                        tag_peeled = _peel_oid_to_commit(
-                            common_dir,
-                            packed_peeled_oid,
-                            commit_type_guaranteed=False,
-                            idx_cache=idx_cache,
-                            known_commit=head_peeled,
-                        )
-                    elif len(best_packed_oid) == 40:
-                        tag_peeled = _peel_oid_to_commit(
-                            common_dir,
-                            best_packed_oid,
-                            commit_type_guaranteed=False,
-                            idx_cache=idx_cache,
-                            known_commit=head_peeled,
-                        )
-            else:
-                tag_resolved = _resolve_ref_to_oid(
-                    git_dir,
-                    common_dir,
-                    packed,
-                    os.path.join(common_dir, "refs", "tags", tag),
-                )
-                if tag_resolved is not None:
-                    tag_peeled = _peel_oid_to_commit(
-                        common_dir,
-                        tag_resolved[0],
-                        commit_type_guaranteed=False,
-                        idx_cache=idx_cache,
-                        known_commit=head_peeled,
-                    )
-            if tag_peeled is not None:
-                tag_commit, tag_meta, _ = tag_peeled
 
     if head_commit is None or tag_commit is None:
         rev = git("rev-parse", "HEAD^{commit}", f"refs/tags/{tag}^{{commit}}", check=False)

@@ -52,9 +52,12 @@ _OPEN_STAGED_RDWR_FLAGS = (
 _PKZIP_LOCAL_HEADER = struct.Struct("<4s5H3L2H")
 _PKZIP_CENTRAL_HEADER = struct.Struct("<4s6H3L5H2L")
 _PKZIP_EOCD = struct.Struct("<4s4H2LH")
+_PKZIP_LOCAL = _PKZIP_LOCAL_HEADER
+_PKZIP_CENTRAL = _PKZIP_CENTRAL_HEADER
 _PKZIP_SIG_LOCAL = b"PK\x03\x04"
 _PKZIP_SIG_CENTRAL = b"PK\x01\x02"
 _PKZIP_SIG_EOCD = b"PK\x05\x06"
+_PKZIP_SIG_ZIP64_LOCATOR = b"PK\x06\x07"
 _PKZIP_VERSION = 20
 _PKZIP_MADE_BY_UNIX = (_ZIP_UNIX_SYSTEM << 8) | _PKZIP_VERSION
 _PKZIP_FLAG_UTF8 = 0x800
@@ -669,13 +672,12 @@ def _pread_all_fd(fd: int, expected_len: int) -> bytes:
     return b"".join(chunks)
 
 
-def _verify_persisted_zip_bytes(
+def _verify_persisted_zip_bytes_stdlib(
     disk_bytes: bytes,
-    zip_bytes: bytes,
     tmp_path: str,
     expected_entries: list[str],
 ) -> None:
-    """Independently parse, entry-check, and decompress/CRC-verify persisted archive bytes."""
+    """Reference stdlib verifier fallback for ZIP64, commented EOCD, or non-standard flags/methods."""
     try:
         with zipfile.ZipFile(io.BytesIO(disk_bytes), mode="r") as verify_zf:
             actual_entries = [zi.filename for zi in verify_zf.infolist()]
@@ -695,6 +697,267 @@ def _verify_persisted_zip_bytes(
         raise PackagingError(
             f"archive verification failed for {tmp_path}: {exc}"
         ) from exc
+
+
+def _verify_persisted_zip_bytes(
+    disk_bytes: bytes,
+    zip_bytes: bytes,
+    tmp_path: str,
+    expected_entries: list[str],
+) -> None:
+    """Independently parse, entry-check, and decompress/CRC-verify persisted archive bytes."""
+    total_len = len(disk_bytes)
+    if total_len < 22:
+        raise PackagingError(
+            f"archive verification failed for {tmp_path}: truncated PKZIP archive ({total_len} bytes)"
+        )
+
+    mv = memoryview(disk_bytes)
+    eocd_off = total_len - 22
+    (
+        eocd_sig,
+        disk_no,
+        cd_disk_no,
+        disk_entries,
+        total_entries,
+        cd_size,
+        cd_offset,
+        comment_len,
+    ) = _PKZIP_EOCD.unpack_from(mv, eocd_off)
+
+    if eocd_sig != _PKZIP_SIG_EOCD:
+        search_lo = max(0, total_len - 65557)
+        if _PKZIP_SIG_EOCD in disk_bytes[search_lo:eocd_off]:
+            _verify_persisted_zip_bytes_stdlib(disk_bytes, tmp_path, expected_entries)
+            if disk_bytes != zip_bytes:
+                raise PackagingError(
+                    f"archive verification failed for {tmp_path}: persisted disk bytes differ from encoded archive"
+                )
+            return
+        raise PackagingError(
+            f"archive verification failed for {tmp_path}: invalid EOCD signature"
+        )
+
+    if (
+        comment_len != 0
+        or disk_entries == _ZIP64_COUNT_LIMIT
+        or total_entries == _ZIP64_COUNT_LIMIT
+        or cd_size == _ZIP64_SIZE_LIMIT
+        or cd_offset == _ZIP64_SIZE_LIMIT
+        or (
+            eocd_off >= 20
+            and disk_bytes[eocd_off - 20 : eocd_off - 16] == _PKZIP_SIG_ZIP64_LOCATOR
+        )
+    ):
+        _verify_persisted_zip_bytes_stdlib(disk_bytes, tmp_path, expected_entries)
+        if disk_bytes != zip_bytes:
+            raise PackagingError(
+                f"archive verification failed for {tmp_path}: persisted disk bytes differ from encoded archive"
+            )
+        return
+
+    if (
+        disk_no != 0
+        or cd_disk_no != 0
+        or disk_entries != total_entries
+        or cd_offset + cd_size != eocd_off
+    ):
+        raise PackagingError(
+            f"archive verification failed for {tmp_path}: invalid EOCD bounds or disk numbers"
+        )
+
+    unpack_central = _PKZIP_CENTRAL.unpack_from
+    unpack_local = _PKZIP_LOCAL.unpack_from
+    sig_central = _PKZIP_SIG_CENTRAL
+    sig_local = _PKZIP_SIG_LOCAL
+
+    cd_pos = cd_offset
+    cd_end = eocd_off
+    expected_local_offset = 0
+    actual_entries: list[str] = []
+    payload_spans: list[tuple[str, int, int, int, int, int]] = []
+
+    for _ in range(total_entries):
+        if cd_pos + 46 > cd_end:
+            raise PackagingError(
+                f"archive verification failed for {tmp_path}: truncated central directory header"
+            )
+        (
+            c_sig,
+            _c_made_by,
+            c_ver,
+            c_flags,
+            c_method,
+            c_time,
+            c_date,
+            c_crc,
+            c_comp_size,
+            c_uncomp_size,
+            c_name_len,
+            c_extra_len,
+            c_comment_len,
+            c_disk_start,
+            _c_int_attr,
+            _c_ext_attr,
+            c_local_offset,
+        ) = unpack_central(mv, cd_pos)
+
+        if c_sig != sig_central:
+            raise PackagingError(
+                f"archive verification failed for {tmp_path}: invalid central directory signature"
+            )
+
+        if (
+            (c_flags & 0x09) != 0
+            or c_method not in (_PKZIP_METHOD_STORED, _PKZIP_METHOD_DEFLATED)
+            or c_comp_size == _ZIP64_SIZE_LIMIT
+            or c_uncomp_size == _ZIP64_SIZE_LIMIT
+            or c_local_offset == _ZIP64_SIZE_LIMIT
+            or c_disk_start == _ZIP64_COUNT_LIMIT
+        ):
+            _verify_persisted_zip_bytes_stdlib(disk_bytes, tmp_path, expected_entries)
+            if disk_bytes != zip_bytes:
+                raise PackagingError(
+                    f"archive verification failed for {tmp_path}: persisted disk bytes differ from encoded archive"
+                )
+            return
+
+        if c_disk_start != 0:
+            raise PackagingError(
+                f"archive verification failed for {tmp_path}: multi-disk entry unsupported"
+            )
+
+        cd_name_start = cd_pos + 46
+        cd_name_end = cd_name_start + c_name_len
+        cd_next = cd_name_end + c_extra_len + c_comment_len
+        if cd_next > cd_end:
+            raise PackagingError(
+                f"archive verification failed for {tmp_path}: central directory entry overflows bounds"
+            )
+
+        c_name_bytes = disk_bytes[cd_name_start:cd_name_end]
+        if c_flags & _PKZIP_FLAG_UTF8:
+            try:
+                entry_name = c_name_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise PackagingError(
+                    f"archive verification failed for {tmp_path}: invalid entry filename encoding: {exc}"
+                ) from exc
+        else:
+            try:
+                entry_name = c_name_bytes.decode("ascii")
+            except UnicodeDecodeError:
+                entry_name = c_name_bytes.decode("cp437")
+
+        if c_local_offset != expected_local_offset:
+            raise PackagingError(
+                f"archive verification failed for {tmp_path}: non-contiguous local header offset for {entry_name!r}"
+            )
+        if c_local_offset + 30 > cd_offset:
+            raise PackagingError(
+                f"archive verification failed for {tmp_path}: truncated local header for {entry_name!r}"
+            )
+
+        (
+            l_sig,
+            l_ver,
+            l_flags,
+            l_method,
+            l_time,
+            l_date,
+            l_crc,
+            l_comp_size,
+            l_uncomp_size,
+            l_name_len,
+            l_extra_len,
+        ) = unpack_local(mv, c_local_offset)
+
+        if (
+            l_sig != sig_local
+            or l_ver != c_ver
+            or l_flags != c_flags
+            or l_method != c_method
+            or l_time != c_time
+            or l_date != c_date
+            or l_crc != c_crc
+            or l_comp_size != c_comp_size
+            or l_uncomp_size != c_uncomp_size
+            or l_name_len != c_name_len
+        ):
+            raise PackagingError(
+                f"archive verification failed for {tmp_path}: local/central header mismatch for {entry_name!r}"
+            )
+
+        l_name_start = c_local_offset + 30
+        l_name_end = l_name_start + l_name_len
+        data_start = l_name_end + l_extra_len
+        data_end = data_start + c_comp_size
+        if data_end > cd_offset:
+            raise PackagingError(
+                f"archive verification failed for {tmp_path}: local entry data overflows central directory for {entry_name!r}"
+            )
+        if disk_bytes[l_name_start:l_name_end] != c_name_bytes:
+            raise PackagingError(
+                f"archive verification failed for {tmp_path}: local/central filename mismatch for {entry_name!r}"
+            )
+
+        actual_entries.append(entry_name)
+        payload_spans.append(
+            (entry_name, c_method, c_crc, c_uncomp_size, data_start, data_end)
+        )
+        expected_local_offset = data_end
+        cd_pos = cd_next
+
+    if cd_pos != cd_end or expected_local_offset != cd_offset:
+        raise PackagingError(
+            f"archive verification failed for {tmp_path}: unreferenced gap bytes in archive layout"
+        )
+
+    if actual_entries != expected_entries:
+        raise PackagingError(
+            f"staged archive entry mismatch in {tmp_path}: "
+            f"{actual_entries!r} != {expected_entries!r}"
+        )
+
+    zlib_decompressobj = zlib.decompressobj
+    zlib_crc32 = zlib.crc32
+    for entry_name, c_method, c_crc, c_uncomp_size, data_start, data_end in payload_spans:
+        comp_len = data_end - data_start
+        if c_method == _PKZIP_METHOD_STORED:
+            if comp_len != c_uncomp_size:
+                raise PackagingError(
+                    f"archive verification failed for {tmp_path}: stored size mismatch for {entry_name!r}"
+                )
+            actual_crc = (
+                0 if comp_len == 0 else (zlib_crc32(mv[data_start:data_end]) & 0xFFFFFFFF)
+            )
+            if actual_crc != c_crc:
+                raise PackagingError(
+                    f"CRC-32 verification failed for {entry_name!r} in {tmp_path}"
+                )
+        else:
+            comp_slice = mv[data_start:data_end]
+            try:
+                dobj = zlib_decompressobj(-15)
+                inflated = dobj.decompress(comp_slice, c_uncomp_size + 1)
+            except zlib.error as exc:
+                raise PackagingError(
+                    f"archive verification failed for {tmp_path}: {exc}"
+                ) from exc
+            if (
+                not dobj.eof
+                or dobj.unused_data
+                or dobj.unconsumed_tail
+                or len(inflated) != c_uncomp_size
+            ):
+                raise PackagingError(
+                    f"archive verification failed for {tmp_path}: deflate stream size or trailing-bytes mismatch for {entry_name!r}"
+                )
+            if (zlib_crc32(inflated) & 0xFFFFFFFF) != c_crc:
+                raise PackagingError(
+                    f"CRC-32 verification failed for {entry_name!r} in {tmp_path}"
+                )
+
     if disk_bytes != zip_bytes:
         raise PackagingError(
             f"archive verification failed for {tmp_path}: persisted disk bytes differ from encoded archive"
