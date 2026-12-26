@@ -8,6 +8,7 @@ import os
 import re
 import stat
 import sys
+import time
 from collections import Counter, OrderedDict, namedtuple
 from pathlib import Path
 from urllib.parse import unquote
@@ -92,11 +93,18 @@ _UTF8_BIT_TOKEN_TRANSLATE = bytes(
     for b in range(256)
 )
 _SPACE_RUN_128 = b" " * 128
+_ASCII_STRIP_BYTES = frozenset(b" \t\n\r\x0b\x0c")
 _BYTES_SPACE_32K = b" " * 32_768
 _BYTES_SPACE_8K = b" " * 8_192
 _NON_ASCII_UTF8_WS_RE = re.compile(
     b"\xc2[\x85\xa0]|\xe1\x9a\x80|\xe2\x80[\x80-\x8a\xa8\xa9\xaf]|\xe2\x81\x9f|\xe3\x80\x80"
 )
+_ASCII_WS_STAR = rb"[\t\n\x0b\x0c\r\x1c-\x1f ]*"
+_UTF8_WS_BYTES_PAT = (
+    rb"(?:[\t\n\x0b\x0c\r\x1c-\x1f ]|\xc2[\x85\xa0]|\xe1\x9a\x80|"
+    rb"\xe2\x80[\x80-\x8a\xa8\xa9\xaf]|\xe2\x81\x9f|\xe3\x80\x80)"
+)
+_UTF8_WS_STAR = _UTF8_WS_BYTES_PAT + rb"*"
 RAW_PROMPT_SESSION_NAME_RE = re.compile(
     r"""(?:"""
     r"""(?:["']neatlogs\.session\.name["']\s*[,:=]\s*|session_name\s*=\s*|sessionName\s*[:=]\s*)"""
@@ -109,8 +117,7 @@ RAW_PROMPT_SESSION_NAME_RE = re.compile(
     r""")""",
     re.IGNORECASE,
 )
-# Assignment-only branch of RAW_PROMPT_SESSION_NAME_RE, run on candidate lines
-# once the literal pre-guard proves the prompt.slice/substring/substr branch cannot match.
+# Assignment-only branch of RAW_PROMPT_SESSION_NAME_RE, run on bounded candidate windows.
 _RAW_PROMPT_SESSION_ASSIGN_RE = re.compile(
     r"""(?:["']neatlogs\.session\.name["']\s*[,:=]\s*|session_name\s*=\s*|sessionName\s*[:=]\s*)"""
     r"""(?:"""
@@ -120,7 +127,64 @@ _RAW_PROMPT_SESSION_ASSIGN_RE = re.compile(
     r""")""",
     re.IGNORECASE,
 )
-_SESSION_ASSIGN_NEEDLES = ("on.name", "on_name", "onname")
+_RAW_PROMPT_RHS_A_BYTES_PAT = (
+    rb"(?:(?:req|request|event|msg|message|input|turn|payload)\.)?"
+    rb"(?:raw_?)?(?:user_?)?(?:prompt|message|query|input)(?![a-z0-9_])"
+)
+_RAW_PROMPT_RHS_A_ANCHORED_RE = re.compile(_RAW_PROMPT_RHS_A_BYTES_PAT)
+_RAW_PROMPT_CAND1_FAST_RE = re.compile(
+    rb"""neatlogs\.session\.name["']"""
+    + _ASCII_WS_STAR
+    + rb"[,:=]"
+    + _ASCII_WS_STAR
+    + rb"[efimpqrtu]"
+)
+_RAW_PROMPT_CAND2_FAST_RE = re.compile(
+    rb"session_name" + _ASCII_WS_STAR + rb"=" + _ASCII_WS_STAR + rb"[efimpqrtu]"
+)
+_RAW_PROMPT_CAND3_FAST_RE = re.compile(
+    rb"sessionname" + _ASCII_WS_STAR + rb"[:=]" + _ASCII_WS_STAR + rb"[efimpqrtu]"
+)
+_RAW_PROMPT_CAND1_UTF8_WS_RE = re.compile(
+    rb"""neatlogs\.session\.name["']"""
+    + _UTF8_WS_STAR
+    + rb"[,:=]"
+    + _UTF8_WS_STAR
+    + rb"[efimpqrtu]"
+)
+_RAW_PROMPT_CAND2_UTF8_WS_RE = re.compile(
+    rb"session_name" + _UTF8_WS_STAR + rb"=" + _UTF8_WS_STAR + rb"[efimpqrtu]"
+)
+_RAW_PROMPT_CAND3_UTF8_WS_RE = re.compile(
+    rb"sessionname" + _UTF8_WS_STAR + rb"[:=]" + _UTF8_WS_STAR + rb"[efimpqrtu]"
+)
+_FSTRING_PROMPT_LOW_TOKENS = (
+    b"prompt",
+    b"user_message",
+    b"usermessage",
+    b"raw_input",
+    b"rawinput",
+    b"user_query",
+    b"userquery",
+)
+_FSTRING_PROMPT_SPECIAL_LOW_TOKENS = (b"prompt", b"age", b"nput", b"query")
+_PROMPT_SLICE_LOW_NEEDLES = (
+    b"prompt.sl",
+    b"prompt.substr",
+    b"prompt?.sl",
+    b"prompt?.substr",
+)
+_PROMPT_SLICE_SUFFIX_FAST_RE = re.compile(
+    rb"prompt\??\.(?:slice|substring|substr)" + _ASCII_WS_STAR + rb"\("
+)
+_PROMPT_SLICE_SUFFIX_UTF8_WS_RE = re.compile(
+    rb"prompt\??\.(?:slice|substring|substr)" + _UTF8_WS_STAR + rb"\("
+)
+_SESSION_ASSIGN_LOW_NEEDLES = (b"on.name", b"on_name", b"onname")
+_RHS_FIRST_LOW_BYTES = frozenset(b"efimpqrtu\xc4")
+_YAML_LINEBREAK_CHARS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
+_YAML_LINEBREAK_RE = re.compile(r"\r\n|[\n\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
+_YAML_DESC_LINE_RE = re.compile(r"^description:\s*(.*)$")
 NLI_KEY_IN_CLI_RE = re.compile(
     r"""(?:(?:export[ \t]+)?["']?NEATLOGS_TOKEN["']?\s*[:=]\s*["']?nli_[A-Za-z0-9_-]+|"""
     r"""(?:\bneatlogs(?:-cli)?\b|"\$\{BASE\[@\]\}"|\$\{BASE\[@\]\}|\$BASE)[^\n]*\bnli_[A-Za-z0-9_-]+)""",
@@ -147,12 +211,137 @@ FIXED_GENERIC_ROOT_RE = re.compile(
     r"""StartSpan\s*\(\s*[^,()\n]{1,120},\s*(["'])(?:turn|chat|chat_turn|chat_request|run)\3)""",
     re.IGNORECASE,
 )
+_GENERIC_ROOT_DQ_LOW_BYTES = (b'"turn"', b'"run"', b'"chat')
+_GENERIC_ROOT_SQ_LOW_BYTES = (b"'turn'", b"'run'", b"'chat")
+_GENERIC_ROOT_TITLE_LOW_BYTES = (
+    b'"turn"',
+    b"'turn'",
+    b'"run"',
+    b"'run'",
+    b'"chat',
+    b"'chat",
+)
+_GENERIC_ROOT_B1_FAST_RE = re.compile(
+    rb"neatlogs\.trace"
+    + _ASCII_WS_STAR
+    + rb"\("
+    + _ASCII_WS_STAR
+    + rb"""(["'])(?:turn|chat|chat_turn|chat_request|run)\1"""
+)
+_GENERIC_ROOT_B2_FAST_RE = re.compile(
+    rb"trace"
+    + _ASCII_WS_STAR
+    + rb"\("
+    + _ASCII_WS_STAR
+    + rb"\{"
+    + _ASCII_WS_STAR
+    + rb"name"
+    + _ASCII_WS_STAR
+    + rb":"
+    + _ASCII_WS_STAR
+    + rb"""(["'])(?:turn|chat|chat_turn|chat_request|run)\1"""
+)
+_GENERIC_ROOT_B3_FAST_RE = re.compile(
+    rb"startspan"
+    + _ASCII_WS_STAR
+    + rb"\("
+    + _ASCII_WS_STAR
+    + rb"[^,()\n]{1,480},"
+    + _ASCII_WS_STAR
+    + rb"""(["'])(?:turn|chat|chat_turn|chat_request|run)\1"""
+)
+_GENERIC_ROOT_B1_UTF8_WS_RE = re.compile(
+    rb"neatlogs\.trace"
+    + _UTF8_WS_STAR
+    + rb"\("
+    + _UTF8_WS_STAR
+    + rb"""(["'])(?:turn|chat|chat_turn|chat_request|run)\1"""
+)
+_GENERIC_ROOT_B2_UTF8_WS_RE = re.compile(
+    rb"trace"
+    + _UTF8_WS_STAR
+    + rb"\("
+    + _UTF8_WS_STAR
+    + rb"\{"
+    + _UTF8_WS_STAR
+    + rb"name"
+    + _UTF8_WS_STAR
+    + rb":"
+    + _UTF8_WS_STAR
+    + rb"""(["'])(?:turn|chat|chat_turn|chat_request|run)\1"""
+)
+_GENERIC_ROOT_B3_UTF8_WS_RE = re.compile(
+    rb"startspan"
+    + _UTF8_WS_STAR
+    + rb"\("
+    + _UTF8_WS_STAR
+    + rb"[^,()\n]{1,480},"
+    + _UTF8_WS_STAR
+    + rb"""(["'])(?:turn|chat|chat_turn|chat_request|run)\1"""
+)
+
+
+def _may_have_escaping_inline_link(text: str) -> bool:
+    last_close = text.rfind(")")
+    if last_close < 4:
+        return False
+    has_fences: bool | None = None
+    n = len(text)
+    pos = 0
+    while True:
+        idx = text.find("../", pos)
+        if idx == -1 or idx + 3 > last_close:
+            return False
+        pos = idx + 3
+        nl_b = text.rfind("\n", 0, idx)
+        cr_b = text.rfind("\r", 0 if nl_b == -1 else nl_b + 1, idx)
+        line_start = (nl_b if nl_b > cr_b else cr_b) + 1
+
+        # Angle-bracket destination `<...>` (CommonMark forbids `\r`/`\n` inside `<...>`).
+        if text.find("<", line_start, idx) != -1:
+            nl_a = text.find("\n", pos)
+            cr_a = text.find("\r", pos, n if nl_a == -1 else nl_a)
+            if nl_a == -1:
+                line_end = n if cr_a == -1 else cr_a
+            else:
+                line_end = nl_a if (cr_a == -1 or nl_a < cr_a) else cr_a
+            if text.find(">", pos, line_end) != -1:
+                return True
+
+        # Bare destination (contains zero chars <= ' ' or '\x7f').
+        k = idx - 1
+        while k >= line_start and text[k] > " " and text[k] != "\x7f":
+            k -= 1
+        if text.find("](", k + 1, idx) != -1:
+            return True
+        while k >= line_start and (text[k] == " " or text[k] == "\t"):
+            k -= 1
+        if k >= line_start:
+            if k >= line_start + 1 and text[k - 1] == "]" and text[k] == "(":
+                return True
+        elif line_start > 0:
+            if has_fences is None:
+                has_fences = "```" in text or "~~~" in text
+            if has_fences:
+                return True
+            p = line_start - 1
+            if text[p] == "\n" and p > 0 and text[p - 1] == "\r":
+                p -= 1
+            p -= 1
+            while p >= 0 and (text[p] == " " or text[p] == "\t"):
+                p -= 1
+            if p >= 1 and text[p - 1] == "]" and text[p] == "(":
+                return True
+
+
 class _EscapingInlineLinkScanner:
     """CommonMark-accurate O(N) inline escaping-link (`../`) extractor."""
 
     @staticmethod
     def findall(text: str) -> list[str]:
         if "../" not in text or "](" not in text:
+            return []
+        if not _may_have_escaping_inline_link(text):
             return []
         return [t for t in VALIDATOR._scan_inline_markdown_links(text) if "../" in t]
 
@@ -312,91 +501,638 @@ def _combined_tokens_with_newline(
     )
 
 
-def _has_multiline_yaml_description(text: str) -> bool:
-    lines = text.splitlines()
-    if not lines or lines[0].strip() != "---":
-        return False
-    in_description = False
-    for line in lines[1:]:
-        if line.strip() == "---":
+def _has_standalone_yaml_fence(text: str, start: int, end: int) -> bool:
+    f_pos = start
+    while True:
+        f_idx = text.find("---", f_pos, end)
+        if f_idx == -1:
             return False
+        b = f_idx
+        while (
+            b > start
+            and text[b - 1] not in _YAML_LINEBREAK_CHARS
+            and text[b - 1].isspace()
+        ):
+            b -= 1
+        if b == start or text[b - 1] in _YAML_LINEBREAK_CHARS:
+            a = f_idx + 3
+            while (
+                a < end
+                and text[a] not in _YAML_LINEBREAK_CHARS
+                and text[a].isspace()
+            ):
+                a += 1
+            if a == end or text[a] in _YAML_LINEBREAK_CHARS:
+                return True
+        f_pos = f_idx + 3
+
+
+def _has_multiline_yaml_description(text: str) -> bool:
+    if not text or (not text.startswith(("---", " ", "\t")) and not text[0].isspace()):
+        return False
+    if "description:" not in text:
+        return False
+    m0 = _YAML_LINEBREAK_RE.search(text)
+    if m0 is None or text[: m0.start()].strip() != "---":
+        return False
+
+    n = len(text)
+    pos = m0.end()
+    in_description = False
+    while pos < n:
+        if not in_description:
+            d_idx = text.find("description:", pos)
+            while (
+                d_idx != -1
+                and d_idx > pos
+                and text[d_idx - 1] not in _YAML_LINEBREAK_CHARS
+            ):
+                d_idx = text.find("description:", d_idx + 12)
+            if d_idx == -1:
+                return False
+            if _has_standalone_yaml_fence(text, pos, d_idx):
+                return False
+            pos = d_idx
+
+        mb = _YAML_LINEBREAK_RE.search(text, pos)
+        line_end = n if mb is None else mb.start()
+        next_pos = n if mb is None else mb.end()
+        line = text[pos:line_end]
+
         if in_description:
-            if not line.strip():
+            stripped = line.strip()
+            if stripped == "---":
+                return False
+            if not stripped:
+                pos = next_pos
                 continue
-            if line[:1].isspace():
+            if line[0].isspace():
                 return True
             in_description = False
-        match = re.match(r"^description:\s*(.*)$", line)
+            continue
+
+        match = _YAML_DESC_LINE_RE.match(line)
         if match:
             raw_value = match.group(1).strip()
             if not raw_value or VALIDATOR.YAML_BLOCK_SCALAR_HEADER.fullmatch(raw_value):
                 return True
             in_description = True
+        pos = next_pos
     return False
 
 
-def _search_raw_prompt_session_name(text: str) -> re.Match[str] | None:
-    """Exact literal pre-guard in front of RAW_PROMPT_SESSION_NAME_RE.
+def _snap_utf8_start(utf8: bytes, b_pos: int) -> int:
+    if b_pos <= 0:
+        return 0
+    n = len(utf8)
+    if b_pos >= n:
+        return n
+    while b_pos > 0 and 0x80 <= utf8[b_pos] < 0xC0:
+        b_pos -= 1
+    return b_pos
 
-    Substrings avoid 'i' so lower/casefold matches Python re.IGNORECASE across
-    all 1,114,112 Unicode codepoints (including U+017F long-s via casefold).
-    Both branches ('name' and 'prompt') require ASCII 'm'/'M' (the only two
-    Unicode codepoints whose lower/casefold contains 'm').
+
+def _snap_utf8_end(utf8: bytes, b_pos: int) -> int:
+    if b_pos <= 0:
+        return 0
+    n = len(utf8)
+    if b_pos >= n:
+        return n
+    while b_pos < n and 0x80 <= utf8[b_pos] < 0xC0:
+        b_pos += 1
+    return b_pos
+
+
+def _byte_to_char_pos(
+    utf8: bytes, b_pos: int, is_ascii: bool, cursor: list[int]
+) -> int:
+    if is_ascii or b_pos <= 0:
+        return 0 if b_pos <= 0 else b_pos
+    last_b, last_c = cursor
+    if b_pos == last_b:
+        return last_c
+    if b_pos > last_b:
+        c_pos = last_c + len(utf8[last_b:b_pos].decode("utf-8"))
+        cursor[0] = b_pos
+        cursor[1] = c_pos
+        return c_pos
+    if last_b - b_pos < b_pos:
+        c_pos = last_c - len(utf8[b_pos:last_b].decode("utf-8"))
+    else:
+        c_pos = len(utf8[:b_pos].decode("utf-8"))
+    cursor[0] = b_pos
+    cursor[1] = c_pos
+    return c_pos
+
+
+def _skip_utf8_ws_forward(low: bytes, idx: int, n_bytes: int) -> int:
+    while idx < n_bytes:
+        b = low[idx]
+        if b in _ASCII_WS_BYTES:
+            idx += 1
+            continue
+        if b >= 0xC2:
+            m = _NON_ASCII_UTF8_WS_RE.match(low, idx)
+            if m is not None:
+                idx = m.end()
+                continue
+        break
+    return idx
+
+
+def _match_fstring_rhs_window(
+    low: bytes,
+    f_end: int,
+    n_bytes: int,
+    tokens: tuple[bytes, ...],
+    f_state: list[int],
+) -> int:
+    """Return bounded upper byte offset if an f-string at `f_end` contains a prompt placeholder, else -1."""
+    cached_nl, cached_dq, cached_sq, cached_rb, checked_rb, checked_rb_hit = f_state
+    if cached_nl != -1 and f_end > cached_nl:
+        cached_nl = low.find(b"\n", f_end)
+        f_state[0] = cached_nl
+    line_end = n_bytes if cached_nl == -1 else cached_nl
+
+    if cached_dq != -1 and f_end > cached_dq:
+        cached_dq = low.find(b'"', f_end)
+        f_state[1] = cached_dq
+    if cached_sq != -1 and f_end > cached_sq:
+        cached_sq = low.find(b"'", f_end)
+        f_state[2] = cached_sq
+
+    stop_q = line_end
+    if 0 <= cached_dq < stop_q:
+        stop_q = cached_dq
+    if 0 <= cached_sq < stop_q:
+        stop_q = cached_sq
+
+    first_brace = low.find(b"{", f_end, stop_q)
+    if first_brace == -1:
+        return -1
+
+    last_brace = low.rfind(b"{", first_brace, stop_q)
+    if cached_rb != -1 and last_brace + 1 > cached_rb:
+        cached_rb = low.find(b"}", last_brace + 1)
+        f_state[3] = cached_rb
+
+    if cached_rb == -1 or cached_rb >= line_end:
+        prev_rb = low.rfind(b"}", first_brace + 1, last_brace)
+        if prev_rb == -1:
+            return -1
+        end_span = prev_rb + 1
+    else:
+        end_span = cached_rb + 1
+
+    if end_span <= stop_q:
+        sub = low[first_brace:end_span]
+        return end_span if any(tok in sub for tok in tokens) else -1
+
+    if first_brace < stop_q:
+        head = low[first_brace:stop_q]
+        if any(tok in head for tok in tokens):
+            return end_span
+
+    tail_start = max(first_brace, stop_q - 16)
+    if checked_rb == end_span:
+        if checked_rb_hit:
+            return end_span
+        overlap = low[first_brace : min(end_span, stop_q + 16)]
+        return end_span if any(tok in overlap for tok in tokens) else -1
+
+    tail = low[tail_start:end_span]
+    hit = 1 if any(tok in tail for tok in tokens) else 0
+    f_state[4] = end_span
+    f_state[5] = hit
+    return end_span if hit else -1
+
+
+def _has_non_ascii_utf8_ws(low: bytes, is_ascii: bool) -> bool:
+    if is_ascii:
+        return False
+    return _NON_ASCII_UTF8_WS_RE.search(low) is not None
+
+
+def _search_raw_prompt_session_name(
+    text: str,
+    *,
+    _utf8: bytes | None = None,
+    _low: bytes | None = None,
+    _has_underscore: bool | None = None,
+) -> re.Match[str] | None:
+    """Linear-time O(N) bytes-prefiltered matcher for RAW_PROMPT_SESSION_NAME_RE.
+
+    Across all 1,114,112 Unicode codepoints, only U+0130 ('İ'), U+0131 ('ı'),
+    U+017F ('ſ'), and U+212A ('K') match ASCII letters ('i', 's', 'k') under
+    Python `re.IGNORECASE`. The pre-filter needles `on.name`, `on_name`,
+    `onname`, `prompt.`, and `prompt?.` contain none of ('i', 's', 'k'), so
+    C `memmem` on `utf8.lower()` is 100% sound for every Unicode string.
     """
-    if "m" not in text and "M" not in text:
-        return None
-    cf = text.lower() if "\u017f" not in text else text.casefold()
-    if len(cf) != len(text):
-        return RAW_PROMPT_SESSION_NAME_RE.search(text)
-    if ("prompt." in cf or "prompt?." in cf) and (
-        "prompt.sl" in cf
-        or "prompt.substr" in cf
-        or "prompt?.sl" in cf
-        or "prompt?.substr" in cf
-    ):
-        return RAW_PROMPT_SESSION_NAME_RE.search(text)
-    if "sess" not in cf:
+    if _utf8 is None:
+        if "m" not in text and "M" not in text:
+            return None
+        utf8 = text.encode("utf-8")
+    else:
+        utf8 = _utf8
+        if _low is None and b"m" not in utf8 and b"M" not in utf8:
+            return None
+
+    low = utf8.lower() if _low is None else _low
+    n_chars = len(text)
+    is_ascii = len(utf8) == n_chars
+    has_special_icase = not is_ascii and (
+        (b"\xc4" in utf8 and (b"\xc4\xb0" in utf8 or b"\xc4\xb1" in utf8))
+        or b"\xc5\xbf" in utf8
+        or b"\xe2\x84\xaa" in utf8
+    )
+    has_dot = b"." in low
+    has_us = (b"_" in low) if _has_underscore is None else _has_underscore
+    if not has_special_icase:
+        has_on_dot = has_dot and b"neatlogs.session.name" in low
+        has_on_us = has_us and b"session_name" in low
+        has_on_cam = b"sessionname" in low
+    else:
+        has_on_dot = has_dot and b"on.name" in low
+        has_on_us = has_us and b"on_name" in low
+        has_on_cam = b"onname" in low
+    has_prompt_dot = (
+        has_dot
+        and b"prompt" in low
+        and (b"prompt." in low or b"prompt?." in low)
+    )
+    if not (has_on_dot or has_on_us or has_on_cam or has_prompt_dot):
         return None
 
-    n = len(text)
+    n_bytes = len(low)
     best_match: re.Match[str] | None = None
-    for needle in _SESSION_ASSIGN_NEEDLES:
-        start = 0
+
+    def _record_window(b_start: int, b_end: int, cursor: list[int]) -> bool:
+        nonlocal best_match
+        bs = _snap_utf8_start(utf8, b_start)
+        be = _snap_utf8_end(utf8, b_end)
+        cs = _byte_to_char_pos(utf8, bs, is_ascii, cursor)
+        if best_match is not None and cs > best_match.start():
+            return True
+        ce = _byte_to_char_pos(utf8, be, is_ascii, cursor)
+        m = RAW_PROMPT_SESSION_NAME_RE.search(
+            text, max(0, cs - 4), min(n_chars, ce + 64)
+        )
+        if m is not None and (
+            best_match is None or m.start() < best_match.start()
+        ):
+            best_match = m
+            return True
+        return False
+
+    if not has_special_icase:
+        has_u_ws = _has_non_ascii_utf8_ws(low, is_ascii)
+        if has_u_ws:
+            cand1_re = _RAW_PROMPT_CAND1_UTF8_WS_RE
+            cand2_re = _RAW_PROMPT_CAND2_UTF8_WS_RE
+            cand3_re = _RAW_PROMPT_CAND3_UTF8_WS_RE
+            slice_re = _PROMPT_SLICE_SUFFIX_UTF8_WS_RE
+        else:
+            cand1_re = _RAW_PROMPT_CAND1_FAST_RE
+            cand2_re = _RAW_PROMPT_CAND2_FAST_RE
+            cand3_re = _RAW_PROMPT_CAND3_FAST_RE
+            slice_re = _PROMPT_SLICE_SUFFIX_FAST_RE
+
+        # 1. Session-title assignments (both direct prompt variables and f-strings in one C pass).
+        cand_branches = []
+        if has_on_dot:
+            cand_branches.append((cand1_re, True))
+        if has_on_us:
+            cand_branches.append((cand2_re, False))
+        if has_on_cam:
+            cand_branches.append((cand3_re, False))
+
+        if cand_branches:
+            can_fstring = b"{" in low and b"}" in low
+            for cand_re, need_open_quote in cand_branches:
+                cursor = [0, 0]
+                f_state = [-2, -2, -2, -2, -1, 0]
+                for cm in cand_re.finditer(low):
+                    bs = cm.start()
+                    if need_open_quote:
+                        if bs == 0 or low[bs - 1] not in (0x22, 0x27):
+                            continue
+                        bs -= 1
+                    rhs_idx = cm.end() - 1
+                    if low[rhs_idx] == 0x66:  # 'f'
+                        if (
+                            not can_fstring
+                            or rhs_idx + 1 >= n_bytes
+                            or low[rhs_idx + 1] not in (0x22, 0x27)
+                        ):
+                            continue
+                        end_b = _match_fstring_rhs_window(
+                            low,
+                            rhs_idx + 2,
+                            n_bytes,
+                            _FSTRING_PROMPT_LOW_TOKENS,
+                            f_state,
+                        )
+                        if end_b != -1 and _record_window(bs, end_b, cursor):
+                            break
+                    else:
+                        rm = _RAW_PROMPT_RHS_A_ANCHORED_RE.match(low, rhs_idx)
+                        if rm is not None and _record_window(bs, rm.end(), cursor):
+                            break
+
+        # 2. `...prompt?.(slice|substring|substr)(` branch via C memmem + O(1) word-byte guard.
+        if has_prompt_dot:
+            for needle in _PROMPT_SLICE_LOW_NEEDLES:
+                if needle not in low:
+                    continue
+                cursor = [0, 0]
+                scan_pos = 0
+                nlen = len(needle)
+                while True:
+                    p = low.find(needle, scan_pos)
+                    if p == -1:
+                        break
+                    scan_pos = p + nlen
+                    q = p
+                    if p > 0 and low[p - 1] in _ASCII_WORD_BYTES:
+                        if low.endswith(b"user_", 0, p):
+                            q = p - 5
+                        elif low.endswith((b"raw_", b"user"), 0, p):
+                            q = p - 4
+                        elif low.endswith(b"raw", 0, p):
+                            q = p - 3
+                        else:
+                            continue
+                        if q > 0 and low[q - 1] in _ASCII_WORD_BYTES:
+                            continue
+                    sm = slice_re.match(low, p)
+                    if sm is None:
+                        continue
+                    r = q
+                    if q >= 2 and low[q - 1] == 0x2E:
+                        r = q - 1
+                        while r > 0 and (
+                            low[r - 1] in _ASCII_WORD_BYTES or low[r - 1] >= 0x80
+                        ):
+                            r -= 1
+                    b_win_start = max(0, r - 4)
+                    if _record_window(b_win_start, sm.end(), cursor):
+                        break
+        return best_match
+
+    # Rare Unicode casefold path (`İ`, `ı`, `ſ`, or `K` present in `utf8`):
+    # strictly O(N) bounded-window checks (never line-slicing O(N^2)).
+    if has_on_dot or has_on_us or has_on_cam:
+        for needle, has_flag in (
+            (b"on.name", has_on_dot),
+            (b"on_name", has_on_us),
+            (b"onname", has_on_cam),
+        ):
+            if not has_flag:
+                continue
+            cursor = [0, 0]
+            f_state = [-2, -2, -2, -2, -1, 0]
+            start = 0
+            nlen = len(needle)
+            while True:
+                pos = low.find(needle, start)
+                if pos == -1:
+                    break
+                start = pos + nlen
+                idx = start
+                if idx < n_bytes and low[idx] in (0x22, 0x27):
+                    idx += 1
+                idx = _skip_utf8_ws_forward(low, idx, n_bytes)
+                if idx >= n_bytes or low[idx] not in (0x2C, 0x3A, 0x3D):
+                    continue
+                rhs_idx = _skip_utf8_ws_forward(low, idx + 1, n_bytes)
+                if rhs_idx >= n_bytes or low[rhs_idx] not in _RHS_FIRST_LOW_BYTES:
+                    continue
+                b_lhs_start = max(0, pos - 36)
+                if low[rhs_idx] == 0x66:  # 'f'
+                    if rhs_idx + 1 >= n_bytes or low[rhs_idx + 1] not in (0x22, 0x27):
+                        continue
+                    end_b = _match_fstring_rhs_window(
+                        low,
+                        rhs_idx + 2,
+                        n_bytes,
+                        _FSTRING_PROMPT_SPECIAL_LOW_TOKENS,
+                        f_state,
+                    )
+                    if end_b != -1 and _record_window(b_lhs_start, end_b, cursor):
+                        break
+                else:
+                    if _record_window(
+                        b_lhs_start, min(n_bytes, rhs_idx + 64), cursor
+                    ):
+                        break
+
+    if has_prompt_dot:
+        for p_needle in (b"prompt.", b"prompt?."):
+            if p_needle not in low:
+                continue
+            cursor = [0, 0]
+            scan_pos = 0
+            plen = len(p_needle)
+            while True:
+                p = low.find(p_needle, scan_pos)
+                if p == -1:
+                    break
+                scan_pos = p + plen
+                if scan_pos >= n_bytes:
+                    break
+                b_after = low[scan_pos]
+                if b_after != 0x73 and not (
+                    b_after == 0xC5
+                    and scan_pos + 1 < n_bytes
+                    and low[scan_pos + 1] == 0xBF
+                ):
+                    continue
+                r = p
+                while r > 0 and (
+                    low[r - 1] in _ASCII_WORD_BYTES or low[r - 1] >= 0x80
+                ):
+                    r -= 1
+                if r >= 2 and low[r - 1] == 0x2E:
+                    r -= 1
+                    while r > 0 and (
+                        low[r - 1] in _ASCII_WORD_BYTES or low[r - 1] >= 0x80
+                    ):
+                        r -= 1
+                after_word = min(n_bytes, scan_pos + 18)
+                end_ws = _skip_utf8_ws_forward(low, after_word, n_bytes)
+                b_win_end = min(n_bytes, max(after_word, end_ws) + 8)
+                if _record_window(max(0, r - 4), b_win_end, cursor):
+                    break
+
+    return best_match
+
+
+def _search_root_trace_workflow_pair(text: str) -> re.Match[str] | None:
+    """Anchor forward on `neatlogs.workflow.name` and check the <=240-char preceding window."""
+    if "neatlogs.workflow.name" not in text:
+        return None
+    n = len(text)
+    pos = 0
+    best_match: re.Match[str] | None = None
+    while True:
+        wf_idx = text.find("neatlogs.workflow.name", pos)
+        if wf_idx == -1:
+            break
+        pos = wf_idx + 22
+        if wf_idx == 0 or wf_idx + 22 >= n:
+            continue
+        if text[wf_idx - 1] not in ('"', "'") or text[wf_idx + 22] not in ('"', "'"):
+            continue
+        q_wf_idx = wf_idx - 1
+        i = wf_idx + 23
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n or text[i] not in (",", ":", "="):
+            continue
+        i += 1
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n or text[i] not in ('"', "'"):
+            continue
+        q3 = text[i]
+        val_start = i + 1
+        close_q3 = text.find(q3, val_start, val_start + 81)
+        if close_q3 == -1:
+            continue
+        val_len = close_q3 - val_start
+        if val_len < 2:
+            continue
+        wf_val = text[val_start:close_q3]
+        if '"' in wf_val or "'" in wf_val or "\n" in wf_val:
+            continue
+        lookback_start = max(0, q_wf_idx - 242 - val_len)
+        prev_window = text[lookback_start:q_wf_idx]
+        dq_idx = prev_window.find(f'"{wf_val}"')
+        sq_idx = prev_window.find(f"'{wf_val}'")
+        if dq_idx == -1 and sq_idx == -1:
+            continue
+        rel_title_q = (
+            dq_idx
+            if sq_idx == -1
+            else (sq_idx if dq_idx == -1 else min(dq_idx, sq_idx))
+        )
+        first_title_q = lookback_start + rel_title_q
+        win_start = first_title_q
+        for _ in range(4):
+            while win_start > 0 and text[win_start - 1].isspace():
+                win_start -= 1
+            win_start = max(0, win_start - 140)
+        if best_match is not None and win_start >= best_match.start():
+            break
+        m = ROOT_TRACE_WORKFLOW_PAIR_RE.search(text, win_start, close_q3 + 1)
+        if m is not None and (best_match is None or m.start() < best_match.start()):
+            best_match = m
+    return best_match
+
+
+def _search_fixed_generic_root(
+    text: str,
+    *,
+    _utf8: bytes | None = None,
+    _low: bytes | None = None,
+) -> re.Match[str] | None:
+    """Pre-filter FIXED_GENERIC_ROOT_RE on exact generic root title literals + literal-prefixed bytes."""
+    if _utf8 is None:
+        if "(" not in text:
+            return None
+        has_dq = '"' in text
+        has_sq = "'" in text
+        if not (has_dq or has_sq):
+            return None
+        utf8 = text.encode("utf-8")
+    else:
+        utf8 = _utf8
+        if b"(" not in utf8:
+            return None
+        has_dq = b'"' in utf8
+        has_sq = b"'" in utf8
+        if not (has_dq or has_sq):
+            return None
+
+    low = utf8.lower() if _low is None else _low
+    has_generic_title = (
+        has_dq and any(needle in low for needle in _GENERIC_ROOT_DQ_LOW_BYTES)
+    ) or (
+        has_sq and any(needle in low for needle in _GENERIC_ROOT_SQ_LOW_BYTES)
+    )
+    if not has_generic_title:
+        return None
+
+    n_chars = len(text)
+    is_ascii = len(utf8) == n_chars
+    best_match: re.Match[str] | None = None
+
+    if b"\xc5\xbf" not in utf8:
+        has_b1 = b"neatlogs.trace" in low
+        has_b2 = b"{" in low and b"name" in low and b"trace" in low
+        has_b3 = b"startspan" in low
+        if not (has_b1 or has_b2 or has_b3):
+            return None
+        if _has_non_ascii_utf8_ws(low, is_ascii):
+            b1_re = _GENERIC_ROOT_B1_UTF8_WS_RE
+            b2_re = _GENERIC_ROOT_B2_UTF8_WS_RE
+            b3_re = _GENERIC_ROOT_B3_UTF8_WS_RE
+        else:
+            b1_re = _GENERIC_ROOT_B1_FAST_RE
+            b2_re = _GENERIC_ROOT_B2_FAST_RE
+            b3_re = _GENERIC_ROOT_B3_FAST_RE
+        for active, b_re in (
+            (has_b1, b1_re),
+            (has_b2, b2_re),
+            (has_b3, b3_re),
+        ):
+            if not active:
+                continue
+            cursor = [0, 0]
+            for bm in b_re.finditer(low):
+                bs = _snap_utf8_start(utf8, bm.start())
+                be = _snap_utf8_end(utf8, bm.end())
+                cs = _byte_to_char_pos(utf8, bs, is_ascii, cursor)
+                if best_match is not None and cs > best_match.start():
+                    break
+                ce = _byte_to_char_pos(utf8, be, is_ascii, cursor)
+                m = FIXED_GENERIC_ROOT_RE.search(
+                    text, max(0, cs - 16), min(n_chars, ce + 4)
+                )
+                if m is not None:
+                    if best_match is None or m.start() < best_match.start():
+                        best_match = m
+                    break
+        return best_match
+
+    if b"trace" not in low and not (b"tart" in low and b"pan" in low):
+        return None
+    n_bytes = len(low)
+    for needle in _GENERIC_ROOT_TITLE_LOW_BYTES:
+        if needle not in low:
+            continue
+        cursor = [0, 0]
+        scan_pos = 0
         nlen = len(needle)
         while True:
-            pos = cf.find(needle, start)
-            if pos == -1:
+            hit = low.find(needle, scan_pos)
+            if hit == -1:
                 break
-            start = pos + nlen
-            idx = start
-            if idx < n and text[idx] in ('"', "'"):
-                idx += 1
-            while idx < n and text[idx].isspace():
-                idx += 1
-            if idx >= n or text[idx] not in (",", ":", "="):
-                continue
-            idx += 1
-            while idx < n and text[idx].isspace():
-                idx += 1
-            if idx >= n:
-                continue
-            nl = cf.find("\n", idx)
-            end = n if nl == -1 else nl
-            rhs = cf[idx:end]
-            if (
-                "prompt" in rhs
-                or "message" in rhs
-                or "query" in rhs
-                or "input" in rhs
-            ):
-                m = _RAW_PROMPT_SESSION_ASSIGN_RE.search(
-                    text, max(0, pos - 16), min(n, end + 1)
-                )
-                if m is not None and (
-                    best_match is None or m.start() < best_match.start()
-                ):
-                    best_match = m
-                    break
+            scan_pos = hit + nlen
+            win_b = hit
+            for _ in range(4):
+                while win_b > 0 and low[win_b - 1] in _ASCII_WS_BYTES:
+                    win_b -= 1
+                win_b = max(0, win_b - 160)
+            bs = _snap_utf8_start(utf8, win_b)
+            be = _snap_utf8_end(utf8, min(n_bytes, hit + 24))
+            cs = _byte_to_char_pos(utf8, bs, is_ascii, cursor)
+            if best_match is not None and cs >= best_match.start():
+                break
+            ce = _byte_to_char_pos(utf8, be, is_ascii, cursor)
+            m = FIXED_GENERIC_ROOT_RE.search(text, cs, ce)
+            if m is not None and (best_match is None or m.start() < best_match.start()):
+                best_match = m
     return best_match
 
 
@@ -444,11 +1180,17 @@ _DEFAULT_FIND_DISALLOWED_CLI_UNCACHED = getattr(
 )
 
 
+_NEATLOGS_CLI_UTF8_PRE_RE = re.compile(rb"neatlogs(?:[ \t\\]|-cli)")
+
+
 def _may_have_disallowed_cli_utf8(
     stripped_utf8: bytes, *, has_neatlogs: bool, has_slash: bool
 ) -> bool:
     return (
-        has_neatlogs
+        (
+            has_neatlogs
+            and _NEATLOGS_CLI_UTF8_PRE_RE.search(stripped_utf8) is not None
+        )
         or (b"$" in stripped_utf8 and b"BASE" in stripped_utf8)
         or (has_slash and b"`" in stripped_utf8)
     )
@@ -525,20 +1267,27 @@ def _grade_output_hygiene_with_utf8(
     if "raw_prompt_session_title" not in disabled_rules:
         if b"m" in stripped_utf8 or b"M" in stripped_utf8:
             stripped_lower = stripped_utf8.lower()
-            if (
-                b"on.name" in stripped_lower
-                or (has_underscore and b"on_name" in stripped_lower)
-                or b"onname" in stripped_lower
-                or b"prompt." in stripped_lower
-                or b"prompt?." in stripped_lower
-            ):
-                m = _search_raw_prompt_session_name(text)
-                if m:
-                    violations.append(("raw_prompt_session_title", m.group(0)))
+            m = _search_raw_prompt_session_name(
+                text,
+                _utf8=utf8,
+                _low=stripped_lower if stripped_utf8 is utf8 else None,
+                _has_underscore=has_underscore if stripped_utf8 is utf8 else None,
+            )
+            if m:
+                violations.append(("raw_prompt_session_title", m.group(0)))
 
     if "forbidden_sdk_identifier" not in disabled_rules:
-        if b"CustomFields" in stripped_utf8 or (
-            has_underscore and b"custom_fields" in stripped_utf8
+        may_have_forbidden_sdk = (
+            b"fields" in stripped_lower
+            if stripped_lower is not None
+            else (
+                b"CustomFields" in stripped_utf8
+                or (has_underscore and b"custom_fields" in stripped_utf8)
+            )
+        )
+        if may_have_forbidden_sdk and (
+            b"CustomFields" in stripped_utf8
+            or (has_underscore and b"custom_fields" in stripped_utf8)
         ):
             m = VALIDATOR.FORBIDDEN_SDK_IDENTIFIERS.search(text)
             if m:
@@ -556,7 +1305,7 @@ def _grade_output_hygiene_with_utf8(
 
     if "root_equals_workflow" not in disabled_rules:
         if has_neatlogs and b"neatlogs.workflow.name" in stripped_utf8:
-            m = ROOT_TRACE_WORKFLOW_PAIR_RE.search(text)
+            m = _search_root_trace_workflow_pair(text)
             if m:
                 violations.append(("root_equals_workflow", m.group(2)))
 
@@ -564,19 +1313,15 @@ def _grade_output_hygiene_with_utf8(
         if b"(" in stripped_utf8 and (
             b'"' in stripped_utf8 or b"'" in stripped_utf8
         ):
-            has_root_call = (
-                b"trace" in stripped_utf8 or b"StartSpan" in stripped_utf8
+            if stripped_lower is None:
+                stripped_lower = stripped_utf8.lower()
+            m = _search_fixed_generic_root(
+                text,
+                _utf8=utf8,
+                _low=stripped_lower if stripped_utf8 is utf8 else None,
             )
-            if not has_root_call:
-                if stripped_lower is None:
-                    stripped_lower = stripped_utf8.lower()
-                has_root_call = b"trace" in stripped_lower or (
-                    b"tart" in stripped_lower and b"pan" in stripped_lower
-                )
-            if has_root_call:
-                m = FIXED_GENERIC_ROOT_RE.search(text)
-                if m:
-                    violations.append(("fixed_generic_root_title", m.group(0)))
+            if m:
+                violations.append(("fixed_generic_root_title", m.group(0)))
 
     if "escaping_markdown_link" not in disabled_rules:
         if has_slash and b"../" in stripped_utf8 and (
@@ -621,6 +1366,14 @@ def _grade_output_hygiene_with_utf8(
     return violations
 
 
+def _has_non_ascii_ws_byte(utf8: bytes) -> bool:
+    if not utf8:
+        return False
+    if utf8[0] not in _ASCII_STRIP_BYTES or utf8[-1] not in _ASCII_STRIP_BYTES:
+        return True
+    return bool(utf8.lstrip(b" \t\n\r\x0b\x0c"))
+
+
 def grade_output_hygiene(
     text: str,
     *,
@@ -631,21 +1384,16 @@ def grade_output_hygiene(
     _digest: bytes | None = None,
 ) -> list[tuple[str, str]]:
     """Return list of (rule_id, detail) violations found in text."""
-    if (
-        _utf8 is None
-        and len(text) >= _UTF8_HYGIENE_SCAN_THRESHOLD
-        and not text.isascii()
-    ):
+    if _utf8 is None and len(text) >= _UTF8_HYGIENE_SCAN_THRESHOLD:
         _utf8 = _encode_utf8_trim_spaces(text)[0]
 
     if _utf8 is not None:
-        stripped_utf8 = _utf8.strip()
-        if not stripped_utf8:
+        if not _has_non_ascii_ws_byte(_utf8):
             return []
         return _grade_output_hygiene_with_utf8(
             text,
             _utf8,
-            stripped_utf8,
+            _utf8,
             is_skill_manifest=is_skill_manifest,
             disabled_rules=disabled_rules,
             _skip_cli_subcache=_skip_cli_subcache,
@@ -676,20 +1424,14 @@ def grade_output_hygiene(
 
     if "root_equals_workflow" not in disabled_rules:
         if "neatlogs.workflow.name" in text:
-            m = ROOT_TRACE_WORKFLOW_PAIR_RE.search(text)
+            m = _search_root_trace_workflow_pair(text)
             if m:
                 violations.append(("root_equals_workflow", m.group(2)))
 
     if "fixed_generic_root_title" not in disabled_rules:
-        if "(" in text and ('"' in text or "'" in text):
-            has_root_call = "trace" in text or "StartSpan" in text
-            if not has_root_call:
-                tl = text.lower()
-                has_root_call = "trace" in tl or ("tart" in tl and "pan" in tl)
-            if has_root_call:
-                m = FIXED_GENERIC_ROOT_RE.search(text)
-                if m:
-                    violations.append(("fixed_generic_root_title", m.group(0)))
+        m = _search_fixed_generic_root(text)
+        if m:
+            violations.append(("fixed_generic_root_title", m.group(0)))
 
     if "escaping_markdown_link" not in disabled_rules:
         if "../" in text:
@@ -1706,3 +2448,105 @@ def test_utf8_byte_hygiene_preguards_and_mixed_case_generic_root_parity() -> Non
     )
     assert grade_output_hygiene(clean_ucs2, is_skill_manifest=True) == []
     assert _scenario_file_violations(clean_ucs2, True) == ()
+
+
+def _assert_under_ms(fn, limit_ms: float = 200.0):
+    best = float("inf")
+    result = None
+    for _ in range(3):
+        t0 = time.perf_counter()
+        result = fn()
+        dt = (time.perf_counter() - t0) * 1000.0
+        if dt < best:
+            best = dt
+        if best < limit_ms:
+            return result
+    raise AssertionError(f"Expected < {limit_ms:.1f} ms (best of 3), got {best:.2f} ms")
+
+
+def test_single_line_json_unicode_icase_and_oversized_hygiene_scaling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. ~550 KB single-line minified JSON (`traces list --json` with 2,500 session.name spans + input).
+    span_json = (
+        '{"span_id":"sp_0001","name":"Validate cart items",'
+        '"attributes":{"neatlogs.session.name":"Order checkout support",'
+        '"service.name":"checkout-api"},"input":{"query":"status of order 42"},'
+        '"output":{"ok":true}}'
+    )
+    minified_json = '{"traces":[' + ",".join([span_json] * 2500) + "]}"
+    assert len(minified_json) > 500_000 and "\n" not in minified_json
+    assert _assert_under_ms(lambda: grade_output_hygiene(minified_json)) == []
+
+    # Appending a genuine raw-prompt session title at the end of the single-line payload must still fail.
+    bad_tail = minified_json[:-2] + ',{"neatlogs.session.name": user_prompt}]}'
+    assert grade_output_hygiene(bad_tail) == [
+        ("raw_prompt_session_title", '"neatlogs.session.name": user_prompt')
+    ]
+
+    # 2. Exact parity across U+0130 ('İ'), U+0131 ('ı'), U+017F ('ſ'), and U+212A ('K').
+    unicode_cases = [
+        '"neatlog\u017f.\u017fe\u017f\u017f\u0130on.name": \u0130NPUT',
+        "\u017fe\u017f\u017f\u0131on_name = req.u\u017fer_prompt",
+        "\u017fe\u017f\u0130onName: event.raw_\u0131nput",
+        "\u212a.u\u017fer_prompt.\u017fl\u0130ce(0, 40)",
+        "payload.raw_prompt?.\u017fub\u017ftr\u0130ng(0, 20)",
+        'session_name = f"Task: {u\u017fer_me\u017f\u017fage}"',
+        'session_name = f"{prefix}: {prompt} / {prompt}"',
+        "session_name\u00a0=\u2000user_prompt",
+        "session_name = user_prompt\u00e9",
+        "system_user_prompt.slice(0, 10)",
+    ]
+    for sample in unicode_cases:
+        got = _search_raw_prompt_session_name(sample)
+        ref = RAW_PROMPT_SESSION_NAME_RE.search(sample)
+        if ref is None:
+            assert got is None, sample
+        else:
+            assert got is not None and got.span() == ref.span() and got.group(0) == ref.group(0), sample
+
+    turkish_doc = (
+        '# \u0130stanbul \u0130\u015flem \u00d6zeti (prompt.format / "neatlogs.session.name": "\u0130stanbul")\n'
+        + ("Clean operational summary for trace latency and token metrics.\n" * 8500)
+    )
+    assert len(turkish_doc) > 500_000
+    assert _assert_under_ms(lambda: grade_output_hygiene(turkish_doc)) == []
+
+    # 3. YAML frontmatter multiline description parity & 1 MB scaling.
+    yaml_1m = (
+        "---\nname: neatlogs-py\ndescription: Single line summary.\n---\n\n"
+        + ("## Section\ndescription: body note\n---\n" * 28_000)
+    )
+    assert len(yaml_1m) > 950_000
+    assert _assert_under_ms(lambda: _has_multiline_yaml_description(yaml_1m)) is False
+    assert _has_multiline_yaml_description("  ---\r\ndescription: |\r\n  multi\r\n---\r\n")
+    assert _has_multiline_yaml_description("---\rdescription:\r---\r")
+    assert _has_multiline_yaml_description("---\ndescription: line1\n\n  indented\n---\n")
+
+    # 4. ROOT_TRACE_WORKFLOW_PAIR_RE forward window & FIXED_GENERIC_ROOT_RE scaling.
+    wf_600k = (
+        "".join(
+            f'with neatlogs.trace("Step {i % 89} check", kind="TASK"):\n    pass\n'
+            for i in range(9500)
+        )
+        + '\nroot.set_attribute("neatlogs.workflow.name", "support_bot")\n'
+    )
+    assert _assert_under_ms(lambda: grade_output_hygiene(wf_600k)) == []
+    exact_240 = 'with neatlogs.trace("my_wf"):' + ("x" * 238) + '"neatlogs.workflow.name": "my_wf"'
+    over_240 = 'with neatlogs.trace("my_wf"):' + ("x" * 239) + '"neatlogs.workflow.name": "my_wf"'
+    assert _search_root_trace_workflow_pair(exact_240) is not None
+    assert _search_root_trace_workflow_pair(over_240) is None
+    assert ROOT_TRACE_WORKFLOW_PAIR_RE.search(exact_240) is not None
+    assert ROOT_TRACE_WORKFLOW_PAIR_RE.search(over_240) is None
+
+    # 5. ESCAPING_LINK_RE skips full CommonMark link parsing when `../` is only in shell/prose.
+    links_600k = (
+        "```bash\ncd ../service && ls ../shared\n```\n"
+        + ("See [guide](https://docs.neatlogs.com/traces) and [ref](references/a.md).\n" * 8500)
+    )
+
+    def _forbid_inline_scan(_text: str) -> tuple[str, ...]:
+        raise AssertionError("_scan_inline_markdown_links must not run when no link target has ../")
+
+    monkeypatch.setattr(VALIDATOR, "_scan_inline_markdown_links", _forbid_inline_scan)
+    assert _assert_under_ms(lambda: ESCAPING_LINK_RE.findall(links_600k)) == []

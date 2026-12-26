@@ -4,6 +4,7 @@ import ast
 import json
 import re
 import sys
+import time
 from pathlib import Path
 
 _TESTS_DIR = Path(__file__).resolve().parent
@@ -117,67 +118,82 @@ def _validate_plugin_skill_cli_table(label: str, text: str) -> tuple[int, list[s
     return len(rows), errors
 
 
+_ARGV_SECRET_ENV_KEYS: tuple[str, ...] = (
+    "NEATLOGS_INGEST_KEY",
+    "NEATLOGS_API_KEY",
+    "NEATLOGS_TOKEN",
+)
+_NON_LF_SPLITLINES_CHARS: tuple[str, ...] = (
+    "\r",
+    "\x0b",
+    "\x0c",
+    "\x1c",
+    "\x1d",
+    "\x1e",
+    "\x85",
+    "\u2028",
+    "\u2029",
+)
+_DEFAULT_ALLOWED_PLUGIN_CLI_FLAGS: frozenset[str] = frozenset(ALLOWED_PLUGIN_CLI_FLAGS)
+_PLUGIN_SPAN_MEMO_MAX_CHARS = 256
+_PLUGIN_SPAN_MEMO_MAX_ENTRIES = 4096
+_PLUGIN_SPAN_MEMO: dict[str, tuple[str, ...]] = {}
+_PLUGIN_SPAN_MEMO_STATE: tuple[object, ...] | None = None
+
+
 def _find_argv_secret_headers(text: str) -> list[str]:
-    if "NEATLOGS_" not in text:
+    if "$" not in text or (
+        "NEATLOGS_INGEST_KEY" not in text
+        and "NEATLOGS_API_KEY" not in text
+        and "NEATLOGS_TOKEN" not in text
+    ):
         return []
+    if "-H" not in text and "--header" not in text:
+        return []
+
+    has_non_lf = any(ch in text for ch in _NON_LF_SPLITLINES_CHARS)
     findings: list[str] = []
-    for line in text.splitlines():
-        if "NEATLOGS_" in line and ("-H" in line or "--header" in line):
-            for match in ARGV_SECRET_HEADER_RE.finditer(line):
-                findings.append(match.group(0).strip())
+    n = len(text)
+    pos = 0
+    while pos < n:
+        hit = -1
+        for key in _ARGV_SECRET_ENV_KEYS:
+            idx = text.find(key, pos)
+            if idx != -1 and (hit == -1 or idx < hit):
+                hit = idx
+        if hit == -1:
+            break
+        nl_b = text.rfind("\n", pos, hit)
+        line_start = pos if nl_b == -1 else nl_b + 1
+        nl_a = text.find("\n", hit + 14)
+        line_end = n if nl_a == -1 else nl_a
+        chunk = text[line_start:line_end]
+        sublines = chunk.splitlines() if has_non_lf else (chunk,)
+        for line in sublines:
+            if (
+                "$" in line
+                and "NEATLOGS_" in line
+                and ("-H" in line or "--header" in line)
+            ):
+                for match in ARGV_SECRET_HEADER_RE.finditer(line):
+                    findings.append(match.group(0).strip())
+        pos = n if nl_a == -1 else nl_a + 1
     return findings
 
 
-def _find_unshipped_plugin_cli_usage(text: str) -> list[str]:
-    """Check plugin markdown against neatlogs-cli@0.4.0 commands, `api run`, and inline `--flag` tokens."""
-    findings: list[str] = []
-    seen: set[str] = set()
+def _classify_plugin_inline_span(raw_span: str) -> tuple[str, ...]:
+    cacheable = len(raw_span) <= _PLUGIN_SPAN_MEMO_MAX_CHARS
+    if cacheable:
+        cached = _PLUGIN_SPAN_MEMO.get(raw_span)
+        if cached is not None:
+            return cached
 
-    def _record(detail: str) -> None:
-        if detail not in seen:
-            seen.add(detail)
-            findings.append(detail)
-
-    for detail in VALIDATOR.find_disallowed_cli_040_commands(text):
-        _record(detail)
-
-    for block in VALIDATOR.CLI_SHELL_FENCE_RE.finditer(text):
-        if block.group(1).lower() not in VALIDATOR.CLI_SHELL_LANGS:
-            continue
-        for raw_line in block.group(2).splitlines():
-            stripped = raw_line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            if "api" in stripped and API_RUN_RE.search(stripped):
-                _record(f"api run (in `{stripped}`)")
-
-    stripped_text = VALIDATOR._strip_fenced_code_blocks(text)
-    line_start = 0
-    prev_end = 0
-    prev_prev_end = 0
-    last_pos = 0
-    shipped_groups = VALIDATOR.SHIPPED_CLI_040_GROUPS
-    shipped_prefixes = VALIDATOR.SHIPPED_CLI_040_PREFIXES
-    shipped_commands = VALIDATOR.SHIPPED_CLI_040_COMMANDS
-    flag_re_fullmatch = VALIDATOR.CLI_FLAG_TOKEN_RE.fullmatch
-
-    for match in INLINE_SPAN_RE.finditer(stripped_text):
-        m_start = match.start()
-        m_end = match.end()
-        nl = stripped_text.rfind("\n", last_pos, m_start)
-        if nl != -1:
-            line_start = nl + 1
-            prev_end = line_start
-            prev_prev_end = line_start
-        window_start = max(line_start, prev_prev_end - 32)
-        prev_prev_end = prev_end
-        prev_end = m_end
-        last_pos = m_end
-
-        inner = match.group(1).strip()
-        if not inner:
-            continue
-
+    inner = raw_span.strip()
+    if not inner:
+        res: tuple[str, ...] = ()
+    else:
+        shipped_groups = VALIDATOR.SHIPPED_CLI_040_GROUPS
+        flag_re_fullmatch = VALIDATOR.CLI_FLAG_TOKEN_RE.fullmatch
         if (
             " " not in inner
             and "\t" not in inner
@@ -191,80 +207,206 @@ def _find_unshipped_plugin_cli_usage(text: str) -> list[str]:
                 or inner.startswith("--")
                 or inner in shipped_groups
             )
-            if not is_flag_or_cli_span:
-                continue
-            if INLINE_NEGATION_RE.search(stripped_text, window_start, m_start):
-                continue
-            if inner.startswith("-"):
+            if is_flag_or_cli_span and inner.startswith("-"):
                 flag = inner.split("=", 1)[0].rstrip(".,;)]}")
                 if flag_re_fullmatch(flag) and flag not in ALLOWED_PLUGIN_CLI_FLAGS:
-                    _record(f"unshipped flag {flag!r} in `{inner}`")
-            continue
-
-        cleaned = VALIDATOR._strip_shell_env_prefix(inner)
-        tokens = SHELL_TOK_RE.findall(cleaned)
-        if not tokens:
-            continue
-
-        has_api_run = "api" in cleaned and bool(API_RUN_RE.search(cleaned))
-        tok0 = tokens[0]
-        is_neatlogs_span = tok0 in ("neatlogs", "neatlogs-cli") or (
-            tok0 == "npx" and len(tokens) > 1 and tokens[1].startswith("neatlogs-cli")
-        )
-        is_flag_or_cli_span = (
-            is_neatlogs_span
-            or tok0.startswith("--")
-            or tok0 in shipped_groups
-        )
-        if not has_api_run and not is_flag_or_cli_span:
-            continue
-
-        if INLINE_NEGATION_RE.search(stripped_text, window_start, m_start):
-            continue
-
-        # Catch unshipped `api run` in prose (validator treats `run` as `<operationId>`).
-        if has_api_run:
-            _record(f"api run (in `{inner}`)")
-
-        if not is_flag_or_cli_span:
-            continue
-
-        if (
-            not is_neatlogs_span
-            and tok0 in shipped_groups
-            and len(tokens) >= 2
-            and SUBCMD_WORD_RE.fullmatch(tokens[1])
-        ):
-            subcmd_toks: list[str] = []
-            for tok in tokens:
-                if tok.startswith("-") or VALIDATOR._is_cli_placeholder(tok):
-                    break
-                if SUBCMD_WORD_RE.fullmatch(tok):
-                    subcmd_toks.append(tok)
+                    res = (f"unshipped flag {flag!r} in `{inner}`",)
                 else:
-                    break
-            has_help = "--help" in tokens or "-h" in tokens
-            if has_help:
-                if " ".join(subcmd_toks) not in shipped_prefixes:
-                    _record(
-                        f"unshipped CLI command {' '.join(subcmd_toks)!r} in `{inner}`"
-                    )
+                    res = ()
             else:
-                matched_cmd = any(
-                    " ".join(subcmd_toks[:k]) in shipped_commands
-                    for k in range(len(subcmd_toks), 1, -1)
+                res = ()
+        else:
+            cleaned = VALIDATOR._strip_shell_env_prefix(inner)
+            tokens = SHELL_TOK_RE.findall(cleaned)
+            if not tokens:
+                res = ()
+            else:
+                has_api_run = "api" in cleaned and bool(API_RUN_RE.search(cleaned))
+                tok0 = tokens[0]
+                is_neatlogs_span = tok0 in ("neatlogs", "neatlogs-cli") or (
+                    tok0 == "npx"
+                    and len(tokens) > 1
+                    and tokens[1].startswith("neatlogs-cli")
                 )
-                if not matched_cmd:
-                    _record(
-                        f"unshipped CLI command {' '.join(subcmd_toks)!r} in `{inner}`"
-                    )
+                is_flag_or_cli_span = (
+                    is_neatlogs_span
+                    or tok0.startswith("--")
+                    or tok0 in shipped_groups
+                )
+                if not has_api_run and not is_flag_or_cli_span:
+                    res = ()
+                else:
+                    acc: list[str] = []
+                    if has_api_run:
+                        acc.append(f"api run (in `{inner}`)")
+                    if is_flag_or_cli_span:
+                        if (
+                            not is_neatlogs_span
+                            and tok0 in shipped_groups
+                            and len(tokens) >= 2
+                            and SUBCMD_WORD_RE.fullmatch(tokens[1])
+                        ):
+                            subcmd_toks: list[str] = []
+                            for tok in tokens:
+                                if tok.startswith("-") or VALIDATOR._is_cli_placeholder(
+                                    tok
+                                ):
+                                    break
+                                if SUBCMD_WORD_RE.fullmatch(tok):
+                                    subcmd_toks.append(tok)
+                                else:
+                                    break
+                            has_help = "--help" in tokens or "-h" in tokens
+                            if has_help:
+                                if (
+                                    " ".join(subcmd_toks)
+                                    not in VALIDATOR.SHIPPED_CLI_040_PREFIXES
+                                ):
+                                    acc.append(
+                                        f"unshipped CLI command {' '.join(subcmd_toks)!r} in `{inner}`"
+                                    )
+                            else:
+                                shipped_commands = VALIDATOR.SHIPPED_CLI_040_COMMANDS
+                                matched_cmd = any(
+                                    " ".join(subcmd_toks[:k]) in shipped_commands
+                                    for k in range(len(subcmd_toks), 1, -1)
+                                )
+                                if not matched_cmd:
+                                    acc.append(
+                                        f"unshipped CLI command {' '.join(subcmd_toks)!r} in `{inner}`"
+                                    )
+                        for tok in tokens:
+                            if not tok.startswith("-"):
+                                continue
+                            flag = tok.split("=", 1)[0].rstrip(".,;)]}")
+                            if (
+                                flag_re_fullmatch(flag)
+                                and flag not in ALLOWED_PLUGIN_CLI_FLAGS
+                            ):
+                                item = f"unshipped flag {flag!r} in `{inner}`"
+                                if item not in acc:
+                                    acc.append(item)
+                    res = tuple(acc)
 
-        for tok in tokens:
-            if not tok.startswith("-"):
+    if cacheable:
+        if len(_PLUGIN_SPAN_MEMO) >= _PLUGIN_SPAN_MEMO_MAX_ENTRIES:
+            _PLUGIN_SPAN_MEMO.clear()
+        _PLUGIN_SPAN_MEMO[raw_span] = res
+    return res
+
+
+def _bound_negation_window_start(
+    stripped_text: str, window_start: int, m_start: int
+) -> int:
+    if m_start - window_start <= 96:
+        return window_start
+    q = m_start
+    for _ in range(2):
+        while q > window_start and stripped_text[q - 1].isspace():
+            q -= 1
+        while q > window_start and not stripped_text[q - 1].isspace():
+            q -= 1
+    while q > window_start and stripped_text[q - 1].isspace():
+        q -= 1
+    bt2 = stripped_text.rfind("`", window_start, m_start)
+    if bt2 == -1 or bt2 < q - 1:
+        return window_start if q <= window_start + 1 else q - 1
+    bt1 = stripped_text.rfind("`", window_start, bt2)
+    if bt1 == -1:
+        return window_start if q <= window_start + 1 else q - 1
+    p = bt1
+    for _ in range(2):
+        while p > window_start and stripped_text[p - 1].isspace():
+            p -= 1
+        while p > window_start and not stripped_text[p - 1].isspace():
+            p -= 1
+    return window_start if p <= window_start + 1 else p - 1
+
+
+def _find_unshipped_plugin_cli_usage(text: str) -> list[str]:
+    """Check plugin markdown against neatlogs-cli@0.4.0 commands, `api run`, and inline `--flag` tokens."""
+    global _PLUGIN_SPAN_MEMO_STATE
+    findings: list[str] = []
+    seen: set[str] = set()
+
+    def _record(detail: str) -> None:
+        if detail not in seen:
+            seen.add(detail)
+            findings.append(detail)
+
+    for detail in VALIDATOR.find_disallowed_cli_040_commands(text):
+        _record(detail)
+
+    if "```" in text and "api" in text:
+        for block in VALIDATOR.CLI_SHELL_FENCE_RE.finditer(text):
+            if block.group(1).lower() not in VALIDATOR.CLI_SHELL_LANGS:
                 continue
-            flag = tok.split("=", 1)[0].rstrip(".,;)]}")
-            if flag_re_fullmatch(flag) and flag not in ALLOWED_PLUGIN_CLI_FLAGS:
-                _record(f"unshipped flag {flag!r} in `{inner}`")
+            body = block.group(2)
+            if "api" not in body:
+                continue
+            for raw_line in body.splitlines():
+                stripped = raw_line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if "api" in stripped and API_RUN_RE.search(stripped):
+                    _record(f"api run (in `{stripped}`)")
+
+    if "`" not in text:
+        return findings
+
+    stripped_text = VALIDATOR._strip_fenced_code_blocks(text)
+    if "`" not in stripped_text:
+        return findings
+
+    flags_key = (
+        _DEFAULT_ALLOWED_PLUGIN_CLI_FLAGS
+        if ALLOWED_PLUGIN_CLI_FLAGS == _DEFAULT_ALLOWED_PLUGIN_CLI_FLAGS
+        else frozenset(ALLOWED_PLUGIN_CLI_FLAGS)
+    )
+    memo_state = (
+        VALIDATOR.SHIPPED_CLI_040_GROUPS,
+        VALIDATOR.SHIPPED_CLI_040_PREFIXES,
+        VALIDATOR.SHIPPED_CLI_040_COMMANDS,
+        VALIDATOR.CLI_FLAG_TOKEN_RE,
+        flags_key,
+    )
+    if memo_state != _PLUGIN_SPAN_MEMO_STATE:
+        _PLUGIN_SPAN_MEMO.clear()
+        _PLUGIN_SPAN_MEMO_STATE = memo_state
+
+    bad_spans: dict[str, tuple[str, ...]] = {}
+    for raw_span in dict.fromkeys(INLINE_SPAN_RE.findall(stripped_text)):
+        details = _classify_plugin_inline_span(raw_span)
+        if details:
+            bad_spans[raw_span] = details
+    if not bad_spans:
+        return findings
+
+    line_start = 0
+    prev_end = 0
+    prev_prev_end = 0
+    last_pos = 0
+    for match in INLINE_SPAN_RE.finditer(stripped_text):
+        m_start = match.start()
+        m_end = match.end()
+        nl = stripped_text.rfind("\n", last_pos, m_start)
+        if nl != -1:
+            line_start = nl + 1
+            prev_end = line_start
+            prev_prev_end = line_start
+        window_start = max(line_start, prev_prev_end - 32)
+        prev_prev_end = prev_end
+        prev_end = m_end
+        last_pos = m_end
+
+        details = bad_spans.get(match.group(1))
+        if details is None:
+            continue
+        eff_start = _bound_negation_window_start(stripped_text, window_start, m_start)
+        if INLINE_NEGATION_RE.search(stripped_text, eff_start, m_start):
+            continue
+        for detail in details:
+            _record(detail)
 
     return findings
 
@@ -803,3 +945,78 @@ def test_guard_helpers_are_able_to_fail_on_reintroduced_regressions() -> None:
         "curl -X POST \"$NEATLOGS_INGEST_URL/v1/trace\" --header 'x-api-key: ${NEATLOGS_API_KEY}' -d '{}'",
     ):
         assert _find_argv_secret_headers(bad_curl), f"Must catch argv secret leak: {bad_curl}"
+
+
+def _assert_under_ms(fn, limit_ms: float = 200.0):
+    best = float("inf")
+    result = None
+    for _ in range(3):
+        t0 = time.perf_counter()
+        result = fn()
+        dt = (time.perf_counter() - t0) * 1000.0
+        if dt < best:
+            best = dt
+        if best < limit_ms:
+            return result
+    raise AssertionError(f"Expected < {limit_ms:.1f} ms (best of 3), got {best:.2f} ms")
+
+
+def test_secret_header_and_plugin_cli_span_memo_scaling_and_parity() -> None:
+    # 1. U-01: 1 MB clean NEATLOGS_* env doc skips splitlines() completely and stays < 200 ms.
+    clean_env_1m = (
+        'export NEATLOGS_CLI_HOST="https://app.neatlogs.com"\n'
+        'export NEATLOGS_PROJECT_ID="proj_0000"\n'
+    ) * 12_000
+    assert len(clean_env_1m) > 1_000_000
+    assert _assert_under_ms(lambda: _find_argv_secret_headers(clean_env_1m)) == []
+
+    mixed_breaks = (
+        clean_env_1m
+        + 'curl -H "x-api-key: $NEATLOGS_TOKEN"\r'
+        + 'curl --header="Authorization: Bearer ${NEATLOGS_API_KEY}"\r\n'
+    )
+    leaks = _find_argv_secret_headers(mixed_breaks)
+    assert len(leaks) == 2
+    assert "$NEATLOGS_TOKEN" in leaks[0] and "${NEATLOGS_API_KEY" in leaks[1]
+
+    # 2. U-02: 550 KB plugin doc with repeated valid inline spans deduplicates via _PLUGIN_SPAN_MEMO.
+    plugin_550k = (
+        "Run `traces list --json`, `traces diagnostics <trace-id>`, `--credential-source profile`, "
+        "and `evaluators preview --request-stdin` to inspect results.\n"
+    ) * 3700
+    assert len(plugin_550k) > 540_000
+    assert _assert_under_ms(lambda: _find_unshipped_plugin_cli_usage(plugin_550k)) == []
+
+    # Long single-line negation window parity with 0, 1, and 2 preceding backticks.
+    long_prefix = "word " * 12_000
+    assert _find_unshipped_plugin_cli_usage(long_prefix + "Use `traces explain`.") == [
+        "unshipped CLI command 'traces explain' in `traces explain`"
+    ]
+    assert _find_unshipped_plugin_cli_usage(long_prefix + "Do not `traces explain`.") == []
+    assert (
+        _find_unshipped_plugin_cli_usage(
+            "See `ping` " + long_prefix + "never `traces inspect` or `traces explain`."
+        )
+        == []
+    )
+    assert _find_unshipped_plugin_cli_usage(
+        "Pair `a` " + long_prefix + "Use `--unshipped-test-flag`."
+    ) == ["unshipped flag '--unshipped-test-flag' in `--unshipped-test-flag`"]
+    assert (
+        _find_unshipped_plugin_cli_usage(
+            "Pair `a` "
+            + long_prefix
+            + "not `--unshipped-a` or bare `--unshipped-b`."
+        )
+        == []
+    )
+
+    # Mutating ALLOWED_PLUGIN_CLI_FLAGS must invalidate _PLUGIN_SPAN_MEMO immediately.
+    ALLOWED_PLUGIN_CLI_FLAGS.add("--temp-allowed-flag")
+    try:
+        assert _find_unshipped_plugin_cli_usage("Pass `--temp-allowed-flag`.") == []
+    finally:
+        ALLOWED_PLUGIN_CLI_FLAGS.remove("--temp-allowed-flag")
+    assert _find_unshipped_plugin_cli_usage("Pass `--temp-allowed-flag`.") == [
+        "unshipped flag '--temp-allowed-flag' in `--temp-allowed-flag`"
+    ]
