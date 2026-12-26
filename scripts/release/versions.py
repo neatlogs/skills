@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 VERSION_GROUPS: dict[str, dict[str, tuple[str, ...]]] = {
@@ -23,8 +24,9 @@ VERSION_GROUPS: dict[str, dict[str, tuple[str, ...]]] = {
 }
 
 
-def _read(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8"))
+def _read(path: Path | str) -> dict:
+    with open(path, "rb") as fh:
+        return json.loads(fh.read())
 
 
 def _values(data: object, keys: tuple[str, ...]) -> list[object]:
@@ -43,8 +45,9 @@ def group_versions(
 ) -> list[tuple[str, object]]:
     """Every (file, version) in the group, one entry per versioned value."""
     found: list[tuple[str, object]] = []
+    root_str = os.fspath(root)
     for relative, keys in VERSION_GROUPS[group].items():
-        data = _read(root / relative)
+        data = _read(os.path.join(root_str, relative))
         if payloads is not None:
             payloads[relative] = data
         for value in _values(data, keys):
