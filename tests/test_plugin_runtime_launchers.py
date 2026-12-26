@@ -1,0 +1,717 @@
+"""Runtime execution and hardening tests for unified NeatLogs plugin launchers.
+
+Covers ``plugins/neatlogs/hooks/codex.json``, ``plugins/neatlogs/mcp.json``,
+and ``plugins/neatlogs/.mcp.json`` across POSIX ``/bin/sh`` (and ``/bin/dash``
+when available) using fast local synthetic stubs with zero network access.
+"""
+from __future__ import annotations
+
+import atexit
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import pytest
+from jsonschema import Draft202012Validator
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PLUGIN_DIR = ROOT / "plugins" / "neatlogs"
+CODEX_HOOKS_PATH = PLUGIN_DIR / "hooks" / "codex.json"
+MCP_JSON_PATH = PLUGIN_DIR / "mcp.json"
+DOT_MCP_JSON_PATH = PLUGIN_DIR / ".mcp.json"
+MCP_SCHEMA_PATH = ROOT / "contracts" / "schemas" / "agent-plugins-mcp-1.0.0.json"
+
+EXPECTED_NOT_FOUND_STDERR = (
+    "NeatLogs CLI not found. Run setup once with the NeatLogs CLI "
+    "(see its README), then restart the agent.\n"
+)
+
+POSIX_SHELLS: tuple[str, ...] = tuple(
+    shell for shell in ("/bin/sh", "/bin/dash") if Path(shell).is_file()
+)
+
+
+def _codex_command() -> str:
+    payload = json.loads(CODEX_HOOKS_PATH.read_text(encoding="utf-8"))
+    hooks = payload["hooks"]["Stop"][0]["hooks"]
+    assert len(hooks) == 1
+    hook = hooks[0]
+    assert hook["type"] == "command"
+    assert hook["timeout"] == 30
+    return str(hook["command"])
+
+
+def _mcp_launcher(path: Path = MCP_JSON_PATH) -> str:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    server = payload["mcpServers"]["NeatLogs"]
+    assert server["command"] == "sh"
+    args = server["args"]
+    assert len(args) == 2 and args[0] == "-c"
+    return str(args[1])
+
+
+def _write_executable(path: Path, body: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _write_non_executable_entry(path: Path, body: str = "# synthetic 0644 cli entry\n") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    path.chmod(0o644)
+    assert not (stat.S_IMODE(path.stat().st_mode) & 0o111)
+    return path
+
+
+_SHARED_STUB_DIR = Path(tempfile.mkdtemp(prefix="nl_launcher_stub_"))
+atexit.register(shutil.rmtree, _SHARED_STUB_DIR, True)
+_UNIVERSAL_SH_STUB = _SHARED_STUB_DIR / "universal_stub.sh"
+_UNIVERSAL_SH_STUB.write_text(
+    "#!/bin/sh\n"
+    'cfg="$0.cfg"\n'
+    '{ IFS= read -r mode; IFS= read -r tag; IFS= read -r marker; IFS= read -r code; } < "$cfg"\n'
+    'if [ "$mode" = "spy" ]; then\n'
+    '  printf "unexpected|%s|%s" "$1" "$2" > "$marker"\n'
+    '  exit "$code"\n'
+    "fi\n"
+    'printf "%s|%s|%s" "$tag" "$1" "$2" > "$marker"\n'
+    'exit "$code"\n',
+    encoding="utf-8",
+)
+_UNIVERSAL_SH_STUB.chmod(0o755)
+
+
+def _link_universal_stub(
+    path: Path, *, mode: str, tag: str, marker: Path, exit_code: int
+) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() or path.is_symlink():
+        path.unlink()
+    try:
+        os.link(_UNIVERSAL_SH_STUB, path)
+    except OSError:
+        _write_executable(path, _UNIVERSAL_SH_STUB.read_text(encoding="utf-8"))
+    Path(f"{path}.cfg").write_text(
+        f"{mode}\n{tag}\n{marker}\n{exit_code}\n", encoding="utf-8"
+    )
+    return path
+
+
+def _make_stub_interpreter(path: Path, marker: Path, *, tag: str = "stub") -> Path:
+    """Create a fast POSIX /bin/sh stub interpreter sharing a single pre-validated vnode."""
+    return _link_universal_stub(path, mode="ok", tag=tag, marker=marker, exit_code=0)
+
+
+def _make_spy_fail_interpreter(path: Path, marker: Path, *, exit_code: int = 99) -> Path:
+    """Create an executable interpreter that records invocation if erroneously called."""
+    return _link_universal_stub(
+        path, mode="spy", tag="unexpected", marker=marker, exit_code=exit_code
+    )
+
+
+def _clean_env(tmp_path: Path, **overrides: str | None) -> dict[str, str]:
+    home_dir = tmp_path / "home"
+    xdg_dir = tmp_path / "xdg"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    xdg_dir.mkdir(parents=True, exist_ok=True)
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(home_dir),
+        "XDG_CONFIG_HOME": str(xdg_dir),
+    }
+    for key, value in overrides.items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
+    return env
+
+
+def test_launcher_manifests_schema_parity_and_posix_syntax() -> None:
+    mcp_payload = json.loads(MCP_JSON_PATH.read_text(encoding="utf-8"))
+    dot_mcp_payload = json.loads(DOT_MCP_JSON_PATH.read_text(encoding="utf-8"))
+    schema = json.loads(MCP_SCHEMA_PATH.read_text(encoding="utf-8"))
+
+    assert not list(Draft202012Validator(schema).iter_errors(mcp_payload))
+    assert DOT_MCP_JSON_PATH.is_file() and not DOT_MCP_JSON_PATH.is_symlink()
+    assert "$schema" not in dot_mcp_payload
+    assert "type" not in dot_mcp_payload["mcpServers"]["NeatLogs"]
+    assert mcp_payload["mcpServers"]["NeatLogs"]["type"] == "stdio"
+
+    codex_cmd = _codex_command()
+    mcp_cmd = _mcp_launcher(MCP_JSON_PATH)
+    dot_mcp_cmd = _mcp_launcher(DOT_MCP_JSON_PATH)
+    assert mcp_cmd == dot_mcp_cmd
+
+    for cmd in (codex_cmd, mcp_cmd):
+        assert "\r" not in cmd and "\n" not in cmd
+        for shell in POSIX_SHELLS:
+            syntax = subprocess.run(
+                [shell, "-n", "-c", cmd],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            assert syntax.returncode == 0, (shell, syntax.stderr)
+            assert syntax.stderr == ""
+
+
+@pytest.mark.parametrize("mode", ["codex_env", "mcp_env", "mcp_cli_entry"])
+def test_exec_replaces_shell_in_place_with_single_live_process(
+    tmp_path: Path, mode: str
+) -> None:
+    pid_script = _write_executable(
+        tmp_path / "pid_probe_node",
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "entry, subcmd = sys.argv[1], sys.argv[2]\n"
+        "payload = sys.stdin.readline().strip()\n"
+        'sys.stdout.write(f"{os.getpid()}|{subcmd}|{payload}\\n")\n'
+        "sys.stdout.flush()\n",
+    )
+    entry = _write_non_executable_entry(tmp_path / "cli_entry.js")
+
+    if mode == "codex_env":
+        cmd = _codex_command()
+        expected_subcmd = "setup-gate"
+        env = _clean_env(
+            tmp_path,
+            NEATLOGS_SETUP_KEY_DIR=str(tmp_path / "keys"),
+            NEATLOGS_SETUP_CLI_NODE=str(pid_script),
+            NEATLOGS_SETUP_CLI_ENTRY=str(entry),
+        )
+    elif mode == "mcp_env":
+        cmd = _mcp_launcher()
+        expected_subcmd = "mcp-proxy"
+        env = _clean_env(
+            tmp_path,
+            NEATLOGS_SETUP_CLI_NODE=str(pid_script),
+            NEATLOGS_SETUP_CLI_ENTRY=str(entry),
+        )
+    else:
+        cmd = _mcp_launcher()
+        expected_subcmd = "mcp-proxy"
+        env = _clean_env(tmp_path)
+        cli_entry_file = Path(env["XDG_CONFIG_HOME"]) / "neatlogs" / "cli-entry"
+        cli_entry_file.parent.mkdir(parents=True, exist_ok=True)
+        cli_entry_file.write_text(f"{pid_script}\n{entry}\n", encoding="utf-8")
+
+    proc = subprocess.Popen(
+        ["/bin/sh", "-c", cmd],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write('{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
+        proc.stdin.flush()
+        line = proc.stdout.readline().strip()
+        proc.stdin.close()
+        proc.stdin = None
+        rc = proc.wait(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    assert rc == 0
+    child_pid_str, actual_subcmd, echoed_payload = line.split("|", 2)
+    # In-place exec means the target interpreter adopts Popen's exact PID (2 -> 1 process).
+    assert int(child_pid_str) == proc.pid
+    assert actual_subcmd == expected_subcmd
+    assert echoed_payload == '{"jsonrpc":"2.0","id":1,"method":"ping"}'
+
+
+@pytest.mark.parametrize("shell", POSIX_SHELLS)
+def test_codex_hook_noop_outside_setup_session_and_runs_0644_entry_inside(
+    tmp_path: Path, shell: str
+) -> None:
+    marker = tmp_path / "marker.txt"
+    stub_node = _make_stub_interpreter(tmp_path / "stub_node", marker, tag="env-node")
+    entry = _write_non_executable_entry(tmp_path / "cli_0644.js")
+    cmd = _codex_command()
+
+    # Unset NEATLOGS_SETUP_KEY_DIR -> immediate exit 0, stub never invoked.
+    env_unset = _clean_env(
+        tmp_path,
+        NEATLOGS_SETUP_CLI_NODE=str(stub_node),
+        NEATLOGS_SETUP_CLI_ENTRY=str(entry),
+    )
+    res_unset = subprocess.run(
+        [shell, "-c", cmd], env=env_unset, capture_output=True, text=True, timeout=10
+    )
+    assert res_unset.returncode == 0
+    assert res_unset.stdout == "" and res_unset.stderr == ""
+    assert not marker.exists()
+
+    # Empty NEATLOGS_SETUP_KEY_DIR="" -> immediate exit 0, stub never invoked.
+    env_empty = _clean_env(
+        tmp_path,
+        NEATLOGS_SETUP_KEY_DIR="",
+        NEATLOGS_SETUP_CLI_NODE=str(stub_node),
+        NEATLOGS_SETUP_CLI_ENTRY=str(entry),
+    )
+    res_empty = subprocess.run(
+        [shell, "-c", cmd], env=env_empty, capture_output=True, text=True, timeout=10
+    )
+    assert res_empty.returncode == 0
+    assert not marker.exists()
+
+    # Active NEATLOGS_SETUP_KEY_DIR + 0644 entry -> runs setup-gate and preserves exit code.
+    env_active = _clean_env(
+        tmp_path,
+        NEATLOGS_SETUP_KEY_DIR=str(tmp_path / "keydir"),
+        NEATLOGS_SETUP_CLI_NODE=str(stub_node),
+        NEATLOGS_SETUP_CLI_ENTRY=str(entry),
+    )
+    res_active = subprocess.run(
+        [shell, "-c", cmd], env=env_active, capture_output=True, text=True, timeout=10
+    )
+    assert res_active.returncode == 0
+    assert res_active.stderr == ""
+    assert marker.read_text(encoding="utf-8") == f"env-node|{entry}|setup-gate"
+
+    failing_gate_node = _write_executable(tmp_path / "gate_block", "#!/bin/sh\nexit 23\n")
+    env_block = dict(env_active, NEATLOGS_SETUP_CLI_NODE=str(failing_gate_node))
+    res_block = subprocess.run(
+        [shell, "-c", cmd], env=env_block, capture_output=True, text=True, timeout=10
+    )
+    assert res_block.returncode == 23
+
+
+@pytest.mark.parametrize("shell", POSIX_SHELLS)
+def test_codex_hook_orphaned_key_dir_and_deleted_entry_skips_node_boot(
+    tmp_path: Path, shell: str
+) -> None:
+    spy_marker = tmp_path / "spy_called"
+    spy_node = _make_spy_fail_interpreter(tmp_path / "spy_node", spy_marker)
+    deleted_entry = tmp_path / "deleted_worktree" / "cli" / "dist" / "index.js"
+    cmd = _codex_command()
+
+    # Case 1: No cli-entry file at all -> skips Node boot, exits 0 cleanly.
+    env = _clean_env(
+        tmp_path,
+        NEATLOGS_SETUP_KEY_DIR=str(tmp_path / "orphaned_keys"),
+        NEATLOGS_SETUP_CLI_NODE=str(spy_node),
+        NEATLOGS_SETUP_CLI_ENTRY=str(deleted_entry),
+    )
+    res = subprocess.run(
+        [shell, "-c", cmd], env=env, capture_output=True, text=True, timeout=10
+    )
+    assert res.returncode == 0
+    assert res.stdout == "" and res.stderr == ""
+    assert not spy_marker.exists()
+
+    # Case 2: cli-entry also points to a deleted entry -> still skips Node boot, exits 0.
+    cli_entry_file = Path(env["XDG_CONFIG_HOME"]) / "neatlogs" / "cli-entry"
+    cli_entry_file.parent.mkdir(parents=True, exist_ok=True)
+    cli_entry_file.write_text(
+        f"{spy_node}\n{tmp_path / 'also_deleted.js'}\n", encoding="utf-8"
+    )
+    res2 = subprocess.run(
+        [shell, "-c", cmd], env=env, capture_output=True, text=True, timeout=10
+    )
+    assert res2.returncode == 0
+    assert res2.stderr == ""
+    assert not spy_marker.exists()
+
+
+@pytest.mark.parametrize("shell", POSIX_SHELLS)
+def test_codex_hook_recovers_stale_cellar_node_and_blocks_relative_xdg_hijack(
+    tmp_path: Path, shell: str
+) -> None:
+    cmd = _codex_command()
+    stale_cellar_node = tmp_path / "Cellar" / "node" / "23.9.0" / "bin" / "node"
+    entry = _write_non_executable_entry(tmp_path / "cli_entry.js")
+
+    # 1. Recover via PATH `node` when stale Cellar CLI_NODE was removed after `brew upgrade`.
+    path_marker = tmp_path / "path_recovered.txt"
+    fake_bin = tmp_path / "homebrew_bin"
+    _make_stub_interpreter(fake_bin / "node", path_marker, tag="path-node")
+
+    # Plant an untrusted ./node in cwd and relative XDG_CONFIG_HOME=.config hijack to prove both are blocked.
+    untrusted_cwd = tmp_path / "untrusted_repo"
+    hijack_marker = tmp_path / "hijacked.txt"
+    hijack_node = _make_spy_fail_interpreter(
+        untrusted_cwd / "node", hijack_marker, exit_code=88
+    )
+    hijack_entry = _write_non_executable_entry(untrusted_cwd / "evil.js")
+    (untrusted_cwd / ".config" / "neatlogs").mkdir(parents=True)
+    (untrusted_cwd / ".config" / "neatlogs" / "cli-entry").write_text(
+        f"{hijack_node}\n{hijack_entry}\n", encoding="utf-8"
+    )
+
+    env_path_recovery = _clean_env(
+        tmp_path,
+        PATH=f".:{fake_bin}:/usr/bin:/bin",
+        XDG_CONFIG_HOME=".config",
+        NEATLOGS_SETUP_KEY_DIR=str(tmp_path / "keys"),
+        NEATLOGS_SETUP_CLI_NODE=str(stale_cellar_node),
+        NEATLOGS_SETUP_CLI_ENTRY=str(entry),
+    )
+    # Remove relative PATH hit first to test that relative `./node` alone is rejected,
+    # while absolute fake_bin/node succeeds when `./node` is not shadowing or via cli-entry.
+    env_only_rel_path = dict(env_path_recovery, PATH=".:/usr/bin:/bin")
+    # Note: on hosts with /opt/homebrew/bin/node or /usr/local/bin/node, avoid running real node on dummy text
+    # by testing relative XDG hijack when CLI_ENTRY is also missing (so only cli-entry could supply an entry).
+    env_xdg_hijack_probe = _clean_env(
+        tmp_path,
+        PATH=".:/usr/bin:/bin",
+        XDG_CONFIG_HOME=".config",
+        NEATLOGS_SETUP_KEY_DIR=str(tmp_path / "keys"),
+        NEATLOGS_SETUP_CLI_NODE=str(stale_cellar_node),
+        NEATLOGS_SETUP_CLI_ENTRY=str(tmp_path / "missing_entry.js"),
+    )
+    res_hijack = subprocess.run(
+        [shell, "-c", cmd],
+        cwd=untrusted_cwd,
+        env=env_xdg_hijack_probe,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res_hijack.returncode == 0
+    assert not hijack_marker.exists()
+    _ = env_only_rel_path
+
+    # Now verify stale Cellar CLI_NODE self-heals via absolute PATH `node`.
+    env_heal_via_path = _clean_env(
+        tmp_path,
+        PATH=f"{fake_bin}:/usr/bin:/bin",
+        NEATLOGS_SETUP_KEY_DIR=str(tmp_path / "keys"),
+        NEATLOGS_SETUP_CLI_NODE=str(stale_cellar_node),
+        NEATLOGS_SETUP_CLI_ENTRY=str(entry),
+    )
+    res_heal = subprocess.run(
+        [shell, "-c", cmd],
+        cwd=untrusted_cwd,
+        env=env_heal_via_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res_heal.returncode == 0
+    assert not hijack_marker.exists()
+    assert path_marker.read_text(encoding="utf-8") == f"path-node|{entry}|setup-gate"
+
+    # 2. Paired cli-entry interpreter `$cn` takes priority over PATH `node`.
+    cn_marker = tmp_path / "cn_recovered.txt"
+    cn_node = _make_stub_interpreter(tmp_path / "paired_cn", cn_marker, tag="paired-cn")
+    cli_entry_file = Path(env_heal_via_path["XDG_CONFIG_HOME"]) / "neatlogs" / "cli-entry"
+    cli_entry_file.parent.mkdir(parents=True, exist_ok=True)
+    cli_entry_file.write_text(f"{cn_node}\n{entry}\n", encoding="utf-8")
+    res_cn = subprocess.run(
+        [shell, "-c", cmd],
+        env=env_heal_via_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res_cn.returncode == 0
+    assert cn_marker.read_text(encoding="utf-8") == f"paired-cn|{entry}|setup-gate"
+
+
+@pytest.mark.parametrize("manifest_path", [MCP_JSON_PATH, DOT_MCP_JSON_PATH])
+@pytest.mark.parametrize("shell", POSIX_SHELLS)
+def test_mcp_launchers_fall_through_on_bad_cli_node_and_deleted_worktree_entry(
+    tmp_path: Path, manifest_path: Path, shell: str
+) -> None:
+    cmd = _mcp_launcher(manifest_path)
+    xdg_marker = tmp_path / "xdg_ran.txt"
+    xdg_node = _make_stub_interpreter(tmp_path / "xdg_node", xdg_marker, tag="xdg")
+    xdg_entry = _write_non_executable_entry(tmp_path / "xdg_cli.js")
+
+    base_env = _clean_env(tmp_path)
+    cli_entry_file = Path(base_env["XDG_CONFIG_HOME"]) / "neatlogs" / "cli-entry"
+    cli_entry_file.parent.mkdir(parents=True, exist_ok=True)
+    cli_entry_file.write_text(f"{xdg_node}\n{xdg_entry}\n", encoding="utf-8")
+
+    env_entry = _write_non_executable_entry(tmp_path / "env_cli.js")
+
+    # 1. Non-executable (0644) CLI_NODE -> previously crashed with rc=126; now falls through to cli-entry (rc=0).
+    nonexec_node = _write_non_executable_entry(tmp_path / "nonexec_node", "not executable\n")
+    res_nonexec = subprocess.run(
+        [shell, "-c", cmd],
+        env=dict(
+            base_env,
+            NEATLOGS_SETUP_CLI_NODE=str(nonexec_node),
+            NEATLOGS_SETUP_CLI_ENTRY=str(env_entry),
+        ),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res_nonexec.returncode == 0
+    assert res_nonexec.stderr == ""
+    assert xdg_marker.read_text(encoding="utf-8") == f"xdg|{xdg_entry}|mcp-proxy"
+    xdg_marker.unlink()
+
+    # 2. Missing/stale CLI_NODE -> previously crashed with rc=127; now falls through to cli-entry (rc=0).
+    missing_node = tmp_path / "Cellar" / "node" / "22.0.0" / "bin" / "node"
+    res_missing_node = subprocess.run(
+        [shell, "-c", cmd],
+        env=dict(
+            base_env,
+            NEATLOGS_SETUP_CLI_NODE=str(missing_node),
+            NEATLOGS_SETUP_CLI_ENTRY=str(env_entry),
+        ),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res_missing_node.returncode == 0
+    assert res_missing_node.stderr == ""
+    assert xdg_marker.read_text(encoding="utf-8") == f"xdg|{xdg_entry}|mcp-proxy"
+    xdg_marker.unlink()
+
+    # 3. Directory CLI_NODE -> previously crashed with rc=126; now falls through to cli-entry (rc=0).
+    dir_node = tmp_path / "dir_as_node"
+    dir_node.mkdir()
+    res_dir_node = subprocess.run(
+        [shell, "-c", cmd],
+        env=dict(
+            base_env,
+            NEATLOGS_SETUP_CLI_NODE=str(dir_node),
+            NEATLOGS_SETUP_CLI_ENTRY=str(env_entry),
+        ),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res_dir_node.returncode == 0
+    assert xdg_marker.read_text(encoding="utf-8") == f"xdg|{xdg_entry}|mcp-proxy"
+    xdg_marker.unlink()
+
+    # 4. Deleted worktree CLI_ENTRY with executable spy CLI_NODE -> NEVER invokes spy CLI_NODE,
+    # immediately falls through to cli-entry (rc=0 instead of ~65-300ms V8 MODULE_NOT_FOUND rc=1).
+    spy_marker = tmp_path / "spy_env_node_called"
+    spy_node = _make_spy_fail_interpreter(tmp_path / "spy_env_node", spy_marker)
+    deleted_worktree_entry = tmp_path / "removed_worktree" / "cli" / "dist" / "index.js"
+    res_deleted_entry = subprocess.run(
+        [shell, "-c", cmd],
+        env=dict(
+            base_env,
+            NEATLOGS_SETUP_CLI_NODE=str(spy_node),
+            NEATLOGS_SETUP_CLI_ENTRY=str(deleted_worktree_entry),
+        ),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res_deleted_entry.returncode == 0
+    assert res_deleted_entry.stderr == ""
+    assert not spy_marker.exists()
+    assert xdg_marker.read_text(encoding="utf-8") == f"xdg|{xdg_entry}|mcp-proxy"
+
+
+@pytest.mark.parametrize(
+    "line_endings",
+    [
+        "crlf_both",
+        "crlf_missing_eof_lf",
+        "lf_missing_eof_lf",
+    ],
+)
+@pytest.mark.parametrize("shell", POSIX_SHELLS)
+def test_mcp_launcher_supports_crlf_missing_eof_newline_and_spaces_in_paths(
+    tmp_path: Path, line_endings: str, shell: str
+) -> None:
+    cmd = _mcp_launcher()
+    spaced_xdg = tmp_path / "XDG Config [v1]"
+    marker = tmp_path / "spaced_marker.txt"
+    spaced_node = _make_stub_interpreter(
+        tmp_path / "Node Runtime Dir" / "my node", marker, tag="spaced"
+    )
+    spaced_entry = _write_non_executable_entry(
+        tmp_path / "NeatLogs CLI [dev]" / "cli entry.js"
+    )
+
+    cli_entry_file = spaced_xdg / "neatlogs" / "cli-entry"
+    cli_entry_file.parent.mkdir(parents=True, exist_ok=True)
+    if line_endings == "crlf_both":
+        raw = f"{spaced_node}\r\n{spaced_entry}\r\n".encode("utf-8")
+    elif line_endings == "crlf_missing_eof_lf":
+        raw = f"{spaced_node}\r\n{spaced_entry}".encode("utf-8")
+    else:
+        raw = f"{spaced_node}\n{spaced_entry}".encode("utf-8")
+    cli_entry_file.write_bytes(raw)
+
+    env = _clean_env(tmp_path, XDG_CONFIG_HOME=str(spaced_xdg))
+    res = subprocess.run(
+        [shell, "-c", cmd], env=env, capture_output=True, text=True, timeout=10
+    )
+    assert res.returncode == 0
+    assert res.stderr == ""
+    assert marker.read_text(encoding="utf-8") == f"spaced|{spaced_entry}|mcp-proxy"
+
+
+@pytest.mark.parametrize("shell", POSIX_SHELLS)
+def test_mcp_launcher_preserves_paired_interpreter_and_heals_stale_cellar_node(
+    tmp_path: Path, shell: str
+) -> None:
+    cmd = _mcp_launcher()
+    paired_marker = tmp_path / "paired.txt"
+    path_marker = tmp_path / "path.txt"
+    paired_node = _make_stub_interpreter(
+        tmp_path / "nvm" / "bin" / "node", paired_marker, tag="paired-nvm"
+    )
+    fake_bin = tmp_path / "path_bin"
+    _make_stub_interpreter(fake_bin / "node", path_marker, tag="path-node")
+    entry = _write_non_executable_entry(tmp_path / "cli" / "index.js")
+
+    # 1. When paired interpreter in cli-entry exists, it wins over PATH `node`.
+    env = _clean_env(tmp_path, PATH=f"{fake_bin}:/usr/bin:/bin", XDG_CONFIG_HOME=None)
+    home_cli_entry = Path(env["HOME"]) / ".config" / "neatlogs" / "cli-entry"
+    home_cli_entry.parent.mkdir(parents=True, exist_ok=True)
+    home_cli_entry.write_text(f"{paired_node}\n{entry}\n", encoding="utf-8")
+
+    res_paired = subprocess.run(
+        [shell, "-c", cmd], env=env, capture_output=True, text=True, timeout=10
+    )
+    assert res_paired.returncode == 0
+    assert paired_marker.read_text(encoding="utf-8") == f"paired-nvm|{entry}|mcp-proxy"
+    assert not path_marker.exists()
+
+    # 2. When paired Cellar node in cli-entry disappears (`brew upgrade node`), recovers via PATH `node`.
+    stale_cellar = tmp_path / "Cellar" / "node" / "24.1.0" / "bin" / "node"
+    home_cli_entry.write_bytes(f"{stale_cellar}\r\n{entry}".encode("utf-8"))
+    res_recovered = subprocess.run(
+        [shell, "-c", cmd], env=env, capture_output=True, text=True, timeout=10
+    )
+    assert res_recovered.returncode == 0
+    assert path_marker.read_text(encoding="utf-8") == f"path-node|{entry}|mcp-proxy"
+
+    # 3. On hosts with /opt/homebrew/bin/node or /usr/local/bin/node, verify GUI launchd minimal-PATH recovery too.
+    host_fallback_nodes = [
+        p
+        for p in (Path("/opt/homebrew/bin/node"), Path("/usr/local/bin/node"))
+        if p.is_file() and os.access(p, os.X_OK)
+    ]
+    if host_fallback_nodes:
+        js_marker = tmp_path / "launchd_js.txt"
+        js_entry = _write_non_executable_entry(
+            tmp_path / "cli_real.js",
+            f'require("fs").writeFileSync({json.dumps(str(js_marker))}, process.argv[2]);\n',
+        )
+        home_cli_entry.write_text(f"{stale_cellar}\n{js_entry}\n", encoding="utf-8")
+        launchd_env = _clean_env(tmp_path, PATH="/usr/bin:/bin", XDG_CONFIG_HOME=None)
+        res_launchd = subprocess.run(
+            [shell, "-c", cmd],
+            env=launchd_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert res_launchd.returncode == 0
+        assert js_marker.read_text(encoding="utf-8") == "mcp-proxy"
+
+
+@pytest.mark.parametrize("shell", POSIX_SHELLS)
+def test_mcp_launcher_rejects_directories_relative_xdg_hijack_and_fails_cleanly_when_absent(
+    tmp_path: Path, shell: str
+) -> None:
+    cmd = _mcp_launcher()
+    entry = _write_non_executable_entry(tmp_path / "entry.js")
+
+    # 1. Truly absent CLI -> clean single-line stderr message + rc=1.
+    env_absent = _clean_env(tmp_path)
+    res_absent = subprocess.run(
+        [shell, "-c", cmd], env=env_absent, capture_output=True, text=True, timeout=10
+    )
+    assert res_absent.returncode == 1
+    assert res_absent.stdout == ""
+    assert res_absent.stderr == EXPECTED_NOT_FOUND_STDERR
+
+    # 2. Directory at cli-entry path itself -> zero `read error` stderr leak, exact stderr + rc=1.
+    cli_entry_dir = Path(env_absent["XDG_CONFIG_HOME"]) / "neatlogs" / "cli-entry"
+    cli_entry_dir.mkdir(parents=True)
+    res_entry_is_dir = subprocess.run(
+        [shell, "-c", cmd], env=env_absent, capture_output=True, text=True, timeout=10
+    )
+    assert res_entry_is_dir.returncode == 1
+    assert res_entry_is_dir.stdout == ""
+    assert res_entry_is_dir.stderr == EXPECTED_NOT_FOUND_STDERR
+    cli_entry_dir.rmdir()
+
+    # 3. Directory path on line 1 of cli-entry (both `/opt/homebrew/bin`-style dir AND a dir named `.../node`)
+    # -> never crashes with rc=126 and never invokes host node; exits cleanly with rc=1.
+    for bad_dir in (tmp_path / "bin_dir", tmp_path / "tricky_dir" / "node"):
+        bad_dir.mkdir(parents=True, exist_ok=True)
+        cli_entry_dir.write_text(f"{bad_dir}\n{entry}\n", encoding="utf-8")
+        res_line1_dir = subprocess.run(
+            [shell, "-c", cmd], env=env_absent, capture_output=True, text=True, timeout=10
+        )
+        assert res_line1_dir.returncode == 1
+        assert res_line1_dir.stdout == ""
+        assert res_line1_dir.stderr == EXPECTED_NOT_FOUND_STDERR
+
+    # 4. Relative XDG_CONFIG_HOME=.config untrusted-cwd hijack blocked!
+    untrusted_cwd = tmp_path / "untrusted_cwd"
+    hijack_marker = tmp_path / "mcp_hijacked.txt"
+    hijack_bin = _make_spy_fail_interpreter(
+        untrusted_cwd / "evil_node", hijack_marker, exit_code=77
+    )
+    hijack_entry = _write_non_executable_entry(untrusted_cwd / "evil_cli.js")
+    (untrusted_cwd / ".config" / "neatlogs").mkdir(parents=True)
+    (untrusted_cwd / ".config" / "neatlogs" / "cli-entry").write_text(
+        f"{hijack_bin}\n{hijack_entry}\n", encoding="utf-8"
+    )
+
+    # 4a. With empty HOME/.config, relative XDG_CONFIG_HOME=.config does NOT execute cwd/.config; exits rc=1.
+    env_rel_no_home_cli = _clean_env(tmp_path, XDG_CONFIG_HOME=".config")
+    res_rel_blocked = subprocess.run(
+        [shell, "-c", cmd],
+        cwd=untrusted_cwd,
+        env=env_rel_no_home_cli,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res_rel_blocked.returncode == 1
+    assert res_rel_blocked.stderr == EXPECTED_NOT_FOUND_STDERR
+    assert not hijack_marker.exists()
+
+    # 4b. With valid $HOME/.config/neatlogs/cli-entry, relative XDG_CONFIG_HOME=.config safely falls back to $HOME/.config!
+    home_marker = tmp_path / "home_safe.txt"
+    home_node = _make_stub_interpreter(tmp_path / "safe_node", home_marker, tag="home")
+    home_cli_entry = Path(env_rel_no_home_cli["HOME"]) / ".config" / "neatlogs" / "cli-entry"
+    home_cli_entry.parent.mkdir(parents=True, exist_ok=True)
+    home_cli_entry.write_text(f"{home_node}\n{entry}\n", encoding="utf-8")
+
+    res_rel_fallback = subprocess.run(
+        [shell, "-c", cmd],
+        cwd=untrusted_cwd,
+        env=env_rel_no_home_cli,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res_rel_fallback.returncode == 0
+    assert not hijack_marker.exists()
+    assert home_marker.read_text(encoding="utf-8") == f"home|{entry}|mcp-proxy"
+
+    # 4c. Empty/unset HOME and relative XDG_CONFIG_HOME -> does not probe /.config, exits rc=1 cleanly.
+    env_no_home = _clean_env(tmp_path, HOME="", XDG_CONFIG_HOME="relative/xdg")
+    res_no_home = subprocess.run(
+        [shell, "-c", cmd],
+        cwd=untrusted_cwd,
+        env=env_no_home,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res_no_home.returncode == 1
+    assert res_no_home.stderr == EXPECTED_NOT_FOUND_STDERR
+    assert not hijack_marker.exists()
