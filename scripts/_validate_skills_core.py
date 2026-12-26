@@ -18,6 +18,7 @@ import os
 import re
 import sys
 import types
+import weakref
 from collections import OrderedDict
 from pathlib import Path
 
@@ -25,9 +26,267 @@ ROOT = Path(__file__).resolve().parents[1]
 SKILLS_DIR = ROOT / "skills"
 
 
-MARKDOWN_LINK = re.compile(
-    r"\[(?:\[[^\[\]\r\n]*\]|[^\[\]\r\n])*\]\(([^\r\n()]+)\)"
-)
+_MD_INLINE_SCAN_TOKEN_RE = re.compile(r"\\[\s\S]|\[+|\]|\r?\n[ \t]*\r?\n")
+
+
+def _compute_run_paren_matches(
+    text: str, start: int, n: int
+) -> tuple[int, dict[int, int]]:
+    """Map balanced `(` -> `)` across one contiguous non-whitespace run `[start .. run_end)`."""
+    stack: list[int] = []
+    matches: dict[int, int] = {}
+    i = start
+    while i < n:
+        ch = text[i]
+        if ch <= " " or ch == "\x7f":
+            break
+        if ch == "\\" and i + 1 < n and text[i + 1] > " ":
+            i += 2
+            continue
+        if ch == "(":
+            stack.append(i)
+        elif ch == ")" and stack:
+            matches[stack.pop()] = i
+        i += 1
+    # Every unpopped `(` below the top of `stack` has at least one unclosed `(` after it
+    # before `run_end`, so it provably cannot close before whitespace/EOF.
+    if i == n:
+        for dead_idx in stack:
+            matches[dead_idx] = -1
+    elif len(stack) > 1:
+        for dead_idx in stack[:-1]:
+            matches[dead_idx] = -1
+    return i, matches
+
+
+def _skip_optional_link_ws(text: str, pos: int, n: int) -> int:
+    seen_nl = False
+    while pos < n:
+        ch = text[pos]
+        if ch == " " or ch == "\t":
+            pos += 1
+        elif not seen_nl and ch == "\n":
+            seen_nl = True
+            pos += 1
+        elif not seen_nl and ch == "\r":
+            seen_nl = True
+            pos += 2 if (pos + 1 < n and text[pos + 1] == "\n") else 1
+        else:
+            break
+    return pos
+
+
+def _parse_inline_link_target(
+    text: str,
+    open_paren_idx: int,
+    n: int,
+    state: list[object],
+) -> tuple[str, int] | None:
+    pos = _skip_optional_link_ws(text, open_paren_idx + 1, n)
+    if pos >= n or text[pos] == ")":
+        return None
+
+    ch0 = text[pos]
+    if ch0 == "<":
+        i = pos + 1
+        while i < n:
+            c = text[i]
+            if c == "\\" and i + 1 < n and text[i + 1] not in ("\r", "\n"):
+                i += 2
+                continue
+            if c == ">":
+                dest = text[pos + 1 : i]
+                after_dest = i + 1
+                break
+            if c == "<" or c == "\r" or c == "\n":
+                return None
+            i += 1
+        else:
+            return None
+    else:
+        paren_run_end: int = state[0]  # type: ignore[assignment]
+        paren_matches: dict[int, int] = state[1]  # type: ignore[assignment]
+        if open_paren_idx < paren_run_end and pos == open_paren_idx + 1:
+            cached_close = paren_matches.get(open_paren_idx)
+            if cached_close is not None:
+                if cached_close < 0 or cached_close == pos:
+                    return None
+                return (text[pos:cached_close], cached_close)
+            dest = text[pos:paren_run_end]
+            after_dest = paren_run_end
+        else:
+            i = pos
+            depth = 0
+            saw_nested_open = False
+            while i < n:
+                c = text[i]
+                if c <= " " or c == "\x7f":
+                    break
+                if c == "\\" and i + 1 < n and text[i + 1] > " ":
+                    i += 2
+                    continue
+                if c == "(":
+                    saw_nested_open = True
+                    depth += 1
+                elif c == ")":
+                    if depth == 0:
+                        if i == pos:
+                            return None
+                        return (text[pos:i], i)
+                    depth -= 1
+                i += 1
+
+            if depth != 0:
+                if saw_nested_open and pos == open_paren_idx + 1 and i > paren_run_end:
+                    run_end, matches = _compute_run_paren_matches(
+                        text, open_paren_idx, n
+                    )
+                    state[0] = run_end
+                    state[1] = matches
+                    cached_close = matches.get(open_paren_idx)
+                    if cached_close is not None:
+                        if cached_close < 0 or cached_close == pos:
+                            return None
+                        return (text[pos:cached_close], cached_close)
+                    dest = text[pos:run_end]
+                    after_dest = run_end
+                else:
+                    return None
+            else:
+                if i == pos:
+                    return None
+                dest = text[pos:i]
+                after_dest = i
+
+    if after_dest < n and text[after_dest] == ")":
+        return (dest, after_dest)
+    if after_dest >= n or text[after_dest] not in (" ", "\t", "\r", "\n"):
+        return None
+    ws_after = _skip_optional_link_ws(text, after_dest, n)
+    if ws_after >= n:
+        return None
+    if text[ws_after] == ")":
+        return (dest, ws_after)
+
+    q = text[ws_after]
+    if q not in ('"', "'", "("):
+        return None
+    close_q = ")" if q == "(" else q
+    dead_title_ends: dict[str, int] = state[2]  # type: ignore[assignment]
+    if ws_after < dead_title_ends.get(q, -1):
+        return None
+
+    ti = ws_after + 1
+    at_line_start_ws = False
+    while ti < n:
+        tc = text[ti]
+        if tc == "\\" and ti + 1 < n:
+            at_line_start_ws = False
+            ti += 2
+            continue
+        if tc == close_q:
+            end_ws = _skip_optional_link_ws(text, ti + 1, n)
+            if end_ws < n and text[end_ws] == ")":
+                return (dest, end_ws)
+            return None
+        if q == "(" and tc == "(":
+            return None
+        if tc == "\n":
+            if at_line_start_ws:
+                dead_title_ends[q] = ti
+                return None
+            at_line_start_ws = True
+            ti += 1
+            continue
+        if tc == "\r":
+            if at_line_start_ws:
+                dead_title_ends[q] = ti
+                return None
+            at_line_start_ws = True
+            ti += 2 if (ti + 1 < n and text[ti + 1] == "\n") else 1
+            continue
+        if tc != " " and tc != "\t":
+            at_line_start_ws = False
+        ti += 1
+
+    dead_title_ends[q] = n
+    return None
+
+
+def _scan_inline_markdown_links(text: str) -> tuple[str, ...]:
+    last_anchor = text.rfind("](")
+    if last_anchor == -1:
+        return ()
+    n = len(text)
+    results: list[str] = []
+    bracket_stack: list[int] = []
+    state: list[object] = [0, {}, {}]
+    pos = 0
+    search_tok = _MD_INLINE_SCAN_TOKEN_RE.search
+    while pos <= last_anchor:
+        m = search_tok(text, pos)
+        if m is None:
+            break
+        tok = m.group(0)
+        t_start = m.start()
+        c0 = tok[0]
+        if c0 == "[":
+            t_end = m.end()
+            if t_end - t_start == 1:
+                bracket_stack.append(t_start)
+            else:
+                bracket_stack.extend(range(t_start, t_end))
+            pos = t_end
+            continue
+        if c0 == "]":
+            if not bracket_stack:
+                pos = t_start + 1
+                continue
+            open_b = bracket_stack.pop()
+            if t_start + 1 < n and text[t_start + 1] == "(":
+                parsed = _parse_inline_link_target(text, t_start + 1, n, state)
+                if parsed is not None:
+                    dest, close_p = parsed
+                    if (
+                        open_b > 0
+                        and text[open_b - 1] == "!"
+                        and bracket_stack
+                        and close_p + 2 < n
+                        and text[close_p + 1] == "]"
+                        and text[close_p + 2] == "("
+                        and _parse_inline_link_target(text, close_p + 2, n, state)
+                        is not None
+                    ):
+                        pos = close_p + 1
+                        continue
+                    results.append(dest)
+                    bracket_stack.clear()
+                    pos = close_p + 1
+                    continue
+            pos = t_start + 1
+            continue
+        if c0 == "\\":
+            pos = m.end()
+            continue
+        bracket_stack.clear()
+        pos = m.end()
+    return tuple(results)
+
+
+class _MarkdownInlineLinkScanner:
+    """CommonMark-accurate O(N) inline link scanner with regex-compatible `.findall`."""
+
+    @staticmethod
+    def findall(text: str) -> list[str]:
+        return list(_scan_inline_markdown_links(text))
+
+    @staticmethod
+    def search(text: str) -> str | None:
+        found = _scan_inline_markdown_links(text)
+        return found[0] if found else None
+
+
+MARKDOWN_LINK = _MarkdownInlineLinkScanner()
 MARKDOWN_REF_LINK = re.compile(
     r"(?m)^[ \t]{0,3}\[(?!\^)[^\[\]\r\n]+\]:[ \t]*<?([^\s>]+)>?"
 )
@@ -963,6 +1222,11 @@ DOWNLOAD_DOCTOR_COMMAND = re.compile(
     r"\bpipx\s+run\b|\bgo\s+run\b)[^\n`]*\bdoctor\b",
     re.IGNORECASE,
 )
+_DOWNLOAD_DOCTOR_RUNNER_RE = re.compile(
+    r"\bnpx\b|\bpnpm\s+dlx\b|\byarn\s+dlx\b|\bbunx\b|\buvx\b|"
+    r"\bpipx\s+run\b|\bgo\s+run\b",
+    re.IGNORECASE,
+)
 STALE_DOCTOR_PHRASES = (
     "doctor_version: 1",
     "neatlogs.doctor/v1",
@@ -1307,9 +1571,9 @@ def _strip_fenced_code_blocks(text: str) -> str:
 
 
 def _extract_markdown_links_uncached(text: str) -> tuple[str, ...]:
-    inline_links = MARKDOWN_LINK.findall(text) if "](" in text else ()
+    inline_links = _scan_inline_markdown_links(text)
     if "]:" not in text:
-        return tuple(inline_links)
+        return inline_links
     outside_fences = _strip_fenced_code_blocks(text)
     return (
         *inline_links,
@@ -2605,6 +2869,22 @@ def validate_public_doctor_boundary(text: str, errors: list[str], label: str) ->
     _append_public_doctor_boundary_errors_lowered(text.lower(), errors, label)
 
 
+def _segment_has_download_doctor_command(seg: str, seg_low: str) -> bool:
+    pos = len(seg_low)
+    last_doc_start = -1
+    while True:
+        idx = seg_low.rfind("doctor", 0, pos)
+        if idx == -1:
+            break
+        if _DOCTOR_WORD_LOWER_RE.match(seg_low, idx) is not None:
+            last_doc_start = idx
+            break
+        pos = idx
+    if last_doc_start <= 0:
+        return False
+    return _DOWNLOAD_DOCTOR_RUNNER_RE.search(seg, 0, last_doc_start) is not None
+
+
 def _guidance_has_download_doctor_command(guidance: str, guidance_low: str) -> bool:
     if "doctor" not in guidance_low:
         return False
@@ -2612,18 +2892,14 @@ def _guidance_has_download_doctor_command(guidance: str, guidance_low: str) -> b
         if "`" in line:
             for seg in line.split("`"):
                 seg_low = seg.lower()
-                if (
-                    "doctor" in seg_low
-                    and _DOCTOR_WORD_LOWER_RE.search(seg_low) is not None
-                    and DOWNLOAD_DOCTOR_COMMAND.search(seg) is not None
+                if "doctor" in seg_low and _segment_has_download_doctor_command(
+                    seg, seg_low
                 ):
                     return True
         else:
             seg_low = line.lower()
-            if (
-                "doctor" in seg_low
-                and _DOCTOR_WORD_LOWER_RE.search(seg_low) is not None
-                and DOWNLOAD_DOCTOR_COMMAND.search(line) is not None
+            if "doctor" in seg_low and _segment_has_download_doctor_command(
+                line, seg_low
             ):
                 return True
     return False
@@ -4272,6 +4548,8 @@ def _compile_fast_draft202012(schema: object, *, _prevalidated: bool = False):
 
 def _strip_x_metadata(node: object) -> object:
     if isinstance(node, dict):
+        if "$vocabulary" in node:
+            return node
         changed = False
         out: dict[object, object] = {}
         for k, v in node.items():
@@ -5124,11 +5402,24 @@ def validate_preview_plugin(skill_names: set[str], errors: list[str]) -> None:
         errors.append("plugins/neatlogs/.mcp.json is required for Claude Code")
     for manifest, schema in (("mcp.json", "agent-plugins-mcp-1.0.0.json"), ("plugin.json", "agent-plugins-plugin-1.0.0.json")):
         schema_path = SCHEMA_DIR / schema
-        schema_bytes = _ctx_read_bytes(schema_path)
-        raw_digest = hashlib.sha256(schema_bytes).hexdigest()
-        cached_schema = _lru_get(_PASSED_SCHEMA_JSON, raw_digest)
-        if cached_schema is _UNCOMPILED:
-            parsed_schema = json.loads(schema_bytes)
+        try:
+            schema_bytes = _ctx_read_bytes(schema_path)
+            raw_digest = hashlib.sha256(schema_bytes).hexdigest()
+            cached_schema = _lru_get(_PASSED_SCHEMA_JSON, raw_digest)
+            parsed_schema = (
+                cached_schema
+                if cached_schema is not _UNCOMPILED
+                else json.loads(schema_bytes)
+            )
+        except (OSError, json.JSONDecodeError) as exc:
+            errors.append(f"contracts/schemas/{schema}: unreadable JSON Schema: {exc}")
+            continue
+        if not _lru_contains(_PASSED_SCHEMA_DIGESTS, raw_digest):
+            try:
+                _fast_check_schema(parsed_schema)
+            except Exception as exc:
+                errors.append(f"contracts/schemas/{schema}: invalid JSON Schema: {exc}")
+                continue
             _lru_record(_PASSED_SCHEMA_DIGESTS, raw_digest, _MAX_PASSED_SCHEMA_DIGESTS)
             if isinstance(parsed_schema, dict):
                 _lru_put(
@@ -5137,8 +5428,6 @@ def validate_preview_plugin(skill_names: set[str], errors: list[str]) -> None:
                     parsed_schema,
                     _MAX_COMPILED_SCHEMA_CLOSURES,
                 )
-        else:
-            parsed_schema = cached_schema
         validator = _get_fast_validator(parsed_schema, raw_digest=raw_digest)
         manifest_obj = (
             codex_plugin
@@ -5211,10 +5500,30 @@ _PROXY_OWN_DUNDERS: frozenset[str] = frozenset(
     }
 )
 _CORE_MODULE = sys.modules[__name__]
+_LIVE_PROXIES: weakref.WeakSet[types.ModuleType] = weakref.WeakSet()
+
+
+class _CoreSyncModule(types.ModuleType):
+    """Synchronizes direct attribute mutations on _validate_skills_core to all live proxies."""
+
+    def __setattr__(self, name: str, value: object) -> None:
+        super().__setattr__(name, value)
+        if name not in _PROXY_OWN_DUNDERS:
+            for proxy in list(_LIVE_PROXIES):
+                proxy.__dict__[name] = value
+
+    def __delattr__(self, name: str) -> None:
+        super().__delattr__(name)
+        if name not in _PROXY_OWN_DUNDERS:
+            for proxy in list(_LIVE_PROXIES):
+                proxy.__dict__.pop(name, None)
+
+
+_CORE_MODULE.__class__ = _CoreSyncModule
 
 
 class _CoreProxyModule(types.ModuleType):
-    """PEP 549 module proxy forwarding reads and monkeypatches to _validate_skills_core."""
+    """Module proxy exposing real __dict__ attributes for pytest 9+ getattr_static & C-speed reads."""
 
     def __getattr__(self, name: str) -> object:
         return getattr(_CORE_MODULE, name)
@@ -5223,15 +5532,24 @@ class _CoreProxyModule(types.ModuleType):
         if name in _PROXY_OWN_DUNDERS:
             super().__setattr__(name, value)
             return
-        self.__dict__.pop(name, None)
         setattr(_CORE_MODULE, name, value)
+        self.__dict__[name] = value
+        for proxy in list(_LIVE_PROXIES):
+            proxy.__dict__[name] = value
 
     def __delattr__(self, name: str) -> None:
         if name in _PROXY_OWN_DUNDERS:
             super().__delattr__(name)
             return
+        if name in _CORE_MODULE.__dict__:
+            delattr(_CORE_MODULE, name)
+        elif name in self.__dict__:
+            del self.__dict__[name]
+        else:
+            raise AttributeError(name)
         self.__dict__.pop(name, None)
-        delattr(_CORE_MODULE, name)
+        for proxy in list(_LIVE_PROXIES):
+            proxy.__dict__.pop(name, None)
 
     def __dir__(self) -> list[str]:
         return sorted(set(super().__dir__()) | set(dir(_CORE_MODULE)))
@@ -5263,8 +5581,12 @@ def _install_module_proxy(ns: dict[str, object], module_name: str) -> None:
         for key in list(ns):
             if key not in _PROXY_OWN_DUNDERS:
                 del ns[key]
+        for key, val in _CORE_MODULE.__dict__.items():
+            if key not in _PROXY_OWN_DUNDERS:
+                ns[key] = val
         ns["__doc__"] = _CORE_MODULE.__doc__
         target_mod.__class__ = _CoreProxyModule
+        _LIVE_PROXIES.add(target_mod)
     else:
         for key, val in _CORE_MODULE.__dict__.items():
             if not key.startswith("__"):

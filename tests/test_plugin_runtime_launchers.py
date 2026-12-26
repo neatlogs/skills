@@ -715,3 +715,26 @@ def test_mcp_launcher_rejects_directories_relative_xdg_hijack_and_fails_cleanly_
     assert res_no_home.returncode == 1
     assert res_no_home.stderr == EXPECTED_NOT_FOUND_STDERR
     assert not hijack_marker.exists()
+
+    # 4d. Cross-pairing parity: NEATLOGS_SETUP_CLI_ENTRY set without NEATLOGS_SETUP_CLI_NODE
+    # must still pair with valid $cn from cli-entry even when cli-entry's $ce is stale.
+    stale_ce = tmp_path / "stale_cli_entry.js"
+    cross_marker = tmp_path / "cross_pair.txt"
+    cross_node = _make_stub_interpreter(tmp_path / "cross_node", cross_marker, tag="cn")
+    home_cli_entry.write_text(f"{cross_node}\n{stale_ce}\n", encoding="utf-8")
+    env_cross = _clean_env(
+        tmp_path,
+        HOME=env_rel_no_home_cli["HOME"],
+        XDG_CONFIG_HOME="",
+        NEATLOGS_SETUP_CLI_ENTRY=str(entry),
+    )
+    res_cross = subprocess.run(
+        [shell, "-c", cmd],
+        cwd=untrusted_cwd,
+        env=env_cross,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res_cross.returncode == 0
+    assert cross_marker.read_text(encoding="utf-8") == f"cn|{entry}|mcp-proxy"

@@ -40,6 +40,8 @@ def read_json(path: Path) -> dict:
 
 
 def _resolve_git_common_dir(root: Path) -> str | None:
+    if "GIT_DIR" in os.environ or "GIT_COMMON_DIR" in os.environ:
+        return None
     root_str = os.fspath(root)
     dot_git = os.path.join(root_str, ".git")
     try:

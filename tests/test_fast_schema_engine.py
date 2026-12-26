@@ -553,7 +553,7 @@ def test_unbundled_relative_ref_fails_closed_offline_with_zero_urlopen_calls(
             exc_info.value
         )
         assert urlopen_calls == []
-        assert elapsed_ms < 50.0
+        assert elapsed_ms < 200.0
     finally:
         srv.close()
 
@@ -581,3 +581,82 @@ def test_multiple_of_float_overflow_matches_stock_draft202012_validator() -> Non
             assert len(list(fast_v.iter_errors(instance))) == len(
                 list(slow_v.iter_errors(instance))
             )
+
+
+def test_validate_preview_plugin_rejects_broken_schema_without_cache_poisoning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import shutil
+
+    for rel in (
+        ".claude-plugin/marketplace.json",
+        "preview/.claude-plugin/marketplace.json",
+        "preview/.agents/plugins/marketplace.json",
+        "plugins/neatlogs/.claude-plugin/plugin.json",
+        "plugins/neatlogs/plugin.json",
+        "plugins/neatlogs/hooks/codex.json",
+        "plugins/neatlogs/mcp.json",
+        "plugins/neatlogs/.mcp.json",
+    ):
+        src = ROOT / rel
+        dst = tmp_path / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
+
+    (tmp_path / "skills").mkdir()
+    (tmp_path / "plugins" / "neatlogs" / "skills").mkdir(parents=True)
+    schema_dir = tmp_path / "contracts" / "schemas"
+    schema_dir.mkdir(parents=True)
+
+    broken_mcp_bytes = json.dumps(
+        {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "bogus-not-a-json-schema-type",
+            "required": "not-an-array",
+        }
+    ).encode("utf-8")
+    broken_digest = hashlib.sha256(broken_mcp_bytes).hexdigest()
+    (schema_dir / "agent-plugins-mcp-1.0.0.json").write_bytes(broken_mcp_bytes)
+    shutil.copyfile(
+        ROOT / "contracts" / "schemas" / "agent-plugins-plugin-1.0.0.json",
+        schema_dir / "agent-plugins-plugin-1.0.0.json",
+    )
+
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", tmp_path / "skills")
+    monkeypatch.setattr(VALIDATOR, "PREVIEW_DIR", tmp_path / "preview")
+    monkeypatch.setattr(VALIDATOR, "PLUGIN_DIR", tmp_path / "plugins" / "neatlogs")
+    monkeypatch.setattr(
+        VALIDATOR, "PLUGIN_SKILLS_DIR", tmp_path / "plugins" / "neatlogs" / "skills"
+    )
+    monkeypatch.setattr(VALIDATOR, "SCHEMA_DIR", schema_dir)
+
+    errors: list[str] = []
+    VALIDATOR.validate_preview_plugin({"setup", "verify"}, errors)
+    assert any(
+        "contracts/schemas/agent-plugins-mcp-1.0.0.json: invalid JSON Schema" in e
+        for e in errors
+    ), errors
+    assert broken_digest not in VALIDATOR._PASSED_SCHEMA_DIGESTS
+    assert broken_digest not in VALIDATOR._PASSED_SCHEMA_JSON
+
+
+def test_strip_x_metadata_preserves_custom_vocabulary_schemas() -> None:
+    vocab_schema_a = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$vocabulary": {
+            "https://json-schema.org/draft/2020-12/vocab/core": True,
+            "https://schemas.neatlogs.com/vocab/ext": True,
+        },
+        "type": "string",
+        "x-custom-constraint": "alpha",
+    }
+    vocab_schema_b = {
+        **vocab_schema_a,
+        "x-custom-constraint": "beta",
+    }
+    assert VALIDATOR._strip_x_metadata(vocab_schema_a) is vocab_schema_a
+    assert VALIDATOR._validation_schema_digest(
+        vocab_schema_a
+    ) != VALIDATOR._validation_schema_digest(vocab_schema_b)

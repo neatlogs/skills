@@ -207,8 +207,13 @@ def extract_skill_description(skill_md_bytes: bytes, skill_id: str) -> str:
     raw_line = text[start:] if end == -1 else text[start:end]
     line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
     val = line[len("description:") :].strip()
-    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
-        val = val[1:-1].strip()
+    if (
+        len(val) >= 2
+        and val[0] == "'"
+        and val[-1] == "'"
+        and "'" not in val[1:-1].replace("''", "")
+    ):
+        val = val[1:-1].replace("''", "'").strip()
     val = val.replace('"', "").strip()
     sliced = val[:MENU_DESCRIPTION_MAX_CHARS]
     return sliced if sliced else skill_id

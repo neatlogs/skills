@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import stat
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -268,6 +269,31 @@ def _copy_plugin_dir_cold(
         _copy_plugin_dir_cold(child_src, child_dst, unmasked, next_ancestors)
 
 
+def _warm_file_unchanged(
+    src_path: str,
+    src_st: os.stat_result,
+    dst_path: str,
+    dst_st: os.stat_result,
+    now_ns: int,
+) -> bool:
+    if (
+        src_st.st_mtime_ns != dst_st.st_mtime_ns
+        or src_st.st_size != dst_st.st_size
+        or src_st.st_mode != dst_st.st_mode
+    ):
+        return False
+    if (
+        abs(now_ns - src_st.st_mtime_ns) < 1_000_000_000
+        or (src_st.st_mtime_ns % 1_000_000_000) == 0
+    ):
+        try:
+            with open(src_path, "rb") as fa, open(dst_path, "rb") as fb:
+                return fa.read() == fb.read()
+        except OSError:
+            return False
+    return True
+
+
 def _sync_file_entry_warm(
     src_path: str,
     src_st: os.stat_result,
@@ -275,16 +301,13 @@ def _sync_file_entry_warm(
     name: str,
     dst_entry: os.DirEntry[str] | None,
     unmasked: list[int],
+    now_ns: int,
 ) -> None:
     dst_is_dir = False
     if dst_entry is not None:
         if dst_entry.is_file(follow_symlinks=False):
             dst_st = dst_entry.stat(follow_symlinks=False)
-            if (
-                src_st.st_mtime_ns == dst_st.st_mtime_ns
-                and src_st.st_size == dst_st.st_size
-                and src_st.st_mode == dst_st.st_mode
-            ):
+            if _warm_file_unchanged(src_path, src_st, dst_entry.path, dst_st, now_ns):
                 return
         elif dst_entry.is_dir(follow_symlinks=False):
             dst_is_dir = True
@@ -301,7 +324,11 @@ def _sync_file_entry_warm(
 
 
 def _sync_single_file_dir_warm(
-    src_file: str, dst_dir: str, target_name: str, unmasked: list[int]
+    src_file: str,
+    dst_dir: str,
+    target_name: str,
+    unmasked: list[int],
+    now_ns: int,
 ) -> None:
     target_entry: os.DirEntry[str] | None = None
     stale_dirs: list[str] = []
@@ -318,7 +345,9 @@ def _sync_single_file_dir_warm(
     src_st = os.stat(src_file)
     if not stat.S_ISREG(src_st.st_mode):
         raise SystemExit(f"unsupported non-regular entry in preview source: {src_file}")
-    _sync_file_entry_warm(src_file, src_st, dst_dir, target_name, target_entry, unmasked)
+    _sync_file_entry_warm(
+        src_file, src_st, dst_dir, target_name, target_entry, unmasked, now_ns
+    )
 
     for path in stale_files:
         _unlink_force(path, dst_dir)
@@ -331,6 +360,7 @@ def _sync_plugin_dir_warm(
     dst_dir: str,
     unmasked: list[int],
     ancestors: frozenset[tuple[int, int]],
+    now_ns: int,
 ) -> None:
     sep = _SEP
     os_stat = os.stat
@@ -357,10 +387,8 @@ def _sync_plugin_dir_warm(
                 src_st = src_entry.stat(follow_symlinks=False)
                 if dst_entry is not None and dst_entry.is_file(follow_symlinks=False):
                     dst_st = dst_entry.stat(follow_symlinks=False)
-                    if (
-                        src_st.st_mtime_ns == dst_st.st_mtime_ns
-                        and src_st.st_size == dst_st.st_size
-                        and src_st.st_mode == dst_st.st_mode
+                    if _warm_file_unchanged(
+                        src_entry.path, src_st, dst_entry.path, dst_st, now_ns
                     ):
                         continue
                 _atomic_replace_regular(
@@ -413,10 +441,8 @@ def _sync_plugin_dir_warm(
                 elif s_isreg(mode):
                     if dst_entry is not None and dst_entry.is_file(follow_symlinks=False):
                         dst_st = dst_entry.stat(follow_symlinks=False)
-                        if (
-                            src_st.st_mtime_ns == dst_st.st_mtime_ns
-                            and src_st.st_size == dst_st.st_size
-                            and mode == dst_st.st_mode
+                        if _warm_file_unchanged(
+                            src_entry.path, src_st, dst_entry.path, dst_st, now_ns
                         ):
                             continue
                     _atomic_replace_regular(
@@ -454,7 +480,13 @@ def _sync_plugin_dir_warm(
                         )
                 elif s_isreg(mode):
                     _sync_file_entry_warm(
-                        src_entry.path, src_st, dst_dir, name, dst_entry, unmasked
+                        src_entry.path,
+                        src_st,
+                        dst_dir,
+                        name,
+                        dst_entry,
+                        unmasked,
+                        now_ns,
                     )
                 else:
                     raise SystemExit(
@@ -462,7 +494,7 @@ def _sync_plugin_dir_warm(
                     )
 
     for child_src, child_dst, next_ancestors in subdirs_warm:
-        _sync_plugin_dir_warm(child_src, child_dst, unmasked, next_ancestors)
+        _sync_plugin_dir_warm(child_src, child_dst, unmasked, next_ancestors, now_ns)
 
     for child_src, child_dst, name, prev_dst_entry, next_ancestors in subdirs_new:
         tmp_sub = _mkdir_exclusive_tmp(dst_dir, ".neatlogs-tmp-", name)
@@ -596,6 +628,7 @@ def build(out: Path) -> Path:
         return out
 
     # Warm incremental rebuild: NEVER unlink .neatlogs-preview.
+    now_ns = time.time_ns()
     marker_entry = root_entries.pop(_MARKER_NAME)
     if marker_entry.stat(follow_symlinks=False).st_size != len(_MARKER_BYTES):
         _write_marker_atomic(out_str)
@@ -608,6 +641,7 @@ def build(out: Path) -> Path:
         claude_dir,
         "marketplace.json",
         unmasked,
+        now_ns,
     )
 
     agents_dir = _ensure_real_subdir(
@@ -631,6 +665,7 @@ def build(out: Path) -> Path:
         agents_plugins_dir,
         "marketplace.json",
         unmasked,
+        now_ns,
     )
     for path in agents_stale_files:
         _unlink_force(path, agents_dir)
@@ -640,7 +675,9 @@ def build(out: Path) -> Path:
     neatlogs_entry = root_entries.pop("neatlogs", None)
     neatlogs_dir = os.path.join(out_str, "neatlogs")
     if neatlogs_entry is not None and neatlogs_entry.is_dir(follow_symlinks=False):
-        _sync_plugin_dir_warm(plugin_str, neatlogs_dir, unmasked, initial_ancestors)
+        _sync_plugin_dir_warm(
+            plugin_str, neatlogs_dir, unmasked, initial_ancestors, now_ns
+        )
     else:
         tmp_nl = _mkdir_exclusive_tmp(out_str, ".neatlogs-tmp-", "neatlogs")
         try:

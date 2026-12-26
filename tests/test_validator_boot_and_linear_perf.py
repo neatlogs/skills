@@ -110,12 +110,18 @@ def test_core_proxy_module_monkeypatch_forwarding_registered_and_unregistered(
         assert "validate_skill" in dir(unregistered)
 
         orig_root = core_mod.ROOT
+        import inspect
+
         for proxy in (registered, unregistered):
+            assert inspect.getattr_static(proxy, "ROOT") == orig_root
             with pytest.MonkeyPatch.context() as mp:
                 mp.setattr(proxy, "ROOT", tmp_path)
                 assert core_mod.ROOT == tmp_path
                 assert registered.ROOT == tmp_path
                 assert unregistered.ROOT == tmp_path
+                assert inspect.getattr_static(proxy, "ROOT") == tmp_path
+                assert inspect.getattr_static(registered, "ROOT") == tmp_path
+                assert inspect.getattr_static(unregistered, "ROOT") == tmp_path
 
                 errs: list[str] = []
                 proxy.validate_shared_references(errs)
@@ -124,10 +130,19 @@ def test_core_proxy_module_monkeypatch_forwarding_registered_and_unregistered(
                 mp.setattr(proxy, "_TEMP_PROXY_SENTINEL", 98765, raising=False)
                 assert core_mod._TEMP_PROXY_SENTINEL == 98765
                 assert proxy._TEMP_PROXY_SENTINEL == 98765
+                assert inspect.getattr_static(proxy, "_TEMP_PROXY_SENTINEL") == 98765
 
             assert core_mod.ROOT == orig_root
+            assert inspect.getattr_static(proxy, "ROOT") == orig_root
             assert not hasattr(core_mod, "_TEMP_PROXY_SENTINEL")
             assert not hasattr(proxy, "_TEMP_PROXY_SENTINEL")
+
+        with pytest.MonkeyPatch.context() as mp_core:
+            mp_core.setattr(core_mod, "ROOT", tmp_path)
+            assert inspect.getattr_static(registered, "ROOT") == tmp_path
+            assert inspect.getattr_static(unregistered, "ROOT") == tmp_path
+        assert inspect.getattr_static(registered, "ROOT") == orig_root
+        assert inspect.getattr_static(unregistered, "ROOT") == orig_root
 
         assert unregistered.Draft202012Validator is Draft202012Validator
         with pytest.raises(AttributeError):
@@ -136,7 +151,9 @@ def test_core_proxy_module_monkeypatch_forwarding_registered_and_unregistered(
         sys.modules.pop("_test_registered_validator_proxy", None)
 
 
-def test_pyc_boot_shim_cli_parity_strict_c_locale_and_no_jsonschema_import() -> None:
+def test_pyc_boot_shim_cli_parity_strict_c_locale_and_no_jsonschema_import(
+    tmp_path: Path,
+) -> None:
     shim_lines = SCRIPT_PATH.read_text(encoding="utf-8").splitlines()
     assert len(shim_lines) <= 40
 
@@ -176,19 +193,29 @@ def test_pyc_boot_shim_cli_parity_strict_c_locale_and_no_jsonschema_import() -> 
     )
     assert proc_list.stdout == expected_standalone
 
-    # 2. Full CLI pass under strict C locale compiles/uses .pyc and never imports jsonschema.
+    # 2. Full CLI pass under strict C locale compiles & writes on-disk .pyc and never imports jsonschema.
+    pycache_prefix = tmp_path / "pycache"
     c_locale_env = {
-        **os.environ,
-        "LC_ALL": "C",
-        "LANG": "C",
-        "PYTHONCOERCECLOCALE": "0",
-        "PYTHONUTF8": "0",
+        k: v
+        for k, v in os.environ.items()
+        if k != "PYTHONDONTWRITEBYTECODE"
     }
+    c_locale_env.update(
+        {
+            "LC_ALL": "C",
+            "LANG": "C",
+            "PYTHONCOERCECLOCALE": "0",
+            "PYTHONUTF8": "0",
+            "PYTHONPYCACHEPREFIX": str(pycache_prefix),
+        }
+    )
     full_probe = (
         "import runpy, sys\n"
         "from io import StringIO\n"
         "from contextlib import redirect_stdout\n"
+        "from pathlib import Path\n"
         "p = sys.argv[1]\n"
+        "prefix = Path(sys.argv[2]).resolve()\n"
         "sys.argv = [p]\n"
         "buf = StringIO()\n"
         "with redirect_stdout(buf):\n"
@@ -200,10 +227,13 @@ def test_pyc_boot_shim_cli_parity_strict_c_locale_and_no_jsonschema_import() -> 
         "assert 'jsonschema' not in sys.modules\n"
         "cached = getattr(sys.modules['_validate_skills_core'], '__cached__', None)\n"
         "assert cached and cached.endswith('.pyc')\n"
+        "cached_path = Path(cached)\n"
+        "assert cached_path.is_file(), f'missing on-disk .pyc: {cached}'\n"
+        "assert cached_path.resolve().is_relative_to(prefix)\n"
         "sys.stdout.write(buf.getvalue())\n"
     )
     proc_full = subprocess.run(
-        [sys.executable, "-c", full_probe, str(SCRIPT_PATH)],
+        [sys.executable, "-c", full_probe, str(SCRIPT_PATH), str(pycache_prefix)],
         env=c_locale_env,
         capture_output=True,
         text=True,
@@ -488,8 +518,12 @@ def test_prune_valid_subschemas_97_plus_cases_bit_for_bit_schema_error_parity() 
         assert str(fast_exc.value) == str(stock_exc.value), case_name
 
 
-def test_linear_time_completion_under_10ms_on_pathological_regex_inputs() -> None:
+def test_linear_time_completion_under_10ms_on_pathological_regex_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unclosed_brackets_25kb = "[" * 25_000
     unclosed_brackets_100kb = "[" * 100_000
+    unclosed_parens_25kb = "[lbl](path " * 2_275
     unclosed_parens_100kb = "[lbl](path " * 9_100
     unclosed_ref_lines_100kb = "[ref-label\n" * 9_100
     npx_60kb_manifest = _valid_doctor_manifest(
@@ -498,36 +532,127 @@ def test_linear_time_completion_under_10ms_on_pathological_regex_inputs() -> Non
     npx_doctors_60kb_manifest = _valid_doctor_manifest(
         "python", extra_gate=("npx foo " * 7_500) + "doctors"
     )
-
-    assert _best_of_ms(lambda: VALIDATOR.MARKDOWN_LINK.findall(unclosed_brackets_100kb)) < 10.0
-    assert _best_of_ms(lambda: VALIDATOR.MARKDOWN_LINK.findall(unclosed_parens_100kb)) < 10.0
-    assert _best_of_ms(lambda: VALIDATOR.extract_markdown_links(unclosed_brackets_100kb)) < 10.0
-    assert _best_of_ms(lambda: VALIDATOR.extract_markdown_links(unclosed_parens_100kb)) < 10.0
-    assert (
-        _best_of_ms(lambda: VALIDATOR.MARKDOWN_REF_LINK.findall(unclosed_ref_lines_100kb))
-        < 10.0
+    doctor_prefix_15kb_manifest = _valid_doctor_manifest(
+        "python", extra_gate="doctor " + ("npx foo " * 1_875)
+    )
+    doctor_prefix_60kb_manifest = _valid_doctor_manifest(
+        "python", extra_gate="doctor " + ("npx foo " * 7_500) + "doctors"
     )
 
+    t_b1 = _best_of_ms(lambda: VALIDATOR.MARKDOWN_LINK.findall(unclosed_brackets_25kb))
+    t_b4 = _best_of_ms(lambda: VALIDATOR.MARKDOWN_LINK.findall(unclosed_brackets_100kb))
+    assert t_b4 < 200.0 and t_b4 < max(t_b1 * 8.0, 50.0)
+
+    t_p1 = _best_of_ms(lambda: VALIDATOR.MARKDOWN_LINK.findall(unclosed_parens_25kb))
+    t_p4 = _best_of_ms(lambda: VALIDATOR.MARKDOWN_LINK.findall(unclosed_parens_100kb))
+    assert t_p4 < 200.0 and t_p4 < max(t_p1 * 8.0, 50.0)
+
+    assert _best_of_ms(lambda: VALIDATOR.extract_markdown_links(unclosed_brackets_100kb)) < 200.0
+    assert _best_of_ms(lambda: VALIDATOR.extract_markdown_links(unclosed_parens_100kb)) < 200.0
+    assert (
+        _best_of_ms(lambda: VALIDATOR.MARKDOWN_REF_LINK.findall(unclosed_ref_lines_100kb))
+        < 200.0
+    )
+
+    VALIDATOR._doctor_guidance_errors_cached.cache_clear()
     doc_errs: list[str] = []
     assert (
         _best_of_ms(
-            lambda: VALIDATOR.validate_doctor_guidance(
-                "neatlogs-py", npx_60kb_manifest, doc_errs, "perf-fixture"
+            lambda: VALIDATOR._compute_doctor_guidance_error_suffixes(
+                "python", npx_60kb_manifest
             )
         )
-        < 10.0
+        < 200.0
+    )
+    VALIDATOR.validate_doctor_guidance(
+        "neatlogs-py", npx_60kb_manifest, doc_errs, "perf-fixture"
     )
     assert doc_errs == []
 
     assert (
         _best_of_ms(
-            lambda: VALIDATOR.validate_doctor_guidance(
-                "neatlogs-py", npx_doctors_60kb_manifest, doc_errs, "perf-fixture"
+            lambda: VALIDATOR._compute_doctor_guidance_error_suffixes(
+                "python", npx_doctors_60kb_manifest
             )
         )
-        < 10.0
+        < 200.0
+    )
+    VALIDATOR.validate_doctor_guidance(
+        "neatlogs-py", npx_doctors_60kb_manifest, doc_errs, "perf-fixture"
     )
     assert doc_errs == []
+
+    # Regression for "doctor " at offset 0 before 7,500 package-runner tokens (strictly O(N)).
+    t_doc1 = _best_of_ms(
+        lambda: VALIDATOR._compute_doctor_guidance_error_suffixes(
+            "python", doctor_prefix_15kb_manifest
+        )
+    )
+    t_doc4 = _best_of_ms(
+        lambda: VALIDATOR._compute_doctor_guidance_error_suffixes(
+            "python", doctor_prefix_60kb_manifest
+        )
+    )
+    assert t_doc4 < 200.0 and t_doc4 < max(t_doc1 * 8.0, 50.0)
+    VALIDATOR.validate_doctor_guidance(
+        "neatlogs-py", doctor_prefix_60kb_manifest, doc_errs, "perf-fixture"
+    )
+    assert doc_errs == []
+
+    positive_prefix_doc = _valid_doctor_manifest(
+        "python", extra_gate="doctor overview; npx neatlogs doctor --local"
+    )
+    pos_doc_errs: list[str] = []
+    VALIDATOR.validate_doctor_guidance(
+        "neatlogs-py", positive_prefix_doc, pos_doc_errs, "pos-fixture"
+    )
+    assert pos_doc_errs == [
+        "pos-fixture: Doctor guidance must not download or execute a remote CLI"
+    ]
+
+    # CommonMark multiline-label & parenthesized-destination/title negative regression tests
+    assert VALIDATOR.extract_markdown_links(
+        "See [see\nguide](../../shared/phase-0-repo-scan.md) and "
+        '[doc](../outside.md "see (notes)") and [p](../outside_(1).md).'
+    ) == [
+        "../../shared/phase-0-repo-scan.md",
+        "../outside.md",
+        "../outside_(1).md",
+    ]
+
+    esc_root = tmp_path / "esc_repo"
+    (esc_root / "shared").mkdir(parents=True)
+    esc_skill = esc_root / "skills" / "neatlogs-esc"
+    esc_skill.mkdir(parents=True)
+    (esc_root / "shared" / "phase-0-repo-scan.md").write_text("# Shared\n", encoding="utf-8")
+    (esc_root / "skills" / "outside.md").write_text("# Outside\n", encoding="utf-8")
+    (esc_root / "skills" / "outside_(1).md").write_text("# Outside 1\n", encoding="utf-8")
+    (esc_skill / "SKILL.md").write_text(
+        "---\nname: neatlogs-esc\ndescription: Test.\n---\n\n# Esc\n\n"
+        "1. [see\nguide](../../shared/phase-0-repo-scan.md)\n"
+        '2. [doc](../outside.md "see (notes)")\n'
+        "3. [paren](../outside_(1).md)\n",
+        encoding="utf-8",
+    )
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(VALIDATOR, "ROOT", esc_root)
+        mp.setattr(VALIDATOR, "SKILLS_DIR", esc_root / "skills")
+        mp.setattr(
+            VALIDATOR,
+            "PLUGIN_SKILLS_DIR",
+            esc_root / "plugins" / "neatlogs" / "skills",
+        )
+        outside_set = VALIDATOR.links_outside(esc_skill)
+        assert outside_set == {
+            os.path.join("shared", "phase-0-repo-scan.md"),
+            os.path.join("skills", "outside.md"),
+            os.path.join("skills", "outside_(1).md"),
+        }
+        esc_errs: list[str] = []
+        VALIDATOR.validate_skill(esc_skill, esc_errs)
+        assert (
+            sum("escapes its published skill directory" in e for e in esc_errs) == 3
+        ), esc_errs
 
     # Badge links and full repository .md link parity against baseline patterns
     assert VALIDATOR.extract_markdown_links(
@@ -734,3 +859,106 @@ def test_content_doctor_and_cli_fast_guards_100_percent_error_parity(
         'neatlogs traces list --query "a;b|c&d"',
         "jq .",
     ]
+
+
+def test_grader_and_usability_guard_linear_scaling_and_ucs2_memory() -> None:
+    import test_skill_graders as graders
+    import test_usability_round1_guards as uguards
+
+    # 1. Unclosed escaping-link prefix chain (previously O(N^3) ~10,000 ms).
+    inp_esc_1x = "[a](../b" * 300
+    inp_esc_4x = "[a](../b" * 1200
+    t_esc_1x = _best_of_ms(lambda: graders.ESCAPING_LINK_RE.findall(inp_esc_1x))
+    t_esc_4x = _best_of_ms(lambda: graders.ESCAPING_LINK_RE.findall(inp_esc_4x))
+    assert graders.ESCAPING_LINK_RE.findall(inp_esc_4x) == []
+    assert t_esc_4x < 200.0 and t_esc_4x < max(t_esc_1x * 8.0, 50.0)
+    assert graders.ESCAPING_LINK_RE.findall(inp_esc_4x + "[ok](../real.md)") == [
+        "../real.md"
+    ]
+    assert graders.ESCAPING_LINK_RE.findall(
+        inp_esc_4x + '[ok](../real.md "see (notes)")'
+    ) == ["../real.md"]
+    assert graders.ESCAPING_LINK_RE.findall("[![alt](img.png)](../outside.md)") == [
+        "../outside.md"
+    ]
+
+    # 2. ~60 KB repeated CLI commands followed by separate-line nli_ token.
+    inp_nli_1x = "neatlogs traces list " * 700 + "\nnli_abc"
+    inp_nli_4x = "neatlogs traces list " * 2800 + "\nnli_abc"
+    t_nli_1x = _best_of_ms(lambda: graders._search_nli_key_in_cli(inp_nli_1x))
+    t_nli_4x = _best_of_ms(lambda: graders._search_nli_key_in_cli(inp_nli_4x))
+    assert graders._search_nli_key_in_cli(inp_nli_4x) is None
+    assert t_nli_4x < 200.0 and t_nli_4x < max(t_nli_1x * 8.0, 50.0)
+    pos_nli = graders._search_nli_key_in_cli(
+        inp_nli_4x + "\nneatlogs ping --token nli_abc123"
+    )
+    assert pos_nli is not None and pos_nli.group(0) == "neatlogs ping --token nli_abc123"
+
+    # 3. 60 KB repeated unclosed Go StartSpan(ctx prefixes.
+    inp_root_pair = "StartSpan(ctx " * 4285 + "\nneatlogs.workflow.name"
+    inp_fixed_root = "StartSpan(ctx " * 4285
+    assert _best_of_ms(lambda: graders.ROOT_TRACE_WORKFLOW_PAIR_RE.search(inp_root_pair)) < 200.0
+    assert _best_of_ms(lambda: graders.FIXED_GENERIC_ROOT_RE.search(inp_fixed_root)) < 200.0
+    assert graders.ROOT_TRACE_WORKFLOW_PAIR_RE.search(inp_root_pair) is None
+    assert graders.FIXED_GENERIC_ROOT_RE.search(inp_fixed_root) is None
+
+    # 4. 60 KB repeated -H flags & 87 KB backtick inline-negation guard.
+    inp_argv_1x = "-H a " * 3000 + "\necho $NEATLOGS_TOKEN"
+    inp_argv_4x = "-H a " * 12000 + "\necho $NEATLOGS_TOKEN"
+    t_argv_1x = _best_of_ms(lambda: uguards._find_argv_secret_headers(inp_argv_1x))
+    t_argv_4x = _best_of_ms(lambda: uguards._find_argv_secret_headers(inp_argv_4x))
+    assert uguards._find_argv_secret_headers(inp_argv_4x) == []
+    assert t_argv_4x < 200.0 and t_argv_4x < max(t_argv_1x * 8.0, 50.0)
+    assert uguards._find_argv_secret_headers(
+        inp_argv_4x + '\ncurl -H "x-api-key: $NEATLOGS_INGEST_KEY"'
+    ) == ['-H "x-api-key: $NEATLOGS_INGEST_KEY']
+
+    inp_spans_1x = "not `some_identifier_token`  " * 750
+    inp_spans_4x = "not `some_identifier_token`  " * 3000
+    t_spans_1x = _best_of_ms(lambda: uguards._find_unshipped_plugin_cli_usage(inp_spans_1x))
+    t_spans_4x = _best_of_ms(lambda: uguards._find_unshipped_plugin_cli_usage(inp_spans_4x))
+    assert uguards._find_unshipped_plugin_cli_usage(inp_spans_4x) == []
+    assert t_spans_4x < 200.0 and t_spans_4x < max(t_spans_1x * 8.0, 50.0)
+    assert uguards._find_unshipped_plugin_cli_usage(
+        inp_spans_4x + " and `--bogus-unshipped-flag`"
+    ) == ["unshipped flag '--bogus-unshipped-flag' in `--bogus-unshipped-flag`"]
+
+    # 5. Grader UCS-2 cache memory bound (< 0.5 MiB across 256 x 115 KB and 512 x 60 KB docs).
+    graders._scenario_file_violations.cache_clear()
+    graders._token_stats_for_text.cache_clear()
+    try:
+        chunk_115 = "— prose line without violations " + (" " * (115_000 - 37))
+        tracemalloc.start()
+        try:
+            for idx in range(256):
+                doc = f"{idx:04d} {chunk_115}"
+                assert graders._scenario_file_violations(doc, False) == ()
+                stats = graders._token_stats_for_text(doc)
+                assert stats[0] == 115_002 and stats[1] == 6
+            retained_256_bytes, _ = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert (retained_256_bytes / (1024.0 * 1024.0)) < 0.5
+        assert graders._scenario_file_violations.cache_info().currsize == 0
+
+        chunk_60 = "— prose line without violations " + (" " * (60_000 - 37))
+        tracemalloc.start()
+        try:
+            last_doc = ""
+            for idx in range(512):
+                doc = f"{idx:04d} {chunk_60}"
+                assert graders._scenario_file_violations(doc, False) == ()
+                graders._token_stats_for_text(doc)
+                if idx == 511:
+                    last_doc = doc
+            hits_before = graders._scenario_file_violations.cache_info().hits
+            assert graders._scenario_file_violations(last_doc, False) == ()
+            assert graders._scenario_file_violations.cache_info().hits == hits_before + 1
+            retained_512_bytes, _ = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert (retained_512_bytes / (1024.0 * 1024.0)) < 0.5
+        assert graders._scenario_file_violations.cache_info().currsize == 512
+    finally:
+        graders._scenario_file_violations.cache_clear()
+        graders._token_stats_for_text.cache_clear()

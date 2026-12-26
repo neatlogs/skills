@@ -621,3 +621,46 @@ def test_eloop_shared_discovery_manifest_dir_rejection_and_interior_subdir_cycle
     (src_plugin / "skills" / "setup" / "nested" / "cycle").symlink_to("../../setup")
     with pytest.raises(SystemExit, match="symlink cycle in preview source"):
         BUILDER.build(warm_out)
+
+
+def test_warm_preview_rebuild_detects_same_size_same_mtime_edits_on_coarse_or_recent_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src_plugin = tmp_path / "coarse_plugin_src"
+    src_preview = tmp_path / "coarse_preview_src"
+    skill_md = src_plugin / "skills" / "setup" / "SKILL.md"
+    skill_md.parent.mkdir(parents=True)
+    skill_md.write_text("# Version A\n", encoding="utf-8")
+    for rel in (".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"):
+        p = src_preview / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('{"plugins":[{"source":"./neatlogs"}]}\n', encoding="utf-8")
+
+    monkeypatch.setattr(BUILDER, "PLUGIN", src_plugin)
+    monkeypatch.setattr(BUILDER, "PREVIEW", src_preview)
+
+    out_dir = tmp_path / "coarse_out"
+    # Case 1: whole-second coarse mtime (sub-second ns == 0) in the past with same byte length.
+    coarse_ns = 1_700_000_000 * 1_000_000_000
+    os.utime(skill_md, ns=(coarse_ns, coarse_ns))
+    BUILDER.build(out_dir)
+    dst_md = out_dir / "neatlogs" / "skills" / "setup" / "SKILL.md"
+    assert dst_md.read_text(encoding="utf-8") == "# Version A\n"
+
+    skill_md.write_text("# Version B\n", encoding="utf-8")
+    os.utime(skill_md, ns=(coarse_ns, coarse_ns))
+    assert os.stat(skill_md).st_mtime_ns == os.stat(dst_md).st_mtime_ns
+    assert os.stat(skill_md).st_size == os.stat(dst_md).st_size
+    BUILDER.build(out_dir)
+    assert dst_md.read_text(encoding="utf-8") == "# Version B\n"
+
+    # Case 2: sub-second mtime within 1s of current wall clock with same byte length.
+    import time
+
+    recent_ns = time.time_ns() - 50_000_000 + 123  # non-zero sub-second ns, <1s old
+    os.utime(skill_md, ns=(recent_ns, recent_ns))
+    BUILDER.build(out_dir)
+    skill_md.write_text("# Version C\n", encoding="utf-8")
+    os.utime(skill_md, ns=(recent_ns, recent_ns))
+    BUILDER.build(out_dir)
+    assert dst_md.read_text(encoding="utf-8") == "# Version C\n"

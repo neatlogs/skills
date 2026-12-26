@@ -478,3 +478,17 @@ def test_weekly_cli_succeeds_under_strict_c_locale(
         "commit": True,
         "version": "1.2.4",
     }
+
+
+def test_resolve_git_common_dir_defers_to_git_when_git_dir_env_is_set(
+    _seed_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _clone_seed(_seed_repo, tmp_path)
+    assert weekly._resolve_git_common_dir(repo) is not None
+
+    monkeypatch.setenv("GIT_DIR", str(repo / ".git"))
+    assert weekly._resolve_git_common_dir(repo) is None
+    monkeypatch.delenv("GIT_DIR")
+
+    monkeypatch.setenv("GIT_COMMON_DIR", str(repo / ".git"))
+    assert weekly._resolve_git_common_dir(repo) is None

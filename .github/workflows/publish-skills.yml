@@ -39,6 +39,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          cp scripts/package-skills.py "$RUNNER_TEMP/package-skills.py"
           python scripts/release/weekly.py --apply > "$RUNNER_TEMP/release-plan.json"
           cat "$RUNNER_TEMP/release-plan.json"
           action=$(jq -r .action "$RUNNER_TEMP/release-plan.json")
@@ -125,9 +126,13 @@ jobs:
         run: |
           set -euo pipefail
           # Only the public skills in skills/. Preview skills live in plugins/neatlogs/skills.
-          python scripts/validate-skills.py --list-standalone > "$RUNNER_TEMP/standalone-skills.txt"
-          test -s "$RUNNER_TEMP/standalone-skills.txt"
-          python scripts/package-skills.py --skills-dir skills --skills-file "$RUNNER_TEMP/standalone-skills.txt" --out-dir skills --menu-out skills/skill-menu.json --version "$SKILLS_VERSION" --jobs 4
+          if [[ -f scripts/package-skills.py ]]; then
+            python scripts/validate-skills.py --list-standalone > "$RUNNER_TEMP/standalone-skills.txt"
+            test -s "$RUNNER_TEMP/standalone-skills.txt"
+            python scripts/package-skills.py --skills-dir skills --skills-file "$RUNNER_TEMP/standalone-skills.txt" --out-dir skills --menu-out skills/skill-menu.json --version "$SKILLS_VERSION" --jobs 4
+          else
+            python "$RUNNER_TEMP/package-skills.py" --skills-dir skills --out-dir skills --menu-out skills/skill-menu.json --version "$SKILLS_VERSION" --jobs 4
+          fi
 
       - name: Create the GitHub Release
         if: steps.plan.outputs.action == 'publish'

@@ -713,6 +713,10 @@ def test_workflows_and_publishing_validator_contract() -> None:
         encoding="utf-8"
     )
     assert (
+        'cp scripts/package-skills.py "$RUNNER_TEMP/package-skills.py"'
+        in publish_wf
+    )
+    assert (
         'python scripts/validate-skills.py --list-standalone > "$RUNNER_TEMP/standalone-skills.txt"'
         in publish_wf
     )
@@ -721,5 +725,19 @@ def test_workflows_and_publishing_validator_contract() -> None:
         'python scripts/package-skills.py --skills-dir skills --skills-file "$RUNNER_TEMP/standalone-skills.txt" --out-dir skills --menu-out skills/skill-menu.json --version "$SKILLS_VERSION" --jobs 4'
         in publish_wf
     )
+    assert (
+        'python "$RUNNER_TEMP/package-skills.py" --skills-dir skills --out-dir skills --menu-out skills/skill-menu.json --version "$SKILLS_VERSION" --jobs 4'
+        in publish_wf
+    )
     assert "zip -qr" not in publish_wf
     assert "cut -c1-80" not in publish_wf
+
+
+def test_extract_skill_description_yaml_single_quote_unquoting() -> None:
+    # Single-quoted YAML scalar unquotes outer quotes and unescapes doubled '' -> '.
+    scalar_md = b"---\nname: s\ndescription: 'it''s fast'\n---\n"
+    assert PACKAGER.extract_skill_description(scalar_md, "s") == "it's fast"
+
+    # Unquoted scalar beginning and ending with separate single-quoted words keeps both quotes.
+    multi_word_md = b"---\nname: s\ndescription: 'foo' and 'bar'\n---\n"
+    assert PACKAGER.extract_skill_description(multi_word_md, "s") == "'foo' and 'bar'"
