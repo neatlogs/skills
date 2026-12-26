@@ -46,6 +46,13 @@ _STATE_SYMLINK = 2
 _STATE_DRIFTED = 3
 
 
+def _entry_is_file_safe(entry: os.DirEntry[str]) -> bool:
+    try:
+        return entry.is_file()
+    except OSError:
+        return False
+
+
 def discover_shared_files(shared_dir: Path) -> list[Path]:
     try:
         scandir_it = os.scandir(shared_dir)
@@ -56,7 +63,7 @@ def discover_shared_files(shared_dir: Path) -> list[Path]:
             entry.name
             for entry in it
             if entry.name.endswith(".md")
-            and entry.is_file()
+            and _entry_is_file_safe(entry)
             and Path(entry.name).suffix == ".md"
         )
     return [shared_dir / name for name in names]
@@ -139,9 +146,8 @@ def _classify_dest_file(dest_path: str, src_bytes: bytes) -> int:
                 raise
         else:
             try:
-                if src_len == 0:
-                    if not stat.S_ISREG(os.fstat(fd).st_mode):
-                        return _STATE_MISSING
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return _STATE_MISSING
                 buf = os.read(fd, src_len + 1)
                 if len(buf) == src_len and buf == src_bytes:
                     return _STATE_MATCH
@@ -156,8 +162,6 @@ def _classify_dest_file(dest_path: str, src_bytes: bytes) -> int:
                         total += len(chunk)
                     if total == src_len and b"".join(chunks) == src_bytes:
                         return _STATE_MATCH
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    return _STATE_MISSING
                 return _STATE_DRIFTED
             except IsADirectoryError:
                 return _STATE_MISSING
@@ -196,6 +200,9 @@ def _read_sync_manifest_with_raw(
         )
         return None, None
     if not stat.S_ISREG(st.st_mode):
+        errors.append(
+            f"shared/{SYNC_MANIFEST_NAME}: unreadable: sync manifest must be a regular file"
+        )
         return None, None
     try:
         fd = os.open(manifest_str, os.O_RDONLY)

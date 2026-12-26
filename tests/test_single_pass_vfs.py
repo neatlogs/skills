@@ -320,6 +320,7 @@ def test_symlinked_skill_traversal_and_internal_symlink_boundaries(
     assert any(
         "local link 'references/self-loop.md' does not exist" in e for e in bad_errors
     )
+    assert VALIDATOR.local_link_target(pub_dir / "SKILL.md", "references/self-loop.md") is not None
 
 
 def test_internal_dir_symlink_disables_lexical_shortcut_and_catches_escape(
@@ -734,3 +735,42 @@ def test_full_validator_runs_100_percent_offline_with_sockets_blocked(
     monkeypatch.setattr(socket, "socket", _blocked_socket)
     monkeypatch.setattr(socket, "create_connection", _blocked_socket)
     assert VALIDATOR.main() == 0
+
+
+def test_peer_skill_with_frontmatter_error_and_escaping_symlink_falls_back_to_realpath(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_minimal_repo_gates(monkeypatch, tmp_path)
+    _setup_shared_and_consuming_skills(tmp_path)
+    outside_secret = tmp_path / "secret-outside.md"
+    outside_secret.write_text("# Secret\n", encoding="utf-8")
+
+    plugin_skills = tmp_path / "plugins" / "neatlogs" / "skills"
+    # Peer skill has malformed frontmatter (early _walk_skill_vfs return) AND an escaping symlink.
+    bad_peer = plugin_skills / "bad-peer"
+    (bad_peer / "references").mkdir(parents=True)
+    (bad_peer / "SKILL.md").write_text("# Missing frontmatter\n", encoding="utf-8")
+    (bad_peer / "references" / "esc.md").symlink_to(outside_secret)
+
+    _write_skill(
+        plugin_skills,
+        "setup",
+        body=(
+            "# Setup\n\n"
+            "See [peer](../bad-peer/references/esc.md).\n\n"
+            "## Safety gate\n\nRun checks.\n"
+        ),
+    )
+    _write_skill(
+        plugin_skills,
+        "verify",
+        body="# Verify\n\n## Safety gate\n\nRun checks.\n",
+    )
+
+    ctx = VALIDATOR._ValidationPassContext()
+    monkeypatch.setattr(VALIDATOR, "_ACTIVE_VFS_CTX", ctx)
+    errors: list[str] = []
+    VALIDATOR.validate_skill(plugin_skills / "setup", errors)
+    assert any(
+        "escapes the unified plugin skills directory" in err for err in errors
+    ), errors

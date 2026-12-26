@@ -591,3 +591,43 @@ def test_cli_fast_paths_skip_argparse_and_preserve_help_and_error_parity(
         check=True,
     )
     assert probe_sync.returncode == 0
+
+
+def test_eloop_shared_discovery_manifest_dir_rejection_and_interior_subdir_cycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. ELOOP symlink inside shared/ must not crash discover_shared_files, and a directory
+    # at shared/manifest.json must fail --check mode.
+    sync_repo = tmp_path / "sync_edge"
+    _make_shared_sync_repo(sync_repo)
+    assert SYNCER.sync_shared_references(sync_repo, check=False)[1] == []
+
+    (sync_repo / "shared" / "loop.md").symlink_to("loop.md")
+    (sync_repo / "shared" / "manifest.json").unlink()
+    (sync_repo / "shared" / "manifest.json").mkdir()
+    _, check_errors = SYNCER.sync_shared_references(sync_repo, check=True)
+    assert any("shared/manifest.json" in err for err in check_errors), check_errors
+
+    # 2. Interior real-subdirectory symlink cycle in preview plugin source fails closed.
+    src_plugin = tmp_path / "plugin_src"
+    src_preview = tmp_path / "preview_src"
+    (src_plugin / "skills" / "setup" / "nested").mkdir(parents=True)
+    (src_plugin / "skills" / "setup" / "SKILL.md").write_text("# Setup\n", encoding="utf-8")
+    (src_plugin / "skills" / "setup" / "nested" / "cycle").symlink_to("../../setup")
+    for rel in (".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"):
+        p = src_preview / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('{"plugins":[{"source":"./neatlogs"}]}\n', encoding="utf-8")
+
+    monkeypatch.setattr(BUILDER, "PLUGIN", src_plugin)
+    monkeypatch.setattr(BUILDER, "PREVIEW", src_preview)
+    with pytest.raises(SystemExit, match="symlink cycle in preview source"):
+        BUILDER.build(tmp_path / "out_cold_cycle")
+
+    # Warm rebuild also detects interior real-subdirectory cycle added after initial build.
+    (src_plugin / "skills" / "setup" / "nested" / "cycle").unlink()
+    warm_out = tmp_path / "out_warm_cycle"
+    BUILDER.build(warm_out)
+    (src_plugin / "skills" / "setup" / "nested" / "cycle").symlink_to("../../setup")
+    with pytest.raises(SystemExit, match="symlink cycle in preview source"):
+        BUILDER.build(warm_out)

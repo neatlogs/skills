@@ -531,7 +531,7 @@ def test_unbundled_relative_ref_fails_closed_offline_with_zero_urlopen_calls(
         raise AssertionError(f"unexpected network call via urlopen: {req_or_url!r}")
 
     monkeypatch.setattr(urllib.request, "urlopen", _forbidden_urlopen)
-    monkeypatch.setattr(jsv, "urlopen", _forbidden_urlopen)
+    monkeypatch.setattr(jsv, "urlopen", _forbidden_urlopen, raising=False)
 
     unbundled_schema = {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -553,3 +553,28 @@ def test_unbundled_relative_ref_fails_closed_offline_with_zero_urlopen_calls(
         assert elapsed_ms < 50.0
     finally:
         srv.close()
+
+
+def test_multiple_of_float_overflow_matches_stock_draft202012_validator() -> None:
+    SlowCls = VALIDATOR._get_draft202012_validator()
+    for schema, instance in [
+        ({"multipleOf": 1e-10}, 1e308),
+        ({"not": {"multipleOf": 1e-10}}, 1e308),
+        ({"multipleOf": 0.5}, 1e308),
+        ({"multipleOf": 0.5}, 10**400),
+        ({"not": {"multipleOf": 0.5}}, 10**400),
+    ]:
+        fast_v = VALIDATOR._FastDraft202012Validator(schema)
+        slow_v = SlowCls(schema, registry=VALIDATOR._get_offline_registry())
+        try:
+            expected = slow_v.is_valid(instance)
+        except OverflowError:
+            with pytest.raises(OverflowError):
+                fast_v.is_valid(instance)
+            with pytest.raises(OverflowError):
+                list(fast_v.iter_errors(instance))
+        else:
+            assert fast_v.is_valid(instance) is expected
+            assert len(list(fast_v.iter_errors(instance))) == len(
+                list(slow_v.iter_errors(instance))
+            )

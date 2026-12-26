@@ -227,8 +227,12 @@ def _copy_plugin_dir_cold(
             if entry.is_file(follow_symlinks=False):
                 copy_reg(entry.path, dst_child, None, unmasked)
             elif entry.is_dir(follow_symlinks=False):
+                st = entry.stat(follow_symlinks=False)
+                key = (st.st_dev, st.st_ino)
+                if key in ancestors:
+                    raise SystemExit(f"symlink cycle in preview source: {entry.path}")
                 os_mkdir(dst_child, 0o755)
-                subdirs.append((entry.path, dst_child, ancestors))
+                subdirs.append((entry.path, dst_child, ancestors | {key}))
             elif entry.is_symlink():
                 st = os_stat(entry.path)
                 mode = st.st_mode
@@ -248,8 +252,11 @@ def _copy_plugin_dir_cold(
                 st = os_stat(entry.path)
                 mode = st.st_mode
                 if s_isdir(mode):
+                    key = (st.st_dev, st.st_ino)
+                    if key in ancestors:
+                        raise SystemExit(f"symlink cycle in preview source: {entry.path}")
                     os_mkdir(dst_child, 0o755)
-                    subdirs.append((entry.path, dst_child, ancestors))
+                    subdirs.append((entry.path, dst_child, ancestors | {key}))
                 elif s_isreg(mode):
                     copy_reg(entry.path, dst_child, st, unmasked)
                 else:
@@ -366,8 +373,13 @@ def _sync_plugin_dir_warm(
                     unmasked,
                 )
             elif src_entry.is_dir(follow_symlinks=False):
+                src_st = src_entry.stat(follow_symlinks=False)
+                key = (src_st.st_dev, src_st.st_ino)
+                if key in ancestors:
+                    raise SystemExit(f"symlink cycle in preview source: {src_entry.path}")
+                next_ancestors = ancestors | {key}
                 if dst_entry is not None and dst_entry.is_dir(follow_symlinks=False):
-                    subdirs_warm.append((src_entry.path, dst_entry.path, ancestors))
+                    subdirs_warm.append((src_entry.path, dst_entry.path, next_ancestors))
                 else:
                     subdirs_new.append(
                         (
@@ -375,7 +387,7 @@ def _sync_plugin_dir_warm(
                             f"{dst_dir}{sep}{name}",
                             name,
                             dst_entry,
-                            ancestors,
+                            next_ancestors,
                         )
                     )
             elif src_entry.is_symlink():
@@ -424,8 +436,12 @@ def _sync_plugin_dir_warm(
                 src_st = os_stat(src_entry.path)
                 mode = src_st.st_mode
                 if s_isdir(mode):
+                    key = (src_st.st_dev, src_st.st_ino)
+                    if key in ancestors:
+                        raise SystemExit(f"symlink cycle in preview source: {src_entry.path}")
+                    next_ancestors = ancestors | {key}
                     if dst_entry is not None and dst_entry.is_dir(follow_symlinks=False):
-                        subdirs_warm.append((src_entry.path, dst_entry.path, ancestors))
+                        subdirs_warm.append((src_entry.path, dst_entry.path, next_ancestors))
                     else:
                         subdirs_new.append(
                             (
@@ -433,7 +449,7 @@ def _sync_plugin_dir_warm(
                                 f"{dst_dir}{sep}{name}",
                                 name,
                                 dst_entry,
-                                ancestors,
+                                next_ancestors,
                             )
                         )
                 elif s_isreg(mode):
@@ -573,7 +589,7 @@ def build(out: Path) -> Path:
                 unmasked,
             )
             _copy_plugin_dir_cold(plugin_str, plugin_dst_dir, unmasked, initial_ancestors)
-            os.replace(stage_dir, out_str)
+            os.replace(stage_dir, abs_out)
         except BaseException:
             _rmtree(stage_dir)
             raise

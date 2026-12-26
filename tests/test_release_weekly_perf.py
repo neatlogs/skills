@@ -106,10 +106,13 @@ def _clone_seed(seed_repo: Path, tmp_path: Path) -> Path:
 
 
 def test_git_helper_sets_utf8_encoding_and_30s_timeout_and_zero_network(
+    _seed_repo: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sig = inspect.signature(weekly.git)
     assert sig.parameters["timeout"].default == 30
+    monkeypatch.setattr(weekly, "ROOT", _seed_repo)
+    monkeypatch.setattr(weekly, "PLUGIN", _seed_repo / ".claude-plugin/plugin.json")
 
     def _forbid_network(*_args, **_kwargs):
         raise AssertionError("network socket access is forbidden in weekly.py")
@@ -117,7 +120,7 @@ def test_git_helper_sets_utf8_encoding_and_30s_timeout_and_zero_network(
     monkeypatch.setattr(socket, "socket", _forbid_network)
     monkeypatch.setattr(socket, "create_connection", _forbid_network)
     result = weekly.plan(False)
-    assert result["action"] in {"skip", "publish"}
+    assert result == {"action": "skip", "version": "1.2.3", "baseline": "skills-v1.2.3"}
 
 
 def test_head_equals_latest_tag_skips_in_single_git_subprocess(
@@ -259,7 +262,27 @@ def test_non_ancestor_higher_release_tag_raises_value_error(
         weekly.plan(False)
 
 
-def test_weekly_cli_succeeds_under_strict_c_locale() -> None:
+def test_weekly_cli_succeeds_under_strict_c_locale(
+    _seed_repo: Path,
+    tmp_path: Path,
+) -> None:
+    # Run the real CLI script inside an isolated tagged repo (with UTF-8 em-dashes in
+    # .claude-plugin/*.json) so shallow fetch-depth=1 PR CI checkouts without tags work.
+    repo = _clone_seed(_seed_repo, tmp_path)
+    rel_dir = repo / "scripts" / "release"
+    rel_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / "scripts" / "release" / "weekly.py", rel_dir / "weekly.py")
+    shutil.copy2(ROOT / "scripts" / "release" / "versions.py", rel_dir / "versions.py")
+    # Also create a conflicting branch named skills-v1.2.3 ahead of the tag to verify
+    # refs/tags/<tag> disambiguation in merge-base and diff-tree.
+    _git(repo, "checkout", "-b", "skills-v1.2.3")
+    (repo / "skills" / "neatlogs-example" / "SKILL.md").write_text(
+        "---\nname: neatlogs-example\ndescription: Updated — em-dash.\n---\n\n# Updated\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "skills/neatlogs-example/SKILL.md")
+    _git(repo, "commit", "-m", "feat: branch sharing tag name")
+
     env = {
         **os.environ,
         "LC_ALL": "C",
@@ -268,8 +291,8 @@ def test_weekly_cli_succeeds_under_strict_c_locale() -> None:
         "PYTHONUTF8": "0",
     }
     proc = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "release" / "weekly.py")],
-        cwd=ROOT,
+        [sys.executable, str(rel_dir / "weekly.py")],
+        cwd=repo,
         env=env,
         text=True,
         encoding="utf-8",
@@ -279,5 +302,10 @@ def test_weekly_cli_succeeds_under_strict_c_locale() -> None:
     )
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
-    assert payload["action"] in {"skip", "publish"}
-    assert payload["baseline"].startswith("skills-v")
+    assert payload == {
+        "action": "publish",
+        "baseline": "skills-v1.2.3",
+        "bump": True,
+        "commit": True,
+        "version": "1.2.4",
+    }

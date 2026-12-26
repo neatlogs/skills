@@ -76,6 +76,15 @@ def _resolve_git_common_dir(root: Path) -> str | None:
     return common_dir
 
 
+def _is_entry_file(entry: os.DirEntry[str]) -> bool:
+    try:
+        return entry.is_file(follow_symlinks=False) or (
+            entry.is_symlink() and entry.is_file()
+        )
+    except OSError:
+        return False
+
+
 def _discover_skill_tags(root: Path) -> list[tuple[tuple[int, int, int], str]]:
     common_dir = _resolve_git_common_dir(root)
     versions: list[tuple[tuple[int, int, int], str]] = []
@@ -88,10 +97,7 @@ def _discover_skill_tags(root: Path) -> list[tuple[tuple[int, int, int], str]]:
                     name = entry.name
                     if name.startswith("skills-v"):
                         value = name[8:]
-                        if version_fullmatch(value) and (
-                            entry.is_file(follow_symlinks=False)
-                            or (entry.is_symlink() and entry.is_file())
-                        ):
+                        if version_fullmatch(value) and _is_entry_file(entry):
                             seen.add(name)
                             a, b, c = value.split(".")
                             versions.append(((int(a), int(b), int(c)), name))
@@ -138,7 +144,7 @@ def _latest_tag_state() -> tuple[tuple[int, int, int], str, bool]:
         raise RuntimeError(rev.stderr.strip() or f"unable to resolve HEAD and {tag}")
     if commits[0] == commits[1]:
         return parts, tag, True
-    anc = git("merge-base", "--is-ancestor", tag, "HEAD", check=False)
+    anc = git("merge-base", "--is-ancestor", f"refs/tags/{tag}", "HEAD", check=False)
     if anc.returncode == 1:
         raise ValueError(f"latest release tag {tag} is not an ancestor of HEAD")
     if anc.returncode != 0:
@@ -180,7 +186,7 @@ def plan(apply: bool) -> dict:
             if all("/" not in path for path in RELEASE_PATHS)
             else ("diff-tree", "-r", "--quiet")
         )
-        diff = git(*diff_cmd, tag, "HEAD", "--", *RELEASE_PATHS, check=False)
+        diff = git(*diff_cmd, f"refs/tags/{tag}", "HEAD", "--", *RELEASE_PATHS, check=False)
         if diff.returncode not in (0, 1):
             raise RuntimeError(diff.stderr)
         if diff.returncode == 0:

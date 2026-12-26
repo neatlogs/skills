@@ -187,6 +187,8 @@ def _search_raw_prompt_session_name(text: str) -> re.Match[str] | None:
     all 1,114,112 Unicode codepoints (including U+017F long-s via casefold).
     """
     cf = text.lower() if "\u017f" not in text else text.casefold()
+    if len(cf) != len(text):
+        return RAW_PROMPT_SESSION_NAME_RE.search(text)
     if ("prompt." in cf or "prompt?." in cf) and (
         "prompt.sl" in cf
         or "prompt.substr" in cf
@@ -443,6 +445,15 @@ def _manifest_links_cached(
     return _compute_manifest_links(skill_root_str, manifest_text)
 
 
+def _entry_is_file_safe(entry: os.DirEntry[str]) -> bool:
+    try:
+        return entry.is_file(follow_symlinks=False) or (
+            entry.is_symlink() and entry.is_file()
+        )
+    except OSError:
+        return False
+
+
 @functools.lru_cache(maxsize=512)
 def _list_refs_md_cached(
     refs_dir_str: str, refs_mtime_ns: int, refs_ino: int
@@ -451,10 +462,7 @@ def _list_refs_md_cached(
     try:
         with os.scandir(refs_dir_str) as entries:
             for entry in entries:
-                if entry.name.endswith(".md") and (
-                    entry.is_file(follow_symlinks=False)
-                    or (entry.is_symlink() and entry.is_file())
-                ):
+                if entry.name.endswith(".md") and _entry_is_file_safe(entry):
                     names.append(entry.name)
     except OSError:
         return ()
@@ -1061,3 +1069,20 @@ def test_scenario_file_violations_cache_is_bounded() -> None:
     assert _read_text_cached.cache_info().maxsize == 512
     assert _manifest_links_cached.cache_info().maxsize == 512
     assert _build_casefolded_corpus_cached.cache_info().maxsize == 512
+
+
+def test_unicode_length_expanding_casefold_and_eloop_refs_dir_safety(
+    tmp_path: Path,
+) -> None:
+    # U+0130 ('İ') expands to 2 chars ('i\u0307') under .lower()/.casefold(), shifting indices.
+    sample = "# İİİİİİİİİİİİİİİİİİİİ header\nsession_name = user_prompt\n"
+    violations = grade_output_hygiene(sample)
+    assert any(rule == "raw_prompt_session_title" for rule, _ in violations)
+
+    # ELOOP self-looping symlink inside references/ must not crash _list_refs_md_cached.
+    refs_dir = tmp_path / "references"
+    refs_dir.mkdir()
+    (refs_dir / "valid.md").write_text("# Valid\n", encoding="utf-8")
+    (refs_dir / "self-loop.md").symlink_to("self-loop.md")
+    st = os.stat(refs_dir)
+    assert _list_refs_md_cached(str(refs_dir), st.st_mtime_ns, st.st_ino) == ("valid.md",)

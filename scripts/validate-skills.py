@@ -1612,6 +1612,17 @@ def _direntry_is_dir_following(entry: os.DirEntry[str]) -> bool:
         return False
 
 
+def _safe_resolve(path: Path) -> Path:
+    """Resolve ``path`` without raising Python 3.12 ``RuntimeError`` on symlink loops."""
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        try:
+            return Path(os.path.realpath(path))
+        except OSError:
+            return Path(os.path.abspath(path))
+
+
 def _clean_local_link_path(raw_target: str) -> str | None:
     target = raw_target.strip().strip("<>")
     if not target or target.startswith(
@@ -1745,7 +1756,7 @@ def _walk_skill_vfs(scan_dir: Path, skill_root: Path | None = None) -> _SkillVFS
         return vfs
 
     if skill_root is None:
-        vfs.skill_root = scan_dir.resolve()
+        vfs.skill_root = _safe_resolve(scan_dir)
 
     def _process_entries(dir_entries: list[os.DirEntry[str]], rel_prefix: str) -> None:
         for entry in dir_entries:
@@ -1841,9 +1852,9 @@ class _ValidationPassContext:
                 entries = sorted(it, key=lambda e: e.name)
         except OSError:
             if SKILLS_DIR.exists():
-                self.skills_root = SKILLS_DIR.resolve()
+                self.skills_root = _safe_resolve(SKILLS_DIR)
             return
-        skills_root = SKILLS_DIR.resolve()
+        skills_root = _safe_resolve(SKILLS_DIR)
         self.skills_root = skills_root
         for entry in entries:
             if not entry.is_symlink():
@@ -1856,12 +1867,12 @@ class _ValidationPassContext:
                     )
             elif _direntry_is_dir_following(entry):
                 dir_path = SKILLS_DIR / entry.name
-                resolved = dir_path.resolve()
+                resolved = _safe_resolve(dir_path)
                 self.standalone_roots_by_name[entry.name] = resolved
                 self.standalone_dir_entries.append((entry.name, dir_path, resolved))
 
     def _scan_plugin_skills_dir(self) -> None:
-        plugin_skills_root = PLUGIN_SKILLS_DIR.resolve()
+        plugin_skills_root = _safe_resolve(PLUGIN_SKILLS_DIR)
         with os.scandir(PLUGIN_SKILLS_DIR) as it:
             entries = sorted(it, key=lambda e: e.name)
         self.plugin_skills_root = plugin_skills_root
@@ -1911,7 +1922,7 @@ class _ValidationPassContext:
                         resolved_target = self.standalone_non_symlink_roots[target_base]
                         is_dir = True
             if resolved_target is None:
-                resolved_target = skill_dir.resolve()
+                resolved_target = _safe_resolve(skill_dir)
                 is_dir = _direntry_is_dir_following(entry)
 
             self.plugin_symlink_targets[entry.name] = resolved_target
@@ -2099,7 +2110,7 @@ def validate_skill_size_budgets(
                 )
         return
 
-    refs_root = (skill_dir / "references").resolve()
+    refs_root = _safe_resolve(skill_dir / "references")
     resolved_skill_dir: Path | None = None
     for ref_path in sorted(linked_ref_paths):
         if not ref_path.is_file() or not ref_path.is_relative_to(refs_root):
@@ -2108,7 +2119,7 @@ def validate_skill_size_budgets(
         combined = skill_bytes + ref_bytes
         if combined > max_combined_bytes:
             if resolved_skill_dir is None:
-                resolved_skill_dir = skill_dir.resolve()
+                resolved_skill_dir = _safe_resolve(skill_dir)
             errors.append(
                 f"{label}: SKILL.md ({skill_bytes} B) + {ref_path.relative_to(resolved_skill_dir)} "
                 f"({ref_bytes} B) = {combined} B exceeds {max_combined_bytes} B"
@@ -2180,7 +2191,7 @@ def validate_shared_references(errors: list[str]) -> None:
             if resolved is None:
                 continue
             if shared_root is None:
-                shared_root = shared_dir.resolve()
+                shared_root = _safe_resolve(shared_dir)
             if not resolved.is_relative_to(shared_root):
                 errors.append(
                     f"{src_label}: local link {target!r} escapes shared directory"
@@ -2362,7 +2373,7 @@ def local_link_target(markdown: Path, raw_target: str) -> Path | None:
     target = _clean_local_link_path(raw_target)
     if target is None:
         return None
-    return (markdown.parent / target).resolve()
+    return _safe_resolve(markdown.parent / target)
 
 
 def _link_stays_in_plugin_skills(
@@ -2378,11 +2389,11 @@ def _link_stays_in_plugin_skills(
     if target is None:
         return True
     if plugin_skills_root is None:
-        plugin_skills_root = PLUGIN_SKILLS_DIR.resolve()
+        plugin_skills_root = _safe_resolve(PLUGIN_SKILLS_DIR)
     md_parent = (
         _resolved_markdown_parent
         if _resolved_markdown_parent is not None
-        else markdown.parent.resolve()
+        else _safe_resolve(markdown.parent)
     )
     normalized = Path(os.path.normpath(str(md_parent / target)))
     if not normalized.is_relative_to(plugin_skills_root):
@@ -2390,7 +2401,7 @@ def _link_stays_in_plugin_skills(
     if resolved.is_relative_to(plugin_skills_root):
         return True
     if skills_root is None:
-        return SKILLS_DIR.exists() and resolved.is_relative_to(SKILLS_DIR.resolve())
+        return SKILLS_DIR.exists() and resolved.is_relative_to(_safe_resolve(SKILLS_DIR))
     return resolved.is_relative_to(skills_root)
 
 
@@ -2423,7 +2434,11 @@ def _try_resolve_plugin_peer_link(
         if peer_root in ctx.vfs_by_root
         else ctx.get_or_walk_vfs(peer_root)
     )
-    if peer_vfs is None or peer_vfs.has_internal_symlinks:
+    if (
+        peer_vfs is None
+        or peer_vfs.frontmatter_error is not None
+        or peer_vfs.has_internal_symlinks
+    ):
         return None
     peer_rel = "/".join(parts[ups + 1 :])
     exists = (
@@ -2461,9 +2476,9 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
             skills_root = ctx.skills_root
         else:
             plugin_skills_root = (
-                PLUGIN_SKILLS_DIR.resolve() if PLUGIN_SKILLS_DIR.exists() else None
+                _safe_resolve(PLUGIN_SKILLS_DIR) if PLUGIN_SKILLS_DIR.exists() else None
             )
-            skills_root = SKILLS_DIR.resolve() if SKILLS_DIR.exists() else None
+            skills_root = _safe_resolve(SKILLS_DIR) if SKILLS_DIR.exists() else None
         is_plugin_only = (
             not skill_dir.is_symlink()
             and plugin_skills_root is not None
@@ -2507,7 +2522,7 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
             f"{skill_rel_prefix}/{rel_posix}" if skill_rel_prefix else rel_posix
         )
         if is_sym:
-            resolved_sym = (skill_dir / rel_posix).resolve()
+            resolved_sym = _safe_resolve(skill_dir / rel_posix)
             if not resolved_sym.is_relative_to(skill_root):
                 errors.append(
                     f"{path_label}: symlink escapes its published skill directory"
@@ -2604,7 +2619,7 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
 
             if file_path is None:
                 file_path = skill_dir / rel_posix
-            resolved = (file_path.parent / clean_target).resolve()
+            resolved = _safe_resolve(file_path.parent / clean_target)
             if ctx is not None and is_dot_md and not resolved.is_relative_to(skill_root):
                 outside_md_links.add(os.path.relpath(resolved, ctx.repo_root))
 
@@ -3397,12 +3412,7 @@ def _compile_fast_draft202012(schema: object, *, _prevalidated: bool = False):
                     if not _is_json_num(x):
                         return True
                     q = x / _d
-                    try:
-                        return int(q) == q
-                    except OverflowError:
-                        from fractions import Fraction
-
-                        return (Fraction(x) / Fraction(_d)).denominator == 1
+                    return int(q) == q
 
                 checks.append(_mult_f)
             else:
@@ -3777,7 +3787,7 @@ class _FastDraft202012Validator:
             try:
                 if fn(instance):
                     return True
-            except RecursionError:
+            except (RecursionError, OverflowError):
                 pass
         return self._get_fallback().is_valid(instance)
 
@@ -3787,7 +3797,7 @@ class _FastDraft202012Validator:
             try:
                 if fn(instance):
                     return iter(())
-            except RecursionError:
+            except (RecursionError, OverflowError):
                 pass
         return self._get_fallback().iter_errors(instance)
 
@@ -4297,13 +4307,13 @@ def links_outside(skill_dir: Path) -> set[str]:
         ):
             skill_root = ctx.plugin_entry_info[skill_dir.name][1]
         else:
-            skill_root = skill_dir.resolve()
+            skill_root = _safe_resolve(skill_dir)
         cached = ctx.outside_md_links_by_root.get(skill_root)
         if cached is not None:
             return set(cached)
     else:
-        skill_root = skill_dir.resolve()
-        repo_root = ROOT.resolve()
+        skill_root = _safe_resolve(skill_dir)
+        repo_root = _safe_resolve(ROOT)
 
     md_files: list[tuple[str, str]] = []
     has_internal_symlinks = False
@@ -4342,7 +4352,7 @@ def links_outside(skill_dir: Path) -> set[str]:
                 rel_norm = os.path.normpath(joined)
                 if rel_norm != ".." and not rel_norm.startswith("../"):
                     continue
-            resolved = (Path(abs_path).parent / clean).resolve()
+            resolved = _safe_resolve(Path(abs_path).parent / clean)
             if not resolved.is_relative_to(skill_root):
                 outside.add(os.path.relpath(resolved, repo_root))
     return outside
@@ -4410,7 +4420,7 @@ def validate_plugin_skills(errors: list[str]) -> None:
     for name in sorted(public ^ linked):
         errors.append(f"plugins/neatlogs/skills/{name}: link exactly the skills in skills/")
     for name in sorted(linked & public):
-        if (PLUGIN_SKILLS_DIR / name).resolve() != (SKILLS_DIR / name).resolve():
+        if _safe_resolve(PLUGIN_SKILLS_DIR / name) != _safe_resolve(SKILLS_DIR / name):
             errors.append(f"plugins/neatlogs/skills/{name}: must link to skills/{name}")
     for name in sorted(public & plugin_only_skills()):
         errors.append(f"skills/{name}: a preview skill in skills/ would reach every public install")
