@@ -734,11 +734,16 @@ def test_workflows_and_publishing_validator_contract() -> None:
     assert 'cache: "pip"' in validate_wf
     assert "cache-dependency-path: requirements-ci.txt" in validate_wf
     assert (
+        'python scripts/validate-skills.py --list-standalone > "$RUNNER_TEMP/standalone-skills.txt"'
+        in validate_wf
+    )
+    assert (
         'python scripts/package-skills.py --skills-dir skills --out-dir "$RUNNER_TEMP/neatlogs-skills" --jobs 4'
         in validate_wf
     )
+    assert 'test "$zip_count" -eq "$expected_count"' in validate_wf
     assert "zip -qr" not in validate_wf
-    assert "unzip -tq" not in validate_wf
+    assert "unzip -tq" in validate_wf
 
     publish_wf = (ROOT / ".github" / "workflows" / "publish-skills.yml").read_text(
         encoding="utf-8"
@@ -768,6 +773,16 @@ def test_workflows_and_publishing_validator_contract() -> None:
         'python "$RUNNER_TEMP/package-skills.py" --skills-dir skills --out-dir skills --menu-out skills/skill-menu.json --version "$SKILLS_VERSION" --jobs 4'
         in publish_wf
     )
+    assert (
+        "jq -e '.version == env.SKILLS_VERSION and (.categories.setup | type == \"array\" and length > 0)' skills/skill-menu.json >/dev/null"
+        in publish_wf
+    )
+    assert (
+        "menu_count=$(jq '.categories.setup | length' skills/skill-menu.json)"
+        in publish_wf
+    )
+    assert 'test "$zip_count" -eq "$menu_count"' in publish_wf
+    assert "unzip -tq" in publish_wf
     assert "zip -qr" not in publish_wf
     assert "cut -c1-80" not in publish_wf
 
@@ -1085,3 +1100,292 @@ def test_independent_pkzip_verifier_rejects_trailing_garbage_lh_cd_mismatch_and_
             "commented_bad.zip.tmp",
             [entry_name],
         )
+
+
+def test_f2_workflow_info_zip_and_skill_menu_jq_verification_gates(
+    _repo_j4_build: tuple[list[str], Path, Path, str, object],
+    tmp_path: Path,
+) -> None:
+    jq_bin = shutil.which("jq")
+    unzip_bin = shutil.which("unzip")
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        assert jq_bin is not None and unzip_bin is not None
+    if jq_bin is None or unzip_bin is None:
+        pytest.skip("jq or unzip not installed locally")
+
+    standalone_ids, out_dir, _, version, _ = _repo_j4_build
+    work = tmp_path / "skills"
+    shutil.copytree(out_dir, work)
+
+    gate_script = """
+set -euo pipefail
+jq -e '.version == env.SKILLS_VERSION and (.categories.setup | type == "array" and length > 0)' skills/skill-menu.json >/dev/null
+shopt -s nullglob
+zips=(skills/*.zip)
+shopt -u nullglob
+zip_count=${#zips[@]}
+test "$zip_count" -gt 0
+menu_count=$(jq '.categories.setup | length' skills/skill-menu.json)
+test "$zip_count" -eq "$menu_count"
+test "$zip_count" -eq "$EXPECTED_COUNT"
+for z in "${zips[@]}"; do
+  unzip -tq "$z" >/dev/null
+done
+"""
+    base_env = {
+        **os.environ,
+        "SKILLS_VERSION": version,
+        "EXPECTED_COUNT": str(len(standalone_ids)),
+    }
+    ok = subprocess.run(
+        ["bash", "-c", gate_script],
+        cwd=str(tmp_path),
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok.returncode == 0, ok.stderr
+
+    # Wrong version in env fails jq gate.
+    bad_ver = subprocess.run(
+        ["bash", "-c", gate_script],
+        cwd=str(tmp_path),
+        env={**base_env, "SKILLS_VERSION": "9.9.9"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_ver.returncode != 0
+
+    # Corrupting a ZIP payload fails external Info-ZIP unzip -tq gate.
+    first_zip = work / f"{standalone_ids[0]}.zip"
+    orig_bytes = first_zip.read_bytes()
+    mutated = bytearray(orig_bytes)
+    mutated[len(mutated) // 2] ^= 0xFF
+    first_zip.write_bytes(bytes(mutated))
+    bad_crc = subprocess.run(
+        ["bash", "-c", gate_script],
+        cwd=str(tmp_path),
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_crc.returncode != 0
+
+    # Missing a ZIP fails count gate.
+    first_zip.unlink()
+    bad_count = subprocess.run(
+        ["bash", "-c", gate_script],
+        cwd=str(tmp_path),
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_count.returncode != 0
+
+
+def test_f6_non_utf8_surrogate_paths_raise_packaging_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dt = PACKAGER.DEFAULT_ZIP_DATETIME
+    bad_arc = "bad-skill/references/surrogate-\udcff.md"
+    raw_entries = [
+        ("bad-skill/", None, PACKAGER._ZIP_DIR_EXTERNAL_ATTR),
+        (bad_arc, b"body\n", PACKAGER._ZIP_FILE_EXTERNAL_ATTR),
+    ]
+    with pytest.raises(
+        PACKAGER.PackagingError, match="non-UTF-8 path in skill 'bad-skill'"
+    ):
+        PACKAGER._encode_pkzip_archive(raw_entries, dt)
+
+    with pytest.raises(
+        PACKAGER.PackagingError, match="non-UTF-8 path in skill 'bad-skill'"
+    ):
+        PACKAGER._encode_pkzip_zip64_fallback(raw_entries, dt)
+
+    skills_root = tmp_path / "skills"
+    sdir = _write_skill(skills_root, "surrogate-skill", "Surrogate test.")
+    with pytest.raises(
+        PACKAGER.PackagingError, match="non-UTF-8 path in skill"
+    ):
+        PACKAGER._build_skill_zip_bytes(str(sdir), "bad-\udcff", dt)
+
+    real_scandir = os.scandir
+
+    class _FakeSurrogateEntry:
+        name = "bad-\udcff.md"
+        path = str(sdir / "SKILL.md")
+
+        def is_symlink(self) -> bool:
+            return False
+
+        def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+            return False
+
+        def is_file(self, *, follow_symlinks: bool = True) -> bool:
+            return True
+
+    class _FakeScandirCtx:
+        def __init__(self, entries):
+            self._entries = entries
+
+        def __enter__(self):
+            return iter(self._entries)
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake_scandir(p):
+        if os.fspath(p) == str(sdir):
+            with real_scandir(p) as it:
+                real_entries = list(it)
+            return _FakeScandirCtx([*real_entries, _FakeSurrogateEntry()])
+        return real_scandir(p)
+
+    monkeypatch.setattr(os, "scandir", fake_scandir)
+    with pytest.raises(
+        PACKAGER.PackagingError,
+        match="non-UTF-8 path in skill 'surrogate-skill'",
+    ):
+        PACKAGER._build_skill_zip_bytes(str(sdir), "surrogate-skill", dt)
+
+
+def test_cross_platform_no_pread_fallback_and_lazy_stdlib_imports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skills_root = tmp_path / "skills"
+    for idx in range(3):
+        _write_skill(
+            skills_root,
+            f"win-skill-{idx}",
+            f"Cross-platform skill {idx}.",
+            extra_files={"references/guide.md": (f"Line {idx}\n" * 4000).encode("utf-8")},
+        )
+
+    out_ref = tmp_path / "out_ref"
+    PACKAGER.package_skills(
+        skills_dir=skills_root,
+        out_dir=out_ref,
+        menu_out=out_ref / "skill-menu.json",
+        version="1.2.3",
+        jobs=2,
+    )
+
+    monkeypatch.setattr(PACKAGER, "_HAS_PREAD", False)
+    monkeypatch.delattr(os, "pread", raising=False)
+    out_nopread = tmp_path / "out_nopread"
+    PACKAGER.package_skills(
+        skills_dir=skills_root,
+        out_dir=out_nopread,
+        menu_out=out_nopread / "skill-menu.json",
+        version="1.2.3",
+        jobs=2,
+    )
+    monkeypatch.undo()
+
+    for fname in sorted(p.name for p in out_ref.iterdir()):
+        assert _sha256(out_ref / fname) == _sha256(out_nopread / fname)
+
+    # Subprocess import-hygiene check: packaging without --menu-out newly loads neither
+    # zipfile, json, concurrent.futures, logging, nor argparse.
+    out_lazy = tmp_path / "out_lazy"
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-BS",
+            "-c",
+            (
+                "import importlib.util, sys; "
+                "before = set(sys.modules); "
+                f"sp = importlib.util.spec_from_file_location('pkg', {str(PACKAGER_PATH)!r}); "
+                "m = importlib.util.module_from_spec(sp); sp.loader.exec_module(m); "
+                f"assert m.main(['--skills-dir', {str(skills_root)!r}, '--out-dir', {str(out_lazy)!r}, '--jobs', '2']) == 0; "
+                "added = set(sys.modules) - before; "
+                "bad = [x for x in ('zipfile', 'json', 'concurrent.futures', 'logging', 'argparse') if x in added]; "
+                "assert not bad, f'unexpectedly imported {bad} (added={sorted(added)})'"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert probe.returncode == 0
+
+
+def test_warm_idempotent_skip_rewrite_zero_tmp_churn_and_selective_update(
+    tmp_path: Path,
+) -> None:
+    skills_root = tmp_path / "skills"
+    for idx in range(3):
+        _write_skill(
+            skills_root,
+            f"idem-skill-{idx}",
+            f"Idempotent skill {idx}.",
+            extra_files={"references/ref.md": f"Body {idx}\n".encode("utf-8")},
+        )
+
+    out_dir = tmp_path / "dist"
+    menu_out = out_dir / "skill-menu.json"
+    PACKAGER.package_skills(
+        skills_dir=skills_root,
+        out_dir=out_dir,
+        menu_out=menu_out,
+        version="0.4.0",
+        jobs=2,
+    )
+
+    tracked = sorted(out_dir.iterdir())
+    assert len(tracked) == 4
+    before_meta = {
+        p.name: (os.lstat(p).st_ino, os.lstat(p).st_mtime_ns, _sha256(p))
+        for p in tracked
+    }
+
+    # Clean warm rerun: 0 .tmp files, 0 os.replace calls -> identical inodes & mtimes!
+    PACKAGER.package_skills(
+        skills_dir=skills_root,
+        out_dir=out_dir,
+        menu_out=menu_out,
+        version="0.4.0",
+        jobs=2,
+    )
+    after_warm_meta = {
+        p.name: (os.lstat(p).st_ino, os.lstat(p).st_mtime_ns, _sha256(p))
+        for p in sorted(out_dir.iterdir())
+    }
+    assert after_warm_meta == before_meta
+
+    # Modify only idem-skill-1: untouched skills preserve original inodes, changed skill updates!
+    (skills_root / "idem-skill-1" / "references" / "ref.md").write_text(
+        "Updated body for skill 1\n", encoding="utf-8"
+    )
+    PACKAGER.package_skills(
+        skills_dir=skills_root,
+        out_dir=out_dir,
+        menu_out=menu_out,
+        version="0.4.0",
+        jobs=2,
+    )
+    assert os.lstat(out_dir / "idem-skill-0.zip").st_ino == before_meta["idem-skill-0.zip"][0]
+    assert os.lstat(out_dir / "idem-skill-2.zip").st_ino == before_meta["idem-skill-2.zip"][0]
+    assert _sha256(out_dir / "idem-skill-1.zip") != before_meta["idem-skill-1.zip"][2]
+
+    # Same-length corruption in an existing on-disk ZIP is detected and repaired atomically!
+    z0 = out_dir / "idem-skill-0.zip"
+    good_z0_sha = _sha256(z0)
+    corrupted = bytearray(z0.read_bytes())
+    corrupted[len(corrupted) // 2] ^= 0xFF
+    z0.write_bytes(bytes(corrupted))
+    assert _sha256(z0) != good_z0_sha
+
+    PACKAGER.package_skills(
+        skills_dir=skills_root,
+        out_dir=out_dir,
+        menu_out=menu_out,
+        version="0.4.0",
+        jobs=2,
+    )
+    assert _sha256(z0) == good_z0_sha

@@ -12,9 +12,7 @@ Usage:
 
 from __future__ import annotations
 
-import ctypes
 import errno
-import json
 import os
 import stat
 import sys
@@ -37,22 +35,34 @@ CONSUMING_SKILLS = (
 )
 MAX_SHARED_BYTES = 4500
 
+_O_BINARY = getattr(os, "O_BINARY", 0)
 _ORIG_OS_WRITE = os.write
 _ORIG_OS_OPEN = os.open
 CLONE_NOFOLLOW = 0x0001
 _HAS_O_NOFOLLOW = hasattr(os, "O_NOFOLLOW")
 _OPEN_REGULAR_READ_FLAGS = (
-    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    os.O_RDONLY
+    | _O_BINARY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
 )
 _STATE_MATCH = 0
 _STATE_MISSING = 1
 _STATE_SYMLINK = 2
 _STATE_DRIFTED = 3
+_STATE_DIRECTORY = 4
+_STATE_NON_REGULAR = 5
+
+_CTYPES_GET_ERRNO = None
 
 
 def _bind_darwin_clonefile():
+    global _CTYPES_GET_ERRNO
     if sys.platform != "darwin":
         return None
+    import ctypes
+
+    _CTYPES_GET_ERRNO = ctypes.get_errno
     for lib_name in ("libSystem.dylib", "/usr/lib/libSystem.B.dylib"):
         try:
             lib = ctypes.CDLL(lib_name, use_errno=True)
@@ -65,7 +75,68 @@ def _bind_darwin_clonefile():
     return None
 
 
-_DARWIN_CLONEFILE = _bind_darwin_clonefile()
+def _get_darwin_clonefile():
+    g = globals()
+    if "_DARWIN_CLONEFILE" in g:
+        return g["_DARWIN_CLONEFILE"]
+    fn = _bind_darwin_clonefile()
+    g["_DARWIN_CLONEFILE"] = fn
+    return fn
+
+
+def __getattr__(name: str):
+    if name == "_DARWIN_CLONEFILE":
+        return _get_darwin_clonefile()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _unlink_force(path: str, parent_dir: str | None = None) -> None:
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        return
+    except PermissionError:
+        if parent_dir is None:
+            raise
+        os.chmod(parent_dir, 0o700)
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            return
+
+
+def _rmtree(dir_path: str) -> None:
+    try:
+        scandir_it = os.scandir(dir_path)
+    except FileNotFoundError:
+        return
+    except PermissionError:
+        os.chmod(dir_path, 0o700)
+        try:
+            scandir_it = os.scandir(dir_path)
+        except FileNotFoundError:
+            return
+
+    subdirs: list[str] = []
+    with scandir_it as it:
+        for entry in it:
+            if entry.is_dir(follow_symlinks=False):
+                subdirs.append(entry.path)
+            else:
+                _unlink_force(entry.path, dir_path)
+
+    for sub in subdirs:
+        _rmtree(sub)
+
+    try:
+        os.rmdir(dir_path)
+    except FileNotFoundError:
+        return
+    except PermissionError:
+        parent = os.path.dirname(dir_path)
+        if parent:
+            os.chmod(parent, 0o700)
+        os.rmdir(dir_path)
 
 
 def _probe_target_imode(parent_dir: str, cache: list[int | None]) -> int:
@@ -78,7 +149,11 @@ def _probe_target_imode(parent_dir: str, cache: list[int | None]) -> int:
         suffix = f"{pid}" if attempt == 0 else f"{pid}-{attempt}"
         probe_path = os.path.join(parent_dir, f".neatlogs-umask-probe-{suffix}")
         try:
-            fd = os.open(probe_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            fd = os.open(
+                probe_path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY,
+                0o666,
+            )
             break
         except FileExistsError:
             attempt += 1
@@ -103,27 +178,61 @@ def _try_clonefile_missing(
     src_imode: int,
     imode_cache: list[int | None],
 ) -> bool:
+    clone_fn = _get_darwin_clonefile()
     if (
-        _DARWIN_CLONEFILE is None
+        clone_fn is None
         or os.write is not _ORIG_OS_WRITE
         or os.open is not _ORIG_OS_OPEN
     ):
         return False
-    rc = _DARWIN_CLONEFILE(
-        os.fsencode(src_path), os.fsencode(dest_path), CLONE_NOFOLLOW
-    )
-    if rc != 0:
+    try:
+        target_imode = _probe_target_imode(parent_dir, imode_cache)
+    except OSError:
         return False
-    target_imode = _probe_target_imode(parent_dir, imode_cache)
-    if src_imode != target_imode:
+
+    src_encoded = os.fsencode(src_path)
+    if src_imode == target_imode:
+        rc = clone_fn(src_encoded, os.fsencode(dest_path), CLONE_NOFOLLOW)
+        return rc == 0
+
+    pid = os.getpid()
+    safe_name = os.path.basename(dest_path)[:180]
+    attempt = 0
+    while True:
+        suffix = (
+            f"{pid}-clone-{safe_name}"
+            if attempt == 0
+            else f"{pid}-clone-{attempt}-{safe_name}"
+        )
+        tmp_path = os.path.join(parent_dir, f".neatlogs-sync-tmp-{suffix}")
+        rc = clone_fn(src_encoded, os.fsencode(tmp_path), CLONE_NOFOLLOW)
+        if rc == 0:
+            break
+        get_err = _CTYPES_GET_ERRNO
+        if get_err is None:
+            import ctypes
+
+            get_err = ctypes.get_errno
+        if get_err() == errno.EEXIST:
+            attempt += 1
+            continue
+        return False
+
+    try:
+        os.chmod(tmp_path, target_imode)
+        os.replace(tmp_path, dest_path)
+    except OSError:
         try:
-            os.chmod(dest_path, target_imode)
+            os.unlink(tmp_path)
         except OSError:
-            try:
-                os.unlink(dest_path)
-            except OSError:
-                pass
-            return False
+            pass
+        return False
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
     return True
 
 
@@ -170,15 +279,30 @@ def _read_all_fd(fd: int, size_hint: int) -> bytes:
     return b"".join(chunks)
 
 
-def _atomic_write_bytes(parent_dir: str, name: str, dest_path: str, payload: bytes) -> None:
+def _atomic_write_bytes(
+    parent_dir: str,
+    name: str,
+    dest_path: str,
+    payload: bytes,
+    *,
+    replace_existing_dir: bool = False,
+) -> None:
     pid = os.getpid()
     safe_name = name[:180]
     attempt = 0
     while True:
-        suffix = f"{pid}-{safe_name}" if attempt == 0 else f"{pid}-{attempt}-{safe_name}"
+        suffix = (
+            f"{pid}-{safe_name}"
+            if attempt == 0
+            else f"{pid}-{attempt}-{safe_name}"
+        )
         tmp_path = os.path.join(parent_dir, f".neatlogs-sync-tmp-{suffix}")
         try:
-            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            fd = os.open(
+                tmp_path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY,
+                0o666,
+            )
             break
         except FileExistsError:
             attempt += 1
@@ -194,6 +318,8 @@ def _atomic_write_bytes(parent_dir: str, name: str, dest_path: str, payload: byt
                     written += os.write(fd, view[written:])
         os.close(fd)
         fd_open = False
+        if replace_existing_dir:
+            _rmtree(dest_path)
         os.replace(tmp_path, dest_path)
     except BaseException:
         if fd_open:
@@ -228,16 +354,20 @@ def _classify_dest_file(dest_path: str, src_bytes: bytes) -> int:
     lmode = lst.st_mode
     if stat.S_ISLNK(lmode):
         return _STATE_SYMLINK
+    if stat.S_ISDIR(lmode):
+        return _STATE_DIRECTORY
     if not stat.S_ISREG(lmode):
-        return _STATE_MISSING
+        return _STATE_NON_REGULAR
     if lst.st_size != src_len:
         return _STATE_DRIFTED
 
     if _HAS_O_NOFOLLOW:
         try:
             fd = os.open(dest_path, _OPEN_REGULAR_READ_FLAGS)
-        except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        except (FileNotFoundError, NotADirectoryError):
             return _STATE_MISSING
+        except IsADirectoryError:
+            return _STATE_DIRECTORY
         except OSError as exc:
             if exc.errno in _SYMLINK_NOFOLLOW_ERRNOS:
                 return _STATE_SYMLINK
@@ -257,27 +387,48 @@ def _classify_dest_file(dest_path: str, src_bytes: bytes) -> int:
                     total += len(chunk)
                 if total == src_len and b"".join(chunks) == src_bytes:
                     return _STATE_MATCH
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                return _STATE_MISSING
+            fmode = os.fstat(fd).st_mode
+            if not stat.S_ISREG(fmode):
+                return _STATE_DIRECTORY if stat.S_ISDIR(fmode) else _STATE_NON_REGULAR
             return _STATE_DRIFTED
         except IsADirectoryError:
-            return _STATE_MISSING
+            return _STATE_DIRECTORY
         except OSError:
             try:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    return _STATE_MISSING
+                fmode = os.fstat(fd).st_mode
+                if not stat.S_ISREG(fmode):
+                    return (
+                        _STATE_DIRECTORY
+                        if stat.S_ISDIR(fmode)
+                        else _STATE_NON_REGULAR
+                    )
             except OSError:
                 pass
             raise
         finally:
             os.close(fd)
 
-    fd = os.open(dest_path, os.O_RDONLY)
+    fd = os.open(dest_path, os.O_RDONLY | _O_BINARY)
     try:
         data = _read_all_fd(fd, src_len)
     finally:
         os.close(fd)
     return _STATE_MATCH if data == src_bytes else _STATE_DRIFTED
+
+
+def _format_expected_manifest(current_names: list[str]) -> str:
+    if current_names and all(
+        name.isascii()
+        and '"' not in name
+        and "\\" not in name
+        and all(ord(ch) >= 32 for ch in name)
+        for name in current_names
+    ):
+        joined = ",\n".join(f'    "{name}"' for name in current_names)
+        return f'{{\n  "synced_files": [\n{joined}\n  ]\n}}\n'
+    import json
+
+    return json.dumps({"synced_files": current_names}, indent=2) + "\n"
 
 
 def _read_sync_manifest_with_raw(
@@ -303,7 +454,7 @@ def _read_sync_manifest_with_raw(
         )
         return None, None
     try:
-        fd = os.open(manifest_str, os.O_RDONLY)
+        fd = os.open(manifest_str, os.O_RDONLY | _O_BINARY)
         try:
             raw_bytes = _read_all_fd(fd, st.st_size)
         finally:
@@ -314,14 +465,20 @@ def _read_sync_manifest_with_raw(
             and raw_bytes == expected_raw_bytes
         ):
             return expected_names, expected_raw_bytes.decode("utf-8")
+        import json
+
         raw_text = raw_bytes.decode("utf-8")
         data = json.loads(raw_text)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         errors.append(f"shared/{SYNC_MANIFEST_NAME}: unreadable: {exc}")
         return None, None
     synced = data.get("synced_files") if isinstance(data, dict) else None
     if not isinstance(synced, list) or not all(
-        isinstance(item, str) and "/" not in item and "\\" not in item and item not in (".", "..") and item.endswith(".md")
+        isinstance(item, str)
+        and "/" not in item
+        and "\\" not in item
+        and item not in (".", "..")
+        and item.endswith(".md")
         for item in synced
     ):
         errors.append(
@@ -336,7 +493,9 @@ def _read_sync_manifest(manifest_path: Path, errors: list[str]) -> list[str] | N
     return synced
 
 
-def sync_shared_references(root: Path = ROOT, *, check: bool = False) -> tuple[int, list[str]]:
+def sync_shared_references(
+    root: Path = ROOT, *, check: bool = False
+) -> tuple[int, list[str]]:
     """Sync or verify byte-identical shared/*.md copies across consuming skills.
 
     Returns ``(copied_or_checked_count, errors)``.
@@ -354,12 +513,42 @@ def sync_shared_references(root: Path = ROOT, *, check: bool = False) -> tuple[i
     if errors:
         return 0, errors
 
+    # Validate and read ALL canonical shared_files up front before unlinking stale files
+    # or writing any destination copies (Audit Finding 5).
+    canonical_sources: list[tuple[str, str, bytes, int]] = []
+    for src in shared_files:
+        src_name = src.name
+        src_str = os.fspath(src)
+        src_lst = os.lstat(src_str)
+        if stat.S_ISLNK(src_lst.st_mode):
+            errors.append(
+                f"shared/{src_name}: canonical shared file must not be a symlink"
+            )
+            continue
+        if not stat.S_ISREG(src_lst.st_mode):
+            errors.append(
+                f"shared/{src_name}: canonical shared file must be a regular file"
+            )
+            continue
+        fd_src = os.open(src_str, os.O_RDONLY | _O_BINARY)
+        try:
+            src_bytes = _read_all_fd(fd_src, src_lst.st_size)
+        finally:
+            os.close(fd_src)
+        if len(src_bytes) > MAX_SHARED_BYTES:
+            errors.append(
+                f"shared/{src_name}: size {len(src_bytes)} B exceeds limit {MAX_SHARED_BYTES} B"
+            )
+        canonical_sources.append(
+            (src_name, src_str, src_bytes, stat.S_IMODE(src_lst.st_mode))
+        )
+
     shared_dir_str = os.fspath(shared_dir)
     skills_dir_str = os.fspath(skills_dir)
     manifest_path = shared_dir / SYNC_MANIFEST_NAME
     manifest_str = os.fspath(manifest_path)
     current_names = sorted(found_names)
-    expected_manifest = json.dumps({"synced_files": current_names}, indent=2) + "\n"
+    expected_manifest = _format_expected_manifest(current_names)
     expected_manifest_bytes = expected_manifest.encode("utf-8")
     previous_synced, raw_manifest_text = _read_sync_manifest_with_raw(
         manifest_path,
@@ -367,6 +556,10 @@ def sync_shared_references(root: Path = ROOT, *, check: bool = False) -> tuple[i
         expected_raw_bytes=expected_manifest_bytes,
         expected_names=current_names,
     )
+
+    if not check and errors:
+        return 0, errors
+
     stale_names = (
         ()
         if previous_synced is current_names
@@ -404,23 +597,7 @@ def sync_shared_references(root: Path = ROOT, *, check: bool = False) -> tuple[i
     imode_cache: list[int | None] = [None]
 
     count = 0
-    for src in shared_files:
-        src_name = src.name
-        src_str = os.fspath(src)
-        src_lst = os.lstat(src_str)
-        if stat.S_ISLNK(src_lst.st_mode):
-            errors.append(f"shared/{src_name}: canonical shared file must not be a symlink")
-            continue
-        fd_src = os.open(src_str, os.O_RDONLY)
-        try:
-            src_bytes = _read_all_fd(fd_src, src_lst.st_size)
-        finally:
-            os.close(fd_src)
-        if len(src_bytes) > MAX_SHARED_BYTES:
-            errors.append(
-                f"shared/{src_name}: size {len(src_bytes)} B exceeds limit {MAX_SHARED_BYTES} B"
-            )
-        src_imode = stat.S_IMODE(src_lst.st_mode)
+    for src_name, src_str, src_bytes, src_imode in canonical_sources:
         for skill, skill_dir_str, refs_dir_str in skill_targets:
             dest_str = os.path.join(refs_dir_str, src_name)
             state = _classify_dest_file(dest_str, src_bytes)
@@ -430,7 +607,9 @@ def sync_shared_references(root: Path = ROOT, *, check: bool = False) -> tuple[i
                     skill_exists = os.path.isdir(skill_dir_str)
                     skill_exists_cache[skill] = skill_exists
                 if not skill_exists:
-                    errors.append(f"skills/{skill}: consuming skill directory is missing")
+                    errors.append(
+                        f"skills/{skill}: consuming skill directory is missing"
+                    )
                     continue
             if state == _STATE_MATCH:
                 count += 1
@@ -438,6 +617,14 @@ def sync_shared_references(root: Path = ROOT, *, check: bool = False) -> tuple[i
                 if state == _STATE_SYMLINK:
                     errors.append(
                         f"skills/{skill}/references/{src_name}: must be a regular file copy, not a symlink"
+                    )
+                elif state == _STATE_DIRECTORY:
+                    errors.append(
+                        f"skills/{skill}/references/{src_name}: must be a regular file copy, not a directory"
+                    )
+                elif state == _STATE_NON_REGULAR:
+                    errors.append(
+                        f"skills/{skill}/references/{src_name}: must be a regular file copy"
                     )
                 elif state == _STATE_MISSING:
                     errors.append(
@@ -458,7 +645,13 @@ def sync_shared_references(root: Path = ROOT, *, check: bool = False) -> tuple[i
                         src_str, dest_str, refs_dir_str, src_imode, imode_cache
                     )
                 ):
-                    _atomic_write_bytes(refs_dir_str, src_name, dest_str, src_bytes)
+                    _atomic_write_bytes(
+                        refs_dir_str,
+                        src_name,
+                        dest_str,
+                        src_bytes,
+                        replace_existing_dir=(state == _STATE_DIRECTORY),
+                    )
                 count += 1
 
     if check:
@@ -528,9 +721,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if check:
-        print(f"Verified {count} synced shared reference copies across {len(CONSUMING_SKILLS)} skills")
+        print(
+            f"Verified {count} synced shared reference copies across {len(CONSUMING_SKILLS)} skills"
+        )
     else:
-        print(f"Synced {count} shared reference copies across {len(CONSUMING_SKILLS)} skills")
+        print(
+            f"Synced {count} shared reference copies across {len(CONSUMING_SKILLS)} skills"
+        )
     return 0
 
 

@@ -10,9 +10,8 @@ atomic ``os.replace()`` pass.
 
 from __future__ import annotations
 
-import io
+import errno
 import itertools
-import json
 import os
 import re
 import stat
@@ -20,7 +19,6 @@ import struct
 import sys
 import threading
 import time
-import zipfile
 import zlib
 from pathlib import Path
 
@@ -36,6 +34,11 @@ SEMVER_RE = re.compile(
     r"\A\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\Z"
 )
 
+_O_BINARY = getattr(os, "O_BINARY", 0)
+_HAS_PREAD = hasattr(os, "pread")
+_ORIG_OS_OPEN = os.open
+_ORIG_OS_WRITE = os.write
+
 _ZIP_MIN_DATETIME: tuple[int, int, int, int, int, int] = (1980, 1, 1, 0, 0, 0)
 _ZIP_MAX_DATETIME: tuple[int, int, int, int, int, int] = (2107, 12, 31, 23, 59, 58)
 _ZIP_UNIX_SYSTEM = 3
@@ -43,10 +46,33 @@ _ZIP_DIR_EXTERNAL_ATTR = (0o40755 << 16) | 0x10
 _ZIP_FILE_EXTERNAL_ATTR = 0o100644 << 16
 _ZIP_EXEC_EXTERNAL_ATTR = 0o100755 << 16
 _OPEN_REGULAR_READ_FLAGS = (
-    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    os.O_RDONLY
+    | _O_BINARY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
 )
 _OPEN_STAGED_RDWR_FLAGS = (
-    os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    os.O_RDWR
+    | os.O_CREAT
+    | os.O_EXCL
+    | _O_BINARY
+    | getattr(os, "O_NOFOLLOW", 0)
+)
+_OPEN_STAGED_WRONLY_FLAGS = (
+    os.O_WRONLY
+    | os.O_CREAT
+    | os.O_EXCL
+    | _O_BINARY
+    | getattr(os, "O_NOFOLLOW", 0)
+)
+_SYMLINK_NOFOLLOW_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "ELOOP", None),
+        getattr(errno, "EMLINK", None),
+        getattr(errno, "EFTYPE", None),
+    )
+    if code is not None
 )
 
 _PKZIP_LOCAL_HEADER = struct.Struct("<4s5H3L2H")
@@ -175,7 +201,7 @@ def _read_all_fd(fd: int, size_hint: int) -> bytes:
 
 
 def _read_regular_file_no_follow(path: str) -> tuple[bytes, int]:
-    """Open ``path`` with O_NOFOLLOW|O_NONBLOCK, verify S_ISREG via fstat, and read bytes."""
+    """Open ``path`` with O_NOFOLLOW|O_NONBLOCK|O_BINARY, verify S_ISREG via fstat, and read bytes."""
     try:
         fd = os.open(path, _OPEN_REGULAR_READ_FLAGS)
     except (OSError, RuntimeError) as exc:
@@ -253,6 +279,8 @@ def build_skill_menu_bytes(
     base_url: str = DEFAULT_BASE_URL,
 ) -> bytes:
     """Serialize compact UTF-8 skill-menu.json and verify json.loads round-trip."""
+    import json
+
     if not version or not SEMVER_RE.fullmatch(version):
         raise PackagingError(
             f"invalid --version {version!r}; expected semantic version"
@@ -304,7 +332,9 @@ def load_skills_file(skills_file: Path) -> list[str]:
     try:
         text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise PackagingError(f"invalid UTF-8 in --skills-file {skills_file}: {exc}") from exc
+        raise PackagingError(
+            f"invalid UTF-8 in --skills-file {skills_file}: {exc}"
+        ) from exc
 
     skill_ids: list[str] = []
     seen: set[str] = set()
@@ -337,7 +367,9 @@ def _inspect_skills_root(skills_dir: Path) -> tuple[Path, list[str], set[str]]:
     try:
         scandir_it = os.scandir(skills_dir)
     except (OSError, RuntimeError) as exc:
-        raise PackagingError(f"cannot scan --skills-dir {skills_dir}: {exc}") from exc
+        raise PackagingError(
+            f"cannot scan --skills-dir {skills_dir}: {exc}"
+        ) from exc
 
     with scandir_it as it:
         entries = sorted(it, key=lambda e: e.name)
@@ -396,11 +428,24 @@ def discover_standalone_skill_ids(skills_dir: Path) -> list[str]:
     return discovered_ids
 
 
+def _encode_arcname_utf8(arc_name: str, skill_name: str | None = None) -> bytes:
+    try:
+        return arc_name.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        owner = skill_name if skill_name is not None else arc_name.split("/", 1)[0]
+        raise PackagingError(
+            f"non-UTF-8 path in skill {owner!r}: {exc}"
+        ) from exc
+
+
 def _encode_pkzip_zip64_fallback(
     raw_entries: list[tuple[str, bytes | None, int]],
     zip_dt: tuple[int, int, int, int, int, int],
 ) -> bytes:
     """Reference stdlib zipfile encoder used only if archive hits ZIP64 thresholds."""
+    import io
+    import zipfile
+
     buf = io.BytesIO()
     with zipfile.ZipFile(
         buf,
@@ -409,6 +454,8 @@ def _encode_pkzip_zip64_fallback(
         compresslevel=6,
     ) as zf:
         for arc_name, data, ext_attr in raw_entries:
+            if not arc_name.isascii():
+                _encode_arcname_utf8(arc_name)
             zi = zipfile.ZipInfo(filename=arc_name, date_time=zip_dt)
             zi.create_system = _ZIP_UNIX_SYSTEM
             zi.external_attr = ext_attr
@@ -455,7 +502,7 @@ def _encode_pkzip_archive(
             name_bytes = arc_name.encode("ascii")
             flag_bits = 0
         else:
-            name_bytes = arc_name.encode("utf-8")
+            name_bytes = _encode_arcname_utf8(arc_name)
             flag_bits = _PKZIP_FLAG_UTF8
 
         name_len = len(name_bytes)
@@ -549,6 +596,9 @@ def _build_skill_zip_bytes(
     zip_dt: tuple[int, int, int, int, int, int],
 ) -> tuple[bytes, list[str], bytes]:
     """Walk ``skill_dir`` fail-closed and return (zip_bytes, entry_names, skill_md_bytes)."""
+    if not skill_id.isascii():
+        _encode_arcname_utf8(skill_id, skill_id)
+
     root_lst = _lstat_safe(skill_dir)
     if stat.S_ISLNK(root_lst.st_mode):
         raise PackagingError(f"symlink skill directory rejected: {skill_dir}")
@@ -581,6 +631,9 @@ def _build_skill_zip_bytes(
 
         for entry in entries:
             name = entry.name
+            if not name.isascii():
+                _encode_arcname_utf8(f"{arc_prefix}{name}", skill_id)
+
             try:
                 is_sym = entry.is_symlink()
             except (OSError, RuntimeError) as exc:
@@ -658,18 +711,21 @@ def _build_skill_zip_bytes(
 
 
 def _pread_all_fd(fd: int, expected_len: int) -> bytes:
-    buf = os.pread(fd, expected_len + 1, 0)
-    if not buf or len(buf) == expected_len:
-        return buf
-    chunks = [buf]
-    offset = len(buf)
-    while True:
-        chunk = os.pread(fd, 65536, offset)
-        if not chunk:
-            break
-        chunks.append(chunk)
-        offset += len(chunk)
-    return b"".join(chunks)
+    if _HAS_PREAD:
+        buf = os.pread(fd, expected_len + 1, 0)
+        if not buf or len(buf) == expected_len:
+            return buf
+        chunks = [buf]
+        offset = len(buf)
+        while True:
+            chunk = os.pread(fd, 65536, offset)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            offset += len(chunk)
+        return b"".join(chunks)
+    os.lseek(fd, 0, os.SEEK_SET)
+    return _read_all_fd(fd, expected_len)
 
 
 def _verify_persisted_zip_bytes_stdlib(
@@ -678,6 +734,9 @@ def _verify_persisted_zip_bytes_stdlib(
     expected_entries: list[str],
 ) -> None:
     """Reference stdlib verifier fallback for ZIP64, commented EOCD, or non-standard flags/methods."""
+    import io
+    import zipfile
+
     try:
         with zipfile.ZipFile(io.BytesIO(disk_bytes), mode="r") as verify_zf:
             actual_entries = [zi.filename for zi in verify_zf.infolist()]
@@ -921,7 +980,14 @@ def _verify_persisted_zip_bytes(
 
     zlib_decompressobj = zlib.decompressobj
     zlib_crc32 = zlib.crc32
-    for entry_name, c_method, c_crc, c_uncomp_size, data_start, data_end in payload_spans:
+    for (
+        entry_name,
+        c_method,
+        c_crc,
+        c_uncomp_size,
+        data_start,
+        data_end,
+    ) in payload_spans:
         comp_len = data_end - data_start
         if c_method == _PKZIP_METHOD_STORED:
             if comp_len != c_uncomp_size:
@@ -929,7 +995,9 @@ def _verify_persisted_zip_bytes(
                     f"archive verification failed for {tmp_path}: stored size mismatch for {entry_name!r}"
                 )
             actual_crc = (
-                0 if comp_len == 0 else (zlib_crc32(mv[data_start:data_end]) & 0xFFFFFFFF)
+                0
+                if comp_len == 0
+                else (zlib_crc32(mv[data_start:data_end]) & 0xFFFFFFFF)
             )
             if actual_crc != c_crc:
                 raise PackagingError(
@@ -964,6 +1032,52 @@ def _verify_persisted_zip_bytes(
         )
 
 
+def _existing_zip_matches_verified(
+    final_zip_path: str,
+    zip_bytes: bytes,
+    expected_entries: list[str],
+) -> bool:
+    """Return True iff ``final_zip_path`` is an existing regular file byte-identical to verified ``zip_bytes``."""
+    expected_len = len(zip_bytes)
+    try:
+        fd = os.open(final_zip_path, _OPEN_REGULAR_READ_FLAGS)
+    except OSError as exc:
+        if exc.errno in _SYMLINK_NOFOLLOW_ERRNOS or isinstance(
+            exc, IsADirectoryError
+        ):
+            raise PackagingError(
+                f"refusing to overwrite symlink or directory target: {final_zip_path}"
+            ) from exc
+        return False
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            if stat.S_ISDIR(fst.st_mode) or stat.S_ISLNK(fst.st_mode):
+                raise PackagingError(
+                    f"refusing to overwrite symlink or directory target: {final_zip_path}"
+                )
+            return False
+        if fst.st_size != expected_len:
+            return False
+        disk_bytes = _read_all_fd(fd, expected_len)
+    except PackagingError:
+        raise
+    except OSError:
+        return False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    if disk_bytes != zip_bytes:
+        return False
+    _verify_persisted_zip_bytes(
+        disk_bytes, zip_bytes, final_zip_path, expected_entries
+    )
+    return True
+
+
 def _stage_and_verify_zip_single_fd(
     parent_dir: str,
     target_name: str,
@@ -973,7 +1087,7 @@ def _stage_and_verify_zip_single_fd(
     seq_counter: itertools.count[int],
     register_tmp,
 ) -> str:
-    """Create staged ``.tmp`` once with O_RDWR, write ``zip_bytes``, and verify via ``os.pread``."""
+    """Create staged ``.tmp`` once with O_RDWR, write ``zip_bytes``, and verify via ``_pread_all_fd``."""
     while True:
         seq = next(seq_counter)
         tmp_name = f".{target_name}.{pid}.{seq}.tmp"
@@ -1000,7 +1114,9 @@ def _stage_and_verify_zip_single_fd(
         disk_bytes = _pread_all_fd(fd, len(zip_bytes))
         os.close(fd)
         fd_open = False
-        _verify_persisted_zip_bytes(disk_bytes, zip_bytes, tmp_path, expected_entries)
+        _verify_persisted_zip_bytes(
+            disk_bytes, zip_bytes, tmp_path, expected_entries
+        )
     except BaseException as exc:
         if fd_open:
             try:
@@ -1039,7 +1155,7 @@ def _open_and_write_staged_tmp(
         tmp_name = f".{target_name}.{pid}.{seq}.tmp"
         tmp_path = os.path.join(parent_dir, tmp_name)
         try:
-            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            fd = os.open(tmp_path, _OPEN_STAGED_WRONLY_FLAGS, 0o644)
             break
         except FileExistsError:
             continue
@@ -1123,7 +1239,9 @@ def package_skills(
         if stat.S_ISLNK(out_lst.st_mode):
             raise PackagingError(f"symlink rejected for --out-dir: {out_dir}")
         if not stat.S_ISDIR(out_lst.st_mode):
-            raise PackagingError(f"--out-dir exists and is not a directory: {out_dir}")
+            raise PackagingError(
+                f"--out-dir exists and is not a directory: {out_dir}"
+            )
 
     resolved_out_dir = _resolve_fail_closed(out_dir, must_exist=False)
     if resolved_out_dir != resolved_skills_dir and resolved_out_dir.is_relative_to(
@@ -1135,25 +1253,32 @@ def package_skills(
                 f"--out-dir {out_dir} resolves inside skill subtree {resolved_skills_dir / top_out_sub}"
             )
 
-    resolved_menu_out: Path | None = None
+    existing_menu_size: int | None = None
     if menu_out is not None:
         if os.path.lexists(menu_out):
             menu_lst = _lstat_safe(menu_out)
             if stat.S_ISLNK(menu_lst.st_mode):
-                raise PackagingError(f"symlink rejected for --menu-out: {menu_out}")
+                raise PackagingError(
+                    f"symlink rejected for --menu-out: {menu_out}"
+                )
             if stat.S_ISDIR(menu_lst.st_mode):
                 raise PackagingError(
                     f"--menu-out exists and is a directory: {menu_out}"
                 )
+            if stat.S_ISREG(menu_lst.st_mode):
+                existing_menu_size = menu_lst.st_size
         resolved_menu_out = _resolve_fail_closed(menu_out, must_exist=False)
         if resolved_menu_out == resolved_out_dir:
             raise PackagingError(
                 f"--menu-out {menu_out} collides with --out-dir {out_dir}"
             )
-        if resolved_menu_out != resolved_skills_dir and resolved_menu_out.is_relative_to(
-            resolved_skills_dir
+        if (
+            resolved_menu_out != resolved_skills_dir
+            and resolved_menu_out.is_relative_to(resolved_skills_dir)
         ):
-            top_menu_sub = resolved_menu_out.relative_to(resolved_skills_dir).parts[0]
+            top_menu_sub = resolved_menu_out.relative_to(
+                resolved_skills_dir
+            ).parts[0]
             if top_menu_sub in all_subdir_names:
                 raise PackagingError(
                     f"--menu-out {menu_out} resolves inside skill subtree {resolved_skills_dir / top_menu_sub}"
@@ -1176,9 +1301,13 @@ def package_skills(
 
     out_dir_str = os.fspath(out_dir)
     skills_dir_str = os.fspath(skills_dir)
+    can_warm_skip = (
+        os.open is _ORIG_OS_OPEN and os.write is _ORIG_OS_WRITE
+    )
 
     # Pre-scan out_dir once before worker dispatch instead of N per-worker lexists/lstat calls.
     target_zip_names = {f"{sid}.zip" for sid in skill_ids}
+    existing_regular_zip_sizes: dict[str, int] = {}
     try:
         out_scandir_it = os.scandir(out_dir_str)
     except (OSError, RuntimeError) as exc:
@@ -1187,7 +1316,9 @@ def package_skills(
         for entry in it:
             if entry.name in target_zip_names:
                 try:
-                    is_bad = entry.is_symlink() or entry.is_dir(follow_symlinks=False)
+                    is_bad = entry.is_symlink() or entry.is_dir(
+                        follow_symlinks=False
+                    )
                 except (OSError, RuntimeError) as exc:
                     raise PackagingError(
                         f"cannot inspect target {entry.path}: {exc}"
@@ -1196,6 +1327,14 @@ def package_skills(
                     raise PackagingError(
                         f"refusing to overwrite symlink or directory target: {entry.path}"
                     )
+                if can_warm_skip:
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            existing_regular_zip_sizes[entry.name] = entry.stat(
+                                follow_symlinks=False
+                            ).st_size
+                    except OSError:
+                        pass
 
     pid = os.getpid()
     seq_counter = itertools.count(1)
@@ -1206,7 +1345,7 @@ def package_skills(
         with stage_lock:
             staged_tmp_paths.append(tmp_path)
 
-    def _package_one(skill_id: str) -> tuple[str, str, str, str]:
+    def _package_one(skill_id: str) -> tuple[str, str | None, str, str]:
         target_name = f"{skill_id}.zip"
         final_zip_path = os.path.join(out_dir_str, target_name)
         skill_folder = os.path.join(skills_dir_str, skill_id)
@@ -1220,6 +1359,15 @@ def package_skills(
             if menu_out is not None
             else ""
         )
+        if (
+            can_warm_skip
+            and existing_regular_zip_sizes.get(target_name) == len(zip_bytes)
+            and _existing_zip_matches_verified(
+                final_zip_path, zip_bytes, entry_names
+            )
+        ):
+            return skill_id, None, final_zip_path, description
+
         tmp_path = _stage_and_verify_zip_single_fd(
             out_dir_str,
             target_name,
@@ -1232,38 +1380,79 @@ def package_skills(
         return skill_id, tmp_path, final_zip_path, description
 
     try:
-        effective_jobs = min(jobs, len(skill_ids))
-        results_by_id: dict[str, tuple[str, str, str]] = {}
+        total_skills = len(skill_ids)
+        effective_jobs = min(jobs, total_skills)
+        results_list: list[tuple[str | None, str, str] | None] = [
+            None
+        ] * total_skills
         descriptions: dict[str, str] = {}
 
         if effective_jobs == 1:
-            for sid in skill_ids:
+            for idx, sid in enumerate(skill_ids):
                 _, tmp_p, final_p, desc = _package_one(sid)
-                results_by_id[sid] = (tmp_p, final_p, desc)
+                results_list[idx] = (tmp_p, final_p, desc)
                 if menu_out is not None:
                     descriptions[sid] = desc
         else:
-            from concurrent.futures import ThreadPoolExecutor
+            next_index = itertools.count(0)
+            abort_flag = False
+            errors_captured: list[tuple[int, BaseException]] = []
+            err_lock = threading.Lock()
 
-            with ThreadPoolExecutor(max_workers=effective_jobs) as executor:
-                futures = [executor.submit(_package_one, sid) for sid in skill_ids]
-                try:
-                    for fut in futures:
-                        sid, tmp_p, final_p, desc = fut.result()
-                        results_by_id[sid] = (tmp_p, final_p, desc)
-                        if menu_out is not None:
-                            descriptions[sid] = desc
-                except BaseException:
-                    for fut in futures:
-                        fut.cancel()
-                    raise
+            def _worker() -> None:
+                nonlocal abort_flag
+                while not abort_flag:
+                    idx = next(next_index)
+                    if idx >= total_skills:
+                        return
+                    try:
+                        _, tmp_p, final_p, desc = _package_one(skill_ids[idx])
+                        results_list[idx] = (tmp_p, final_p, desc)
+                    except BaseException as exc:
+                        with err_lock:
+                            abort_flag = True
+                            errors_captured.append((idx, exc))
+                        return
 
-        commit_pairs: list[tuple[str, str]] = [
-            (results_by_id[sid][0], results_by_id[sid][1]) for sid in skill_ids
-        ]
+            workers = [
+                threading.Thread(target=_worker, name=f"neatlogs-pkg-{w}")
+                for w in range(effective_jobs - 1)
+            ]
+            started_workers: list[threading.Thread] = []
+            try:
+                for w_thread in workers:
+                    w_thread.start()
+                    started_workers.append(w_thread)
+                _worker()
+            except BaseException as main_exc:
+                with err_lock:
+                    abort_flag = True
+                    errors_captured.append((-1, main_exc))
+            finally:
+                for w_thread in started_workers:
+                    w_thread.join()
+
+            if errors_captured:
+                errors_captured.sort(key=lambda pair: pair[0])
+                raise errors_captured[0][1]
+
+            if menu_out is not None:
+                for idx, sid in enumerate(skill_ids):
+                    slot = results_list[idx]
+                    assert slot is not None
+                    descriptions[sid] = slot[2]
+
+        commit_pairs: list[tuple[str, str]] = []
+        for slot in results_list:
+            assert slot is not None
+            tmp_p, final_p, _ = slot
+            if tmp_p is not None:
+                commit_pairs.append((tmp_p, final_p))
 
         final_menu_path: Path | None = None
         if menu_out is not None:
+            import json
+
             assert version is not None
             menu_bytes = build_skill_menu_bytes(
                 skill_ids,
@@ -1271,32 +1460,46 @@ def package_skills(
                 version=version,
                 base_url=clean_base,
             )
-            menu_abs = os.path.abspath(os.fspath(menu_out))
-            menu_parent = os.path.dirname(menu_abs)
-            menu_name = os.path.basename(menu_abs)
-            menu_tmp = _open_and_write_staged_tmp(
-                menu_parent,
-                menu_name,
-                menu_bytes,
-                pid,
-                seq_counter,
-                _register_tmp,
-            )
-            disk_menu_bytes, _ = _read_regular_file_no_follow(menu_tmp)
-            try:
-                parsed_menu = json.loads(disk_menu_bytes.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise PackagingError(
-                    f"staged skill-menu.json verification failed: {exc}"
-                ) from exc
-            if (
-                not isinstance(parsed_menu, dict)
-                or parsed_menu.get("version") != version
-                or len(parsed_menu.get("categories", {}).get("setup", ()))
-                != len(skill_ids)
-            ):
-                raise PackagingError("staged skill-menu.json structure mismatch")
-            commit_pairs.append((menu_tmp, os.fspath(menu_out)))
+            menu_fspath = os.fspath(menu_out)
+            menu_already_current = False
+            if can_warm_skip and existing_menu_size == len(menu_bytes):
+                try:
+                    existing_menu_bytes, _ = _read_regular_file_no_follow(
+                        menu_fspath
+                    )
+                    menu_already_current = existing_menu_bytes == menu_bytes
+                except PackagingError:
+                    menu_already_current = False
+
+            if not menu_already_current:
+                menu_abs = os.path.abspath(menu_fspath)
+                menu_parent = os.path.dirname(menu_abs)
+                menu_name = os.path.basename(menu_abs)
+                menu_tmp = _open_and_write_staged_tmp(
+                    menu_parent,
+                    menu_name,
+                    menu_bytes,
+                    pid,
+                    seq_counter,
+                    _register_tmp,
+                )
+                disk_menu_bytes, _ = _read_regular_file_no_follow(menu_tmp)
+                try:
+                    parsed_menu = json.loads(disk_menu_bytes.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise PackagingError(
+                        f"staged skill-menu.json verification failed: {exc}"
+                    ) from exc
+                if (
+                    not isinstance(parsed_menu, dict)
+                    or parsed_menu.get("version") != version
+                    or len(parsed_menu.get("categories", {}).get("setup", ()))
+                    != len(skill_ids)
+                ):
+                    raise PackagingError(
+                        "staged skill-menu.json structure mismatch"
+                    )
+                commit_pairs.append((menu_tmp, menu_fspath))
             final_menu_path = menu_out
 
         # Phase 2: Atomic os.replace() commit pass after ALL staged outputs are verified.
@@ -1473,7 +1676,9 @@ def main(argv: list[str] | None = None) -> int:
 
     count = len(result.skill_ids)
     if result.menu_path is not None:
-        sys.stdout.write(f"Packaged {count} skills and generated skill-menu.json\n")
+        sys.stdout.write(
+            f"Packaged {count} skills and generated skill-menu.json\n"
+        )
     else:
         sys.stdout.write(f"Packaged {count} skills\n")
     return 0

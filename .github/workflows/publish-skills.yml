@@ -135,13 +135,31 @@ jobs:
         run: |
           set -euo pipefail
           # Only the public skills in skills/. Preview skills live in plugins/neatlogs/skills.
+          rm -f skills/*.zip skills/skill-menu.json
+          expected_count=""
           if [[ -f scripts/package-skills.py ]]; then
             python scripts/validate-skills.py --list-standalone > "$RUNNER_TEMP/standalone-skills.txt"
             test -s "$RUNNER_TEMP/standalone-skills.txt"
+            expected_count=$(wc -l < "$RUNNER_TEMP/standalone-skills.txt" | tr -d '[:space:]')
+            test "$expected_count" -gt 0
             python scripts/package-skills.py --skills-dir skills --skills-file "$RUNNER_TEMP/standalone-skills.txt" --out-dir skills --menu-out skills/skill-menu.json --version "$SKILLS_VERSION" --jobs 4
           else
             python "$RUNNER_TEMP/package-skills.py" --skills-dir skills --out-dir skills --menu-out skills/skill-menu.json --version "$SKILLS_VERSION" --jobs 4
           fi
+          jq -e '.version == env.SKILLS_VERSION and (.categories.setup | type == "array" and length > 0)' skills/skill-menu.json >/dev/null
+          shopt -s nullglob
+          zips=(skills/*.zip)
+          shopt -u nullglob
+          zip_count=${#zips[@]}
+          test "$zip_count" -gt 0
+          menu_count=$(jq '.categories.setup | length' skills/skill-menu.json)
+          test "$zip_count" -eq "$menu_count"
+          if [[ -n "$expected_count" ]]; then
+            test "$zip_count" -eq "$expected_count"
+          fi
+          for z in "${zips[@]}"; do
+            unzip -tq "$z"
+          done
 
       - name: Create the GitHub Release
         if: steps.plan.outputs.action == 'publish'

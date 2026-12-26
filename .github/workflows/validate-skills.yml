@@ -38,4 +38,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          python scripts/validate-skills.py --list-standalone > "$RUNNER_TEMP/standalone-skills.txt"
+          expected_count=$(wc -l < "$RUNNER_TEMP/standalone-skills.txt" | tr -d '[:space:]')
+          test "$expected_count" -gt 0
+          rm -rf "$RUNNER_TEMP/neatlogs-skills"
           python scripts/package-skills.py --skills-dir skills --out-dir "$RUNNER_TEMP/neatlogs-skills" --jobs 4
+          shopt -s nullglob
+          zips=("$RUNNER_TEMP/neatlogs-skills"/*.zip)
+          shopt -u nullglob
+          zip_count=${#zips[@]}
+          test "$zip_count" -gt 0
+          test "$zip_count" -eq "$expected_count"
+          for z in "${zips[@]}"; do
+            unzip -tq "$z"
+          done
