@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import hashlib
 import importlib.util
 import json
@@ -200,6 +201,16 @@ def grade_output_hygiene(
     return violations
 
 
+# grade_output_hygiene is a pure function of (text, is_skill_manifest) when no rules
+# are disabled, so each distinct file shared across evaluation scenarios is graded once
+# while bounded LRU eviction prevents unbounded RAM growth on huge scenario suites.
+@functools.lru_cache(maxsize=512)
+def _scenario_file_violations(
+    text: str, is_skill_manifest: bool
+) -> tuple[tuple[str, str], ...]:
+    return tuple(grade_output_hygiene(text, is_skill_manifest=is_skill_manifest))
+
+
 def grade_skill_for_scenario(skills_dir: Path, scenario: dict) -> list[str]:
     """Uniform, split-agnostic programmatic grader for any dev or test scenario."""
     errors: list[str] = []
@@ -210,7 +221,7 @@ def grade_skill_for_scenario(skills_dir: Path, scenario: dict) -> list[str]:
         return [f"{scenario['id']}: missing target skill {skill_name}"]
 
     manifest_text = manifest_path.read_text(encoding="utf-8")
-    for rule, detail in grade_output_hygiene(manifest_text, is_skill_manifest=True):
+    for rule, detail in _scenario_file_violations(manifest_text, True):
         errors.append(f"{scenario['id']}: {skill_name}/SKILL.md failed {rule}: {detail}")
 
     linked_rel_paths = set()
@@ -249,7 +260,7 @@ def grade_skill_for_scenario(skills_dir: Path, scenario: dict) -> list[str]:
                     f"{scenario['id']}: {skill_name}/SKILL.md does not link {expected_rel}"
                 )
             ref_text = ref_path.read_text(encoding="utf-8")
-            for rule, detail in grade_output_hygiene(ref_text, is_skill_manifest=False):
+            for rule, detail in _scenario_file_violations(ref_text, False):
                 errors.append(
                     f"{scenario['id']}: {skill_name}/{expected_rel} failed {rule}: {detail}"
                 )
@@ -609,3 +620,10 @@ def test_footnote_and_fenced_ref_definitions_do_not_trigger_escaping_link_rule()
         "```\n"
     )
     assert grade_output_hygiene(sample) == []
+
+
+def test_scenario_file_violations_cache_is_bounded() -> None:
+    assert _scenario_file_violations.cache_info().maxsize == 512
+    for idx in range(600):
+        assert _scenario_file_violations(f"# Synthetic clean doc {idx}\n", False) == ()
+    assert _scenario_file_violations.cache_info().currsize <= 512

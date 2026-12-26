@@ -16,6 +16,7 @@ import math
 import os
 import re
 import sys
+from collections import OrderedDict
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -2103,19 +2104,47 @@ def validate_doctor_result_semantics(
             )
 
 
+# Draft 2020-12 meta-schema walks and self-contained schema/fixture validations depend
+# solely on raw JSON bytes. Bounded LRU digest sets avoid repeating identical checks
+# in-process while capping memory and never caching failures.
+_MAX_PASSED_SCHEMA_DIGESTS = 64
+_MAX_PASSED_SCHEMA_FIXTURE_DIGESTS = 256
+_PASSED_SCHEMA_DIGESTS: OrderedDict[str, None] = OrderedDict()
+_TELEMETRY_SCHEMA_DIGESTS_PASSED = _PASSED_SCHEMA_DIGESTS
+_PASSED_SCHEMA_FIXTURE_DIGESTS: OrderedDict[tuple[str, str], None] = OrderedDict()
+
+
+def _lru_contains(cache: OrderedDict, key: object) -> bool:
+    if key not in cache:
+        return False
+    cache.move_to_end(key)
+    return True
+
+
+def _lru_record(cache: OrderedDict, key: object, maxsize: int) -> None:
+    cache[key] = None
+    cache.move_to_end(key)
+    while len(cache) > maxsize:
+        cache.popitem(last=False)
+
+
 def validate_doctor_contract(errors: list[str]) -> None:
     schema_path = DOCTOR_CONTRACT_DIR / "neatlogs-doctor.schema.json"
     fixture_dir = DOCTOR_CONTRACT_DIR / "fixtures"
     try:
-        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        schema_bytes = schema_path.read_bytes()
+        schema = json.loads(schema_bytes)
     except (OSError, json.JSONDecodeError) as exc:
         errors.append(f"Doctor v2 schema is unreadable: {exc}")
         return
-    try:
-        Draft202012Validator.check_schema(schema)
-    except Exception as exc:
-        errors.append(f"{schema_path.relative_to(ROOT)}: invalid JSON Schema: {exc}")
-        return
+    schema_digest = hashlib.sha256(schema_bytes).hexdigest()
+    if not _lru_contains(_PASSED_SCHEMA_DIGESTS, schema_digest):
+        try:
+            Draft202012Validator.check_schema(schema)
+        except Exception as exc:
+            errors.append(f"{schema_path.relative_to(ROOT)}: invalid JSON Schema: {exc}")
+            return
+        _lru_record(_PASSED_SCHEMA_DIGESTS, schema_digest, _MAX_PASSED_SCHEMA_DIGESTS)
     for path in sorted(DOCTOR_CONTRACT_DIR.rglob("*")):
         if path.is_file():
             validate_public_doctor_boundary(
@@ -2131,24 +2160,41 @@ def validate_doctor_contract(errors: list[str]) -> None:
             "Doctor v2 fixtures must be exactly "
             + ", ".join(sorted(EXPECTED_DOCTOR_FIXTURES))
         )
-    validator = Draft202012Validator(schema)
+    validator: Draft202012Validator | None = None
     fixtures: dict[str, dict] = {}
+    fixture_digests: dict[str, str] = {}
     for path in fixture_paths:
         try:
-            fixture = json.loads(path.read_text(encoding="utf-8"))
+            fixture_bytes = path.read_bytes()
+            fixture = json.loads(fixture_bytes)
         except (OSError, json.JSONDecodeError) as exc:
             errors.append(f"{path.relative_to(ROOT)}: unreadable: {exc}")
             continue
         fixtures[path.name] = fixture
-        for validation_error in sorted(
-            validator.iter_errors(fixture), key=lambda item: list(item.path)
-        ):
-            location = (
-                ".".join(str(item) for item in validation_error.absolute_path) or "$"
+        fixture_digest = hashlib.sha256(fixture_bytes).hexdigest()
+        fixture_digests[path.name] = fixture_digest
+        pair_key = (schema_digest, fixture_digest)
+        if not _lru_contains(_PASSED_SCHEMA_FIXTURE_DIGESTS, pair_key):
+            if validator is None:
+                validator = Draft202012Validator(schema)
+            validation_errors = sorted(
+                validator.iter_errors(fixture), key=lambda item: list(item.path)
             )
-            errors.append(
-                f"{path.relative_to(ROOT)}:{location}: {validation_error.message}"
-            )
+            if validation_errors:
+                for validation_error in validation_errors:
+                    location = (
+                        ".".join(str(item) for item in validation_error.absolute_path)
+                        or "$"
+                    )
+                    errors.append(
+                        f"{path.relative_to(ROOT)}:{location}: {validation_error.message}"
+                    )
+            else:
+                _lru_record(
+                    _PASSED_SCHEMA_FIXTURE_DIGESTS,
+                    pair_key,
+                    _MAX_PASSED_SCHEMA_FIXTURE_DIGESTS,
+                )
         validate_doctor_result_semantics(fixture, errors, str(path.relative_to(ROOT)))
 
     local_pass = fixtures.get("local-pass.json", {})
@@ -2211,14 +2257,27 @@ def validate_doctor_contract(errors: list[str]) -> None:
     } or any(isinstance(value, bool) for value in token_details.values()):
         errors.append("probe-pass Doctor fixture must preserve numeric 11/7/18 tokens")
     # Reason/remediation codes are open for forward-compatible SDK additions.
-    future = json.loads(json.dumps(local_warning))
-    if future.get("checks"):
-        future["checks"][0]["reason_code"] = "FUTURE_REASON_2027"
-        future["checks"][0]["remediation_code"] = "FUTURE_REMEDIATION_2027"
-        if not validator.is_valid(future):
-            errors.append(
-                "Doctor v2 schema must accept forward-compatible reason codes"
-            )
+    if local_warning.get("checks"):
+        fwd_key = (
+            schema_digest,
+            f"fwd:{fixture_digests.get('local-warning.json', '')}",
+        )
+        if not _lru_contains(_PASSED_SCHEMA_FIXTURE_DIGESTS, fwd_key):
+            if validator is None:
+                validator = Draft202012Validator(schema)
+            future = json.loads(json.dumps(local_warning))
+            future["checks"][0]["reason_code"] = "FUTURE_REASON_2027"
+            future["checks"][0]["remediation_code"] = "FUTURE_REMEDIATION_2027"
+            if not validator.is_valid(future):
+                errors.append(
+                    "Doctor v2 schema must accept forward-compatible reason codes"
+                )
+            else:
+                _lru_record(
+                    _PASSED_SCHEMA_FIXTURE_DIGESTS,
+                    fwd_key,
+                    _MAX_PASSED_SCHEMA_FIXTURE_DIGESTS,
+                )
 
 
 def validate_contract(errors: list[str]) -> None:
@@ -2244,11 +2303,13 @@ def validate_contract(errors: list[str]) -> None:
             f"{manifest_path.relative_to(ROOT)}: schema_id must equal schema $id"
         )
 
-    try:
-        Draft202012Validator.check_schema(schema)
-    except Exception as exc:  # jsonschema includes the failing schema path.
-        errors.append(f"{schema_path.relative_to(ROOT)}: invalid JSON Schema: {exc}")
-        return
+    if not _lru_contains(_PASSED_SCHEMA_DIGESTS, actual_digest):
+        try:
+            Draft202012Validator.check_schema(schema)
+        except Exception as exc:  # jsonschema includes the failing schema path.
+            errors.append(f"{schema_path.relative_to(ROOT)}: invalid JSON Schema: {exc}")
+            return
+        _lru_record(_PASSED_SCHEMA_DIGESTS, actual_digest, _MAX_PASSED_SCHEMA_DIGESTS)
 
     policy = schema.get("x-neatlogs-policy", {})
     if policy.get("contract_version") != manifest.get("contract_version"):
@@ -2304,30 +2365,44 @@ def validate_contract(errors: list[str]) -> None:
                 f"telemetry v2 neatlogs-direct compatibility must include {required_pattern!r}"
             )
 
-    validator = Draft202012Validator(schema)
     golden_paths = sorted((CONTRACT_DIR / "golden").glob("*.json"))
     if not golden_paths:
         errors.append("canonical telemetry contract has no golden fixtures")
         return
 
+    validator: Draft202012Validator | None = None
     fixtures: dict[str, dict] = {}
     for fixture_path in golden_paths:
         try:
-            fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+            fixture_bytes = fixture_path.read_bytes()
+            fixture = json.loads(fixture_bytes)
         except (OSError, json.JSONDecodeError) as exc:
             errors.append(f"{fixture_path.relative_to(ROOT)}: unreadable: {exc}")
             continue
         fixtures[fixture_path.name] = fixture
-        validation_errors = sorted(
-            validator.iter_errors(fixture), key=lambda item: list(item.path)
-        )
-        for validation_error in validation_errors:
-            location = (
-                ".".join(str(item) for item in validation_error.absolute_path) or "$"
+        fixture_digest = hashlib.sha256(fixture_bytes).hexdigest()
+        pair_key = (actual_digest, fixture_digest)
+        if not _lru_contains(_PASSED_SCHEMA_FIXTURE_DIGESTS, pair_key):
+            if validator is None:
+                validator = Draft202012Validator(schema)
+            validation_errors = sorted(
+                validator.iter_errors(fixture), key=lambda item: list(item.path)
             )
-            errors.append(
-                f"{fixture_path.relative_to(ROOT)}:{location}: {validation_error.message}"
-            )
+            if validation_errors:
+                for validation_error in validation_errors:
+                    location = (
+                        ".".join(str(item) for item in validation_error.absolute_path)
+                        or "$"
+                    )
+                    errors.append(
+                        f"{fixture_path.relative_to(ROOT)}:{location}: {validation_error.message}"
+                    )
+            else:
+                _lru_record(
+                    _PASSED_SCHEMA_FIXTURE_DIGESTS,
+                    pair_key,
+                    _MAX_PASSED_SCHEMA_FIXTURE_DIGESTS,
+                )
         if fixture.get("schema_version") != manifest.get("schema_version"):
             errors.append(f"{fixture_path.relative_to(ROOT)}: wrong schema_version")
         semantic = fixture.get("semantic")

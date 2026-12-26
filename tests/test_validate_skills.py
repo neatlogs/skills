@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -397,7 +398,7 @@ def test_codex_manifests_match_the_published_agent_plugin_schemas() -> None:
 
 def test_preview_marketplace_build_is_self_contained(tmp_path: Path) -> None:
     out = tmp_path / "preview"
-    subprocess.run(["python3", str(ROOT / "scripts/build-preview-marketplace.py"), "--out", str(out)], check=True)
+    subprocess.run([sys.executable, str(ROOT / "scripts/build-preview-marketplace.py"), "--out", str(out)], check=True)
     plugin = out / "neatlogs"
     assert not [path for path in plugin.rglob("*") if path.is_symlink()]
     assert (plugin / "skills/setup/SKILL.md").is_file() and (plugin / "skills/verify/SKILL.md").is_file()
@@ -405,4 +406,58 @@ def test_preview_marketplace_build_is_self_contained(tmp_path: Path) -> None:
         assert (plugin / name).is_file(), name
     assert json.loads((out / ".claude-plugin/marketplace.json").read_text())["plugins"][0]["source"] == "./neatlogs"
     # Rebuilding replaces only a folder this script created.
-    subprocess.run(["python3", str(ROOT / "scripts/build-preview-marketplace.py"), "--out", str(out)], check=True)
+    subprocess.run([sys.executable, str(ROOT / "scripts/build-preview-marketplace.py"), "--out", str(out)], check=True)
+
+
+def test_contract_digest_memoization_never_caches_failures_and_bounds_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import shutil
+
+    tmp_telemetry = tmp_path / "contracts" / "v2"
+    tmp_doctor = tmp_path / "contracts" / "doctor" / "v2"
+    shutil.copytree(ROOT / "contracts" / "v2", tmp_telemetry)
+    shutil.copytree(ROOT / "contracts" / "doctor" / "v2", tmp_doctor)
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    monkeypatch.setattr(VALIDATOR, "CONTRACT_DIR", tmp_telemetry)
+    monkeypatch.setattr(VALIDATOR, "DOCTOR_CONTRACT_DIR", tmp_doctor)
+
+    errors: list[str] = []
+    VALIDATOR.validate_contract(errors)
+    VALIDATOR.validate_doctor_contract(errors)
+    assert errors == []
+
+    # Invalid golden fixture fails identically on repeated calls (failures are never cached).
+    golden_file = tmp_telemetry / "golden" / "unlinked-tool-envelope.json"
+    bad_fixture = json.loads(golden_file.read_text(encoding="utf-8"))
+    bad_fixture["unexpected_field"] = True
+    golden_file.write_text(json.dumps(bad_fixture), encoding="utf-8")
+    for _ in range(2):
+        fixture_errors: list[str] = []
+        VALIDATOR.validate_contract(fixture_errors)
+        assert any("unexpected_field" in err for err in fixture_errors)
+
+    # Invalid JSON Schema fails identically on repeated calls (failures are never cached).
+    schema_path = tmp_telemetry / "neatlogs-telemetry.schema.json"
+    manifest_path = tmp_telemetry / "manifest.json"
+    bad_schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    bad_schema["type"] = "not-a-valid-json-schema-type"
+    bad_bytes = json.dumps(bad_schema).encode("utf-8")
+    schema_path.write_bytes(bad_bytes)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["schema_sha256"] = hashlib.sha256(bad_bytes).hexdigest()
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    for _ in range(2):
+        schema_errors: list[str] = []
+        VALIDATOR.validate_contract(schema_errors)
+        assert any("invalid JSON Schema" in err for err in schema_errors)
+
+    # Bounded LRU eviction caps both digest caches.
+    for idx in range(VALIDATOR._MAX_PASSED_SCHEMA_DIGESTS + 20):
+        VALIDATOR._lru_record(
+            VALIDATOR._PASSED_SCHEMA_DIGESTS,
+            f"synthetic-digest-{idx}",
+            VALIDATOR._MAX_PASSED_SCHEMA_DIGESTS,
+        )
+    assert len(VALIDATOR._PASSED_SCHEMA_DIGESTS) <= VALIDATOR._MAX_PASSED_SCHEMA_DIGESTS
