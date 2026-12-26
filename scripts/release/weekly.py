@@ -1,15 +1,20 @@
 """Plan and optionally apply the next daily Skills release."""
 from __future__ import annotations
 
+import _thread
 from collections import deque
 import json
 import os
 import re
 import stat
-import subprocess
+import struct
 import sys
 import zlib
 from pathlib import Path
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    import subprocess
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from versions import group_versions, set_group_version  # noqa: E402
@@ -37,11 +42,35 @@ _PER_WORKTREE_REF_PREFIXES = (
     "refs/worktree/",
     "refs/rewritten/",
 )
+_SAFE_GIT_V1_EXTENSIONS = frozenset(
+    {
+        "noop",
+        "noop-v1",
+        "worktreeconfig",
+        "preciousobjects",
+        "relativeworktrees",
+    }
+)
+_O_BINARY = getattr(os, "O_BINARY", 0)
+_HAS_PREAD = hasattr(os, "pread")
+_PREAD_LOCK = _thread.allocate_lock()
+
 _IDX_V2_MAGIC = b"\xfftOc\x00\x00\x00\x02"
 _PACK_V2_MAGIC = b"PACK\x00\x00\x00\x02"
+_OBJ_COMMIT = 1
+_OBJ_TREE = 2
+_OBJ_BLOB = 3
+_OBJ_TAG = 4
+_OBJ_OFS_DELTA = 6
+_OBJ_REF_DELTA = 7
+
 _MAX_SYMREF_HOPS = 8
 _MAX_TAG_PEEL_HOPS = 8
 _MAX_ANCESTOR_BFS_COMMITS = 128
+_MAX_PACK_OBJECT_BYTES = 262144
+_MAX_DELTA_CHAIN_DEPTH = 64
+_IDX_IN_MEMORY_MAX_BYTES = 262144
+_PACK_COMMIT_HEADER_PROBE_BYTES = 512
 _LOOSE_HEADER_READ_BYTES = 1024
 _MAX_LOOSE_TREE_DECOMPRESSED_BYTES = 65536
 _MAX_LOOSE_TREE_COMPRESSED_BYTES = 66560
@@ -57,8 +86,36 @@ _SKILL_TAG_UPPER_KEY = b"refs/tags/skills-v\xff"
 _SKILL_TAG_NEEDLE = b" refs/tags/skills-v"
 
 
+def __getattr__(name: str) -> object:
+    if name == "subprocess":
+        import subprocess as _sp
+
+        globals()["subprocess"] = _sp
+        return _sp
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _pread_fallback(fd: int, size: int, offset: int) -> bytes:
+    with _PREAD_LOCK:
+        os.lseek(fd, offset, os.SEEK_SET)
+        return os.read(fd, size)
+
+
+def _os_pread(fd: int, size: int, offset: int) -> bytes:
+    if _HAS_PREAD:
+        pread_fn = getattr(os, "pread", None)
+        if pread_fn is not None:
+            return pread_fn(fd, size, offset)
+    return _pread_fallback(fd, size, offset)
+
+
 def git(*args: str, check: bool = True, timeout: float = 30) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    sp = globals().get("subprocess")
+    if sp is None:
+        import subprocess as sp
+
+        globals()["subprocess"] = sp
+    return sp.run(
         ["git", *args],
         cwd=ROOT,
         text=True,
@@ -72,6 +129,107 @@ def git(*args: str, check: bool = True, timeout: float = 30) -> subprocess.Compl
 def read_json(path: Path) -> dict:
     with open(path, "rb") as fh:
         return json.loads(fh.read())
+
+
+def _strip_git_config_comment(line: str) -> str:
+    in_quotes = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == '"':
+            in_quotes = not in_quotes
+        elif not in_quotes and ch in ("#", ";"):
+            return line[:idx]
+    return line
+
+
+def _has_unsupported_git_extensions(common_dir: str) -> bool:
+    cfg_path = os.path.join(common_dir, "config")
+    try:
+        with open(cfg_path, "rb") as fh:
+            raw = fh.read(1048577)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if len(raw) > 1048576:
+        return True
+
+    low = raw.lower()
+    if b"extensions" not in low:
+        rfv_count = low.count(b"repositoryformatversion")
+        if rfv_count == 0:
+            return False
+        if rfv_count == 1 and (
+            b"\trepositoryformatversion = 0\n" in low
+            or b" repositoryformatversion = 0\n" in low
+            or b"\trepositoryformatversion = 0\r\n" in low
+        ):
+            return False
+
+    try:
+        text = raw.decode("utf-8", errors="replace")
+    except Exception:
+        return True
+
+    section = ""
+    has_subsection = False
+    repo_version = 0
+    has_includes = False
+    extensions: list[tuple[str, str]] = []
+
+    for raw_line in text.splitlines():
+        cleaned = _strip_git_config_comment(raw_line).strip()
+        if not cleaned:
+            continue
+        if cleaned.startswith("[") and cleaned.endswith("]"):
+            inner = cleaned[1:-1].strip()
+            if '"' in inner or " " in inner or "\t" in inner:
+                sec_name = inner.split(None, 1)[0].split('"', 1)[0].strip().lower()
+                section = sec_name
+                has_subsection = True
+            else:
+                section = inner.lower()
+                has_subsection = False
+            if section in ("include", "includeif"):
+                has_includes = True
+            continue
+
+        if "=" in cleaned:
+            k_part, v_part = cleaned.split("=", 1)
+            key = k_part.strip().lower()
+            val = v_part.strip().strip('"')
+        else:
+            key = cleaned.lower()
+            val = "true"
+
+        if not has_subsection and section == "core" and key == "repositoryformatversion":
+            try:
+                repo_version = int(val)
+            except ValueError:
+                return True
+            if repo_version < 0 or repo_version > 1:
+                return True
+        elif not has_subsection and section == "extensions" and key:
+            extensions.append((key, val.lower()))
+
+    if repo_version >= 1 and has_includes:
+        return True
+
+    for ext_key, ext_val in extensions:
+        if ext_key in _SAFE_GIT_V1_EXTENSIONS:
+            continue
+        if ext_key == "objectformat" and ext_val == "sha1":
+            continue
+        if ext_key == "refstorage" and ext_val == "files":
+            continue
+        return True
+    return False
 
 
 def _resolve_git_dirs(root: Path) -> tuple[str, str] | None:
@@ -116,6 +274,7 @@ def _resolve_git_dirs(root: Path) -> tuple[str, str] | None:
         os.path.exists(os.path.join(common_dir, "reftable"))
         or (git_dir != common_dir and os.path.exists(os.path.join(git_dir, "reftable")))
         or os.path.exists(os.path.join(common_dir, "objects", "info", "alternates"))
+        or _has_unsupported_git_extensions(common_dir)
     ):
         return None
     return git_dir, common_dir
@@ -167,7 +326,7 @@ def _packed_skill_tags_scan_window(packed: bytes) -> tuple[int, int] | None:
 def _pread_exact(fd: int, length: int, offset: int) -> bytes | None:
     if length <= 0:
         return b""
-    buf = os.pread(fd, length, offset)
+    buf = _os_pread(fd, length, offset)
     if len(buf) == length:
         return buf
     if not buf:
@@ -175,7 +334,7 @@ def _pread_exact(fd: int, length: int, offset: int) -> bytes | None:
     chunks = [buf]
     got = len(buf)
     while got < length:
-        chunk = os.pread(fd, length - got, offset + got)
+        chunk = _os_pread(fd, length - got, offset + got)
         if not chunk:
             return None
         chunks.append(chunk)
@@ -418,7 +577,7 @@ def _bsearch_packed_refs_lower_bound(
 
 
 class _PackedRefsReader:
-    """Zero-spawn `packed-refs` reader using O(log N) `os.pread` on `sorted` files >= 64 KiB."""
+    """Zero-spawn `packed-refs` reader using O(log N) pread on `sorted` files >= 64 KiB."""
 
     __slots__ = (
         "_path",
@@ -441,7 +600,7 @@ class _PackedRefsReader:
 
     def __enter__(self) -> _PackedRefsReader:
         try:
-            fd = os.open(self._path, os.O_RDONLY)
+            fd = os.open(self._path, os.O_RDONLY | _O_BINARY)
         except FileNotFoundError:
             self._full_buf = b""
             return self
@@ -554,7 +713,7 @@ class _PackedRefsReader:
         return sliced
 
     def lookup_ref_oid(self, ref_name: str) -> str | None:
-        """Resolve `<40-hex-sha1>` for `ref_name` via O(log N) `os.pread` when `sorted` >= 64 KiB."""
+        """Resolve `<40-hex-sha1>` for `ref_name` via O(log N) pread when `sorted` >= 64 KiB."""
         if not self._is_sorted_bsearch:
             return _lookup_packed_ref_oid(self._full_buf or b"", ref_name)
         try:
@@ -819,24 +978,804 @@ def _parse_commit_body_meta(body: bytes, is_eof: bool) -> tuple[str, tuple[str, 
     return None
 
 
+def _parse_tag_target(body: bytes) -> tuple[str, bytes] | None:
+    """Extract `(target_oid, target_type)` from an annotated Git tag body."""
+    if len(body) < 53 or not body.startswith(b"object ") or body[47] != 10:
+        return None
+    target_raw = body[7:47].lower()
+    if _SHA1_HEX_BYTES_RE.fullmatch(target_raw) is None:
+        return None
+    if not body[48:].startswith(b"type "):
+        return None
+    type_nl = body.find(b"\n", 53)
+    if type_nl < 0:
+        return None
+    target_type = body[53:type_nl]
+    return target_raw.decode("ascii"), target_type
+
+
 def _read_loose_commit_meta(common_dir: str, oid: str) -> tuple[str, tuple[str, ...]] | None:
+    obj_path = f"{common_dir}/objects/{oid[:2]}/{oid[2:]}"
+    fd = -1
+    try:
+        fd = os.open(obj_path, os.O_RDONLY | _O_BINARY)
+        raw = os.read(fd, _LOOSE_HEADER_READ_BYTES)
+        if not raw:
+            return None
+        dobj = zlib.decompressobj()
+        data = dobj.decompress(raw, _LOOSE_HEADER_READ_BYTES)
+        nul = data.find(b"\x00")
+        if nul <= 7 or not data.startswith(b"commit ") or not data[7:nul].isdigit():
+            return None
+        expected_size = int(data[7:nul])
+        if expected_size > _MAX_PACK_OBJECT_BYTES:
+            return None
+        body = data[nul + 1 :]
+        meta = _parse_commit_body_meta(body, dobj.eof)
+        while meta is None and not dobj.eof and len(body) < 16384:
+            more = os.read(fd, 4096)
+            if not more:
+                break
+            body += dobj.decompress(more, 16384 - len(body))
+            meta = _parse_commit_body_meta(body, dobj.eof)
+        return meta
+    except (OSError, zlib.error):
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _read_loose_typed_object(common_dir: str, oid: str) -> tuple[int, bytes] | None:
+    """Read a full loose Git object (`<= 256 KiB`) into `(obj_type_int, body_bytes)`."""
+    if _SHA1_HEX_RE.fullmatch(oid) is None:
+        return None
     obj_path = os.path.join(common_dir, "objects", oid[:2], oid[2:])
     try:
         with open(obj_path, "rb") as fh:
-            raw = fh.read(_LOOSE_HEADER_READ_BYTES)
+            raw = fh.read(_MAX_PACK_OBJECT_BYTES + 4097)
     except OSError:
         return None
-    if not raw:
+    if not raw or len(raw) > _MAX_PACK_OBJECT_BYTES + 4096:
         return None
     try:
         dobj = zlib.decompressobj()
-        data = dobj.decompress(raw, _LOOSE_HEADER_READ_BYTES)
+        data = dobj.decompress(raw, _MAX_PACK_OBJECT_BYTES + 64)
     except zlib.error:
         return None
-    nul = data.find(b"\x00")
-    if nul <= 7 or not data.startswith(b"commit ") or not data[7:nul].isdigit():
+    if dobj.unconsumed_tail or not dobj.eof:
         return None
-    return _parse_commit_body_meta(data[nul + 1 :], dobj.eof)
+    nul = data.find(b"\x00")
+    if nul <= 3:
+        return None
+    hdr = data[:nul]
+    sp = hdr.find(b" ")
+    if sp <= 0 or not hdr[sp + 1 :].isdigit():
+        return None
+    type_name = hdr[:sp]
+    expected_len = int(hdr[sp + 1 :])
+    body = data[nul + 1 :]
+    if expected_len > _MAX_PACK_OBJECT_BYTES or len(body) != expected_len:
+        return None
+    if type_name == b"commit":
+        return _OBJ_COMMIT, body
+    if type_name == b"tree":
+        return _OBJ_TREE, body
+    if type_name == b"blob":
+        return _OBJ_BLOB, body
+    if type_name == b"tag":
+        return _OBJ_TAG, body
+    return None
+
+
+def _apply_git_delta(base: bytes, delta: bytes) -> bytes | None:
+    """Apply a Git packfile binary delta stream with strict base & result varint size checks."""
+    pos = 0
+    n = len(delta)
+    base_size = 0
+    shift = 0
+    while True:
+        if pos >= n or shift > 63:
+            return None
+        b = delta[pos]
+        pos += 1
+        base_size |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            break
+        shift += 7
+    if base_size != len(base):
+        return None
+
+    res_size = 0
+    shift = 0
+    while True:
+        if pos >= n or shift > 63:
+            return None
+        b = delta[pos]
+        pos += 1
+        res_size |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            break
+        shift += 7
+    if res_size > _MAX_PACK_OBJECT_BYTES:
+        return None
+
+    out = bytearray()
+    while pos < n:
+        cmd = delta[pos]
+        pos += 1
+        if cmd & 0x80:
+            cp_off = 0
+            if cmd & 0x01:
+                if pos >= n:
+                    return None
+                cp_off = delta[pos]
+                pos += 1
+            if cmd & 0x02:
+                if pos >= n:
+                    return None
+                cp_off |= delta[pos] << 8
+                pos += 1
+            if cmd & 0x04:
+                if pos >= n:
+                    return None
+                cp_off |= delta[pos] << 16
+                pos += 1
+            if cmd & 0x08:
+                if pos >= n:
+                    return None
+                cp_off |= delta[pos] << 24
+                pos += 1
+
+            cp_size = 0
+            if cmd & 0x10:
+                if pos >= n:
+                    return None
+                cp_size = delta[pos]
+                pos += 1
+            if cmd & 0x20:
+                if pos >= n:
+                    return None
+                cp_size |= delta[pos] << 8
+                pos += 1
+            if cmd & 0x40:
+                if pos >= n:
+                    return None
+                cp_size |= delta[pos] << 16
+                pos += 1
+            if cp_size == 0:
+                cp_size = 0x10000
+            if cp_off + cp_size > base_size or len(out) + cp_size > res_size:
+                return None
+            out.extend(base[cp_off : cp_off + cp_size])
+        elif cmd > 0:
+            if pos + cmd > n or len(out) + cmd > res_size:
+                return None
+            out.extend(delta[pos : pos + cmd])
+            pos += cmd
+        else:
+            # Reserved delta opcode 0 is invalid in Git patch-delta.c.
+            return None
+
+    if len(out) != res_size:
+        return None
+    return bytes(out)
+
+
+def _decode_pack_entry_header(buf: bytes) -> tuple[int, int, int] | None:
+    """Parse `(obj_type, uncompressed_size, next_pos)` from the start of a `.pack` entry."""
+    if not buf:
+        return None
+    b = buf[0]
+    obj_type = (b >> 4) & 7
+    if obj_type not in (
+        _OBJ_COMMIT,
+        _OBJ_TREE,
+        _OBJ_BLOB,
+        _OBJ_TAG,
+        _OBJ_OFS_DELTA,
+        _OBJ_REF_DELTA,
+    ):
+        return None
+    size = b & 0x0F
+    shift = 4
+    pos = 1
+    n = len(buf)
+    while b & 0x80:
+        if pos >= n or shift > 63:
+            return None
+        b = buf[pos]
+        pos += 1
+        size |= (b & 0x7F) << shift
+        shift += 7
+    return obj_type, size, pos
+
+
+class _OpenPackV2:
+    __slots__ = (
+        "idx_fd",
+        "pack_fd",
+        "idx_size",
+        "pack_size",
+        "total",
+        "fanout",
+        "idx_buf",
+    )
+
+    def __init__(
+        self,
+        idx_fd: int,
+        pack_fd: int,
+        idx_size: int,
+        pack_size: int,
+        total: int,
+        fanout: tuple[int, ...],
+        idx_buf: bytes | None,
+    ) -> None:
+        self.idx_fd = idx_fd
+        self.pack_fd = pack_fd
+        self.idx_size = idx_size
+        self.pack_size = pack_size
+        self.total = total
+        self.fanout = fanout
+        self.idx_buf = idx_buf
+
+    def close(self) -> None:
+        if self.pack_fd >= 0:
+            fd = self.pack_fd
+            self.pack_fd = -1
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if self.idx_fd >= 0:
+            fd = self.idx_fd
+            self.idx_fd = -1
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def find_offset(self, raw_oid: bytes) -> tuple[bool, int]:
+        """Return `(ok, pack_offset)` where `pack_offset == -1` means absent, `ok == False` means corrupt."""
+        first = raw_oid[0]
+        lo = 0 if first == 0 else self.fanout[first - 1]
+        hi = self.fanout[first]
+        if lo >= hi:
+            return True, -1
+        total = self.total
+        idx_buf = self.idx_buf
+
+        if idx_buf is not None:
+            start_b = 1032 + lo * 20
+            end_b = 1032 + hi * 20
+            pos = idx_buf.find(raw_oid, start_b, end_b)
+            while pos >= 0 and (pos - 1032) % 20 != 0:
+                pos = idx_buf.find(raw_oid, pos + 1, end_b)
+            if pos < 0:
+                return True, -1
+            found_idx = (pos - 1032) // 20
+            off32_pos = 1032 + total * 24 + found_idx * 4
+            pack_off = struct.unpack_from(">I", idx_buf, off32_pos)[0]
+            if pack_off & 0x80000000:
+                large_idx = pack_off & 0x7FFFFFFF
+                off64_pos = 1032 + total * 28 + large_idx * 8
+                if off64_pos + 8 > len(idx_buf) - 40:
+                    return False, -1
+                pack_off = struct.unpack_from(">Q", idx_buf, off64_pos)[0]
+            if pack_off < 12 or pack_off >= self.pack_size - 20:
+                return False, -1
+            return True, pack_off
+
+        fd = self.idx_fd
+        count = hi - lo
+        found_idx = -1
+        if count <= 256:
+            span = count * 20
+            table = _pread_exact(fd, span, 1032 + lo * 20)
+            if table is None or len(table) != span:
+                return False, -1
+            left, right = 0, count - 1
+            while left <= right:
+                mid = (left + right) >> 1
+                off = mid * 20
+                cand = table[off : off + 20]
+                if cand == raw_oid:
+                    found_idx = lo + mid
+                    break
+                if cand < raw_oid:
+                    left = mid + 1
+                else:
+                    right = mid - 1
+        else:
+            left, right = lo, hi - 1
+            while left <= right:
+                mid = (left + right) >> 1
+                cand = _pread_exact(fd, 20, 1032 + mid * 20)
+                if cand is None or len(cand) != 20:
+                    return False, -1
+                if cand == raw_oid:
+                    found_idx = mid
+                    break
+                if cand < raw_oid:
+                    left = mid + 1
+                else:
+                    right = mid - 1
+
+        if found_idx < 0:
+            return True, -1
+
+        off_bytes = _pread_exact(fd, 4, 1032 + total * 24 + found_idx * 4)
+        if off_bytes is None or len(off_bytes) != 4:
+            return False, -1
+        pack_off = struct.unpack(">I", off_bytes)[0]
+        if pack_off & 0x80000000:
+            large_idx = pack_off & 0x7FFFFFFF
+            off64_pos = 1032 + total * 28 + large_idx * 8
+            if off64_pos + 8 > self.idx_size - 40:
+                return False, -1
+            off64 = _pread_exact(fd, 8, off64_pos)
+            if off64 is None or len(off64) != 8:
+                return False, -1
+            pack_off = struct.unpack(">Q", off64)[0]
+        if pack_off < 12 or pack_off >= self.pack_size - 20:
+            return False, -1
+        return True, pack_off
+
+
+class _FastPackStore:
+    """Bounded zero-spawn Git `.idx` v2 + `.pack` v2 object & delta reader (`<= 256 KiB`, `<= 64` deltas)."""
+
+    __slots__ = ("_common_dir", "_packs", "_valid", "_initialized", "_obj_cache")
+
+    def __init__(self, common_dir: str) -> None:
+        self._common_dir = common_dir
+        self._packs: list[_OpenPackV2] = []
+        self._valid = True
+        self._initialized = False
+        self._obj_cache: dict[tuple[int, int], tuple[int, bytes]] = {}
+
+    def __enter__(self) -> _FastPackStore:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        for pack in self._packs:
+            pack.close()
+        self._packs.clear()
+        self._obj_cache.clear()
+
+    def _ensure_loaded(self) -> bool:
+        if self._initialized:
+            return self._valid
+        self._initialized = True
+        pack_dir = os.path.join(self._common_dir, "objects", "pack")
+        try:
+            with os.scandir(pack_dir) as entries:
+                idx_paths = sorted(e.path for e in entries if e.name.endswith(".idx"))
+        except FileNotFoundError:
+            return True
+        except OSError:
+            self._valid = False
+            return False
+
+        for idx_path in idx_paths:
+            idx_fd = -1
+            pack_fd = -1
+            try:
+                idx_fd = os.open(idx_path, os.O_RDONLY | _O_BINARY)
+                idx_size = os.fstat(idx_fd).st_size
+                if idx_size < 1072:
+                    self._invalidate(idx_fd, pack_fd)
+                    return False
+
+                idx_buf: bytes | None = None
+                if idx_size <= _IDX_IN_MEMORY_MAX_BYTES:
+                    idx_buf = _pread_exact(idx_fd, idx_size, 0)
+                    if idx_buf is None or len(idx_buf) != idx_size:
+                        self._invalidate(idx_fd, pack_fd)
+                        return False
+                    os.close(idx_fd)
+                    idx_fd = -1
+                    hdr = idx_buf[:1032]
+                else:
+                    hdr_read = _pread_exact(idx_fd, 1032, 0)
+                    if hdr_read is None or len(hdr_read) != 1032:
+                        self._invalidate(idx_fd, pack_fd)
+                        return False
+                    hdr = hdr_read
+
+                if hdr[:8] != _IDX_V2_MAGIC:
+                    self._invalidate(idx_fd, pack_fd)
+                    return False
+                fanout = struct.unpack_from(">256I", hdr, 8)
+                prev = 0
+                for count_val in fanout:
+                    if count_val < prev:
+                        self._invalidate(idx_fd, pack_fd)
+                        return False
+                    prev = count_val
+                total = fanout[255]
+                min_idx_size = 1032 + total * 28 + 40
+                if idx_size < min_idx_size or ((idx_size - min_idx_size) & 7) != 0:
+                    self._invalidate(idx_fd, pack_fd)
+                    return False
+
+                pack_path = idx_path[:-4] + ".pack"
+                pack_fd = os.open(pack_path, os.O_RDONLY | _O_BINARY)
+                pack_size = os.fstat(pack_fd).st_size
+                if pack_size < 32:
+                    self._invalidate(idx_fd, pack_fd)
+                    return False
+                pack_hdr = _pread_exact(pack_fd, 12, 0)
+                if pack_hdr is None or pack_hdr[:8] != _PACK_V2_MAGIC:
+                    self._invalidate(idx_fd, pack_fd)
+                    return False
+
+                self._packs.append(
+                    _OpenPackV2(
+                        idx_fd=idx_fd,
+                        pack_fd=pack_fd,
+                        idx_size=idx_size,
+                        pack_size=pack_size,
+                        total=total,
+                        fanout=fanout,
+                        idx_buf=idx_buf,
+                    )
+                )
+            except OSError:
+                self._invalidate(idx_fd, pack_fd)
+                return False
+
+        return True
+
+    def _invalidate(self, idx_fd: int = -1, pack_fd: int = -1) -> None:
+        if pack_fd >= 0:
+            try:
+                os.close(pack_fd)
+            except OSError:
+                pass
+        if idx_fd >= 0:
+            try:
+                os.close(idx_fd)
+            except OSError:
+                pass
+        self._valid = False
+        self.close()
+
+    def _locate_oid(self, raw_oid: bytes) -> tuple[bool, int, int]:
+        """Return `(ok, pack_slot, pack_off)` (`pack_slot == -1` if absent in all packs)."""
+        if not self._initialized and not self._ensure_loaded():
+            return False, -1, -1
+        if not self._valid:
+            return False, -1, -1
+        for slot, pack in enumerate(self._packs):
+            ok, pack_off = pack.find_offset(raw_oid)
+            if not ok:
+                self._invalidate()
+                return False, -1, -1
+            if pack_off >= 12:
+                return True, slot, pack_off
+        return True, -1, -1
+
+    def _inflate_pack_stream(
+        self,
+        pack_fd: int,
+        pack_data_end: int,
+        z_off: int,
+        initial_tail: bytes,
+        expected_size: int,
+    ) -> bytes | None:
+        if expected_size > _MAX_PACK_OBJECT_BYTES or z_off > pack_data_end:
+            return None
+        dobj = zlib.decompressobj()
+        try:
+            first = dobj.decompress(initial_tail, expected_size + 1)
+        except zlib.error:
+            return None
+        if dobj.unconsumed_tail:
+            return None
+        if dobj.eof:
+            return first if len(first) == expected_size else None
+
+        chunks = [first]
+        got = len(first)
+        cur_off = z_off + len(initial_tail)
+        while not dobj.eof:
+            if cur_off >= pack_data_end or got > expected_size:
+                return None
+            want = min(
+                pack_data_end - cur_off,
+                max(4096, min((expected_size - got) + 256, 32768)),
+            )
+            more = _pread_exact(pack_fd, want, cur_off)
+            if not more:
+                return None
+            cur_off += len(more)
+            try:
+                part = dobj.decompress(more, expected_size + 1 - got)
+            except zlib.error:
+                return None
+            if dobj.unconsumed_tail:
+                return None
+            chunks.append(part)
+            got += len(part)
+
+        if got != expected_size:
+            return None
+        return b"".join(chunks)
+
+    def _read_entry_at(
+        self,
+        start_slot: int,
+        start_off: int,
+        *,
+        initial_depth: int = 0,
+    ) -> tuple[int, bytes] | None:
+        """Resolve a packed base or delta chain (`<= 64` deep, `<= 256 KiB`) to `(obj_type, body)`."""
+        cached = self._obj_cache.get((start_slot, start_off))
+        if cached is not None:
+            return cached
+
+        cur_slot = start_slot
+        cur_off = start_off
+        depth = initial_depth
+        deltas: list[tuple[tuple[int, int], bytes]] = []
+        seen_locs: set[tuple[int, int]] = set()
+        base_result: tuple[int, bytes] | None = None
+
+        while True:
+            loc = (cur_slot, cur_off)
+            if loc in seen_locs:
+                return None
+            seen_locs.add(loc)
+
+            hit = self._obj_cache.get(loc)
+            if hit is not None:
+                base_result = hit
+                break
+
+            pack = self._packs[cur_slot]
+            pack_data_end = pack.pack_size - 20
+            if cur_off < 12 or cur_off >= pack_data_end:
+                return None
+            probe_len = min(2048, pack_data_end - cur_off)
+            probe = _pread_exact(pack.pack_fd, probe_len, cur_off)
+            if probe is None:
+                return None
+
+            parsed = _decode_pack_entry_header(probe)
+            if parsed is None:
+                return None
+            obj_type, size, pos = parsed
+            if size > _MAX_PACK_OBJECT_BYTES:
+                return None
+
+            if obj_type in (_OBJ_COMMIT, _OBJ_TREE, _OBJ_BLOB, _OBJ_TAG):
+                raw_body = self._inflate_pack_stream(
+                    pack.pack_fd,
+                    pack_data_end,
+                    cur_off + pos,
+                    probe[pos:],
+                    size,
+                )
+                if raw_body is None:
+                    return None
+                base_result = (obj_type, raw_body)
+                if len(self._obj_cache) < 64:
+                    self._obj_cache[loc] = base_result
+                break
+
+            depth += 1
+            if depth > _MAX_DELTA_CHAIN_DEPTH:
+                return None
+
+            if obj_type == _OBJ_OFS_DELTA:
+                if pos >= len(probe):
+                    return None
+                c = probe[pos]
+                pos += 1
+                base_dist = c & 0x7F
+                shift_guard = 0
+                while c & 0x80:
+                    if pos >= len(probe) or shift_guard > 9:
+                        return None
+                    c = probe[pos]
+                    pos += 1
+                    base_dist = ((base_dist + 1) << 7) | (c & 0x7F)
+                    shift_guard += 1
+                if base_dist <= 0 or cur_off - base_dist < 12:
+                    return None
+                delta_stream = self._inflate_pack_stream(
+                    pack.pack_fd,
+                    pack_data_end,
+                    cur_off + pos,
+                    probe[pos:],
+                    size,
+                )
+                if delta_stream is None:
+                    return None
+                deltas.append((loc, delta_stream))
+                cur_off -= base_dist
+                continue
+
+            # OBJ_REF_DELTA: 20-byte base SHA-1 OID followed by zlib delta stream.
+            if pos + 20 > len(probe):
+                return None
+            base_raw_oid = probe[pos : pos + 20]
+            pos += 20
+            delta_stream = self._inflate_pack_stream(
+                pack.pack_fd,
+                pack_data_end,
+                cur_off + pos,
+                probe[pos:],
+                size,
+            )
+            if delta_stream is None:
+                return None
+            deltas.append((loc, delta_stream))
+
+            ok, next_slot, next_off = self._locate_oid(base_raw_oid)
+            if not ok:
+                return None
+            if next_slot >= 0:
+                cur_slot = next_slot
+                cur_off = next_off
+                continue
+
+            # Base of thin/multi-source REF_DELTA lives loose in `.git/objects/xx/...`.
+            loose_base = _read_loose_typed_object(self._common_dir, base_raw_oid.hex())
+            if loose_base is None:
+                return None
+            base_result = loose_base
+            break
+
+        if base_result is None:
+            return None
+        res_type, cur_bytes = base_result
+        while deltas:
+            delta_loc, delta_bytes = deltas.pop()
+            patched = _apply_git_delta(cur_bytes, delta_bytes)
+            if patched is None:
+                return None
+            cur_bytes = patched
+            if len(self._obj_cache) < 64:
+                self._obj_cache[delta_loc] = (res_type, cur_bytes)
+        return res_type, cur_bytes
+
+    def _read_commit_meta_at(
+        self,
+        slot: int,
+        pack_off: int,
+    ) -> tuple[str, tuple[str, ...]] | None:
+        """Fast 512-byte header pread for non-delta `OBJ_COMMIT`; full delta fallback otherwise."""
+        cached = self._obj_cache.get((slot, pack_off))
+        if cached is not None:
+            if cached[0] != _OBJ_COMMIT:
+                return None
+            return _parse_commit_body_meta(cached[1], True)
+
+        pack = self._packs[slot]
+        pack_data_end = pack.pack_size - 20
+        if pack_off < 12 or pack_off >= pack_data_end:
+            return None
+        probe_len = min(_PACK_COMMIT_HEADER_PROBE_BYTES, pack_data_end - pack_off)
+        probe = _pread_exact(pack.pack_fd, probe_len, pack_off)
+        if probe is None:
+            return None
+
+        parsed = _decode_pack_entry_header(probe)
+        if parsed is None:
+            return None
+        obj_type, size, pos = parsed
+        if size > _MAX_PACK_OBJECT_BYTES:
+            return None
+
+        if obj_type == _OBJ_COMMIT:
+            try:
+                dobj = zlib.decompressobj()
+                prefix = dobj.decompress(probe[pos:], _LOOSE_HEADER_READ_BYTES)
+            except zlib.error:
+                return None
+            if dobj.unconsumed_tail and len(prefix) < _LOOSE_HEADER_READ_BYTES:
+                return None
+            if dobj.eof and len(prefix) != size:
+                return None
+            meta = _parse_commit_body_meta(prefix, dobj.eof)
+            if meta is not None:
+                return meta
+            if dobj.eof:
+                return None
+
+        elif obj_type not in (_OBJ_OFS_DELTA, _OBJ_REF_DELTA):
+            return None
+
+        full = self._read_entry_at(slot, pack_off)
+        if full is None or full[0] != _OBJ_COMMIT:
+            return None
+        return _parse_commit_body_meta(full[1], True)
+
+    def read_commit_meta(self, oid: str) -> tuple[str, tuple[str, ...]] | None:
+        if len(oid) != 40:
+            return None
+        try:
+            raw_oid = bytes.fromhex(oid)
+        except ValueError:
+            return None
+        ok, slot, pack_off = self._locate_oid(raw_oid)
+        if not ok or slot < 0:
+            return None
+        return self._read_commit_meta_at(slot, pack_off)
+
+    def peel_step(
+        self,
+        oid: str,
+    ) -> tuple[int, tuple[str, tuple[str, ...]] | bytes] | None:
+        """Read a packed commit header (512 B fast path) or packed annotated tag body."""
+        if len(oid) != 40:
+            return None
+        try:
+            raw_oid = bytes.fromhex(oid)
+        except ValueError:
+            return None
+        ok, slot, pack_off = self._locate_oid(raw_oid)
+        if not ok or slot < 0:
+            return None
+
+        cached = self._obj_cache.get((slot, pack_off))
+        if cached is not None:
+            if cached[0] == _OBJ_COMMIT:
+                meta = _parse_commit_body_meta(cached[1], True)
+                return (_OBJ_COMMIT, meta) if meta is not None else None
+            if cached[0] == _OBJ_TAG:
+                return (_OBJ_TAG, cached[1])
+            return None
+
+        pack = self._packs[slot]
+        pack_data_end = pack.pack_size - 20
+        if pack_off < 12 or pack_off >= pack_data_end:
+            return None
+        probe_len = min(_PACK_COMMIT_HEADER_PROBE_BYTES, pack_data_end - pack_off)
+        probe = _pread_exact(pack.pack_fd, probe_len, pack_off)
+        if probe is None:
+            return None
+        parsed = _decode_pack_entry_header(probe)
+        if parsed is None:
+            return None
+        obj_type, size, pos = parsed
+        if size > _MAX_PACK_OBJECT_BYTES:
+            return None
+
+        if obj_type == _OBJ_COMMIT:
+            meta = self._read_commit_meta_at(slot, pack_off)
+            return (_OBJ_COMMIT, meta) if meta is not None else None
+
+        if obj_type in (_OBJ_TAG, _OBJ_OFS_DELTA, _OBJ_REF_DELTA):
+            full = self._read_entry_at(slot, pack_off)
+            if full is None:
+                return None
+            if full[0] == _OBJ_COMMIT:
+                meta = _parse_commit_body_meta(full[1], True)
+                return (_OBJ_COMMIT, meta) if meta is not None else None
+            if full[0] == _OBJ_TAG:
+                return (_OBJ_TAG, full[1])
+        return None
+
+    def read_tree_body(self, tree_oid: str) -> bytes | None:
+        if _SHA1_HEX_RE.fullmatch(tree_oid) is None:
+            return None
+        ok, slot, pack_off = self._locate_oid(bytes.fromhex(tree_oid))
+        if not ok or slot < 0:
+            return None
+        full = self._read_entry_at(slot, pack_off)
+        if full is None or full[0] != _OBJ_TREE:
+            return None
+        return full[1]
 
 
 def _load_pack_idx_headers(common_dir: str) -> list[tuple[str, bytes]] | None:
@@ -853,14 +1792,14 @@ def _load_pack_idx_headers(common_dir: str) -> list[tuple[str, bytes]] | None:
     for idx_path in idx_paths:
         fd = -1
         try:
-            fd = os.open(idx_path, os.O_RDONLY)
-            hdr = os.pread(fd, 1032, 0)
+            fd = os.open(idx_path, os.O_RDONLY | _O_BINARY)
+            hdr = _pread_exact(fd, 1032, 0)
         except OSError:
             return None
         finally:
             if fd >= 0:
                 os.close(fd)
-        if len(hdr) < 1032 or hdr[:8] != _IDX_V2_MAGIC:
+        if hdr is None or len(hdr) < 1032 or hdr[:8] != _IDX_V2_MAGIC:
             return None
         headers.append((idx_path, hdr))
     return headers
@@ -886,7 +1825,11 @@ def _verify_packed_commit_oid(
     raw_oid = bytes.fromhex(oid)
     first = raw_oid[0]
     for idx_path, hdr in headers:
-        lo = 0 if first == 0 else int.from_bytes(hdr[8 + (first - 1) * 4 : 12 + (first - 1) * 4], "big")
+        lo = (
+            0
+            if first == 0
+            else int.from_bytes(hdr[8 + (first - 1) * 4 : 12 + (first - 1) * 4], "big")
+        )
         hi = int.from_bytes(hdr[8 + first * 4 : 12 + first * 4], "big")
         if lo >= hi:
             continue
@@ -897,13 +1840,13 @@ def _verify_packed_commit_oid(
         fd = -1
         pack_fd = -1
         try:
-            fd = os.open(idx_path, os.O_RDONLY)
+            fd = os.open(idx_path, os.O_RDONLY | _O_BINARY)
             count = hi - lo
             found_idx = -1
             if count <= 256:
                 span = count * 20
-                table = os.pread(fd, span, 1032 + lo * 20)
-                if len(table) != span:
+                table = _pread_exact(fd, span, 1032 + lo * 20)
+                if table is None or len(table) != span:
                     return False
                 left, right = 0, count - 1
                 while left <= right:
@@ -921,8 +1864,8 @@ def _verify_packed_commit_oid(
                 left, right = lo, hi - 1
                 while left <= right:
                     mid = (left + right) >> 1
-                    cand = os.pread(fd, 20, 1032 + mid * 20)
-                    if len(cand) != 20:
+                    cand = _pread_exact(fd, 20, 1032 + mid * 20)
+                    if cand is None or len(cand) != 20:
                         return False
                     if cand == raw_oid:
                         found_idx = mid
@@ -935,14 +1878,14 @@ def _verify_packed_commit_oid(
             if found_idx < 0:
                 continue
 
-            off_bytes = os.pread(fd, 4, 1032 + total * 24 + found_idx * 4)
-            if len(off_bytes) != 4:
+            off_bytes = _pread_exact(fd, 4, 1032 + total * 24 + found_idx * 4)
+            if off_bytes is None or len(off_bytes) != 4:
                 return False
             pack_off = int.from_bytes(off_bytes, "big")
             if pack_off & 0x80000000:
                 large_idx = pack_off & 0x7FFFFFFF
-                off64 = os.pread(fd, 8, 1032 + total * 28 + large_idx * 8)
-                if len(off64) != 8:
+                off64 = _pread_exact(fd, 8, 1032 + total * 28 + large_idx * 8)
+                if off64 is None or len(off64) != 8:
                     return False
                 pack_off = int.from_bytes(off64, "big")
             if pack_off < 12:
@@ -950,43 +1893,43 @@ def _verify_packed_commit_oid(
 
             pack_path = idx_path[:-4] + ".pack"
             try:
-                pack_fd = os.open(pack_path, os.O_RDONLY)
+                pack_fd = os.open(pack_path, os.O_RDONLY | _O_BINARY)
             except FileNotFoundError:
                 return False
-            if os.pread(pack_fd, 8, 0) != _PACK_V2_MAGIC:
+            if _pread_exact(pack_fd, 8, 0) != _PACK_V2_MAGIC:
                 return False
             cur_off = pack_off
             for _ in range(16):
-                hdr = os.pread(pack_fd, 32, cur_off)
-                if not hdr:
+                entry_hdr = _os_pread(pack_fd, 32, cur_off)
+                if not entry_hdr:
                     return False
-                b = hdr[0]
+                b = entry_hdr[0]
                 obj_type = (b >> 4) & 7
                 pos = 1
                 while b & 0x80:
-                    if pos >= len(hdr):
+                    if pos >= len(entry_hdr):
                         return False
-                    b = hdr[pos]
+                    b = entry_hdr[pos]
                     pos += 1
-                if obj_type == 1:  # OBJ_COMMIT
+                if obj_type == _OBJ_COMMIT:
                     return True
-                if obj_type == 6:  # OBJ_OFS_DELTA -> follow base offset inside same pack
-                    if pos >= len(hdr):
+                if obj_type == _OBJ_OFS_DELTA:
+                    if pos >= len(entry_hdr):
                         return False
-                    c = hdr[pos]
+                    c = entry_hdr[pos]
                     pos += 1
                     base_ofs = c & 0x7F
                     while c & 0x80:
-                        if pos >= len(hdr):
+                        if pos >= len(entry_hdr):
                             return False
-                        c = hdr[pos]
+                        c = entry_hdr[pos]
                         pos += 1
                         base_ofs = ((base_ofs + 1) << 7) | (c & 0x7F)
                     if base_ofs <= 0 or cur_off - base_ofs < 12:
                         return False
                     cur_off -= base_ofs
                     continue
-                if obj_type == 7:  # OBJ_REF_DELTA
+                if obj_type == _OBJ_REF_DELTA:
                     return commit_type_guaranteed
                 return False
             return False
@@ -1005,31 +1948,38 @@ def _peel_oid_to_commit(
     common_dir: str,
     oid: str,
     *,
-    commit_type_guaranteed: bool,
-    idx_cache: list[list[tuple[str, bytes]] | None],
-    known_commit: tuple[str, tuple[str, tuple[str, ...]] | None, bool] | None = None,
-) -> tuple[str, tuple[str, tuple[str, ...]] | None, bool] | None:
-    """Peel `oid` to `(commit_oid, loose_commit_meta, is_loose)` in `0` subprocesses."""
+    pack_store: _FastPackStore,
+    known_commit: tuple[str, tuple[str, tuple[str, ...]]] | None = None,
+) -> tuple[str, tuple[str, tuple[str, ...]]] | None:
+    """Peel loose or packed `oid` across up to 8 tag hops to `(commit_oid, (tree_oid, parents))`."""
     cur_oid = oid
-    cur_guaranteed = commit_type_guaranteed
 
     for _ in range(_MAX_TAG_PEEL_HOPS + 1):
         if known_commit is not None and cur_oid == known_commit[0]:
             return known_commit
         if _SHA1_HEX_RE.fullmatch(cur_oid) is None:
             return None
+
         obj_path = os.path.join(common_dir, "objects", cur_oid[:2], cur_oid[2:])
+        raw: bytes | None = None
         try:
             with open(obj_path, "rb") as fh:
                 raw = fh.read(_LOOSE_HEADER_READ_BYTES)
         except FileNotFoundError:
-            if _verify_packed_commit_oid(
-                common_dir,
-                cur_oid,
-                commit_type_guaranteed=cur_guaranteed,
-                idx_cache=idx_cache,
-            ):
-                return cur_oid, None, False
+            step = pack_store.peel_step(cur_oid)
+            if step is None:
+                return None
+            step_type, payload = step
+            if step_type == _OBJ_COMMIT:
+                return cur_oid, payload  # type: ignore[return-value]
+            if step_type == _OBJ_TAG:
+                parsed_tag = _parse_tag_target(payload)  # type: ignore[arg-type]
+                if parsed_tag is None:
+                    return None
+                next_oid, target_type = parsed_tag
+                if target_type in (b"commit", b"tag"):
+                    cur_oid = next_oid
+                    continue
             return None
         except OSError:
             return None
@@ -1049,26 +1999,24 @@ def _peel_oid_to_commit(
         body = data[nul + 1 :]
 
         if hdr.startswith(b"commit ") and hdr[7:].isdigit():
-            return cur_oid, _parse_commit_body_meta(body, dobj.eof), True
+            if int(hdr[7:]) > _MAX_PACK_OBJECT_BYTES:
+                return None
+            meta = _parse_commit_body_meta(body, dobj.eof)
+            if meta is None and not dobj.eof:
+                meta = _read_loose_commit_meta(common_dir, cur_oid)
+            if meta is None:
+                return None
+            return cur_oid, meta
 
         if hdr.startswith(b"tag ") and hdr[4:].isdigit():
-            if len(body) < 53 or not body.startswith(b"object ") or body[47] != 10:
+            if int(hdr[4:]) > _MAX_PACK_OBJECT_BYTES:
                 return None
-            target_raw = body[7:47].lower()
-            if _SHA1_HEX_BYTES_RE.fullmatch(target_raw) is None:
+            parsed_tag = _parse_tag_target(body)
+            if parsed_tag is None:
                 return None
-            if not body[48:].startswith(b"type "):
-                return None
-            type_nl = body.find(b"\n", 53)
-            if type_nl < 0:
-                return None
-            target_type = body[53:type_nl]
-            cur_oid = target_raw.decode("ascii")
-            if target_type == b"commit":
-                cur_guaranteed = True
-                continue
-            if target_type == b"tag":
-                cur_guaranteed = False
+            next_oid, target_type = parsed_tag
+            if target_type in (b"commit", b"tag"):
+                cur_oid = next_oid
                 continue
             return None
 
@@ -1077,13 +2025,29 @@ def _peel_oid_to_commit(
     return None
 
 
-def _is_ancestor_loose_bfs(
+def _read_commit_meta(
     common_dir: str,
+    pack_store: _FastPackStore,
+    oid: str,
+) -> tuple[str, tuple[str, ...]] | None:
+    if pack_store._initialized and pack_store._valid and pack_store._packs:
+        packed_meta = pack_store.read_commit_meta(oid)
+        if packed_meta is not None:
+            return packed_meta
+    meta = _read_loose_commit_meta(common_dir, oid)
+    if meta is not None:
+        return meta
+    return pack_store.read_commit_meta(oid)
+
+
+def _is_ancestor_bfs(
+    common_dir: str,
+    pack_store: _FastPackStore,
     tag_commit: str,
     head_commit: str,
     head_parents: tuple[str, ...],
 ) -> bool | None:
-    """Bounded BFS (`<= 128` loose commits) proving ancestry (`True`) or non-ancestry (`False`)."""
+    """Bounded BFS (`<= 128` loose/packed commits) proving ancestry (`True`) or non-ancestry (`False`)."""
     if tag_commit in head_parents:
         return True
 
@@ -1096,12 +2060,24 @@ def _is_ancestor_loose_bfs(
 
     inspected = 1
     complete_graph = True
+    prefer_pack = pack_store._initialized and pack_store._valid and bool(pack_store._packs) and not os.path.exists(
+        f"{common_dir}/objects/{head_commit[:2]}/{head_commit[2:]}"
+    )
     while queue:
         if inspected >= _MAX_ANCESTOR_BFS_COMMITS:
             complete_graph = False
             break
         curr = queue.popleft()
-        meta = _read_loose_commit_meta(common_dir, curr)
+        if prefer_pack:
+            meta = pack_store.read_commit_meta(curr)
+            if meta is None:
+                meta = _read_loose_commit_meta(common_dir, curr)
+        else:
+            meta = _read_loose_commit_meta(common_dir, curr)
+            if meta is None:
+                meta = pack_store.read_commit_meta(curr)
+                if meta is not None:
+                    prefer_pack = True
         if meta is None:
             complete_graph = False
             continue
@@ -1126,6 +2102,31 @@ def _can_fast_diff_release_paths(paths: tuple[str, ...]) -> bool:
         and not any(ch in p for ch in "/?*[]")
         for p in paths
     )
+
+
+def _parse_tree_body_subset(
+    body: bytes,
+    wanted: frozenset[bytes],
+) -> dict[bytes, tuple[bytes, bytes]] | None:
+    found: dict[bytes, tuple[bytes, bytes]] = {}
+    pos = 0
+    n = len(body)
+    while pos < n:
+        sp = body.find(b" ", pos)
+        if sp <= pos:
+            return None
+        nul_pos = body.find(b"\x00", sp + 1)
+        if nul_pos <= sp + 1:
+            return None
+        oid_end = nul_pos + 21
+        if oid_end > n:
+            return None
+        name = body[sp + 1 : nul_pos]
+        if name in wanted:
+            mode_norm = body[pos:sp].lstrip(b"0") or b"0"
+            found[name] = (mode_norm, body[nul_pos + 1 : oid_end])
+        pos = oid_end
+    return found
 
 
 def _read_loose_root_tree_subset(
@@ -1158,31 +2159,32 @@ def _read_loose_root_tree_subset(
     body = data[nul + 1 :]
     if expected_len > _MAX_LOOSE_TREE_DECOMPRESSED_BYTES or len(body) != expected_len:
         return None
-
-    found: dict[bytes, tuple[bytes, bytes]] = {}
-    pos = 0
-    n = len(body)
-    while pos < n:
-        sp = body.find(b" ", pos)
-        if sp <= pos:
-            return None
-        nul_pos = body.find(b"\x00", sp + 1)
-        if nul_pos <= sp + 1:
-            return None
-        oid_end = nul_pos + 21
-        if oid_end > n:
-            return None
-        name = body[sp + 1 : nul_pos]
-        if name in wanted:
-            mode_norm = body[pos:sp].lstrip(b"0") or b"0"
-            found[name] = (mode_norm, body[nul_pos + 1 : oid_end])
-        pos = oid_end
-
-    return found
+    return _parse_tree_body_subset(body, wanted)
 
 
-def _diff_loose_root_trees(
+def _read_root_tree_subset(
     common_dir: str,
+    pack_store: _FastPackStore,
+    tree_oid: str,
+    wanted: frozenset[bytes],
+) -> dict[bytes, tuple[bytes, bytes]] | None:
+    loose = _read_loose_root_tree_subset(common_dir, tree_oid, wanted)
+    if loose is not None:
+        return loose
+    loose_big = _read_loose_typed_object(common_dir, tree_oid)
+    if loose_big is not None:
+        if loose_big[0] != _OBJ_TREE:
+            return None
+        return _parse_tree_body_subset(loose_big[1], wanted)
+    packed_body = pack_store.read_tree_body(tree_oid)
+    if packed_body is None:
+        return None
+    return _parse_tree_body_subset(packed_body, wanted)
+
+
+def _diff_root_trees(
+    common_dir: str,
+    pack_store: _FastPackStore,
     tag_tree: str,
     head_tree: str,
     release_paths: tuple[str, ...],
@@ -1191,10 +2193,10 @@ def _diff_loose_root_trees(
     if tag_tree == head_tree:
         return False
     wanted = frozenset(p.encode("utf-8") for p in release_paths)
-    tag_entries = _read_loose_root_tree_subset(common_dir, tag_tree, wanted)
+    tag_entries = _read_root_tree_subset(common_dir, pack_store, tag_tree, wanted)
     if tag_entries is None:
         return None
-    head_entries = _read_loose_root_tree_subset(common_dir, head_tree, wanted)
+    head_entries = _read_root_tree_subset(common_dir, pack_store, head_tree, wanted)
     if head_entries is None:
         return None
     return tag_entries != head_entries
@@ -1202,6 +2204,7 @@ def _diff_loose_root_trees(
 
 def _resolve_release_tag_state(
     root: Path,
+    pack_store_out: list[_FastPackStore | None] | None = None,
 ) -> tuple[tuple[int, int, int], str, bool, str | None, str | None, str | None]:
     dirs = _resolve_git_dirs(root)
     best_parts: tuple[int, int, int] | None = None
@@ -1214,202 +2217,206 @@ def _resolve_release_tag_state(
     tag_commit: str | None = None
     head_meta: tuple[str, tuple[str, ...]] | None = None
     tag_meta: tuple[str, tuple[str, ...]] | None = None
-    head_is_loose = False
+    pack_store: _FastPackStore | None = None
 
-    if dirs is not None:
-        git_dir, common_dir = dirs
-        seen_bytes: set[bytes] = set()
-        version_fullmatch = VERSION.fullmatch
-        try:
-            with os.scandir(os.path.join(common_dir, "refs", "tags")) as entries:
-                for entry in entries:
-                    name = entry.name
-                    if name.startswith("skills-v"):
-                        value = name[8:]
-                        if version_fullmatch(value) and _is_entry_file(entry):
-                            seen_bytes.add(name.encode("ascii"))
-                            a, b, c = value.split(".")
-                            parts = (int(a), int(b), int(c))
-                            if best_parts is None or parts > best_parts:
-                                best_parts = parts
-                                best_tag = name
-                                best_is_packed = False
-        except FileNotFoundError:
-            pass
-        except OSError:
-            best_parts = None
-            dirs = None
-
+    try:
         if dirs is not None:
+            git_dir, common_dir = dirs
+            seen_bytes: set[bytes] = set()
+            version_fullmatch = VERSION.fullmatch
             try:
-                with _PackedRefsReader(common_dir) as packed_reader:
-                    packed_tags_buf = packed_reader.skill_tags_buffer()
-                    bounds = (
-                        _packed_skill_tags_scan_window(packed_tags_buf)
-                        if packed_tags_buf
-                        else None
-                    )
-                    if bounds is not None:
-                        best_tag_b = b""
-                        best_oid_b = b""
-                        for match in _PACKED_SKILL_TAG_RE.finditer(
-                            packed_tags_buf, bounds[0], bounds[1]
-                        ):
-                            tag_b = match.group(1)
-                            if seen_bytes and tag_b in seen_bytes:
-                                continue
-                            parts = (
-                                int(match.group(2)),
-                                int(match.group(3)),
-                                int(match.group(4)),
-                            )
-                            if best_parts is None or parts > best_parts:
-                                oid_b = _packed_line_oid_before(
-                                    packed_tags_buf, match.start()
-                                )
-                                if oid_b is None:
-                                    continue
-                                best_parts = parts
-                                best_tag_b = tag_b
-                                best_oid_b = oid_b
-                                best_packed_next_pos = match.end()
-                                best_is_packed = True
-                        if best_is_packed:
-                            best_tag = best_tag_b.decode("ascii")
-                            best_packed_oid = best_oid_b.decode("ascii")
-
-                    if best_parts is not None:
-                        idx_cache: list[list[tuple[str, bytes]] | None] = [None]
-                        head_peeled = None
-                        head_resolved = _resolve_ref_to_oid(
-                            git_dir,
-                            common_dir,
-                            packed_reader,
-                            os.path.join(git_dir, "HEAD"),
-                        )
-                        if head_resolved is not None:
-                            head_oid, head_via_heads = head_resolved
-                            head_peeled = _peel_oid_to_commit(
-                                common_dir,
-                                head_oid,
-                                commit_type_guaranteed=head_via_heads,
-                                idx_cache=idx_cache,
-                            )
-                            if head_peeled is not None:
-                                head_commit, head_meta, head_is_loose = head_peeled
-
-                        if head_peeled is not None:
-                            tag_peeled = None
-                            if best_is_packed:
-                                peel_ok, packed_peeled_oid = _extract_packed_peeled_at(
-                                    packed_tags_buf, best_packed_next_pos
-                                )
-                                if peel_ok:
-                                    if packed_peeled_oid is not None:
-                                        tag_peeled = _peel_oid_to_commit(
-                                            common_dir,
-                                            packed_peeled_oid,
-                                            commit_type_guaranteed=False,
-                                            idx_cache=idx_cache,
-                                            known_commit=head_peeled,
-                                        )
-                                    elif len(best_packed_oid) == 40:
-                                        tag_peeled = _peel_oid_to_commit(
-                                            common_dir,
-                                            best_packed_oid,
-                                            commit_type_guaranteed=False,
-                                            idx_cache=idx_cache,
-                                            known_commit=head_peeled,
-                                        )
-                            else:
-                                tag_resolved = _resolve_ref_to_oid(
-                                    git_dir,
-                                    common_dir,
-                                    packed_reader,
-                                    os.path.join(common_dir, "refs", "tags", best_tag),
-                                )
-                                if tag_resolved is not None:
-                                    tag_peeled = _peel_oid_to_commit(
-                                        common_dir,
-                                        tag_resolved[0],
-                                        commit_type_guaranteed=False,
-                                        idx_cache=idx_cache,
-                                        known_commit=head_peeled,
-                                    )
-                            if tag_peeled is not None:
-                                tag_commit, tag_meta, _ = tag_peeled
+                with os.scandir(os.path.join(common_dir, "refs", "tags")) as entries:
+                    for entry in entries:
+                        name = entry.name
+                        if name.startswith("skills-v"):
+                            value = name[8:]
+                            if version_fullmatch(value) and _is_entry_file(entry):
+                                seen_bytes.add(name.encode("ascii"))
+                                a, b, c = value.split(".")
+                                parts = (int(a), int(b), int(c))
+                                if best_parts is None or parts > best_parts:
+                                    best_parts = parts
+                                    best_tag = name
+                                    best_is_packed = False
+            except FileNotFoundError:
+                pass
             except OSError:
                 best_parts = None
                 dirs = None
-                head_commit = None
-                tag_commit = None
-                head_meta = None
-                tag_meta = None
-                head_is_loose = False
 
-    if best_parts is None:
-        versions: list[tuple[tuple[int, int, int], str]] = []
-        for candidate in git("tag", "--list", "skills-v*").stdout.splitlines():
-            value = candidate.removeprefix("skills-v")
-            if VERSION.fullmatch(value):
-                a, b, c = value.split(".")
-                versions.append(((int(a), int(b), int(c)), candidate))
-        if not versions:
-            raise ValueError("No previous Skills release tag")
-        best_parts, best_tag = max(versions)
-        dirs = None
+            if dirs is not None:
+                pack_store = _FastPackStore(common_dir)
+                try:
+                    with _PackedRefsReader(common_dir) as packed_reader:
+                        packed_tags_buf = packed_reader.skill_tags_buffer()
+                        bounds = (
+                            _packed_skill_tags_scan_window(packed_tags_buf)
+                            if packed_tags_buf
+                            else None
+                        )
+                        if bounds is not None:
+                            best_tag_b = b""
+                            best_oid_b = b""
+                            for match in _PACKED_SKILL_TAG_RE.finditer(
+                                packed_tags_buf, bounds[0], bounds[1]
+                            ):
+                                tag_b = match.group(1)
+                                if seen_bytes and tag_b in seen_bytes:
+                                    continue
+                                parts = (
+                                    int(match.group(2)),
+                                    int(match.group(3)),
+                                    int(match.group(4)),
+                                )
+                                if best_parts is None or parts > best_parts:
+                                    oid_b = _packed_line_oid_before(
+                                        packed_tags_buf, match.start()
+                                    )
+                                    if oid_b is None:
+                                        continue
+                                    best_parts = parts
+                                    best_tag_b = tag_b
+                                    best_oid_b = oid_b
+                                    best_packed_next_pos = match.end()
+                                    best_is_packed = True
+                            if best_is_packed:
+                                best_tag = best_tag_b.decode("ascii")
+                                best_packed_oid = best_oid_b.decode("ascii")
 
-    tag = best_tag
+                        if best_parts is not None:
+                            head_peeled = None
+                            head_resolved = _resolve_ref_to_oid(
+                                git_dir,
+                                common_dir,
+                                packed_reader,
+                                os.path.join(git_dir, "HEAD"),
+                            )
+                            if head_resolved is not None:
+                                head_peeled = _peel_oid_to_commit(
+                                    common_dir,
+                                    head_resolved[0],
+                                    pack_store=pack_store,
+                                )
+                                if head_peeled is not None:
+                                    head_commit, head_meta = head_peeled
 
-    if head_commit is None or tag_commit is None:
-        rev = git("rev-parse", "HEAD^{commit}", f"refs/tags/{tag}^{{commit}}", check=False)
-        commits = rev.stdout.splitlines() if rev.returncode == 0 else []
-        if len(commits) != 2:
-            raise RuntimeError(rev.stderr.strip() or f"unable to resolve HEAD and {tag}")
-        head_commit, tag_commit = commits[0], commits[1]
-        head_meta = None
-        tag_meta = None
-        head_is_loose = False
+                            if head_peeled is not None:
+                                tag_peeled = None
+                                if best_is_packed:
+                                    peel_ok, packed_peeled_oid = _extract_packed_peeled_at(
+                                        packed_tags_buf, best_packed_next_pos
+                                    )
+                                    if peel_ok:
+                                        if packed_peeled_oid is not None:
+                                            tag_peeled = _peel_oid_to_commit(
+                                                common_dir,
+                                                packed_peeled_oid,
+                                                pack_store=pack_store,
+                                                known_commit=head_peeled,
+                                            )
+                                        elif len(best_packed_oid) == 40:
+                                            tag_peeled = _peel_oid_to_commit(
+                                                common_dir,
+                                                best_packed_oid,
+                                                pack_store=pack_store,
+                                                known_commit=head_peeled,
+                                            )
+                                else:
+                                    tag_resolved = _resolve_ref_to_oid(
+                                        git_dir,
+                                        common_dir,
+                                        packed_reader,
+                                        os.path.join(common_dir, "refs", "tags", best_tag),
+                                    )
+                                    if tag_resolved is not None:
+                                        tag_peeled = _peel_oid_to_commit(
+                                            common_dir,
+                                            tag_resolved[0],
+                                            pack_store=pack_store,
+                                            known_commit=head_peeled,
+                                        )
+                                if tag_peeled is not None:
+                                    tag_commit, tag_meta = tag_peeled
+                except OSError:
+                    best_parts = None
+                    dirs = None
+                    head_commit = None
+                    tag_commit = None
+                    head_meta = None
+                    tag_meta = None
 
-    if head_commit == tag_commit:
+        if best_parts is None:
+            versions: list[tuple[tuple[int, int, int], str]] = []
+            for candidate in git("tag", "--list", "skills-v*").stdout.splitlines():
+                value = candidate.removeprefix("skills-v")
+                if VERSION.fullmatch(value):
+                    a, b, c = value.split(".")
+                    versions.append(((int(a), int(b), int(c)), candidate))
+            if not versions:
+                raise ValueError("No previous Skills release tag")
+            best_parts, best_tag = max(versions)
+            dirs = None
+
+        tag = best_tag
+
+        if head_commit is None or tag_commit is None:
+            rev = git("rev-parse", "HEAD^{commit}", f"refs/tags/{tag}^{{commit}}", check=False)
+            commits = rev.stdout.splitlines() if rev.returncode == 0 else []
+            if len(commits) != 2:
+                raise RuntimeError(rev.stderr.strip() or f"unable to resolve HEAD and {tag}")
+            head_commit, tag_commit = commits[0], commits[1]
+            head_meta = None
+            tag_meta = None
+
+        if head_commit == tag_commit:
+            if pack_store_out is not None and pack_store is not None:
+                pack_store_out[0] = pack_store
+                pack_store = None
+            return (
+                best_parts,
+                tag,
+                True,
+                dirs[1] if dirs is not None else None,
+                head_meta[0] if head_meta is not None else None,
+                tag_meta[0] if tag_meta is not None else None,
+            )
+
+        anc_result: bool | None = None
+        if (
+            dirs is not None
+            and pack_store is not None
+            and head_meta is not None
+            and not os.path.exists(os.path.join(dirs[1], "shallow"))
+            and not os.path.exists(os.path.join(dirs[1], "info", "grafts"))
+        ):
+            anc_result = _is_ancestor_bfs(
+                dirs[1], pack_store, tag_commit, head_commit, head_meta[1]
+            )
+
+        if anc_result is False:
+            raise ValueError(f"latest release tag {tag} is not an ancestor of HEAD")
+        if anc_result is None:
+            anc = git("merge-base", "--is-ancestor", f"refs/tags/{tag}", "HEAD", check=False)
+            if anc.returncode == 1:
+                raise ValueError(f"latest release tag {tag} is not an ancestor of HEAD")
+            if anc.returncode != 0:
+                raise RuntimeError(anc.stderr.strip() or f"git merge-base failed for {tag}")
+
+        if pack_store_out is not None and pack_store is not None:
+            pack_store_out[0] = pack_store
+            pack_store = None
+
         return (
             best_parts,
             tag,
-            True,
+            False,
             dirs[1] if dirs is not None else None,
             head_meta[0] if head_meta is not None else None,
             tag_meta[0] if tag_meta is not None else None,
         )
-
-    anc_result: bool | None = None
-    if (
-        dirs is not None
-        and head_is_loose
-        and head_meta is not None
-        and not os.path.exists(os.path.join(dirs[1], "shallow"))
-        and not os.path.exists(os.path.join(dirs[1], "info", "grafts"))
-    ):
-        anc_result = _is_ancestor_loose_bfs(
-            dirs[1], tag_commit, head_commit, head_meta[1]
-        )
-
-    if anc_result is False:
-        raise ValueError(f"latest release tag {tag} is not an ancestor of HEAD")
-    if anc_result is None:
-        anc = git("merge-base", "--is-ancestor", f"refs/tags/{tag}", "HEAD", check=False)
-        if anc.returncode == 1:
-            raise ValueError(f"latest release tag {tag} is not an ancestor of HEAD")
-        if anc.returncode != 0:
-            raise RuntimeError(anc.stderr.strip() or f"git merge-base failed for {tag}")
-
-    return (
-        best_parts,
-        tag,
-        False,
-        dirs[1] if dirs is not None else None,
-        head_meta[0] if head_meta is not None else None,
-        tag_meta[0] if tag_meta is not None else None,
-    )
+    finally:
+        if pack_store is not None:
+            pack_store.close()
 
 
 def _latest_tag_state() -> tuple[tuple[int, int, int], str, bool]:
@@ -1435,44 +2442,64 @@ def plan(apply: bool) -> dict:
         if version != current:
             raise ValueError(f"{path} version {version!r} differs from the plugin version {current}")
 
-    previous_parts, tag, head_equals_tag, common_dir, head_tree, tag_tree = (
-        _resolve_release_tag_state(ROOT)
-    )
-    a, b, c = current.split(".")
-    current_parts = (int(a), int(b), int(c))
-    if current_parts < previous_parts:
-        previous = f"{previous_parts[0]}.{previous_parts[1]}.{previous_parts[2]}"
-        raise ValueError(f"source {current} is behind published {previous}")
-    if current_parts > previous_parts:
-        target, bump = current, False
-    elif head_equals_tag:
-        return {"action": "skip", "version": current, "baseline": tag}
-    else:
-        changed: bool | None = None
-        if (
-            common_dir is not None
-            and head_tree is not None
-            and tag_tree is not None
-            and _can_fast_diff_release_paths(RELEASE_PATHS)
-        ):
-            changed = _diff_loose_root_trees(
-                common_dir, tag_tree, head_tree, RELEASE_PATHS
-            )
-
-        if changed is None:
-            diff_cmd = (
-                ("diff-tree", "--quiet")
-                if _can_fast_diff_release_paths(RELEASE_PATHS)
-                else ("diff-tree", "-r", "--quiet")
-            )
-            diff = git(*diff_cmd, f"refs/tags/{tag}", "HEAD", "--", *RELEASE_PATHS, check=False)
-            if diff.returncode not in (0, 1):
-                raise RuntimeError(diff.stderr)
-            changed = diff.returncode == 1
-
-        if not changed:
+    pack_store_box: list[_FastPackStore | None] = [None]
+    try:
+        previous_parts, tag, head_equals_tag, common_dir, head_tree, tag_tree = (
+            _resolve_release_tag_state(ROOT, pack_store_box)
+        )
+        a, b, c = current.split(".")
+        current_parts = (int(a), int(b), int(c))
+        if current_parts < previous_parts:
+            previous = f"{previous_parts[0]}.{previous_parts[1]}.{previous_parts[2]}"
+            raise ValueError(f"source {current} is behind published {previous}")
+        if current_parts > previous_parts:
+            target, bump = current, False
+        elif head_equals_tag:
             return {"action": "skip", "version": current, "baseline": tag}
-        target, bump = f"{current_parts[0]}.{current_parts[1]}.{current_parts[2] + 1}", True
+        else:
+            changed: bool | None = None
+            if (
+                common_dir is not None
+                and head_tree is not None
+                and tag_tree is not None
+                and _can_fast_diff_release_paths(RELEASE_PATHS)
+            ):
+                store = pack_store_box[0]
+                if store is None:
+                    store = _FastPackStore(common_dir)
+                    pack_store_box[0] = store
+                changed = _diff_root_trees(
+                    common_dir, store, tag_tree, head_tree, RELEASE_PATHS
+                )
+
+            if changed is None:
+                diff_cmd = (
+                    ("diff-tree", "--quiet")
+                    if _can_fast_diff_release_paths(RELEASE_PATHS)
+                    else ("diff-tree", "-r", "--quiet")
+                )
+                diff = git(
+                    *diff_cmd,
+                    f"refs/tags/{tag}",
+                    "HEAD",
+                    "--",
+                    *RELEASE_PATHS,
+                    check=False,
+                )
+                if diff.returncode not in (0, 1):
+                    raise RuntimeError(diff.stderr)
+                changed = diff.returncode == 1
+
+            if not changed:
+                return {"action": "skip", "version": current, "baseline": tag}
+            target, bump = (
+                f"{current_parts[0]}.{current_parts[1]}.{current_parts[2] + 1}",
+                True,
+            )
+    finally:
+        if pack_store_box[0] is not None:
+            pack_store_box[0].close()
+
     if apply and bump:
         set_group_version(ROOT, GROUP, target, payloads)
     return {"action": "publish", "version": target, "bump": bump, "commit": bump, "baseline": tag}
@@ -1492,6 +2519,10 @@ if __name__ == "__main__":
             parser.add_argument("--apply", action="store_true")
             apply_flag = parser.parse_args(argv).apply
         print(json.dumps(plan(apply_flag), sort_keys=True))
-    except (ValueError, RuntimeError, subprocess.SubprocessError, OSError) as error:
-        print(f"daily Skills release planning failed: {error}", file=sys.stderr)
-        sys.exit(1)
+    except Exception as error:
+        _sp_mod = globals().get("subprocess")
+        _sp_err = (_sp_mod.SubprocessError,) if _sp_mod is not None else ()
+        if isinstance(error, (ValueError, RuntimeError, OSError, *_sp_err)):
+            print(f"daily Skills release planning failed: {error}", file=sys.stderr)
+            sys.exit(1)
+        raise

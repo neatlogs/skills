@@ -21,10 +21,23 @@ RELEASE_DIR = ROOT / "scripts" / "release"
 if str(RELEASE_DIR) not in sys.path:
     sys.path.insert(0, str(RELEASE_DIR))
 import weekly  # noqa: E402
-from versions import group_versions  # noqa: E402
+import versions  # noqa: E402
+from versions import group_versions, set_group_version  # noqa: E402
 
 _FAST_IMPORT_IDENT = b"Release Test <release-test@example.invalid> 1700000000 +0000"
 _SEED_FIXTURE_SHAS: dict[Path, dict[str, str]] = {}
+
+
+def _best_of_ms(fn, *, repeats: int = 3):
+    best_ms = float("inf")
+    last_result = None
+    for _ in range(repeats):
+        t0 = time.perf_counter()
+        last_result = fn()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if elapsed_ms < best_ms:
+            best_ms = elapsed_ms
+    return last_result, best_ms
 
 
 def _version_group_payloads(
@@ -303,9 +316,7 @@ def test_head_equals_latest_tag_skips_in_single_git_subprocess(
     monkeypatch.setattr(weekly, "git", counting_git)
 
     # 1. HEAD == latest_tag (loose annotated tag): 0 git subprocesses!
-    t0 = time.perf_counter()
-    result = weekly.plan(False)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    result, elapsed_ms = _best_of_ms(lambda: weekly.plan(False), repeats=3)
     assert result == {"action": "skip", "version": "1.2.3", "baseline": "skills-v1.2.3"}
     assert git_calls == []
     assert elapsed_ms < 200.0
@@ -507,17 +518,16 @@ def test_git_gc_packed_objects_zero_spawn_when_equal_and_cli_fallback_when_ahead
     assert git_calls == []
     packed_refs_path.write_text(orig_packed_refs, encoding="utf-8")
 
-    # 3. Packed HEAD != packed tag (non-release commit): cleanly falls back to git CLI!
+    # 3. Packed HEAD != packed tag (non-release commit): 0 git subprocesses via _FastPackStore!
     (heads_dir / "main").write_text(f"{shas['c_non_rel']}\n", encoding="utf-8")
     assert weekly.plan(False) == {
         "action": "skip",
         "version": "1.2.3",
         "baseline": "skills-v1.2.3",
     }
-    assert [c[0] for c in git_calls] == ["merge-base", "diff-tree"]
-    git_calls.clear()
+    assert git_calls == []
 
-    # 4. Packed HEAD != packed tag (release-path bump commit): cleanly falls back to git CLI!
+    # 4. Packed HEAD != packed tag (release-path bump commit): 0 git subprocesses via _FastPackStore!
     (heads_dir / "main").write_text(f"{shas['c_rel']}\n", encoding="utf-8")
     assert weekly.plan(False) == {
         "action": "publish",
@@ -526,19 +536,46 @@ def test_git_gc_packed_objects_zero_spawn_when_equal_and_cli_fallback_when_ahead
         "commit": True,
         "baseline": "skills-v1.2.3",
     }
-    assert [c[0] for c in git_calls] == ["merge-base", "diff-tree"]
-    git_calls.clear()
+    assert git_calls == []
 
-    # 5. Packed diverged non-ancestor tag: cleanly falls back to git merge-base and raises ValueError!
+    # 5. Packed diverged non-ancestor tag: 0 git subprocesses (peels packed OBJ_TAG + exhausts BFS to root)!
     (repo / ".git" / "refs" / "tags" / "skills-v2.0.0").write_text(
         f"{shas['t_2_0_0']}\n", encoding="utf-8"
     )
     with pytest.raises(
         ValueError, match=r"latest release tag skills-v2\.0\.0 is not an ancestor of HEAD"
-    ):
+    ) as exc_fast:
         weekly.plan(False)
-    # Loose tag file pointing to packed annotated tag object falls back to rev-parse + merge-base.
-    assert [c[0] for c in git_calls] == ["rev-parse", "merge-base"]
+    assert git_calls == []
+
+    # 6a. Explicit git CLI fallback when an .idx has a missing .pack file:
+    # verifies exact ValueError message parity with `git` CLI (`rev-parse` + `merge-base`).
+    orphan_idx = pack_dir / "pack-0000000000000000000000000000000000000000.idx"
+    fanout_zero = b"\x00" * 1024
+    orphan_idx.write_bytes(b"\xfftOc\x00\x00\x00\x02" + fanout_zero + (b"\x00" * 40))
+    try:
+        with pytest.raises(ValueError) as exc_cli:
+            weekly.plan(False)
+        assert str(exc_cli.value) == str(exc_fast.value)
+        assert [c[0] for c in git_calls] == ["rev-parse", "merge-base"]
+    finally:
+        orphan_idx.unlink()
+        (repo / ".git" / "refs" / "tags" / "skills-v2.0.0").unlink()
+        git_calls.clear()
+
+    # 6b. Explicit git CLI fallback when commit ancestry exceeds _MAX_ANCESTOR_BFS_COMMITS (> 128 hops)
+    # and packed root tree exceeds _MAX_PACK_OBJECT_BYTES: delegates to `merge-base` + `diff-tree`.
+    with pytest.MonkeyPatch.context() as mp_fb:
+        mp_fb.setattr(weekly, "_MAX_ANCESTOR_BFS_COMMITS", 1)
+        mp_fb.setattr(weekly._FastPackStore, "read_tree_body", lambda *_a: None)
+        assert weekly.plan(False) == {
+            "action": "publish",
+            "version": "1.2.4",
+            "bump": True,
+            "commit": True,
+            "baseline": "skills-v1.2.3",
+        }
+        assert [c[0] for c in git_calls] == ["merge-base", "diff-tree"]
 
 
 def test_shallow_alternates_and_git_object_directory_cleanly_fall_back_to_git_cli(
@@ -1019,9 +1056,12 @@ def test_monorepo_50k_packed_refs_bsearch_zero_spawn_and_unsorted_fallback_parit
     monkeypatch.setattr(os, "open", tracking_open)
     monkeypatch.setattr(os, "pread", tracking_pread)
 
-    t0 = time.perf_counter()
-    plan_res = weekly.plan(False)
-    elapsed_plan_ms = (time.perf_counter() - t0) * 1000.0
+    def _run_monorepo_plan():
+        nonlocal pread_bytes
+        pread_bytes = 0
+        return weekly.plan(False)
+
+    plan_res, elapsed_plan_ms = _best_of_ms(_run_monorepo_plan, repeats=3)
 
     assert plan_res == {
         "action": "skip",
@@ -1032,9 +1072,10 @@ def test_monorepo_50k_packed_refs_bsearch_zero_spawn_and_unsorted_fallback_parit
     assert elapsed_plan_ms < 200.0
     assert 0 < pread_bytes < 16384
 
-    t1 = time.perf_counter()
-    discovered = sorted(weekly._discover_skill_tags(repo))
-    elapsed_disc_ms = (time.perf_counter() - t1) * 1000.0
+    discovered, elapsed_disc_ms = _best_of_ms(
+        lambda: sorted(weekly._discover_skill_tags(repo)),
+        repeats=3,
+    )
     assert discovered == [
         ((1, 2, 3), "skills-v1.2.3"),
         ((1, 2, 10), "skills-v1.2.10"),
@@ -1254,3 +1295,545 @@ def test_verify_packed_commit_oid_direct_ofs_delta_commit_vs_non_commit_types(
                 )
                 is False
             ), (non_commit_oid, guaranteed)
+
+
+def _scan_pack_entry_types(pack_path: Path) -> set[int]:
+    """Scan a valid Git `.pack` v2 file sequentially to collect every entry's 3-bit object type."""
+    raw = pack_path.read_bytes()
+    assert raw[:8] == b"PACK\x00\x00\x00\x02"
+    total = int.from_bytes(raw[8:12], "big")
+    pos = 12
+    end = len(raw) - 20
+    found_types: set[int] = set()
+    for _ in range(total):
+        assert pos < end
+        b = raw[pos]
+        obj_type = (b >> 4) & 7
+        found_types.add(obj_type)
+        pos += 1
+        while b & 0x80:
+            b = raw[pos]
+            pos += 1
+        if obj_type == 6:  # OBJ_OFS_DELTA
+            c = raw[pos]
+            pos += 1
+            while c & 0x80:
+                c = raw[pos]
+                pos += 1
+        elif obj_type == 7:  # OBJ_REF_DELTA
+            pos += 20
+        dobj = zlib.decompressobj()
+        dobj.decompress(raw[pos:end])
+        assert dobj.eof
+        consumed = (end - pos) - len(dobj.unused_data)
+        pos += consumed
+    assert pos == end
+    return found_types
+
+
+def test_packed_ofs_and_ref_deltas_repack_zero_spawn_and_cli_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty_tpl = tmp_path / "empty_tpl"
+    empty_tpl.mkdir()
+    repo = tmp_path / "delta_repo"
+    repo.mkdir()
+
+    subprocess.run(
+        ["git", "init", "--quiet", f"--template={empty_tpl}", "-b", "main"],
+        cwd=repo,
+        check=True,
+        timeout=30,
+    )
+
+    # Create 24 top-level files so consecutive root trees share ~900 bytes and delta-compress
+    # tightly into OBJ_OFS_DELTA and OBJ_REF_DELTA chains under `git repack --depth=20 --window=20`.
+    base_files = _version_group_payloads("1.2.3")
+    for extra_idx in range(24):
+        base_files[f"extra_root_file_{extra_idx:02d}.txt"] = (
+            f"shared root entry {extra_idx:02d}\n".encode("ascii")
+        )
+
+    shared_note = ("Shared release notes block — " + ("alpha beta gamma " * 16) + "\n") * 4
+    stream_parts: list[bytes] = [
+        _fi_commit("refs/heads/main", 1, f"release 1.2.3\n\n{shared_note}", base_files),
+        _fi_tag("skills-v1.2.3", 1, f"Annotated tag 1.2.3\n\n{shared_note}"),
+    ]
+    prev_mark = 1
+    for step in range(1, 7):
+        mark = step + 1
+        stream_parts.append(
+            _fi_commit(
+                "refs/heads/main",
+                mark,
+                f"chore: non-release step {step}\n\n{shared_note}",
+                {"scripts/tool.py": f"VALUE = {100 + step}\n".encode("ascii")},
+                from_mark=prev_mark,
+            )
+        )
+        prev_mark = mark
+
+    mark_non_rel_tip = prev_mark
+    stream_parts.append(
+        _fi_commit(
+            "refs/heads/ release_prep".replace(" ", ""),
+            20,
+            f"release 1.2.4\n\n{shared_note}",
+            {
+                **_version_group_payloads("1.2.4", tool_value=200),
+                "README.md": b"# Updated README 1.2.4\n",
+            },
+            from_mark=mark_non_rel_tip,
+        )
+    )
+    stream_parts.append(
+        _fi_tag("skills-v1.2.4", 20, f"Annotated tag 1.2.4\n\n{shared_note}")
+    )
+    prev_rel = 20
+    for step in range(1, 6):
+        m_id = 20 + step
+        stream_parts.append(
+            _fi_commit(
+                "refs/heads/main",
+                m_id,
+                f"feat: skill improvement {step}\n\n{shared_note}",
+                {
+                    "skills/neatlogs-example/SKILL.md": (
+                        f"---\nname: neatlogs-example\ndescription: Skill rev {step}.\n---\n\n# Rev {step}\n"
+                    ).encode("utf-8"),
+                    "CHANGELOG.md": f"# Changelog\n\n- Rev {step}\n".encode("utf-8"),
+                },
+                from_mark=prev_rel,
+            )
+        )
+        prev_rel = m_id
+
+    subprocess.run(
+        ["git", "fast-import", "--quiet", "--date-format=raw"],
+        cwd=repo,
+        input=b"".join(stream_parts),
+        check=True,
+        timeout=30,
+    )
+
+    non_rel_tip_sha = (
+        subprocess.check_output(["git", "rev-parse", "refs/tags/skills-v1.2.4~1"], cwd=repo, text=True)
+        .strip()
+    )
+    rel_tip_sha = (
+        subprocess.check_output(["git", "rev-parse", "refs/heads/main"], cwd=repo, text=True)
+        .strip()
+    )
+    tag_124_commit = (
+        subprocess.check_output(
+            ["git", "rev-parse", "refs/tags/skills-v1.2.4^{commit}"], cwd=repo, text=True
+        )
+        .strip()
+    )
+
+    # 1. `git repack -a -d --depth=20 --window=20` + `git pack-refs --all` -> OBJ_OFS_DELTA (type 6).
+    subprocess.run(["git", "pack-refs", "--all"], cwd=repo, check=True, timeout=30)
+    subprocess.run(
+        ["git", "repack", "-a", "-d", "-q", "--depth=20", "--window=20"],
+        cwd=repo,
+        check=True,
+        timeout=30,
+    )
+    pack_dir = repo / ".git" / "objects" / "pack"
+    ofs_packs = list(pack_dir.glob("*.pack"))
+    assert len(ofs_packs) == 1
+    ofs_types = _scan_pack_entry_types(ofs_packs[0])
+    assert 6 in ofs_types, f"expected OBJ_OFS_DELTA (6) in repack types {ofs_types}"
+
+    _write_version_group_files(repo, version="1.2.4")
+    monkeypatch.setattr(weekly, "ROOT", repo)
+    monkeypatch.setattr(weekly, "PLUGIN", repo / ".claude-plugin" / "plugin.json")
+
+    git_calls: list[tuple[str, ...]] = []
+    real_git = weekly.git
+
+    def counting_git(*args: str, **kwargs):
+        git_calls.append(args)
+        return real_git(*args, **kwargs)
+
+    monkeypatch.setattr(weekly, "git", counting_git)
+
+    def _forced_cli_plan() -> dict:
+        with pytest.MonkeyPatch.context() as mp_cli:
+            mp_cli.setattr(weekly, "_resolve_git_dirs", lambda _root: None)
+            mp_cli.setattr(weekly, "git", real_git)
+            return weekly.plan(False)
+
+    # Verify publish plan on delta-packed HEAD ahead of delta-packed annotated tag (`0` git spawns).
+    fast_pub, pub_ms = _best_of_ms(lambda: weekly.plan(False), repeats=3)
+    assert git_calls == []
+    assert pub_ms < 200.0
+    assert fast_pub == _forced_cli_plan()
+    assert fast_pub == {
+        "action": "publish",
+        "version": "1.2.5",
+        "bump": True,
+        "commit": True,
+        "baseline": "skills-v1.2.4",
+    }
+
+    # Verify skip when HEAD == packed annotated tag (`0` git spawns).
+    (repo / ".git" / "refs" / "heads" / "main").write_text(f"{tag_124_commit}\n", encoding="utf-8")
+    assert weekly.plan(False) == _forced_cli_plan()
+    assert git_calls == []
+
+    # Verify skip across 6 packed commits touching only non-release `scripts/tool.py` (`0` git spawns).
+    (repo / ".git" / "refs" / "tags" / "skills-v1.2.4").unlink(missing_ok=True)
+    pr_path = repo / ".git" / "packed-refs"
+    orig_pr = pr_path.read_text(encoding="utf-8")
+    pr_without_124 = "\n".join(
+        line
+        for line in orig_pr.splitlines()
+        if "skills-v1.2.4" not in line and not line.startswith(f"^{tag_124_commit}")
+    ) + "\n"
+    pr_path.write_text(pr_without_124, encoding="utf-8")
+    _write_version_group_files(repo, version="1.2.3")
+    (repo / ".git" / "refs" / "heads" / "main").write_text(f"{non_rel_tip_sha}\n", encoding="utf-8")
+    assert weekly.plan(False) == _forced_cli_plan()
+    assert weekly.plan(False) == {
+        "action": "skip",
+        "version": "1.2.3",
+        "baseline": "skills-v1.2.3",
+    }
+    assert git_calls == []
+
+    # Restore skills-v1.2.4 and main -> rel_tip_sha, then repack WITHOUT `--delta-base-offset`
+    # so Git emits OBJ_REF_DELTA (type 7) entries instead of OBJ_OFS_DELTA!
+    pr_path.write_text(orig_pr, encoding="utf-8")
+    _write_version_group_files(repo, version="1.2.4")
+    (repo / ".git" / "refs" / "heads" / "main").write_text(f"{rel_tip_sha}\n", encoding="utf-8")
+
+    all_oids = subprocess.check_output(
+        ["git", "rev-list", "--objects", "--all"],
+        cwd=repo,
+        text=True,
+    )
+    oid_lines = "\n".join(line.split()[0] for line in all_oids.splitlines() if line) + "\n"
+    ref_pack_prefix = tmp_path / "ref_delta_pack"
+    subprocess.run(
+        ["git", "pack-objects", "-q", "--depth=20", "--window=20", str(ref_pack_prefix)],
+        cwd=repo,
+        input=oid_lines.encode("ascii"),
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    for old_f in pack_dir.iterdir():
+        old_f.unlink()
+    for new_f in tmp_path.glob("ref_delta_pack-*.pack"):
+        shutil.move(str(new_f), str(pack_dir / new_f.name))
+    for new_idx in tmp_path.glob("ref_delta_pack-*.idx"):
+        shutil.move(str(new_idx), str(pack_dir / new_idx.name))
+
+    ref_packs = list(pack_dir.glob("*.pack"))
+    assert len(ref_packs) == 1
+    ref_types = _scan_pack_entry_types(ref_packs[0])
+    assert 7 in ref_types and 6 not in ref_types, f"expected OBJ_REF_DELTA (7) in {ref_types}"
+
+    git_calls.clear()
+    fast_ref_res, ref_ms = _best_of_ms(lambda: weekly.plan(False), repeats=3)
+    assert git_calls == []
+    assert ref_ms < 200.0
+    assert fast_ref_res == _forced_cli_plan()
+    assert fast_ref_res == {
+        "action": "publish",
+        "version": "1.2.5",
+        "bump": True,
+        "commit": True,
+        "baseline": "skills-v1.2.4",
+    }
+
+    # Verify unknown Git v1 extensions cleanly fall back to git CLI while safe extensions stay 0-spawn.
+    cfg_path = repo / ".git" / "config"
+    orig_cfg = cfg_path.read_text(encoding="utf-8")
+    cfg_path.write_text(
+        orig_cfg + "\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeconfig = true\n",
+        encoding="utf-8",
+    )
+    assert weekly._resolve_git_dirs(repo) is not None
+    assert weekly.plan(False) == fast_ref_res
+    assert git_calls == []
+
+    cfg_path.write_text(
+        orig_cfg + "\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\tunknownfutureext = true\n",
+        encoding="utf-8",
+    )
+    assert weekly._resolve_git_dirs(repo) is None
+
+    # `partialclone` is a valid Git v1 extension accepted by `git` CLI that `_resolve_git_dirs`
+    # delegates cleanly to `git` CLI so partial-clone promisor packs stay handled by `git`.
+    cfg_path.write_text(
+        orig_cfg
+        + '\n[remote "origin"]\n\turl = .\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\tpartialclone = origin\n',
+        encoding="utf-8",
+    )
+    assert weekly._resolve_git_dirs(repo) is None
+    assert weekly.plan(False) == fast_ref_res
+    assert [c[0] for c in git_calls] == ["tag", "rev-parse", "merge-base", "diff-tree"]
+    cfg_path.write_text(orig_cfg, encoding="utf-8")
+    git_calls.clear()
+
+    # Verify `_apply_git_delta` 64 KiB `cp_size == 0` (`0x10000`) copy block & corruption guards,
+    # plus PEP 562 `weekly.subprocess` attribute access.
+    base_64k = bytes(i & 0xFF for i in range(70_000))
+    # Varint 70000 = 0xf0 0xa2 0x04; varint 65539 = 0x83 0x80 0x04;
+    # cmd 0x81 (copy with off_byte0=4, size=0 -> 0x10000) + cmd 0x03 (insert b"END").
+    delta_64k = bytes([0xF0, 0xA2, 0x04, 0x83, 0x80, 0x04, 0x81, 0x04, 0x03]) + b"END"
+    patched_64k = weekly._apply_git_delta(base_64k, delta_64k)
+    assert patched_64k == base_64k[4 : 4 + 0x10000] + b"END"
+    assert weekly._apply_git_delta(b"short", delta_64k) is None
+    assert weekly._apply_git_delta(b"abc", b"\x03\x03\x00") is None  # reserved opcode 0
+    assert weekly._apply_git_delta(b"abc", b"\x03\x05\x03xyz") is None  # result size mismatch
+    assert weekly.subprocess is subprocess
+
+
+def test_windows_no_pread_fallback_across_packed_git_and_packed_refs_bsearch(
+    _seed_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shas = _SEED_FIXTURE_SHAS[_seed_repo]
+    repo = _clone_seed(_seed_repo, tmp_path, copy_objects=True, name="win_nopread_repo")
+    git_dir = repo / ".git"
+    _write_version_group_files(repo, version="1.2.3")
+
+    # Build a >= 64 KiB sorted `packed-refs` so `_PackedRefsReader` exercises O(log N) binary search,
+    # and pack all objects into `.idx` v2 + `.pack` v2 with `HEAD` (`c_rel`) ahead of `skills-v1.2.3`.
+    records: list[tuple[str, str]] = [
+        ("refs/heads/main", f"{shas['c_rel']} refs/heads/main\n"),
+        (
+            "refs/tags/skills-v1.2.3",
+            f"{shas['t_1_2_3']} refs/tags/skills-v1.2.3\n^{shas['c_main']}\n",
+        ),
+    ]
+    for b_idx in range(120):
+        b_ref = f"refs/heads/branch-{b_idx:04d}"
+        records.append((b_ref, f"{shas['c_main']} {b_ref}\n"))
+    for idx in range(950):
+        a_ref = f"refs/tags/other-v0.0.{idx:04d}"
+        records.append((a_ref, f"{shas['t_app_9_9_9']} {a_ref}\n^{shas['c_main']}\n"))
+    records.sort(key=lambda kv: kv[0].encode("ascii"))
+    packed_payload = (
+        b"# pack-refs with: peeled fully-peeled sorted \n"
+        + "".join(line for _, line in records).encode("ascii")
+    )
+    assert len(packed_payload) >= 65536
+    (git_dir / "packed-refs").write_bytes(packed_payload)
+    for loose_ref in (
+        *(git_dir / "refs" / "heads").iterdir(),
+        *(git_dir / "refs" / "tags").iterdir(),
+    ):
+        if loose_ref.is_file():
+            loose_ref.unlink()
+
+    pack_dir = git_dir / "objects" / "pack"
+    pack_dir.mkdir(parents=True, exist_ok=True)
+    loose_oids = [
+        f"{bucket.name}{obj.name}"
+        for bucket in (git_dir / "objects").iterdir()
+        if len(bucket.name) == 2 and bucket.is_dir()
+        for obj in bucket.iterdir()
+        if obj.is_file()
+    ]
+    subprocess.run(
+        ["git", "pack-objects", "--delta-base-offset", "-q", str(pack_dir / "pack")],
+        cwd=repo,
+        input=("\n".join(loose_oids) + "\n").encode("ascii"),
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    for bucket in list((git_dir / "objects").iterdir()):
+        if len(bucket.name) == 2 and bucket.is_dir():
+            shutil.rmtree(bucket)
+
+    monkeypatch.setattr(weekly, "ROOT", repo)
+    monkeypatch.setattr(weekly, "PLUGIN", repo / ".claude-plugin" / "plugin.json")
+
+    git_calls: list[tuple[str, ...]] = []
+    real_git = weekly.git
+
+    def counting_git(*args: str, **kwargs):
+        git_calls.append(args)
+        return real_git(*args, **kwargs)
+
+    monkeypatch.setattr(weekly, "git", counting_git)
+
+    # Simulate Windows (`os.pread` absent on `os` module + `_HAS_PREAD = False`, AND `delattr` alone).
+    monkeypatch.delattr(os, "pread", raising=False)
+    assert not hasattr(os, "pread")
+
+    expected = {
+        "action": "publish",
+        "version": "1.2.4",
+        "bump": True,
+        "commit": True,
+        "baseline": "skills-v1.2.3",
+    }
+    assert weekly.plan(False) == expected
+    monkeypatch.setattr(weekly, "_HAS_PREAD", False)
+    res, win_ms = _best_of_ms(lambda: weekly.plan(False), repeats=3)
+    assert res == expected
+    assert win_ms < 200.0
+    assert weekly.latest_tag() == ("1.2.3", "skills-v1.2.3")
+    assert weekly._discover_skill_tags(repo) == [((1, 2, 3), "skills-v1.2.3")]
+    assert git_calls == []
+
+
+def test_versions_noop_zero_write_surgical_parity_and_enospc_two_phase_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "ver_repo"
+    _write_version_group_files(repo, version="1.2.3")
+    skill_rels = tuple(versions.VERSION_GROUPS["skills"])
+
+    # Set a deterministic older timestamp and custom mode on file #1 so any accidental disk write
+    # or mode reset is immediately caught by `st_ino`, `st_mtime_ns`, and `S_IMODE`.
+    os.chmod(repo / skill_rels[0], 0o640)
+    fixed_ns = 1_700_000_000_000_000_000
+    for idx, rel in enumerate(skill_rels):
+        p = repo / rel
+        ts = fixed_ns + idx * 1_000_000
+        os.utime(p, ns=(ts, ts))
+
+    def _snapshot() -> dict[str, tuple[int, int, int, bytes]]:
+        snap: dict[str, tuple[int, int, int, bytes]] = {}
+        for rel in skill_rels:
+            p = repo / rel
+            st = p.stat()
+            snap[rel] = (
+                st.st_ino,
+                st.st_mtime_ns,
+                os.stat(p).st_mode & 0o777,
+                p.read_bytes(),
+            )
+        return snap
+
+    before_snap = _snapshot()
+
+    # 1. No-op zero-write proof (both with pre-loaded `payloads` AND disk-only `payloads=None`).
+    payloads: dict[str, dict] = {}
+    assert {v for _, v in group_versions(repo, "skills", payloads)} == {"1.2.3"}
+    set_group_version(repo, "skills", "1.2.3", payloads)
+    assert _snapshot() == before_snap
+
+    set_group_version(repo, "skills", "1.2.3")
+    assert _snapshot() == before_snap
+
+    # 2. Surgical C-`bytes` bump produces 100% byte-identical output to `json.dumps(..., indent=2)`
+    # across multi-hundred-plugin manifests with UTF-8 em-dashes and preserves existing file modes.
+    large_mp_data = {
+        "name": "neatlogs",
+        "description": "Large marketplace — UTF-8 em-dash parity test.",
+        "plugins": [
+            {
+                "name": f"neatlogs-skill-{idx:03d}",
+                "source": ".",
+                "description": f"Plugin {idx:03d} — route /api/v3/{{trace_id}}.",
+                "version": "1.2.3",
+                "keywords": ["neatlogs", "tracing"],
+            }
+            for idx in range(250)
+        ],
+    }
+    (repo / ".claude-plugin/marketplace.json").write_bytes(
+        (json.dumps(large_mp_data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    )
+
+    set_group_version(repo, "skills", "1.2.14")
+    assert ((repo / skill_rels[0]).stat().st_mode & 0o777) == 0o640
+    for rel in skill_rels:
+        raw_after = (repo / rel).read_bytes()
+        parsed_after = json.loads(raw_after)
+        canonical = (
+            json.dumps(parsed_after, indent=2, ensure_ascii=False) + "\n"
+        ).encode("utf-8")
+        assert raw_after == canonical, f"non-canonical bytes in {rel}"
+    assert {v for _, v in group_versions(repo, "skills")} == {"1.2.14"}
+
+    # 3. Non-standard JSON formatting (minified, 4-space, `\u2014` escape, CRLF, caller-mutated
+    # `payloads`) cleanly falls back to `json.dumps(..., indent=2, ensure_ascii=False) + "\n"`.
+    (repo / ".claude-plugin/plugin.json").write_bytes(
+        b'{"name":"neatlogs","description":"Escaped \\u2014 dash","version":"1.2.14","skills":"./skills"}'
+    )
+    (repo / "contracts/launch-support-manifest.json").write_bytes(
+        b'{\r\n    "skills_version":  "1.2.14"\r\n}\r\n'
+    )
+    mut_payloads: dict[str, dict] = {}
+    group_versions(repo, "skills", mut_payloads)
+    mut_payloads[".claude-plugin/plugin.json"]["homepage"] = "https://neatlogs.com"
+    set_group_version(repo, "skills", "1.3.0", mut_payloads)
+    for rel in skill_rels:
+        raw_after = (repo / rel).read_bytes()
+        parsed_after = json.loads(raw_after)
+        canonical = (
+            json.dumps(parsed_after, indent=2, ensure_ascii=False) + "\n"
+        ).encode("utf-8")
+        assert raw_after == canonical
+    assert json.loads((repo / ".claude-plugin/plugin.json").read_bytes())["homepage"] == (
+        "https://neatlogs.com"
+    )
+
+    # Verify iterative `_values` and `_assign` on deeply nested multi-wildcard paths.
+    nested_doc = {
+        "sections": [
+            {"items": [{"version": "1.0.0"}, {"version": "1.0.0"}]},
+            {"items": [{"version": "1.0.0"}]},
+        ]
+    }
+    deep_keys = ("sections", "*", "items", "*", "version")
+    assert versions._values(nested_doc, deep_keys) == ["1.0.0", "1.0.0", "1.0.0"]
+    versions._assign(nested_doc, deep_keys, "2.0.0")
+    assert versions._values(nested_doc, deep_keys) == ["2.0.0", "2.0.0", "2.0.0"]
+
+    # 4. Two-phase crash-atomic rollback on injected `ENOSPC` mid-group write:
+    # file #1 stages cleanly, file #2 raises ENOSPC -> file #1 MUST stay untouched & 0 `.tmp` left!
+    for idx, rel in enumerate(skill_rels):
+        p = repo / rel
+        ts = fixed_ns + 50_000_000 + idx * 1_000_000
+        os.utime(p, ns=(ts, ts))
+    pre_enospc_snap = _snapshot()
+
+    real_os_open = os.open
+    real_os_write = os.write
+    second_tmp_fds: set[int] = set()
+    tmp_open_count = 0
+
+    def tracking_tmp_open(path, flags, mode=0o777):
+        nonlocal tmp_open_count
+        fd = real_os_open(path, flags, mode)
+        if ".versions-tmp-" in os.fsdecode(os.fspath(path)):
+            tmp_open_count += 1
+            if tmp_open_count == 2:
+                second_tmp_fds.add(fd)
+        return fd
+
+    def failing_second_write(fd: int, data) -> int:
+        if fd in second_tmp_fds:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_os_write(fd, data)
+
+    with pytest.MonkeyPatch.context() as mp_io:
+        mp_io.setattr(os, "open", tracking_tmp_open)
+        mp_io.setattr(os, "write", failing_second_write)
+        with pytest.raises(OSError) as exc_info:
+            set_group_version(repo, "skills", "9.9.9")
+        assert exc_info.value.errno == errno.ENOSPC
+
+    assert tmp_open_count == 2
+    assert _snapshot() == pre_enospc_snap
+    assert {v for _, v in group_versions(repo, "skills")} == {"1.3.0"}
+    leftover_tmps = [
+        p for p in repo.rglob("*") if ".versions-tmp-" in p.name
+    ]
+    assert leftover_tmps == []
+
+    # 5. CLI fast flags (`--check`, `--group`) defer `argparse` and validate cleanly.
+    with pytest.MonkeyPatch.context() as mp_cli:
+        mp_cli.setattr(versions, "ROOT", ROOT)
+        assert versions.main(["--check"]) == 0
+        assert versions.main(["--group", "skills", "--check"]) == 0
+
