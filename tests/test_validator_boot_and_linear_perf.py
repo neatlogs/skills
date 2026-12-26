@@ -1705,4 +1705,66 @@ def test_monkeypatch_policy_globals_and_byte_caps_invalidate_vfs_and_cli_caches(
         VALIDATOR.validate_skill(VALIDATOR.SKILLS_DIR / "neatlogs-local-testing", e_cap)
         assert any("UTF-8 B exceeds" in err for err in e_cap)
 
+    # 3. F-01: Monkeypatching `STALE_DOCTOR_PHRASES`, `INTERNAL_DOCTOR_TERMS` (both ASCII and non-ASCII,
+    # including > 4096-char texts) and `AWS_ACCESS_KEY` (including slow VFS path) bypasses default prefilters.
+    big_pad = "clean prose line without legacy tokens.\n" * 130  # > 5,000 chars
+    with pytest.MonkeyPatch.context() as mp_doc:
+        mp_doc.setattr(
+            VALIDATOR,
+            "STALE_DOCTOR_PHRASES",
+            ("custom-stale-ascii-token", "custom-stale-\u00e9-token"),
+        )
+        mp_doc.setattr(
+            VALIDATOR,
+            "INTERNAL_DOCTOR_TERMS",
+            ("custom-internal-ascii-term", "custom-internal-\u00fc-term"),
+        )
+        b_errs: list[str] = []
+        VALIDATOR.validate_public_doctor_boundary(
+            big_pad + "Found CUSTOM-STALE-ASCII-TOKEN and CUSTOM-INTERNAL-\u00dc-TERM.\n",
+            b_errs,
+            "boundary.md",
+        )
+        assert b_errs == [
+            "boundary.md: contains stale Doctor guidance 'custom-stale-ascii-token'",
+            "boundary.md: exposes internal Doctor term 'custom-internal-\u00fc-term'",
+        ]
+        assert VALIDATOR._find_stale_doctor_phrases_uncached(
+            big_pad + "Also CUSTOM-STALE-\u00c9-TOKEN.\n"
+        ) == ("custom-stale-\u00e9-token",)
+
+    with pytest.MonkeyPatch.context() as mp_aws:
+        mp_aws.setattr(VALIDATOR, "AWS_ACCESS_KEY", re.compile(r"\bFAKECRED_[0-9]{4}\b"))
+        mp_aws.setattr(VALIDATOR, "doctor_language", lambda _n: None)  # forces slow non-cached VFS path
+        tmp_root = VALIDATOR.ROOT
+        assert VALIDATOR.AWS_ACCESS_KEY.search("token FAKECRED_1234 here") is not None
+        # Verify `_scan_vfs_file_cached` also respects custom `AWS_ACCESS_KEY` without `AKIA`/`ASIA`:
+        suf, _ = VALIDATOR._scan_vfs_file_cached(
+            b"# Doc\nContains FAKECRED_9999.\n",
+            is_markdown=True,
+            check_cli_040=False,
+        )
+        assert "looks like a live AWS access key" in suf
+        _ = tmp_root
+
+    # 4. F-02: `_VFS_CTX_TLS` (`_set_active_vfs_ctx`) is honored by `validate_doctor_contract`,
+    # `validate_launch_support_manifest`, and `plugin_only_skills` even when `_ACTIVE_VFS_CTX is None`.
+    assert VALIDATOR._ACTIVE_VFS_CTX is None
+    tls_ctx = VALIDATOR._ValidationPassContext()
+    VALIDATOR._set_active_vfs_ctx(tls_ctx)
+    try:
+        doc_errs: list[str] = []
+        VALIDATOR.validate_doctor_contract(doc_errs)
+        assert doc_errs == []
+        doc_schema_path = VALIDATOR.DOCTOR_CONTRACT_DIR / "neatlogs-doctor.schema.json"
+        assert doc_schema_path in tls_ctx.sha256_by_path
+        lsm_errs: list[str] = []
+        VALIDATOR.validate_launch_support_manifest(lsm_errs)
+        assert lsm_errs == []
+        assert VALIDATOR.SUPPORT_MANIFEST in tls_ctx.text_by_path
+        assert VALIDATOR.plugin_only_skills() == set(tls_ctx.plugin_only_names)
+    finally:
+        VALIDATOR._set_active_vfs_ctx(None)
+
+
 

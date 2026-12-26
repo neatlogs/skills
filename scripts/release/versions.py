@@ -375,13 +375,13 @@ def _try_surgical_splice(
         )
 
     if verify_full_loads:
-        if len(raw) <= 65536:
+        if len(raw) <= 65536 or n_keys < 2 or keys[0] == "*":
             try:
                 if json.loads(spliced) != data:
                     return None
             except ValueError:
                 return None
-        elif n_keys >= 2 and keys[0] != "*":
+        else:
             # Verify top-level metadata keys outside the large section match `data`.
             meta_only = {k: v for k, v in data.items() if k != keys[0]}
             meta_dumped = (

@@ -1674,6 +1674,7 @@ STALE_DOCTOR_PHRASES = (
     "trace_context_contract_version",
     "candidate_offset",
 )
+_DEFAULT_STALE_DOCTOR_PHRASES = STALE_DOCTOR_PHRASES
 INTERNAL_DOCTOR_TERMS = (
     "diagnostic-session",
     "diagnostic-receipt",
@@ -1690,6 +1691,7 @@ INTERNAL_DOCTOR_TERMS = (
     "storage_consumer",
     "raw_write_failed",
 )
+_DEFAULT_INTERNAL_DOCTOR_TERMS = INTERNAL_DOCTOR_TERMS
 _STALE_DOCTOR_PHRASES_LOWER: tuple[tuple[str, str], ...] = tuple(
     (phrase, phrase.lower()) for phrase in STALE_DOCTOR_PHRASES
 )
@@ -1742,6 +1744,11 @@ _REQUIRED_GO_DOCTOR_GUIDANCE_CASEFOLDED: tuple[tuple[str, str], ...] = tuple(
 
 
 def _may_have_stale_doctor_phrase(lowered: str) -> bool:
+    if (
+        STALE_DOCTOR_PHRASES is not _DEFAULT_STALE_DOCTOR_PHRASES
+        and STALE_DOCTOR_PHRASES != _DEFAULT_STALE_DOCTOR_PHRASES
+    ):
+        return True
     return (
         "wizard" in lowered
         or "trace_context" in lowered
@@ -1755,6 +1762,11 @@ def _may_have_stale_doctor_phrase(lowered: str) -> bool:
 
 
 def _may_have_internal_doctor_term(lowered: str) -> bool:
+    if (
+        INTERNAL_DOCTOR_TERMS is not _DEFAULT_INTERNAL_DOCTOR_TERMS
+        and INTERNAL_DOCTOR_TERMS != _DEFAULT_INTERNAL_DOCTOR_TERMS
+    ):
+        return True
     return (
         "diagnostic-" in lowered
         or "raw_" in lowered
@@ -1772,6 +1784,11 @@ def _may_have_internal_doctor_term(lowered: str) -> bool:
 
 
 def _may_have_stale_doctor_phrase_bytes(lowered_bytes: bytes) -> bool:
+    if (
+        STALE_DOCTOR_PHRASES is not _DEFAULT_STALE_DOCTOR_PHRASES
+        and STALE_DOCTOR_PHRASES != _DEFAULT_STALE_DOCTOR_PHRASES
+    ):
+        return True
     return (
         (
             b"_" in lowered_bytes
@@ -1796,6 +1813,11 @@ def _may_have_stale_doctor_phrase_bytes(lowered_bytes: bytes) -> bool:
 
 
 def _may_have_internal_doctor_term_bytes(lowered_bytes: bytes) -> bool:
+    if (
+        INTERNAL_DOCTOR_TERMS is not _DEFAULT_INTERNAL_DOCTOR_TERMS
+        and INTERNAL_DOCTOR_TERMS != _DEFAULT_INTERNAL_DOCTOR_TERMS
+    ):
+        return True
     return (
         b"diagnostic-" in lowered_bytes
         or (
@@ -1820,15 +1842,24 @@ def _may_have_internal_doctor_term_bytes(lowered_bytes: bytes) -> bool:
 def _find_stale_doctor_phrases_from_bytes(
     data: bytes, decoded_opt: str | None = None
 ) -> tuple[str, ...]:
-    # U+212A KELVIN SIGN (\xe2\x84\xaa) is the only non-ASCII Unicode codepoint
-    # whose .lower() maps to an ASCII character ('k') inside STALE_DOCTOR_PHRASES.
-    if b"\xaa" in data and b"\xe2\x84\xaa" in data:
+    # Fall back to Unicode str.lower() if phrases were overridden with non-ASCII entries
+    # or if U+212A KELVIN SIGN (\xe2\x84\xaa) appears in data.
+    if len(_STALE_DOCTOR_PHRASES_LOWER_BYTES) != len(STALE_DOCTOR_PHRASES) or (
+        b"\xaa" in data and b"\xe2\x84\xaa" in data
+    ):
         text = (
             decoded_opt
             if decoded_opt is not None
             else data.decode("utf-8", errors="ignore")
         )
-        return _find_stale_doctor_phrases_uncached(text)
+        lowered = text.lower()
+        if not _may_have_stale_doctor_phrase(lowered):
+            return ()
+        return tuple(
+            phrase
+            for phrase, phrase_lower in _STALE_DOCTOR_PHRASES_LOWER
+            if phrase_lower in lowered
+        )
     low_b = data.lower()
     if not _may_have_stale_doctor_phrase_bytes(low_b):
         return ()
@@ -3249,7 +3280,11 @@ _find_disallowed_cli_040_commands_cached = _DigestLRUCache(
 
 
 def _find_stale_doctor_phrases_uncached(text: str) -> tuple[str, ...]:
-    if len(text) > 4096 and "\u212a" not in text:
+    if (
+        len(text) > 4096
+        and "\u212a" not in text
+        and len(_STALE_DOCTOR_PHRASES_LOWER_BYTES) == len(STALE_DOCTOR_PHRASES)
+    ):
         return _find_stale_doctor_phrases_from_bytes(
             text.encode("utf-8", "surrogatepass"), text
         )
@@ -4229,9 +4264,10 @@ def validate_shared_references(errors: list[str]) -> None:
             shared_links: list[str] | tuple[str, ...] = shared_scan_hit
         else:
             src_text = src_bytes.decode("utf-8")
-            if _AWS_BYTES_PRE_RE.search(src_bytes) is not None and AWS_ACCESS_KEY.search(
-                src_text
-            ):
+            if (
+                AWS_ACCESS_KEY is not _DEFAULT_AWS_KEY_RE
+                or _AWS_BYTES_PRE_RE.search(src_bytes) is not None
+            ) and AWS_ACCESS_KEY.search(src_text):
                 errors.append(f"{src_label}: looks like a live AWS access key")
             if b"--api-key" in src_bytes:
                 errors.append(
@@ -4361,7 +4397,11 @@ _DEFAULT_DOCTOR_LANGUAGE = doctor_language
 def _compute_public_doctor_boundary_from_bytes(
     data: bytes, decoded_opt: str | None = None
 ) -> tuple[str, ...]:
-    if b"\xaa" in data and b"\xe2\x84\xaa" in data:
+    if (
+        len(_STALE_DOCTOR_PHRASES_LOWER_BYTES) != len(STALE_DOCTOR_PHRASES)
+        or len(_INTERNAL_DOCTOR_TERMS_LOWER_BYTES) != len(INTERNAL_DOCTOR_TERMS)
+        or (b"\xaa" in data and b"\xe2\x84\xaa" in data)
+    ):
         txt = (
             decoded_opt
             if decoded_opt is not None
@@ -4392,7 +4432,12 @@ def _compute_public_doctor_boundary_from_bytes(
 
 
 def _compute_public_doctor_boundary_error_suffixes(text: str) -> tuple[str, ...]:
-    if len(text) > 4096 and "\u212a" not in text:
+    if (
+        len(text) > 4096
+        and "\u212a" not in text
+        and len(_STALE_DOCTOR_PHRASES_LOWER_BYTES) == len(STALE_DOCTOR_PHRASES)
+        and len(_INTERNAL_DOCTOR_TERMS_LOWER_BYTES) == len(INTERNAL_DOCTOR_TERMS)
+    ):
         return _compute_public_doctor_boundary_from_bytes(
             text.encode("utf-8", "surrogatepass"), text
         )
@@ -5095,9 +5140,10 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
                     else data.decode("utf-8", errors="ignore")
                 )
             )
-            if _AWS_BYTES_PRE_RE.search(data) is not None and AWS_ACCESS_KEY.search(
-                decoded
-            ):
+            if (
+                AWS_ACCESS_KEY is not _DEFAULT_AWS_KEY_RE
+                or _AWS_BYTES_PRE_RE.search(data) is not None
+            ) and AWS_ACCESS_KEY.search(decoded):
                 errors.append(f"{path_label}: looks like a live AWS access key")
             if "--api-key" in decoded:
                 errors.append(
@@ -8570,8 +8616,9 @@ def validate_doctor_contract(errors: list[str]) -> None:
         schema_bytes = _ctx_read_bytes(schema_path)
         schema_raw_hash = hashlib.sha256(schema_bytes).digest()
         schema_digest = schema_raw_hash.hex()
-        if _ACTIVE_VFS_CTX is not None:
-            _ACTIVE_VFS_CTX.sha256_by_path[schema_path] = schema_digest
+        active_ctx = _get_active_vfs_ctx()
+        if active_ctx is not None:
+            active_ctx.sha256_by_path[schema_path] = schema_digest
         cached_schema = _lru_get(_PASSED_SCHEMA_JSON, schema_digest)
         schema = (
             cached_schema
@@ -9016,7 +9063,7 @@ def validate_contract(errors: list[str]) -> None:
 
 def validate_launch_support_manifest(errors: list[str]) -> None:
     try:
-        ctx = _ACTIVE_VFS_CTX
+        ctx = _get_active_vfs_ctx()
         if ctx is not None:
             support_text = ctx.read_text(SUPPORT_MANIFEST)
             support = ctx.read_json(SUPPORT_MANIFEST)
@@ -9131,7 +9178,7 @@ def plugin_only_skills() -> set[str]:
     They live in the plugin's own folder. Every public marketplace entry loads the whole root
     skills/ folder, so a preview skill placed there would reach existing installs.
     """
-    ctx = _ACTIVE_VFS_CTX
+    ctx = _get_active_vfs_ctx()
     if ctx is not None:
         return set(ctx.plugin_only_names)
     with os.scandir(PLUGIN_SKILLS_DIR) as it:

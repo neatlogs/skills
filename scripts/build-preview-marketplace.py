@@ -1175,6 +1175,7 @@ def _warm_file_unchanged(
     dst_path: str,
     dst_st,
     now_ns: int,
+    link_ctime_ns: int = 0,
 ) -> bool:
     src_mtime_ns = src_st.st_mtime_ns
     if (
@@ -1187,8 +1188,11 @@ def _warm_file_unchanged(
         return _bytes_match_on_disk(src_path, dst_path, src_st.st_size)
     if (src_mtime_ns % 1_000_000_000) == 0:
         dst_ctime_ns = dst_st.st_ctime_ns
+        eff_src_ctime_ns = (
+            link_ctime_ns if link_ctime_ns > src_st.st_ctime_ns else src_st.st_ctime_ns
+        )
         if (
-            src_st.st_ctime_ns < dst_ctime_ns
+            eff_src_ctime_ns < dst_ctime_ns
             and (dst_ctime_ns % 1_000_000_000) != 0
         ):
             return True
@@ -1409,7 +1413,7 @@ def _sync_plugin_dir_warm(
                                         continue
                                     dst_ctime_ns = dst_info[6]
                                     if (
-                                        src_st.st_ctime_ns < dst_ctime_ns
+                                        max(src_st.st_ctime_ns, src_info[6]) < dst_ctime_ns
                                         and (dst_ctime_ns % 1_000_000_000) != 0
                                     ):
                                         continue
@@ -1619,12 +1623,18 @@ def _sync_plugin_dir_warm(
                         follow_symlinks=False
                     ):
                         dst_st = dst_entry.stat(follow_symlinks=False)
+                        link_ctime = (
+                            src_entry.stat(follow_symlinks=False).st_ctime_ns
+                            if (src_st.st_mtime_ns % 1_000_000_000) == 0
+                            else 0
+                        )
                         if _warm_file_unchanged(
                             src_entry.path,
                             src_st,
                             dst_entry.path,
                             dst_st,
                             now_ns,
+                            link_ctime,
                         ):
                             continue
                     _atomic_replace_regular(

@@ -1257,6 +1257,35 @@ def test_coarse_mtime_ctime_causality_zero_read_and_post_build_edit_detection(
     BUILDER.build(out_dir)
     assert guide_dst.read_text(encoding="utf-8") == "Guide REVISED\n"
 
+    # Retargeting a regular-file symlink to a pre-existing older coarse-mtime target of equal size/mode
+    # updates the symlink's own lstat ctime_ns (while target ctime_ns < dst ctime_ns) and MUST refresh!
+    target_a = tmp_path / "sym_target_a.md"
+    target_b = tmp_path / "sym_target_b.md"
+    target_a.write_text("Target ALPHA!\n", encoding="utf-8")
+    target_b.write_text("Target BRAVO!\n", encoding="utf-8")
+    os.utime(target_a, ns=(coarse_ns, coarse_ns))
+    os.utime(target_b, ns=(coarse_ns, coarse_ns))
+    sym_link = plugin / "skills" / "inline-skill" / "retargeted.md"
+    os.symlink(target_a, sym_link)
+    BUILDER.build(out_dir)
+    retargeted_dst = out_dir / "neatlogs" / "skills" / "inline-skill" / "retargeted.md"
+    assert retargeted_dst.read_text(encoding="utf-8") == "Target ALPHA!\n"
+    assert os.stat(target_b).st_ctime_ns <= os.stat(retargeted_dst).st_ctime_ns
+
+    sym_tmp = plugin / "skills" / "inline-skill" / ".retarget-swap"
+    os.symlink(target_b, sym_tmp)
+    os.replace(sym_tmp, sym_link)
+    BUILDER.build(out_dir)
+    assert retargeted_dst.read_text(encoding="utf-8") == "Target BRAVO!\n"
+
+    # Also verify under forced os.scandir fallback (_DARWIN_GETATTRLISTBULK = None).
+    os.symlink(target_a, sym_tmp)
+    os.replace(sym_tmp, sym_link)
+    with pytest.MonkeyPatch.context() as mp_fb:
+        mp_fb.setattr(BUILDER, "_DARWIN_GETATTRLISTBULK", None)
+        BUILDER.build(out_dir)
+    assert retargeted_dst.read_text(encoding="utf-8") == "Target ALPHA!\n"
+
 
 def test_getattrlistbulk_vs_scandir_warm_parity_and_bulk_donor_evals_pruning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
