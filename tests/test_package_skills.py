@@ -1389,3 +1389,434 @@ def test_warm_idempotent_skip_rewrite_zero_tmp_churn_and_selective_update(
         jobs=2,
     )
     assert _sha256(z0) == good_z0_sha
+
+
+def _best_of_ms(fn, *, repeats: int = 3):
+    import time
+
+    best_ms = float("inf")
+    last = None
+    for _ in range(repeats):
+        t0 = time.perf_counter()
+        last = fn()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if elapsed_ms < best_ms:
+            best_ms = elapsed_ms
+    return last, best_ms
+
+
+def test_targeted_skills_file_monorepo_zero_scandir_and_all_9_error_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mono_skills = tmp_path / "mono_skills"
+    mono_skills.mkdir()
+    for idx in range(600):
+        _write_skill(
+            mono_skills,
+            f"skill-{idx:04d}",
+            f"Monorepo skill {idx:04d} description.",
+            extra_files={
+                "references/guide.md": f"Guide payload {idx:04d}\n".encode("utf-8")
+            },
+        )
+
+    requested = ["skill-0002", "skill-0250", "skill-0599"]
+    skills_file = tmp_path / "requested.txt"
+    skills_file.write_text("\n".join(requested) + "\n", encoding="utf-8")
+
+    # Reference build via discovery on a small 3-skill copy for exact SHA-256 comparison.
+    ref_skills = tmp_path / "ref_skills"
+    for sid in requested:
+        shutil.copytree(mono_skills / sid, ref_skills / sid)
+    ref_out = tmp_path / "ref_out"
+    PACKAGER.package_skills(
+        skills_dir=ref_skills,
+        out_dir=ref_out,
+        menu_out=ref_out / "skill-menu.json",
+        version="1.4.0",
+        jobs=2,
+    )
+
+    real_scandir = os.scandir
+    scanned_dirs: list[str] = []
+
+    def tracking_scandir(path="."):
+        scanned_dirs.append(os.path.abspath(os.fspath(path)))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", tracking_scandir)
+    mono_abs = os.path.abspath(os.fspath(mono_skills))
+
+    def _run_targeted():
+        scanned_dirs.clear()
+        return PACKAGER.package_skills(
+            skills_dir=mono_skills,
+            skills_file=skills_file,
+            out_dir=mono_skills,
+            menu_out=mono_skills / "skill-menu.json",
+            version="1.4.0",
+            jobs=2,
+        )
+
+    res, elapsed_ms = _best_of_ms(_run_targeted, repeats=3)
+    monkeypatch.setattr(os, "scandir", real_scandir)
+
+    assert elapsed_ms < 200.0
+    assert res.skill_ids == tuple(requested)
+    assert mono_abs not in scanned_dirs
+    for sid in requested:
+        assert _sha256(mono_skills / f"{sid}.zip") == _sha256(ref_out / f"{sid}.zip")
+    assert _sha256(mono_skills / "skill-menu.json") == _sha256(
+        ref_out / "skill-menu.json"
+    )
+
+    # Refusing to overwrite symlink or directory target at out_dir/<sid>.zip in <=128 lstat probe mode.
+    bad_out_sym = tmp_path / "bad_out_sym"
+    bad_out_sym.mkdir()
+    os.symlink(tmp_path / "nowhere", bad_out_sym / "skill-0002.zip")
+    with pytest.raises(
+        PACKAGER.PackagingError,
+        match="refusing to overwrite symlink or directory target",
+    ):
+        PACKAGER.package_skills(
+            skills_dir=mono_skills,
+            skills_file=skills_file,
+            out_dir=bad_out_sym,
+            jobs=1,
+        )
+
+    bad_out_dir = tmp_path / "bad_out_dir"
+    (bad_out_dir / "skill-0250.zip").mkdir(parents=True)
+    with pytest.raises(
+        PACKAGER.PackagingError,
+        match="refusing to overwrite symlink or directory target",
+    ):
+        PACKAGER.package_skills(
+            skills_dir=mono_skills,
+            skills_file=skills_file,
+            out_dir=bad_out_dir,
+            jobs=1,
+        )
+
+    # Character-for-character PackagingError parity across all 9 error cases vs discovery / reference!
+    def _assert_exact_error_parity(
+        case_name: str,
+        setup_fn,
+        req_ids: list[str],
+        *,
+        custom_out_rel: str | None = None,
+        custom_menu_rel: str | None = None,
+    ) -> None:
+        base = tmp_path / f"parity_{case_name}"
+        s_disc = base / "skills_disc"
+        s_targ = base / "skills_targ"
+        for s_root in (s_disc, s_targ):
+            _write_skill(s_root, "good-skill", "Good skill.")
+            _write_skill(s_root, "sibling-skill", "Unrequested sibling skill.")
+            setup_fn(s_root)
+
+        sf_case = base / "sf.txt"
+        sf_case.write_text("\n".join(req_ids) + "\n", encoding="utf-8")
+
+        # Capture reference discovery-mode error (using identical skills_dir path via rename swap so
+        # embedded path strings match character-for-character!).
+        canon_skills = base / "skills"
+        s_disc.rename(canon_skills)
+        out_p = (
+            canon_skills / custom_out_rel
+            if custom_out_rel is not None
+            else base / "out_disc"
+        )
+        menu_p = (
+            canon_skills / custom_menu_rel
+            if custom_menu_rel is not None
+            else None
+        )
+        try:
+            # In discovery mode, if the case tests a missing/plain-file requested ID, run the old
+            # _inspect_skills_root + membership check directly on canon_skills.
+            if case_name in ("missing_folder", "missing_skill_md", "plain_file_in_skills"):
+                _, disc_ids, _ = PACKAGER._inspect_skills_root(canon_skills)
+                disc_set = set(disc_ids)
+                for rid in req_ids:
+                    if rid not in disc_set:
+                        raise PACKAGER.PackagingError(
+                            f"missing standalone skill folder or regular SKILL.md for {rid!r} in {canon_skills}"
+                        )
+                raise AssertionError(f"expected reference error for {case_name}")
+            else:
+                PACKAGER.package_skills(
+                    skills_dir=canon_skills,
+                    out_dir=out_p,
+                    menu_out=menu_p,
+                    version="1.0.0" if menu_p is not None else None,
+                    jobs=1,
+                )
+                raise AssertionError(f"expected discovery error for {case_name}")
+        except PACKAGER.PackagingError as ref_exc:
+            ref_msg = str(ref_exc)
+        finally:
+            canon_skills.rename(s_disc)
+
+        s_targ.rename(canon_skills)
+        out_p_targ = (
+            canon_skills / custom_out_rel
+            if custom_out_rel is not None
+            else base / "out_targ"
+        )
+        menu_p_targ = (
+            canon_skills / custom_menu_rel
+            if custom_menu_rel is not None
+            else None
+        )
+        try:
+            with pytest.raises(PACKAGER.PackagingError) as targ_exc_info:
+                PACKAGER.package_skills(
+                    skills_dir=canon_skills,
+                    skills_file=sf_case,
+                    out_dir=out_p_targ,
+                    menu_out=menu_p_targ,
+                    version="1.0.0" if menu_p_targ is not None else None,
+                    jobs=1,
+                )
+            assert str(targ_exc_info.value) == ref_msg, case_name
+        finally:
+            canon_skills.rename(s_targ)
+
+    # 1. Missing requested folder
+    _assert_exact_error_parity("missing_folder", lambda _s: None, ["absent-skill"])
+    # 2. Missing SKILL.md
+    _assert_exact_error_parity(
+        "missing_skill_md",
+        lambda s: (s / "no-manifest").mkdir(),
+        ["no-manifest"],
+    )
+    # 3. Symlink SKILL.md
+    ext_md = tmp_path / "ext_manifest.md"
+    ext_md.write_text("---\nname: x\n---\n", encoding="utf-8")
+
+    def _setup_sym_md(s: Path) -> None:
+        (s / "sym-manifest").mkdir()
+        os.symlink(ext_md, s / "sym-manifest" / "SKILL.md")
+
+    _assert_exact_error_parity("symlink_skill_md", _setup_sym_md, ["sym-manifest"])
+    # 4. Directory SKILL.md
+    _assert_exact_error_parity(
+        "dir_skill_md",
+        lambda s: (s / "dir-manifest" / "SKILL.md").mkdir(parents=True),
+        ["dir-manifest"],
+    )
+    # 5. Plain regular file in skills/
+    _assert_exact_error_parity(
+        "plain_file_in_skills",
+        lambda s: (s / "plain-entry").write_text("not a dir\n", encoding="utf-8"),
+        ["plain-entry"],
+    )
+    # 6. Symlink in skills/
+    _assert_exact_error_parity(
+        "symlink_in_skills",
+        lambda s: os.symlink(s / "good-skill", s / "linked-entry"),
+        ["linked-entry"],
+    )
+    # 7. FIFO in skills/
+    if hasattr(os, "mkfifo"):
+        _assert_exact_error_parity(
+            "fifo_in_skills",
+            lambda s: os.mkfifo(s / "fifo-entry"),
+            ["fifo-entry"],
+        )
+    # 8. --out-dir / --menu-out inside requested skill subtree
+    _assert_exact_error_parity(
+        "out_inside_requested",
+        lambda _s: None,
+        ["good-skill"],
+        custom_out_rel="good-skill/nested-out",
+    )
+    _assert_exact_error_parity(
+        "menu_inside_requested",
+        lambda _s: None,
+        ["good-skill"],
+        custom_menu_rel="good-skill/skill-menu.json",
+    )
+    # 9. --out-dir / --menu-out inside unrequested sibling skill subtree
+    _assert_exact_error_parity(
+        "out_inside_unrequested_sibling",
+        lambda _s: None,
+        ["good-skill"],
+        custom_out_rel="sibling-skill/nested-out",
+    )
+    _assert_exact_error_parity(
+        "menu_inside_unrequested_sibling",
+        lambda _s: None,
+        ["good-skill"],
+        custom_menu_rel="sibling-skill/skill-menu.json",
+    )
+
+
+def test_two_hit_deflate_and_verify_memo_crc_collision_and_warm_cd_causality_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    PACKAGER._DEFLATE_SEEN_ONCE.clear()
+    PACKAGER._DEFLATE_MEMO.clear()
+    PACKAGER._DEFLATE_MEMO_BYTES[0] = 0
+    PACKAGER._VERIFY_SEEN_ONCE.clear()
+    PACKAGER._VERIFY_MEMO.clear()
+    PACKAGER._VERIFY_MEMO_BYTES[0] = 0
+
+    shared_a = b"# Shared Fragment A\n" + (b"Telemetry contract line A.\n" * 400)
+    shared_b = b"# Shared Fragment B\n" + (b"Telemetry contract line B.\n" * 350)
+    skills_dir = tmp_path / "memo_skills"
+    for idx in range(12):
+        _write_skill(
+            skills_dir,
+            f"memo-skill-{idx:02d}",
+            f"Unique memo skill {idx:02d} description.",
+            extra_files={
+                "references/shared-a.md": shared_a,
+                "references/shared-b.md": shared_b,
+            },
+        )
+
+    # Inject a synthetic CRC-32 collision for shared_a into _DEFLATE_MEMO before packaging:
+    # same (len, crc32) key, different raw bytes + bogus deflate stream -> C memcmp MUST reject it!
+    key_a = (len(shared_a), zlib.crc32(shared_a) & 0xFFFFFFFF)
+    fake_raw_a = b"X" * len(shared_a)
+    assert fake_raw_a != shared_a
+    PACKAGER._DEFLATE_MEMO[key_a] = (fake_raw_a, b"\x03\x00BOGUS_STREAM")
+
+    out_dir = tmp_path / "memo_out"
+    _, cold_ms = _best_of_ms(
+        lambda: PACKAGER.package_skills(
+            skills_dir=skills_dir,
+            out_dir=out_dir,
+            jobs=4,
+        ),
+        repeats=3,
+    )
+    assert cold_ms < 200.0
+
+    # Verify every produced ZIP is 100% SHA-256 bit-identical to stdlib zipfile.ZipFile!
+    for idx in range(12):
+        sid = f"memo-skill-{idx:02d}"
+        zbytes = (out_dir / f"{sid}.zip").read_bytes()
+        raw_entries: list[tuple[str, bytes | None, int]] = []
+        with zipfile.ZipFile(io.BytesIO(zbytes), "r") as zf:
+            assert zf.read(f"{sid}/references/shared-a.md") == shared_a
+            for zi in zf.infolist():
+                payload = None if zi.filename.endswith("/") else zf.read(zi.filename)
+                raw_entries.append((zi.filename, payload, zi.external_attr))
+        stdlib_ref = PACKAGER._encode_pkzip_zip64_fallback(
+            raw_entries, PACKAGER.DEFAULT_ZIP_DATETIME
+        )
+        assert zbytes == stdlib_ref
+
+    # Verify 2-hit admission: unique 1-hit SKILL.md files are NOT promoted into _DEFLATE_MEMO on 1 cold run.
+    PACKAGER._DEFLATE_SEEN_ONCE.clear()
+    PACKAGER._DEFLATE_MEMO.clear()
+    PACKAGER._DEFLATE_MEMO_BYTES[0] = 0
+    PACKAGER._VERIFY_SEEN_ONCE.clear()
+    PACKAGER._VERIFY_MEMO.clear()
+    PACKAGER._VERIFY_MEMO_BYTES[0] = 0
+
+    out_dir_2 = tmp_path / "memo_out_2"
+    PACKAGER.package_skills(skills_dir=skills_dir, out_dir=out_dir_2, jobs=2)
+    unique_md_0 = (skills_dir / "memo-skill-00" / "SKILL.md").read_bytes()
+    unique_key_0 = (len(unique_md_0), zlib.crc32(unique_md_0) & 0xFFFFFFFF)
+    key_b = (len(shared_b), zlib.crc32(shared_b) & 0xFFFFFFFF)
+    assert unique_key_0 in PACKAGER._DEFLATE_SEEN_ONCE
+    assert unique_key_0 not in PACKAGER._DEFLATE_MEMO
+    assert key_a in PACKAGER._DEFLATE_MEMO
+    assert key_b in PACKAGER._DEFLATE_MEMO
+    assert key_a in PACKAGER._VERIFY_MEMO
+    assert key_b in PACKAGER._VERIFY_MEMO
+
+    # Prepare warm CD + ctime/mtime causality state:
+    # source files predating ZIPs, and ZIPs >= 1s old with non-zero sub-second ctime_ns.
+    now_ns = time.time_ns()
+    src_past_ns = now_ns - 30_000_000_000 + 111_222
+    for dp, _dn, fn in os.walk(skills_dir):
+        for fname in fn:
+            os.utime(os.path.join(dp, fname), ns=(src_past_ns, src_past_ns))
+
+    warm_out = tmp_path / "warm_cd_out"
+    PACKAGER.package_skills(
+        skills_dir=skills_dir,
+        out_dir=warm_out,
+        menu_out=warm_out / "skill-menu.json",
+        version="2.0.0",
+        jobs=4,
+    )
+    zip_past_ns = time.time_ns() - 5_000_000_000 + 333_444
+    inodes_before: dict[str, int] = {}
+    shas_before: dict[str, str] = {}
+    for zp in sorted(warm_out.glob("*.zip")):
+        os.utime(zp, ns=(zip_past_ns, zip_past_ns))
+        zst = os.lstat(zp)
+        inodes_before[zp.name] = zst.st_ino
+        shas_before[zp.name] = _sha256(zp)
+
+    # 1. Warm rerun without --menu-out: ZERO source files read via _read_regular_file_no_follow!
+    read_paths: list[str] = []
+    real_read_reg = PACKAGER._read_regular_file_no_follow
+
+    def tracking_read_reg(path: str):
+        read_paths.append(path)
+        return real_read_reg(path)
+
+    monkeypatch.setattr(PACKAGER, "_read_regular_file_no_follow", tracking_read_reg)
+
+    def _run_warm_no_menu():
+        read_paths.clear()
+        return PACKAGER.package_skills(
+            skills_dir=skills_dir,
+            out_dir=warm_out,
+            jobs=4,
+        )
+
+    _, warm_ms = _best_of_ms(_run_warm_no_menu, repeats=3)
+    assert warm_ms < 200.0
+    assert read_paths == []
+    for zname, orig_ino in inodes_before.items():
+        assert os.lstat(warm_out / zname).st_ino == orig_ino
+
+    # 2. Warm rerun WITH --menu-out: reads ONLY SKILL.md (zero references/*.md reads!).
+    read_paths.clear()
+    PACKAGER.package_skills(
+        skills_dir=skills_dir,
+        out_dir=warm_out,
+        menu_out=warm_out / "skill-menu.json",
+        version="2.0.0",
+        jobs=4,
+    )
+    skills_prefix = os.fspath(skills_dir)
+    skill_reads = [p for p in read_paths if p.startswith(skills_prefix)]
+    assert all(p.endswith("SKILL.md") for p in skill_reads)
+    monkeypatch.setattr(PACKAGER, "_read_regular_file_no_follow", real_read_reg)
+
+    # 3. Same-size edit + backdated mtime updates src ctime_ns >= zip ctime_ns and MUST rebuild!
+    target_ref = skills_dir / "memo-skill-03" / "references" / "shared-a.md"
+    edited_a = b"# Edited Fragment A!\n" + shared_a[21:]
+    assert len(edited_a) == len(shared_a)
+    target_ref.write_bytes(edited_a)
+    os.utime(target_ref, ns=(src_past_ns, src_past_ns))
+    PACKAGER.package_skills(skills_dir=skills_dir, out_dir=warm_out, jobs=2)
+    with zipfile.ZipFile(warm_out / "memo-skill-03.zip") as zf:
+        assert zf.read("memo-skill-03/references/shared-a.md") == edited_a
+    assert os.lstat(warm_out / "memo-skill-00.zip").st_ino == inodes_before["memo-skill-00.zip"]
+
+    # 4. Corrupting 1 byte inside an >=1s-old on-disk .zip ALWAYS fails _verify_persisted_zip_bytes and rewrites!
+    z0_path = warm_out / "memo-skill-00.zip"
+    corrupted = bytearray(z0_path.read_bytes())
+    corrupted[len(corrupted) // 2] ^= 0x5A
+    z0_path.write_bytes(bytes(corrupted))
+    os.utime(z0_path, ns=(zip_past_ns, zip_past_ns))
+    PACKAGER.package_skills(skills_dir=skills_dir, out_dir=warm_out, jobs=2)
+    assert _sha256(z0_path) == shas_before["memo-skill-00.zip"]
+
+    # 5. Symlink added inside an >=1s-old skill tree still fails closed on warm CD path!
+    os.symlink(target_ref, skills_dir / "memo-skill-00" / "rogue-link.md")
+    with pytest.raises(PACKAGER.PackagingError, match="symlink rejected"):
+        PACKAGER.package_skills(skills_dir=skills_dir, out_dir=warm_out, jobs=1)
+

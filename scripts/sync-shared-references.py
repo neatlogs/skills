@@ -53,6 +53,17 @@ _STATE_DRIFTED = 3
 _STATE_DIRECTORY = 4
 _STATE_NON_REGULAR = 5
 
+_CLONEFILE_DISABLE_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "EXDEV", None),
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOSYS", None),
+    )
+    if code is not None
+)
+
 _CTYPES_GET_ERRNO = None
 
 
@@ -177,7 +188,10 @@ def _try_clonefile_missing(
     parent_dir: str,
     src_imode: int,
     imode_cache: list[int | None],
+    clone_disabled: list[bool] | None = None,
 ) -> bool:
+    if clone_disabled is not None and clone_disabled[0]:
+        return False
     clone_fn = _get_darwin_clonefile()
     if (
         clone_fn is None
@@ -193,7 +207,22 @@ def _try_clonefile_missing(
     src_encoded = os.fsencode(src_path)
     if src_imode == target_imode:
         rc = clone_fn(src_encoded, os.fsencode(dest_path), CLONE_NOFOLLOW)
-        return rc == 0
+        if rc == 0:
+            return True
+        get_err = _CTYPES_GET_ERRNO
+        if get_err is None:
+            import ctypes
+
+            get_err = ctypes.get_errno
+        err = get_err()
+        if clone_disabled is not None and err in _CLONEFILE_DISABLE_ERRNOS:
+            clone_disabled[0] = True
+        if err != errno.EEXIST:
+            try:
+                os.unlink(dest_path)
+            except OSError:
+                pass
+        return False
 
     pid = os.getpid()
     safe_name = os.path.basename(dest_path)[:180]
@@ -213,9 +242,16 @@ def _try_clonefile_missing(
             import ctypes
 
             get_err = ctypes.get_errno
-        if get_err() == errno.EEXIST:
+        err = get_err()
+        if err == errno.EEXIST:
             attempt += 1
             continue
+        if clone_disabled is not None and err in _CLONEFILE_DISABLE_ERRNOS:
+            clone_disabled[0] = True
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
         return False
 
     try:
@@ -595,6 +631,7 @@ def sync_shared_references(
     skill_exists_cache: dict[str, bool] = {}
     ensured_refs_dirs: set[str] = set()
     imode_cache: list[int | None] = [None]
+    clone_disabled: list[bool] = [False]
 
     count = 0
     for src_name, src_str, src_bytes, src_imode in canonical_sources:
@@ -642,7 +679,12 @@ def sync_shared_references(
                 if not (
                     state == _STATE_MISSING
                     and _try_clonefile_missing(
-                        src_str, dest_str, refs_dir_str, src_imode, imode_cache
+                        src_str,
+                        dest_str,
+                        refs_dir_str,
+                        src_imode,
+                        imode_cache,
+                        clone_disabled,
                     )
                 ):
                     _atomic_write_bytes(

@@ -69,8 +69,11 @@ _MAX_TAG_PEEL_HOPS = 8
 _MAX_ANCESTOR_BFS_COMMITS = 128
 _MAX_PACK_OBJECT_BYTES = 262144
 _MAX_DELTA_CHAIN_DEPTH = 64
-_IDX_IN_MEMORY_MAX_BYTES = 262144
+_IDX_IN_MEMORY_MAX_BYTES = 1048576
+_PACK_READAHEAD_WINDOW_BYTES = 32768
 _PACK_COMMIT_HEADER_PROBE_BYTES = 512
+_COMMIT_STREAM_CHUNK_BYTES = 4096
+_MAX_COMMIT_HEADER_STREAM_BYTES = 65536
 _LOOSE_HEADER_READ_BYTES = 1024
 _MAX_LOOSE_TREE_DECOMPRESSED_BYTES = 65536
 _MAX_LOOSE_TREE_COMPRESSED_BYTES = 66560
@@ -1003,21 +1006,44 @@ def _read_loose_commit_meta(common_dir: str, oid: str) -> tuple[str, tuple[str, 
         if not raw:
             return None
         dobj = zlib.decompressobj()
-        data = dobj.decompress(raw, _LOOSE_HEADER_READ_BYTES)
+        data = dobj.decompress(raw, _COMMIT_STREAM_CHUNK_BYTES)
         nul = data.find(b"\x00")
         if nul <= 7 or not data.startswith(b"commit ") or not data[7:nul].isdigit():
             return None
         expected_size = int(data[7:nul])
-        if expected_size > _MAX_PACK_OBJECT_BYTES:
+        body = bytearray(data[nul + 1 :])
+        pending = dobj.unconsumed_tail
+        if dobj.eof and len(body) != expected_size:
             return None
-        body = data[nul + 1 :]
-        meta = _parse_commit_body_meta(body, dobj.eof)
-        while meta is None and not dobj.eof and len(body) < 16384:
-            more = os.read(fd, 4096)
-            if not more:
-                break
-            body += dobj.decompress(more, 16384 - len(body))
-            meta = _parse_commit_body_meta(body, dobj.eof)
+        meta = _parse_commit_body_meta(bytes(body), dobj.eof)
+        while (
+            meta is None
+            and not dobj.eof
+            and len(body) < _MAX_COMMIT_HEADER_STREAM_BYTES
+        ):
+            if pending:
+                feed = pending
+                pending = b""
+            else:
+                more = os.read(fd, _COMMIT_STREAM_CHUNK_BYTES)
+                if not more:
+                    break
+                feed = more
+            part = dobj.decompress(
+                feed,
+                min(_COMMIT_STREAM_CHUNK_BYTES, _MAX_COMMIT_HEADER_STREAM_BYTES - len(body)),
+            )
+            if dobj.unconsumed_tail:
+                if not part:
+                    return None
+                pending = dobj.unconsumed_tail
+            body.extend(part)
+            if dobj.eof:
+                if len(body) != expected_size:
+                    return None
+                return _parse_commit_body_meta(bytes(body), True)
+            if b"\nauthor " in body or b"\n\n" in body:
+                return _parse_commit_body_meta(bytes(body), False)
         return meta
     except (OSError, zlib.error):
         return None
@@ -1196,32 +1222,43 @@ def _decode_pack_entry_header(buf: bytes) -> tuple[int, int, int] | None:
 
 class _OpenPackV2:
     __slots__ = (
+        "idx_path",
+        "pack_path",
         "idx_fd",
         "pack_fd",
+        "idx_loaded",
+        "pack_opened",
+        "corrupt",
         "idx_size",
         "pack_size",
         "total",
         "fanout",
         "idx_buf",
+        "win_off",
+        "win_buf",
     )
 
     def __init__(
         self,
-        idx_fd: int,
-        pack_fd: int,
+        idx_path: str,
+        pack_path: str,
         idx_size: int,
         pack_size: int,
-        total: int,
-        fanout: tuple[int, ...],
-        idx_buf: bytes | None,
     ) -> None:
-        self.idx_fd = idx_fd
-        self.pack_fd = pack_fd
+        self.idx_path = idx_path
+        self.pack_path = pack_path
+        self.idx_fd = -1
+        self.pack_fd = -1
+        self.idx_loaded = False
+        self.pack_opened = False
+        self.corrupt = False
         self.idx_size = idx_size
         self.pack_size = pack_size
-        self.total = total
-        self.fanout = fanout
-        self.idx_buf = idx_buf
+        self.total = 0
+        self.fanout: tuple[int, ...] = ()
+        self.idx_buf: bytes | None = None
+        self.win_off = -1
+        self.win_buf = b""
 
     def close(self) -> None:
         if self.pack_fd >= 0:
@@ -1238,9 +1275,166 @@ class _OpenPackV2:
                 os.close(fd)
             except OSError:
                 pass
+        self.win_off = -1
+        self.win_buf = b""
+
+    def ensure_idx_loaded(self) -> bool:
+        if self.idx_loaded:
+            return not self.corrupt
+        self.idx_loaded = True
+        idx_fd = -1
+        try:
+            idx_fd = os.open(self.idx_path, os.O_RDONLY | _O_BINARY)
+            idx_size = os.fstat(idx_fd).st_size
+            self.idx_size = idx_size
+            if idx_size < 1072:
+                os.close(idx_fd)
+                self.corrupt = True
+                return False
+
+            idx_buf: bytes | None = None
+            if idx_size <= _IDX_IN_MEMORY_MAX_BYTES:
+                idx_buf = _pread_exact(idx_fd, idx_size, 0)
+                os.close(idx_fd)
+                idx_fd = -1
+                if idx_buf is None or len(idx_buf) != idx_size:
+                    self.corrupt = True
+                    return False
+                hdr = idx_buf[:1032]
+            else:
+                hdr_read = _pread_exact(idx_fd, 1032, 0)
+                if hdr_read is None or len(hdr_read) != 1032:
+                    os.close(idx_fd)
+                    idx_fd = -1
+                    self.corrupt = True
+                    return False
+                hdr = hdr_read
+
+            if hdr[:8] != _IDX_V2_MAGIC:
+                if idx_fd >= 0:
+                    os.close(idx_fd)
+                self.corrupt = True
+                return False
+            fanout = struct.unpack_from(">256I", hdr, 8)
+            prev = 0
+            for count_val in fanout:
+                if count_val < prev:
+                    if idx_fd >= 0:
+                        os.close(idx_fd)
+                    self.corrupt = True
+                    return False
+                prev = count_val
+            total = fanout[255]
+            min_idx_size = 1032 + total * 28 + 40
+            if idx_size < min_idx_size or ((idx_size - min_idx_size) & 7) != 0:
+                if idx_fd >= 0:
+                    os.close(idx_fd)
+                self.corrupt = True
+                return False
+
+            self.idx_fd = idx_fd
+            self.total = total
+            self.fanout = fanout
+            self.idx_buf = idx_buf
+            return True
+        except OSError:
+            if idx_fd >= 0:
+                try:
+                    os.close(idx_fd)
+                except OSError:
+                    pass
+            self.corrupt = True
+            return False
+
+    def ensure_pack_open(self, hint_off: int = 12) -> bool:
+        if self.pack_opened:
+            return not self.corrupt
+        self.pack_opened = True
+        pack_fd = -1
+        try:
+            pack_fd = os.open(self.pack_path, os.O_RDONLY | _O_BINARY)
+            pack_size = os.fstat(pack_fd).st_size
+            self.pack_size = pack_size
+            if pack_size < 32:
+                os.close(pack_fd)
+                self.corrupt = True
+                return False
+
+            if hint_off < _PACK_READAHEAD_WINDOW_BYTES:
+                init_len = min(_PACK_READAHEAD_WINDOW_BYTES, pack_size)
+                init_buf = _pread_exact(pack_fd, init_len, 0)
+                if (
+                    init_buf is None
+                    or len(init_buf) != init_len
+                    or init_buf[:8] != _PACK_V2_MAGIC
+                ):
+                    os.close(pack_fd)
+                    self.corrupt = True
+                    return False
+                self.win_off = 0
+                self.win_buf = init_buf
+            else:
+                pack_hdr = _pread_exact(pack_fd, 12, 0)
+                if pack_hdr is None or pack_hdr[:8] != _PACK_V2_MAGIC:
+                    os.close(pack_fd)
+                    self.corrupt = True
+                    return False
+
+            self.pack_fd = pack_fd
+            return True
+        except OSError:
+            if pack_fd >= 0:
+                try:
+                    os.close(pack_fd)
+                except OSError:
+                    pass
+            self.corrupt = True
+            return False
+
+    def read_slice(self, offset: int, length: int) -> bytes | None:
+        if length <= 0:
+            return b"" if length == 0 else None
+        if not self.pack_opened and not self.ensure_pack_open(offset):
+            return None
+        pack_size = self.pack_size
+        if offset < 0 or offset + length > pack_size:
+            return None
+
+        win_off = self.win_off
+        win_buf = self.win_buf
+        if (
+            win_off >= 0
+            and win_off <= offset
+            and offset + length <= win_off + len(win_buf)
+        ):
+            rel = offset - win_off
+            return win_buf[rel : rel + length]
+
+        if length >= _PACK_READAHEAD_WINDOW_BYTES:
+            return _pread_exact(self.pack_fd, length, offset)
+
+        win_len = min(_PACK_READAHEAD_WINDOW_BYTES, pack_size)
+        start = offset - ((_PACK_READAHEAD_WINDOW_BYTES - length) >> 1)
+        if start < 0:
+            start = 0
+        elif start + win_len > pack_size:
+            start = pack_size - win_len
+
+        buf = _pread_exact(self.pack_fd, win_len, start)
+        if buf is None or len(buf) != win_len:
+            return None
+        self.win_off = start
+        self.win_buf = buf
+        rel = offset - start
+        return buf[rel : rel + length]
 
     def find_offset(self, raw_oid: bytes) -> tuple[bool, int]:
         """Return `(ok, pack_offset)` where `pack_offset == -1` means absent, `ok == False` means corrupt."""
+        if not self.idx_loaded and not self.ensure_idx_loaded():
+            return False, -1
+        if self.corrupt:
+            return False, -1
+
         first = raw_oid[0]
         lo = 0 if first == 0 else self.fanout[first - 1]
         hi = self.fanout[first]
@@ -1327,13 +1521,21 @@ class _OpenPackV2:
 
 
 class _FastPackStore:
-    """Bounded zero-spawn Git `.idx` v2 + `.pack` v2 object & delta reader (`<= 256 KiB`, `<= 64` deltas)."""
+    """Lazy MRU zero-spawn Git `.idx` v2 + `.pack` v2 object, delta, and streaming commit reader."""
 
-    __slots__ = ("_common_dir", "_packs", "_valid", "_initialized", "_obj_cache")
+    __slots__ = (
+        "_common_dir",
+        "_packs",
+        "_mru_slot",
+        "_valid",
+        "_initialized",
+        "_obj_cache",
+    )
 
     def __init__(self, common_dir: str) -> None:
         self._common_dir = common_dir
         self._packs: list[_OpenPackV2] = []
+        self._mru_slot = 0
         self._valid = True
         self._initialized = False
         self._obj_cache: dict[tuple[int, int], tuple[int, bytes]] = {}
@@ -1349,89 +1551,54 @@ class _FastPackStore:
             pack.close()
         self._packs.clear()
         self._obj_cache.clear()
+        self._mru_slot = 0
 
     def _ensure_loaded(self) -> bool:
         if self._initialized:
             return self._valid
         self._initialized = True
         pack_dir = os.path.join(self._common_dir, "objects", "pack")
+        idx_entries: list[tuple[int, str, str, int]] = []
+        pack_stems: dict[str, tuple[str, int]] = {}
         try:
             with os.scandir(pack_dir) as entries:
-                idx_paths = sorted(e.path for e in entries if e.name.endswith(".idx"))
+                for entry in entries:
+                    name = entry.name
+                    if name.endswith(".idx") and len(name) > 4:
+                        st = entry.stat()
+                        if not stat.S_ISREG(st.st_mode):
+                            self._valid = False
+                            return False
+                        idx_entries.append(
+                            (st.st_mtime_ns, name[:-4], entry.path, st.st_size)
+                        )
+                    elif name.endswith(".pack") and len(name) > 5:
+                        st = entry.stat()
+                        if stat.S_ISREG(st.st_mode):
+                            pack_stems[name[:-5]] = (entry.path, st.st_size)
         except FileNotFoundError:
             return True
         except OSError:
             self._valid = False
             return False
 
-        for idx_path in idx_paths:
-            idx_fd = -1
-            pack_fd = -1
-            try:
-                idx_fd = os.open(idx_path, os.O_RDONLY | _O_BINARY)
-                idx_size = os.fstat(idx_fd).st_size
-                if idx_size < 1072:
-                    self._invalidate(idx_fd, pack_fd)
-                    return False
-
-                idx_buf: bytes | None = None
-                if idx_size <= _IDX_IN_MEMORY_MAX_BYTES:
-                    idx_buf = _pread_exact(idx_fd, idx_size, 0)
-                    if idx_buf is None or len(idx_buf) != idx_size:
-                        self._invalidate(idx_fd, pack_fd)
-                        return False
-                    os.close(idx_fd)
-                    idx_fd = -1
-                    hdr = idx_buf[:1032]
-                else:
-                    hdr_read = _pread_exact(idx_fd, 1032, 0)
-                    if hdr_read is None or len(hdr_read) != 1032:
-                        self._invalidate(idx_fd, pack_fd)
-                        return False
-                    hdr = hdr_read
-
-                if hdr[:8] != _IDX_V2_MAGIC:
-                    self._invalidate(idx_fd, pack_fd)
-                    return False
-                fanout = struct.unpack_from(">256I", hdr, 8)
-                prev = 0
-                for count_val in fanout:
-                    if count_val < prev:
-                        self._invalidate(idx_fd, pack_fd)
-                        return False
-                    prev = count_val
-                total = fanout[255]
-                min_idx_size = 1032 + total * 28 + 40
-                if idx_size < min_idx_size or ((idx_size - min_idx_size) & 7) != 0:
-                    self._invalidate(idx_fd, pack_fd)
-                    return False
-
-                pack_path = idx_path[:-4] + ".pack"
-                pack_fd = os.open(pack_path, os.O_RDONLY | _O_BINARY)
-                pack_size = os.fstat(pack_fd).st_size
-                if pack_size < 32:
-                    self._invalidate(idx_fd, pack_fd)
-                    return False
-                pack_hdr = _pread_exact(pack_fd, 12, 0)
-                if pack_hdr is None or pack_hdr[:8] != _PACK_V2_MAGIC:
-                    self._invalidate(idx_fd, pack_fd)
-                    return False
-
-                self._packs.append(
-                    _OpenPackV2(
-                        idx_fd=idx_fd,
-                        pack_fd=pack_fd,
-                        idx_size=idx_size,
-                        pack_size=pack_size,
-                        total=total,
-                        fanout=fanout,
-                        idx_buf=idx_buf,
-                    )
-                )
-            except OSError:
-                self._invalidate(idx_fd, pack_fd)
+        for _mtime_ns, stem, _idx_path, idx_size in idx_entries:
+            pack_info = pack_stems.get(stem)
+            if pack_info is None or idx_size < 1072 or pack_info[1] < 32:
+                self._valid = False
                 return False
 
+        idx_entries.sort(key=lambda item: (-item[0], item[1]))
+        for _mtime_ns, stem, idx_path, idx_size in idx_entries:
+            pack_path, pack_size = pack_stems[stem]
+            self._packs.append(
+                _OpenPackV2(
+                    idx_path=idx_path,
+                    pack_path=pack_path,
+                    idx_size=idx_size,
+                    pack_size=pack_size,
+                )
+            )
         return True
 
     def _invalidate(self, idx_fd: int = -1, pack_fd: int = -1) -> None:
@@ -1454,18 +1621,37 @@ class _FastPackStore:
             return False, -1, -1
         if not self._valid:
             return False, -1, -1
-        for slot, pack in enumerate(self._packs):
+        packs = self._packs
+        n_packs = len(packs)
+        if n_packs == 0:
+            return True, -1, -1
+
+        mru = self._mru_slot
+        if 0 <= mru < n_packs:
+            ok, pack_off = packs[mru].find_offset(raw_oid)
+            if not ok:
+                self._invalidate()
+                return False, -1, -1
+            if pack_off >= 12:
+                return True, mru, pack_off
+        else:
+            mru = -1
+
+        for slot, pack in enumerate(packs):
+            if slot == mru:
+                continue
             ok, pack_off = pack.find_offset(raw_oid)
             if not ok:
                 self._invalidate()
                 return False, -1, -1
             if pack_off >= 12:
+                self._mru_slot = slot
                 return True, slot, pack_off
         return True, -1, -1
 
     def _inflate_pack_stream(
         self,
-        pack_fd: int,
+        pack: _OpenPackV2,
         pack_data_end: int,
         z_off: int,
         initial_tail: bytes,
@@ -1493,8 +1679,10 @@ class _FastPackStore:
                 pack_data_end - cur_off,
                 max(4096, min((expected_size - got) + 256, 32768)),
             )
-            more = _pread_exact(pack_fd, want, cur_off)
+            more = pack.read_slice(cur_off, want)
             if not more:
+                if pack.corrupt:
+                    self._invalidate()
                 return None
             cur_off += len(more)
             try:
@@ -1509,6 +1697,60 @@ class _FastPackStore:
         if got != expected_size:
             return None
         return b"".join(chunks)
+
+    def _stream_packed_commit_header(
+        self,
+        pack: _OpenPackV2,
+        pack_data_end: int,
+        z_off: int,
+        expected_size: int,
+    ) -> tuple[str, tuple[str, ...]] | None:
+        """Stream non-delta `OBJ_COMMIT` headers in 4 KiB chunks without inflating >256 KiB bodies."""
+        if z_off >= pack_data_end or expected_size < 46:
+            return None
+        dobj = zlib.decompressobj()
+        buf = bytearray()
+        cur_off = z_off
+        pending = b""
+
+        while len(buf) < _MAX_COMMIT_HEADER_STREAM_BYTES:
+            if pending:
+                feed = pending
+                pending = b""
+            else:
+                if cur_off >= pack_data_end:
+                    return None
+                step = min(_COMMIT_STREAM_CHUNK_BYTES, pack_data_end - cur_off)
+                chunk = pack.read_slice(cur_off, step)
+                if not chunk:
+                    if pack.corrupt:
+                        self._invalidate()
+                    return None
+                cur_off += len(chunk)
+                feed = chunk
+
+            want = min(
+                _COMMIT_STREAM_CHUNK_BYTES,
+                _MAX_COMMIT_HEADER_STREAM_BYTES - len(buf),
+            )
+            try:
+                part = dobj.decompress(feed, want)
+            except zlib.error:
+                return None
+            if dobj.unconsumed_tail:
+                if not part:
+                    return None
+                pending = dobj.unconsumed_tail
+
+            buf.extend(part)
+            if dobj.eof:
+                if len(buf) != expected_size:
+                    return None
+                return _parse_commit_body_meta(bytes(buf), True)
+            if b"\nauthor " in buf or b"\n\n" in buf:
+                return _parse_commit_body_meta(bytes(buf), False)
+
+        return None
 
     def _read_entry_at(
         self,
@@ -1540,13 +1782,20 @@ class _FastPackStore:
                 base_result = hit
                 break
 
+            if not self._valid or cur_slot >= len(self._packs):
+                return None
             pack = self._packs[cur_slot]
+            if not pack.pack_opened and not pack.ensure_pack_open(cur_off):
+                self._invalidate()
+                return None
             pack_data_end = pack.pack_size - 20
             if cur_off < 12 or cur_off >= pack_data_end:
                 return None
             probe_len = min(2048, pack_data_end - cur_off)
-            probe = _pread_exact(pack.pack_fd, probe_len, cur_off)
+            probe = pack.read_slice(cur_off, probe_len)
             if probe is None:
+                if pack.corrupt:
+                    self._invalidate()
                 return None
 
             parsed = _decode_pack_entry_header(probe)
@@ -1558,7 +1807,7 @@ class _FastPackStore:
 
             if obj_type in (_OBJ_COMMIT, _OBJ_TREE, _OBJ_BLOB, _OBJ_TAG):
                 raw_body = self._inflate_pack_stream(
-                    pack.pack_fd,
+                    pack,
                     pack_data_end,
                     cur_off + pos,
                     probe[pos:],
@@ -1592,7 +1841,7 @@ class _FastPackStore:
                 if base_dist <= 0 or cur_off - base_dist < 12:
                     return None
                 delta_stream = self._inflate_pack_stream(
-                    pack.pack_fd,
+                    pack,
                     pack_data_end,
                     cur_off + pos,
                     probe[pos:],
@@ -1610,7 +1859,7 @@ class _FastPackStore:
             base_raw_oid = probe[pos : pos + 20]
             pos += 20
             delta_stream = self._inflate_pack_stream(
-                pack.pack_fd,
+                pack,
                 pack_data_end,
                 cur_off + pos,
                 probe[pos:],
@@ -1653,46 +1902,43 @@ class _FastPackStore:
         slot: int,
         pack_off: int,
     ) -> tuple[str, tuple[str, ...]] | None:
-        """Fast 512-byte header pread for non-delta `OBJ_COMMIT`; full delta fallback otherwise."""
+        """Stream 4 KiB header chunks for non-delta `OBJ_COMMIT`; delta fallback otherwise."""
         cached = self._obj_cache.get((slot, pack_off))
         if cached is not None:
             if cached[0] != _OBJ_COMMIT:
                 return None
             return _parse_commit_body_meta(cached[1], True)
 
+        if not self._valid or slot >= len(self._packs):
+            return None
         pack = self._packs[slot]
+        if not pack.pack_opened and not pack.ensure_pack_open(pack_off):
+            self._invalidate()
+            return None
         pack_data_end = pack.pack_size - 20
         if pack_off < 12 or pack_off >= pack_data_end:
             return None
-        probe_len = min(_PACK_COMMIT_HEADER_PROBE_BYTES, pack_data_end - pack_off)
-        probe = _pread_exact(pack.pack_fd, probe_len, pack_off)
+        probe_len = min(64, pack_data_end - pack_off)
+        probe = pack.read_slice(pack_off, probe_len)
         if probe is None:
+            if pack.corrupt:
+                self._invalidate()
             return None
 
         parsed = _decode_pack_entry_header(probe)
         if parsed is None:
             return None
         obj_type, size, pos = parsed
-        if size > _MAX_PACK_OBJECT_BYTES:
-            return None
 
         if obj_type == _OBJ_COMMIT:
-            try:
-                dobj = zlib.decompressobj()
-                prefix = dobj.decompress(probe[pos:], _LOOSE_HEADER_READ_BYTES)
-            except zlib.error:
-                return None
-            if dobj.unconsumed_tail and len(prefix) < _LOOSE_HEADER_READ_BYTES:
-                return None
-            if dobj.eof and len(prefix) != size:
-                return None
-            meta = _parse_commit_body_meta(prefix, dobj.eof)
-            if meta is not None:
-                return meta
-            if dobj.eof:
-                return None
+            return self._stream_packed_commit_header(
+                pack, pack_data_end, pack_off + pos, size
+            )
 
-        elif obj_type not in (_OBJ_OFS_DELTA, _OBJ_REF_DELTA):
+        if size > _MAX_PACK_OBJECT_BYTES or obj_type not in (
+            _OBJ_OFS_DELTA,
+            _OBJ_REF_DELTA,
+        ):
             return None
 
         full = self._read_entry_at(slot, pack_off)
@@ -1716,7 +1962,7 @@ class _FastPackStore:
         self,
         oid: str,
     ) -> tuple[int, tuple[str, tuple[str, ...]] | bytes] | None:
-        """Read a packed commit header (512 B fast path) or packed annotated tag body."""
+        """Read a packed commit header (4 KiB streaming path) or packed annotated tag body."""
         if len(oid) != 40:
             return None
         try:
@@ -1736,24 +1982,34 @@ class _FastPackStore:
                 return (_OBJ_TAG, cached[1])
             return None
 
+        if not self._valid or slot >= len(self._packs):
+            return None
         pack = self._packs[slot]
+        if not pack.pack_opened and not pack.ensure_pack_open(pack_off):
+            self._invalidate()
+            return None
         pack_data_end = pack.pack_size - 20
         if pack_off < 12 or pack_off >= pack_data_end:
             return None
-        probe_len = min(_PACK_COMMIT_HEADER_PROBE_BYTES, pack_data_end - pack_off)
-        probe = _pread_exact(pack.pack_fd, probe_len, pack_off)
+        probe_len = min(64, pack_data_end - pack_off)
+        probe = pack.read_slice(pack_off, probe_len)
         if probe is None:
+            if pack.corrupt:
+                self._invalidate()
             return None
         parsed = _decode_pack_entry_header(probe)
         if parsed is None:
             return None
         obj_type, size, pos = parsed
-        if size > _MAX_PACK_OBJECT_BYTES:
-            return None
 
         if obj_type == _OBJ_COMMIT:
-            meta = self._read_commit_meta_at(slot, pack_off)
+            meta = self._stream_packed_commit_header(
+                pack, pack_data_end, pack_off + pos, size
+            )
             return (_OBJ_COMMIT, meta) if meta is not None else None
+
+        if size > _MAX_PACK_OBJECT_BYTES:
+            return None
 
         if obj_type in (_OBJ_TAG, _OBJ_OFS_DELTA, _OBJ_REF_DELTA):
             full = self._read_entry_at(slot, pack_off)
@@ -1999,7 +2255,8 @@ def _peel_oid_to_commit(
         body = data[nul + 1 :]
 
         if hdr.startswith(b"commit ") and hdr[7:].isdigit():
-            if int(hdr[7:]) > _MAX_PACK_OBJECT_BYTES:
+            expected_len = int(hdr[7:])
+            if dobj.eof and len(body) != expected_len:
                 return None
             meta = _parse_commit_body_meta(body, dobj.eof)
             if meta is None and not dobj.eof:

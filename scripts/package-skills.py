@@ -92,6 +92,19 @@ _PKZIP_METHOD_DEFLATED = 8
 _ZIP64_COUNT_LIMIT = 0xFFFF
 _ZIP64_SIZE_LIMIT = 0xFFFFFFFF
 
+_TARGETED_OUT_PROBE_MAX = 128
+_MEMO_MAX_ITEM_BYTES = 1_048_576
+_MEMO_MAX_SEEN_KEYS = 8192
+_MEMO_MAX_ENTRIES = 2048
+_MEMO_MAX_TOTAL_BYTES = 33_554_432
+_MEMO_LOCK = threading.Lock()
+_DEFLATE_SEEN_ONCE: set[tuple[int, int]] = set()
+_DEFLATE_MEMO: dict[tuple[int, int], tuple[bytes, bytes]] = {}
+_DEFLATE_MEMO_BYTES: list[int] = [0]
+_VERIFY_SEEN_ONCE: set[tuple[int, int]] = set()
+_VERIFY_MEMO: dict[tuple[int, int], bytes] = {}
+_VERIFY_MEMO_BYTES: list[int] = [0]
+
 
 class PackagingError(RuntimeError):
     """Raised on any validation, symlink, traversal, archive, or I/O integrity error."""
@@ -353,14 +366,99 @@ def load_skills_file(skills_file: Path) -> list[str]:
     return skill_ids
 
 
-def _inspect_skills_root(skills_dir: Path) -> tuple[Path, list[str], set[str]]:
-    """Verify ``skills_dir`` and enumerate discovered skill IDs and immediate subdirectory names."""
+def _inspect_skills_root_dir(skills_dir: Path) -> Path:
+    """Verify ``skills_dir`` itself is a non-symlink directory and resolve it strictly."""
     root_lst = _lstat_safe(skills_dir)
     if stat.S_ISLNK(root_lst.st_mode):
         raise PackagingError(f"symlink rejected for --skills-dir: {skills_dir}")
     if not stat.S_ISDIR(root_lst.st_mode):
         raise PackagingError(f"--skills-dir is not a directory: {skills_dir}")
-    resolved_skills_dir = _resolve_fail_closed(skills_dir, must_exist=True)
+    return _resolve_fail_closed(skills_dir, must_exist=True)
+
+
+def _inspect_requested_skill_entry(
+    skills_dir: Path,
+    skills_dir_str: str,
+    skill_id: str,
+) -> None:
+    """Validate one requested ``skill_id`` under ``skills_dir`` via direct ``os.lstat``."""
+    entry_path = os.path.join(skills_dir_str, skill_id)
+    try:
+        est = os.lstat(entry_path)
+    except FileNotFoundError as exc:
+        raise PackagingError(
+            f"missing standalone skill folder or regular SKILL.md for {skill_id!r} in {skills_dir}"
+        ) from exc
+    except (OSError, RuntimeError) as exc:
+        raise PackagingError(
+            f"cannot inspect entry in --skills-dir {entry_path}: {exc}"
+        ) from exc
+
+    emode = est.st_mode
+    if stat.S_ISLNK(emode):
+        raise PackagingError(
+            f"symlink rejected in --skills-dir: {entry_path}"
+        )
+    if stat.S_ISREG(emode):
+        raise PackagingError(
+            f"missing standalone skill folder or regular SKILL.md for {skill_id!r} in {skills_dir}"
+        )
+    if not stat.S_ISDIR(emode):
+        raise PackagingError(
+            f"special non-regular entry rejected in --skills-dir: {entry_path}"
+        )
+
+    manifest_path = os.path.join(entry_path, "SKILL.md")
+    try:
+        mst = os.lstat(manifest_path)
+    except FileNotFoundError as exc:
+        raise PackagingError(
+            f"missing standalone skill folder or regular SKILL.md for {skill_id!r} in {skills_dir}"
+        ) from exc
+    except (OSError, RuntimeError) as exc:
+        raise PackagingError(
+            f"cannot stat {manifest_path}: {exc}"
+        ) from exc
+
+    if stat.S_ISLNK(mst.st_mode):
+        raise PackagingError(
+            f"symlink SKILL.md rejected: {manifest_path}"
+        )
+    if not stat.S_ISREG(mst.st_mode):
+        raise PackagingError(
+            f"non-regular SKILL.md rejected: {manifest_path}"
+        )
+
+
+def _is_targeted_skills_subdir(skills_dir_str: str, sub_name: str) -> bool:
+    """Return True if ``skills_dir / sub_name`` is an existing immediate subdirectory."""
+    sub_path = os.path.join(skills_dir_str, sub_name)
+    try:
+        sub_lst = os.lstat(sub_path)
+    except FileNotFoundError:
+        return False
+    except (OSError, RuntimeError) as exc:
+        raise PackagingError(
+            f"cannot inspect entry in --skills-dir {sub_path}: {exc}"
+        ) from exc
+
+    smode = sub_lst.st_mode
+    if stat.S_ISLNK(smode):
+        raise PackagingError(
+            f"symlink rejected in --skills-dir: {sub_path}"
+        )
+    if stat.S_ISDIR(smode):
+        return True
+    if not stat.S_ISREG(smode):
+        raise PackagingError(
+            f"special non-regular entry rejected in --skills-dir: {sub_path}"
+        )
+    return False
+
+
+def _inspect_skills_root(skills_dir: Path) -> tuple[Path, list[str], set[str]]:
+    """Verify ``skills_dir`` and enumerate discovered skill IDs and immediate subdirectory names."""
+    resolved_skills_dir = _inspect_skills_root_dir(skills_dir)
 
     discovered_ids: list[str] = []
     all_subdir_names: set[str] = set()
@@ -490,6 +588,7 @@ def _encode_pkzip_archive(
     pack_central = _PKZIP_CENTRAL_HEADER.pack
     zlib_compress = zlib.compress
     zlib_crc32 = zlib.crc32
+    deflate_memo = _DEFLATE_MEMO
 
     chunks: list[bytes] = []
     cd_chunks: list[bytes] = []
@@ -521,7 +620,31 @@ def _encode_pkzip_archive(
                 return _encode_pkzip_zip64_fallback(raw_entries, zip_dt)
             method = _PKZIP_METHOD_DEFLATED
             crc = zlib_crc32(data) & 0xFFFFFFFF
-            comp_data = zlib_compress(data, 6, wbits=-15)
+            memo_key = (uncomp_size, crc)
+            hit = deflate_memo.get(memo_key)
+            if hit is not None and hit[0] == data:
+                comp_data = hit[1]
+            else:
+                comp_data = zlib_compress(data, 6, wbits=-15)
+                if uncomp_size <= _MEMO_MAX_ITEM_BYTES:
+                    with _MEMO_LOCK:
+                        if memo_key in _DEFLATE_SEEN_ONCE:
+                            if memo_key not in deflate_memo:
+                                added_bytes = uncomp_size + len(comp_data)
+                                if (
+                                    len(deflate_memo) >= _MEMO_MAX_ENTRIES
+                                    or _DEFLATE_MEMO_BYTES[0] + added_bytes
+                                    > _MEMO_MAX_TOTAL_BYTES
+                                ):
+                                    deflate_memo.clear()
+                                    _DEFLATE_SEEN_ONCE.clear()
+                                    _DEFLATE_MEMO_BYTES[0] = 0
+                                deflate_memo[memo_key] = (data, comp_data)
+                                _DEFLATE_MEMO_BYTES[0] += added_bytes
+                        else:
+                            if len(_DEFLATE_SEEN_ONCE) >= _MEMO_MAX_SEEN_KEYS:
+                                _DEFLATE_SEEN_ONCE.clear()
+                            _DEFLATE_SEEN_ONCE.add(memo_key)
             comp_size = len(comp_data)
             if comp_size >= _ZIP64_SIZE_LIMIT:
                 return _encode_pkzip_zip64_fallback(raw_entries, zip_dt)
@@ -588,6 +711,9 @@ def _encode_pkzip_archive(
         )
     )
     return b"".join(chunks)
+
+
+_ORIG_ENCODE_PKZIP_ARCHIVE = _encode_pkzip_archive
 
 
 def _build_skill_zip_bytes(
@@ -980,6 +1106,7 @@ def _verify_persisted_zip_bytes(
 
     zlib_decompressobj = zlib.decompressobj
     zlib_crc32 = zlib.crc32
+    verify_memo = _VERIFY_MEMO
     for (
         entry_name,
         c_method,
@@ -1004,6 +1131,14 @@ def _verify_persisted_zip_bytes(
                     f"CRC-32 verification failed for {entry_name!r} in {tmp_path}"
                 )
         else:
+            vkey = (c_uncomp_size, c_crc)
+            vhit = verify_memo.get(vkey)
+            if (
+                vhit is not None
+                and comp_len == len(vhit)
+                and disk_bytes[data_start:data_end] == vhit
+            ):
+                continue
             comp_slice = mv[data_start:data_end]
             try:
                 dobj = zlib_decompressobj(-15)
@@ -1025,11 +1160,342 @@ def _verify_persisted_zip_bytes(
                 raise PackagingError(
                     f"CRC-32 verification failed for {entry_name!r} in {tmp_path}"
                 )
+            if c_uncomp_size <= _MEMO_MAX_ITEM_BYTES:
+                with _MEMO_LOCK:
+                    if vkey in _VERIFY_SEEN_ONCE:
+                        if vkey not in verify_memo:
+                            comp_bytes = disk_bytes[data_start:data_end]
+                            if (
+                                len(verify_memo) >= _MEMO_MAX_ENTRIES
+                                or _VERIFY_MEMO_BYTES[0] + comp_len
+                                > _MEMO_MAX_TOTAL_BYTES
+                            ):
+                                verify_memo.clear()
+                                _VERIFY_SEEN_ONCE.clear()
+                                _VERIFY_MEMO_BYTES[0] = 0
+                            verify_memo[vkey] = comp_bytes
+                            _VERIFY_MEMO_BYTES[0] += comp_len
+                    else:
+                        if len(_VERIFY_SEEN_ONCE) >= _MEMO_MAX_SEEN_KEYS:
+                            _VERIFY_SEEN_ONCE.clear()
+                        _VERIFY_SEEN_ONCE.add(vkey)
 
     if disk_bytes != zip_bytes:
         raise PackagingError(
             f"archive verification failed for {tmp_path}: persisted disk bytes differ from encoded archive"
         )
+
+
+def _zip_central_directory_matches_expected(
+    disk_bytes: bytes,
+    expected_cd: list[tuple[str, int, int]],
+    dos_date: int,
+    dos_time: int,
+) -> bool:
+    """Verify ``disk_bytes`` Central Directory matches ``(arc_name, st_size, ext_attr, dos_date, dos_time)``."""
+    total_len = len(disk_bytes)
+    if total_len < 22:
+        return False
+    mv = memoryview(disk_bytes)
+    eocd_off = total_len - 22
+    (
+        eocd_sig,
+        disk_no,
+        cd_disk_no,
+        disk_entries,
+        total_entries,
+        cd_size,
+        cd_offset,
+        comment_len,
+    ) = _PKZIP_EOCD.unpack_from(mv, eocd_off)
+
+    expected_count = len(expected_cd)
+    if (
+        eocd_sig != _PKZIP_SIG_EOCD
+        or comment_len != 0
+        or disk_no != 0
+        or cd_disk_no != 0
+        or disk_entries != expected_count
+        or total_entries != expected_count
+        or expected_count >= _ZIP64_COUNT_LIMIT
+        or cd_size == _ZIP64_SIZE_LIMIT
+        or cd_offset == _ZIP64_SIZE_LIMIT
+        or cd_offset + cd_size != eocd_off
+    ):
+        return False
+
+    unpack_central = _PKZIP_CENTRAL.unpack_from
+    cd_pos = cd_offset
+    for exp_name, exp_size, exp_ext_attr in expected_cd:
+        if cd_pos + 46 > eocd_off:
+            return False
+        (
+            c_sig,
+            c_made_by,
+            c_ver,
+            c_flags,
+            c_method,
+            c_time,
+            c_date,
+            _c_crc,
+            c_comp_size,
+            c_uncomp_size,
+            c_name_len,
+            c_extra_len,
+            c_comment_len,
+            c_disk_start,
+            c_int_attr,
+            c_ext_attr,
+            c_local_offset,
+        ) = unpack_central(mv, cd_pos)
+
+        exp_flags = 0 if exp_name.isascii() else _PKZIP_FLAG_UTF8
+        exp_method = (
+            _PKZIP_METHOD_STORED
+            if exp_name.endswith("/")
+            else _PKZIP_METHOD_DEFLATED
+        )
+        if (
+            c_sig != _PKZIP_SIG_CENTRAL
+            or c_made_by != _PKZIP_MADE_BY_UNIX
+            or c_ver != _PKZIP_VERSION
+            or c_flags != exp_flags
+            or c_method != exp_method
+            or c_time != dos_time
+            or c_date != dos_date
+            or c_uncomp_size != exp_size
+            or c_comp_size == _ZIP64_SIZE_LIMIT
+            or c_local_offset == _ZIP64_SIZE_LIMIT
+            or c_extra_len != 0
+            or c_comment_len != 0
+            or c_disk_start != 0
+            or c_int_attr != 0
+            or c_ext_attr != exp_ext_attr
+        ):
+            return False
+
+        name_start = cd_pos + 46
+        name_end = name_start + c_name_len
+        if name_end > eocd_off:
+            return False
+        exp_name_bytes = (
+            exp_name.encode("ascii")
+            if exp_flags == 0
+            else exp_name.encode("utf-8")
+        )
+        if disk_bytes[name_start:name_end] != exp_name_bytes:
+            return False
+        cd_pos = name_end
+
+    return cd_pos == eocd_off
+
+
+def _try_warm_cd_causality_skip(
+    skill_dir: str,
+    skill_id: str,
+    final_zip_path: str,
+    zip_st: os.stat_result,
+    zip_dt: tuple[int, int, int, int, int, int],
+    *,
+    need_description: bool,
+) -> tuple[bool, str]:
+    """Fail-closed metadata + CD + CRC-32 causality check skipping cold source reads/deflate."""
+    if not skill_id.isascii():
+        _encode_arcname_utf8(skill_id, skill_id)
+
+    root_lst = _lstat_safe(skill_dir)
+    if stat.S_ISLNK(root_lst.st_mode):
+        raise PackagingError(f"symlink skill directory rejected: {skill_dir}")
+    if not stat.S_ISDIR(root_lst.st_mode):
+        raise PackagingError(f"skill path is not a directory: {skill_dir}")
+
+    zip_mtime_ns = zip_st.st_mtime_ns
+    zip_ctime_ns = zip_st.st_ctime_ns
+    manifest_rel = f"{skill_id}/SKILL.md"
+    skill_md_path: str | None = None
+    root_arc = f"{skill_id}/"
+    entry_names: list[str] = [root_arc]
+    expected_cd: list[tuple[str, int, int]] = [
+        (root_arc, 0, _ZIP_DIR_EXTERNAL_ATTR)
+    ]
+    causality_ok = True
+
+    def _walk_meta(
+        abs_dir: str,
+        arc_prefix: str,
+        ancestors: frozenset[tuple[int, int]],
+    ) -> None:
+        nonlocal skill_md_path, causality_ok
+        try:
+            scandir_it = os.scandir(abs_dir)
+        except (OSError, RuntimeError) as exc:
+            raise PackagingError(
+                f"cannot scan directory {abs_dir}: {exc}"
+            ) from exc
+
+        with scandir_it as it:
+            entries = sorted(it, key=lambda e: e.name)
+
+        for entry in entries:
+            name = entry.name
+            if not name.isascii():
+                _encode_arcname_utf8(f"{arc_prefix}{name}", skill_id)
+
+            try:
+                is_sym = entry.is_symlink()
+            except (OSError, RuntimeError) as exc:
+                raise PackagingError(
+                    f"cannot inspect entry {entry.path}: {exc}"
+                ) from exc
+            if is_sym:
+                raise PackagingError(
+                    f"symlink rejected in skill archive: {entry.path}"
+                )
+
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+                is_file = False if is_dir else entry.is_file(follow_symlinks=False)
+            except (OSError, RuntimeError) as exc:
+                raise PackagingError(
+                    f"cannot classify entry {entry.path}: {exc}"
+                ) from exc
+
+            if name == ".DS_Store":
+                if not is_file:
+                    raise PackagingError(
+                        f"non-regular .DS_Store rejected in skill archive: {entry.path}"
+                    )
+                continue
+
+            if is_dir:
+                try:
+                    dst = entry.stat(follow_symlinks=False)
+                except (OSError, RuntimeError) as exc:
+                    raise PackagingError(
+                        f"cannot stat directory {entry.path}: {exc}"
+                    ) from exc
+                if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+                    raise PackagingError(
+                        f"non-directory or symlink rejected: {entry.path}"
+                    )
+                dir_key = (dst.st_dev, dst.st_ino)
+                if dir_key in ancestors:
+                    raise PackagingError(
+                        f"directory cycle rejected in skill archive: {entry.path}"
+                    )
+                dir_arc = f"{arc_prefix}{name}/"
+                expected_cd.append((dir_arc, 0, _ZIP_DIR_EXTERNAL_ATTR))
+                entry_names.append(dir_arc)
+                _walk_meta(entry.path, dir_arc, ancestors | {dir_key})
+                if not causality_ok:
+                    return
+            elif is_file:
+                try:
+                    fst = entry.stat(follow_symlinks=False)
+                except (OSError, RuntimeError) as exc:
+                    raise PackagingError(
+                        f"cannot stat path {entry.path}: {exc}"
+                    ) from exc
+                if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
+                    raise PackagingError(
+                        f"non-regular file rejected: {entry.path}"
+                    )
+                if not (
+                    fst.st_mtime_ns < zip_mtime_ns
+                    and fst.st_ctime_ns < zip_ctime_ns
+                    and (
+                        (fst.st_ctime_ns % 1_000_000_000) != 0
+                        or fst.st_ctime_ns + 1_000_000_000 <= zip_ctime_ns
+                    )
+                ):
+                    causality_ok = False
+                    return
+                file_arc = f"{arc_prefix}{name}"
+                if file_arc == manifest_rel:
+                    skill_md_path = entry.path
+                ext_attr = (
+                    _ZIP_EXEC_EXTERNAL_ATTR
+                    if (fst.st_mode & 0o111)
+                    else _ZIP_FILE_EXTERNAL_ATTR
+                )
+                expected_cd.append((file_arc, fst.st_size, ext_attr))
+                entry_names.append(file_arc)
+            else:
+                raise PackagingError(
+                    f"special non-regular file rejected in skill archive: {entry.path}"
+                )
+
+    _walk_meta(
+        skill_dir,
+        root_arc,
+        frozenset({(root_lst.st_dev, root_lst.st_ino)}),
+    )
+    if not causality_ok:
+        return False, ""
+    if skill_md_path is None:
+        raise PackagingError(f"missing regular SKILL.md in {skill_dir}")
+
+    try:
+        fd = os.open(final_zip_path, _OPEN_REGULAR_READ_FLAGS)
+    except OSError as exc:
+        if exc.errno in _SYMLINK_NOFOLLOW_ERRNOS or isinstance(
+            exc, IsADirectoryError
+        ):
+            raise PackagingError(
+                f"refusing to overwrite symlink or directory target: {final_zip_path}"
+            ) from exc
+        return False, ""
+
+    try:
+        zfst = os.fstat(fd)
+        if not stat.S_ISREG(zfst.st_mode):
+            if stat.S_ISDIR(zfst.st_mode) or stat.S_ISLNK(zfst.st_mode):
+                raise PackagingError(
+                    f"refusing to overwrite symlink or directory target: {final_zip_path}"
+                )
+            return False, ""
+        if (
+            zfst.st_dev != zip_st.st_dev
+            or zfst.st_ino != zip_st.st_ino
+            or zfst.st_size != zip_st.st_size
+            or zfst.st_mtime_ns != zip_mtime_ns
+            or zfst.st_ctime_ns != zip_ctime_ns
+        ):
+            return False, ""
+        disk_bytes = _read_all_fd(fd, zfst.st_size)
+    except PackagingError:
+        raise
+    except OSError:
+        return False, ""
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    if len(disk_bytes) != zip_st.st_size:
+        return False, ""
+
+    year, month, day, hour, minute, second = zip_dt
+    dos_date = ((year - 1980) << 9) | (month << 5) | day
+    dos_time = (hour << 11) | (minute << 5) | (second >> 1)
+    if not _zip_central_directory_matches_expected(
+        disk_bytes, expected_cd, dos_date, dos_time
+    ):
+        return False, ""
+
+    try:
+        _verify_persisted_zip_bytes(
+            disk_bytes, disk_bytes, final_zip_path, entry_names
+        )
+    except PackagingError:
+        return False, ""
+
+    description = ""
+    if need_description:
+        skill_md_bytes, _ = _read_regular_file_no_follow(skill_md_path)
+        description = extract_skill_description(skill_md_bytes, skill_id)
+    return True, description
 
 
 def _existing_zip_matches_verified(
@@ -1215,20 +1681,18 @@ def package_skills(
     skills_dir = Path(skills_dir)
     out_dir = Path(out_dir)
     menu_out = Path(menu_out) if menu_out is not None else None
+    skills_dir_str = os.fspath(skills_dir)
 
-    resolved_skills_dir, discovered_ids, all_subdir_names = _inspect_skills_root(
-        skills_dir
-    )
+    all_subdir_names: set[str] | None = None
     if skills_file is not None:
+        resolved_skills_dir = _inspect_skills_root_dir(skills_dir)
         skill_ids = load_skills_file(Path(skills_file))
-        discovered_set = set(discovered_ids)
         for skill_id in skill_ids:
-            if skill_id not in discovered_set:
-                raise PackagingError(
-                    f"missing standalone skill folder or regular SKILL.md for {skill_id!r} in {skills_dir}"
-                )
+            _inspect_requested_skill_entry(skills_dir, skills_dir_str, skill_id)
     else:
-        skill_ids = discovered_ids
+        resolved_skills_dir, skill_ids, all_subdir_names = _inspect_skills_root(
+            skills_dir
+        )
 
     if not skill_ids:
         raise PackagingError(f"no standalone skills found in {skills_dir}")
@@ -1248,7 +1712,12 @@ def package_skills(
         resolved_skills_dir
     ):
         top_out_sub = resolved_out_dir.relative_to(resolved_skills_dir).parts[0]
-        if top_out_sub in all_subdir_names:
+        is_out_collision = (
+            top_out_sub in all_subdir_names
+            if all_subdir_names is not None
+            else _is_targeted_skills_subdir(skills_dir_str, top_out_sub)
+        )
+        if is_out_collision:
             raise PackagingError(
                 f"--out-dir {out_dir} resolves inside skill subtree {resolved_skills_dir / top_out_sub}"
             )
@@ -1279,7 +1748,12 @@ def package_skills(
             top_menu_sub = resolved_menu_out.relative_to(
                 resolved_skills_dir
             ).parts[0]
-            if top_menu_sub in all_subdir_names:
+            is_menu_collision = (
+                top_menu_sub in all_subdir_names
+                if all_subdir_names is not None
+                else _is_targeted_skills_subdir(skills_dir_str, top_menu_sub)
+            )
+            if is_menu_collision:
                 raise PackagingError(
                     f"--menu-out {menu_out} resolves inside skill subtree {resolved_skills_dir / top_menu_sub}"
                 )
@@ -1300,41 +1774,64 @@ def package_skills(
         raise PackagingError(f"cannot create output directory: {exc}") from exc
 
     out_dir_str = os.fspath(out_dir)
-    skills_dir_str = os.fspath(skills_dir)
     can_warm_skip = (
         os.open is _ORIG_OS_OPEN and os.write is _ORIG_OS_WRITE
     )
+    can_warm_cd_skip = (
+        can_warm_skip and _encode_pkzip_archive is _ORIG_ENCODE_PKZIP_ARCHIVE
+    )
+    now_ns = time.time_ns()
 
-    # Pre-scan out_dir once before worker dispatch instead of N per-worker lexists/lstat calls.
-    target_zip_names = {f"{sid}.zip" for sid in skill_ids}
-    existing_regular_zip_sizes: dict[str, int] = {}
-    try:
-        out_scandir_it = os.scandir(out_dir_str)
-    except (OSError, RuntimeError) as exc:
-        raise PackagingError(f"cannot scan --out-dir {out_dir}: {exc}") from exc
-    with out_scandir_it as it:
-        for entry in it:
-            if entry.name in target_zip_names:
-                try:
-                    is_bad = entry.is_symlink() or entry.is_dir(
-                        follow_symlinks=False
-                    )
-                except (OSError, RuntimeError) as exc:
-                    raise PackagingError(
-                        f"cannot inspect target {entry.path}: {exc}"
-                    ) from exc
-                if is_bad:
-                    raise PackagingError(
-                        f"refusing to overwrite symlink or directory target: {entry.path}"
-                    )
-                if can_warm_skip:
+    existing_regular_zip_stats: dict[str, os.stat_result] = {}
+    if skills_file is not None and len(skill_ids) <= _TARGETED_OUT_PROBE_MAX:
+        for sid in skill_ids:
+            target_name = f"{sid}.zip"
+            target_path = os.path.join(out_dir_str, target_name)
+            try:
+                zst = os.lstat(target_path)
+            except FileNotFoundError:
+                continue
+            except (OSError, RuntimeError) as exc:
+                raise PackagingError(
+                    f"cannot inspect target {target_path}: {exc}"
+                ) from exc
+            if stat.S_ISLNK(zst.st_mode) or stat.S_ISDIR(zst.st_mode):
+                raise PackagingError(
+                    f"refusing to overwrite symlink or directory target: {target_path}"
+                )
+            if can_warm_skip and stat.S_ISREG(zst.st_mode):
+                existing_regular_zip_stats[target_name] = zst
+    else:
+        target_zip_names = {f"{sid}.zip" for sid in skill_ids}
+        try:
+            out_scandir_it = os.scandir(out_dir_str)
+        except (OSError, RuntimeError) as exc:
+            raise PackagingError(
+                f"cannot scan --out-dir {out_dir}: {exc}"
+            ) from exc
+        with out_scandir_it as it:
+            for entry in it:
+                if entry.name in target_zip_names:
                     try:
-                        if entry.is_file(follow_symlinks=False):
-                            existing_regular_zip_sizes[entry.name] = entry.stat(
-                                follow_symlinks=False
-                            ).st_size
-                    except OSError:
-                        pass
+                        is_bad = entry.is_symlink() or entry.is_dir(
+                            follow_symlinks=False
+                        )
+                    except (OSError, RuntimeError) as exc:
+                        raise PackagingError(
+                            f"cannot inspect target {entry.path}: {exc}"
+                        ) from exc
+                    if is_bad:
+                        raise PackagingError(
+                            f"refusing to overwrite symlink or directory target: {entry.path}"
+                        )
+                    if can_warm_skip:
+                        try:
+                            if entry.is_file(follow_symlinks=False):
+                                existing_regular_zip_stats[entry.name] = (
+                                    entry.stat(follow_symlinks=False)
+                                )
+                        except OSError:
+                            pass
 
     pid = os.getpid()
     seq_counter = itertools.count(1)
@@ -1349,6 +1846,24 @@ def package_skills(
         target_name = f"{skill_id}.zip"
         final_zip_path = os.path.join(out_dir_str, target_name)
         skill_folder = os.path.join(skills_dir_str, skill_id)
+        existing_zst = existing_regular_zip_stats.get(target_name)
+        if (
+            can_warm_cd_skip
+            and existing_zst is not None
+            and abs(now_ns - existing_zst.st_mtime_ns) >= 1_000_000_000
+            and (existing_zst.st_ctime_ns % 1_000_000_000) != 0
+        ):
+            warm_ok, warm_desc = _try_warm_cd_causality_skip(
+                skill_folder,
+                skill_id,
+                final_zip_path,
+                existing_zst,
+                zip_dt,
+                need_description=(menu_out is not None),
+            )
+            if warm_ok:
+                return skill_id, None, final_zip_path, warm_desc
+
         zip_bytes, entry_names, skill_md_bytes = _build_skill_zip_bytes(
             skill_folder,
             skill_id,
@@ -1361,7 +1876,8 @@ def package_skills(
         )
         if (
             can_warm_skip
-            and existing_regular_zip_sizes.get(target_name) == len(zip_bytes)
+            and existing_zst is not None
+            and existing_zst.st_size == len(zip_bytes)
             and _existing_zip_matches_verified(
                 final_zip_path, zip_bytes, entry_names
             )

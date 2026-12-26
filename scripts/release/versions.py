@@ -282,6 +282,54 @@ def _is_plain_json_str(value: str) -> bool:
     return True
 
 
+def _has_noncanonical_spacing(buf: bytes) -> bool:
+    return (
+        b" \n" in buf
+        or b" ,\n" in buf
+        or b":\n" in buf
+        or b":  " in buf
+        or b'":"' in buf
+        or b'":[' in buf
+        or b'":{' in buf
+        or b'\n "' in buf
+        or b'\n   "' in buf
+        or b'\n     "' in buf
+        or b'["' in buf
+        or b'{"' in buf
+    )
+
+
+def _verify_top_level_metadata_lines(
+    target_buf: bytes,
+    data: dict,
+    skip_key: str,
+) -> bool:
+    """Verify scalar and small top-level metadata entries outside `skip_key` match `target_buf`."""
+    for key, val in data.items():
+        if type(key) is not str or not _is_plain_json_str(key):
+            return False
+        key_prefix = b'\n  "' + key.encode("utf-8") + b'": '
+        if key_prefix not in target_buf:
+            return False
+        if key == skip_key:
+            continue
+        if (
+            val is None
+            or isinstance(val, (bool, int, float))
+            or (type(val) is str and len(val) <= 4096)
+        ):
+            val_b = json.dumps(val, ensure_ascii=False).encode("utf-8")
+            if b"\\" in val_b:
+                return False
+            line_b = key_prefix + val_b
+            if (
+                line_b + b",\n" not in target_buf
+                and line_b + b"\n}" not in target_buf
+            ):
+                return False
+    return True
+
+
 def _try_surgical_splice(
     raw: bytes,
     data: dict,
@@ -310,18 +358,15 @@ def _try_surgical_splice(
         and b"\r" not in raw
         and b"\t" not in raw
         and b"\\" not in raw
-        and b" \n" not in raw
-        and b" ,\n" not in raw
-        and b":\n" not in raw
-        and b":  " not in raw
-        and b'":"' not in raw
-        and b'":[' not in raw
-        and b'":{' not in raw
-        and b'\n "' not in raw
-        and b'\n   "' not in raw
-        and b'\n     "' not in raw
-        and b'["' not in raw
-        and b'{"' not in raw
+    ):
+        return None
+
+    raw_len = len(raw)
+    if raw_len <= 65536:
+        if _has_noncanonical_spacing(raw):
+            return None
+    elif _has_noncanonical_spacing(raw[:4096]) or _has_noncanonical_spacing(
+        raw[-4096:]
     ):
         return None
 
@@ -331,21 +376,33 @@ def _try_surgical_splice(
         return None
     leaf_key_b = leaf_key.encode("utf-8")
     leaf_indent = b"  " * n_keys
+    first_hdr = -1
 
     if n_keys == 1:
         sec_start = 1
-        sec_end = len(raw) - 2
+        sec_end = raw_len - 2
     elif keys[0] != "*":
         k0_b = keys[0].encode("utf-8")
         open_ch = b"[" if keys[1] == "*" else b"{"
         close_seq = b"\n  ]" if keys[1] == "*" else b"\n  }"
         hdr = b'\n  "' + k0_b + b'": ' + open_ch + b"\n"
         first_hdr = raw.find(hdr)
-        if first_hdr < 0 or raw.find(hdr, first_hdr + 1) >= 0:
+        if first_hdr < 0 or raw.find(hdr, 0, first_hdr) >= 0:
             return None
         sec_start = first_hdr + len(hdr) - 1
-        sec_end = raw.find(close_seq, sec_start + 1)
-        if sec_end < 0:
+        cand_end = raw_len - 2 - len(close_seq)
+        if (
+            data
+            and tuple(data)[-1] == keys[0]
+            and cand_end > sec_start
+            and raw[cand_end : raw_len - 2] == close_seq
+        ):
+            sec_end = cand_end
+        else:
+            sec_end = raw.find(close_seq, sec_start + 1)
+            if sec_end < 0:
+                return None
+        if raw.find(hdr, sec_end) >= 0:
             return None
     else:
         return None
@@ -353,48 +410,108 @@ def _try_surgical_splice(
     scan_end = sec_end + 1
     field_prefix = b"\n" + leaf_indent + b'"' + leaf_key_b + b'": '
     old_token = field_prefix + b'"' + old_ver.encode("utf-8") + b'"'
-    c_match = raw.count(old_token + b",\n", sec_start, scan_end)
-    if c_match != slot_count:
-        c_match += raw.count(old_token + b"\n", sec_start, scan_end)
+    new_token = field_prefix + b'"' + new_ver.encode("utf-8") + b'"'
+
+    if slot_count == 1:
+        pos1 = raw.find(field_prefix, sec_start, scan_end)
+        if (
+            pos1 < 0
+            or raw.find(field_prefix, pos1 + len(field_prefix), scan_end) >= 0
+        ):
+            return None
+        tok_end = pos1 + len(old_token)
+        if raw[pos1:tok_end] != old_token:
+            return None
+        after_two = raw[tok_end : tok_end + 2]
+        if not (after_two == b",\n" or after_two.startswith(b"\n")):
+            return None
+        spliced = raw[:pos1] + new_token + raw[tok_end:]
+    else:
+        p0 = raw.find(old_token, sec_start, scan_end)
+        if p0 < 0:
+            return None
+        old_tok_len = len(old_token)
+        if raw[p0 + old_tok_len : p0 + old_tok_len + 2] == b",\n":
+            c_match = raw.count(old_token + b",\n", sec_start, scan_end)
+            if c_match != slot_count:
+                c_match += raw.count(old_token + b"\n", sec_start, scan_end)
+        else:
+            c_match = raw.count(old_token + b"\n", sec_start, scan_end)
+            if c_match != slot_count:
+                c_match += raw.count(old_token + b",\n", sec_start, scan_end)
         if c_match != slot_count:
             return None
-    if raw.count(field_prefix, sec_start, scan_end) != slot_count:
+        if raw.count(field_prefix, sec_start, scan_end) != slot_count:
+            return None
+        if (
+            raw.find(old_token, 0, sec_start) < 0
+            and raw.find(old_token, scan_end) < 0
+        ):
+            spliced = raw.replace(old_token, new_token)
+        else:
+            spliced = (
+                raw[:sec_start]
+                + raw[sec_start:scan_end].replace(old_token, new_token)
+                + raw[scan_end:]
+            )
+
+    expected_spliced_len = raw_len + slot_count * (
+        len(new_token) - len(old_token)
+    )
+    if len(spliced) != expected_spliced_len:
         return None
 
-    new_token = field_prefix + b'"' + new_ver.encode("utf-8") + b'"'
-    if (
-        raw.count(old_token, 0, sec_start) == 0
-        and raw.count(old_token, scan_end) == 0
-    ):
-        spliced = raw.replace(old_token, new_token)
-    else:
-        spliced = (
-            raw[:sec_start]
-            + raw[sec_start:scan_end].replace(old_token, new_token)
-            + raw[scan_end:]
-        )
-
-    if verify_full_loads:
-        if len(raw) <= 65536 or n_keys < 2 or keys[0] == "*":
+    if raw_len <= 65536:
+        if verify_full_loads:
             try:
                 if json.loads(spliced) != data:
                     return None
             except ValueError:
                 return None
-        else:
-            # Verify top-level metadata keys outside the large section match `data`.
-            meta_only = {k: v for k, v in data.items() if k != keys[0]}
-            meta_dumped = (
-                json.dumps(meta_only, indent=2, ensure_ascii=False).encode("utf-8")
-            )
-            if b"\\" in meta_dumped:
-                return None
-            # Every `"key": val` line in `meta_only` must appear verbatim in `spliced` outside section.
-            outside = spliced[:first_hdr] + spliced[sec_end:]
-            for line in meta_dumped.splitlines()[1:-1]:
-                stripped = line.rstrip(b",")
-                if stripped not in outside:
+        return spliced
+
+    if verify_full_loads:
+        if keys[0] == "*":
+            try:
+                if json.loads(spliced) != data:
                     return None
+            except ValueError:
+                return None
+        elif n_keys == 1:
+            if len(data) == 1:
+                expected_single = (
+                    b'{\n  "'
+                    + leaf_key_b
+                    + b'": "'
+                    + new_ver.encode("utf-8")
+                    + b'"\n}\n'
+                )
+                if spliced != expected_single:
+                    return None
+            else:
+                if spliced.count(b'\n  "') != len(data):
+                    return None
+                if not _verify_top_level_metadata_lines(
+                    spliced, data, leaf_key
+                ):
+                    return None
+        else:
+            outside = spliced[:first_hdr] + spliced[sec_end:]
+            if outside.count(b'\n  "') != len(data) - 1:
+                return None
+            if len(outside) <= 65536:
+                meta_only = {k: v for k, v in data.items() if k != keys[0]}
+                meta_dumped = json.dumps(
+                    meta_only, indent=2, ensure_ascii=False
+                ).encode("utf-8")
+                if b"\\" in meta_dumped:
+                    return None
+                for line in meta_dumped.splitlines()[1:-1]:
+                    stripped = line.rstrip(b",")
+                    if stripped not in outside:
+                        return None
+            elif not _verify_top_level_metadata_lines(outside, data, keys[0]):
+                return None
     return spliced
 
 

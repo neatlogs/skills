@@ -1380,3 +1380,231 @@ def test_getattrlistbulk_vs_scandir_warm_parity_and_bulk_donor_evals_pruning(
     assert _snapshot_tree(out_bulk_warm) == ref_snap
     assert _snapshot_tree(out_scandir_warm) == ref_snap
     assert _snapshot_tree(out_enotsup_warm) == ref_snap
+
+
+def test_warm_non_coarse_subsecond_symlink_retargeting_refreshes_darwin_and_scandir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    preview, plugin, _ = _make_synthetic_marketplace_sources(tmp_path / "src")
+    monkeypatch.setattr(BUILDER, "PREVIEW", preview)
+    monkeypatch.setattr(BUILDER, "PLUGIN", plugin)
+
+    # Stamp two pre-existing targets with the EXACT SAME non-coarse sub-second st_mtime_ns
+    # (simulating `cp -p` / `shutil.copy2` assets where st_mtime_ns % 1_000_000_000 != 0).
+    non_coarse_ns = (
+        ((time.time_ns() - 20_000_000_000) // 1_000_000_000) * 1_000_000_000
+        + 123_456_789
+    )
+    assert (non_coarse_ns % 1_000_000_000) != 0
+    for dp, _dn, fn in os.walk(tmp_path / "src", followlinks=False):
+        for fname in fn:
+            fpath = os.path.join(dp, fname)
+            if not os.path.islink(fpath):
+                os.utime(fpath, ns=(non_coarse_ns, non_coarse_ns))
+
+    target_a = tmp_path / "subsec_target_a.md"
+    target_b = tmp_path / "subsec_target_b.md"
+    target_a.write_text("Subsecond ALPHA!\n", encoding="utf-8")
+    target_b.write_text("Subsecond BRAVO!\n", encoding="utf-8")
+    os.utime(target_a, ns=(non_coarse_ns, non_coarse_ns))
+    os.utime(target_b, ns=(non_coarse_ns, non_coarse_ns))
+    assert os.stat(target_a).st_mtime_ns == os.stat(target_b).st_mtime_ns
+    assert os.stat(target_a).st_size == os.stat(target_b).st_size
+
+    sym_link = plugin / "skills" / "inline-skill" / "retargeted-subsec.md"
+    os.symlink(target_a, sym_link)
+
+    out_dir = tmp_path / "subsec_retarget_out"
+    BUILDER.build(out_dir)
+    dst_file = out_dir / "neatlogs" / "skills" / "inline-skill" / "retargeted-subsec.md"
+    assert dst_file.read_text(encoding="utf-8") == "Subsecond ALPHA!\n"
+    assert os.stat(target_b).st_ctime_ns <= os.stat(dst_file).st_ctime_ns
+
+    # 1. Atomic retarget to target_b on native path (Darwin getattrlistbulk when available).
+    swap_tmp = plugin / "skills" / "inline-skill" / ".subsec-swap"
+    os.symlink(target_b, swap_tmp)
+    os.replace(swap_tmp, sym_link)
+    BUILDER.build(out_dir)
+    assert dst_file.read_text(encoding="utf-8") == "Subsecond BRAVO!\n"
+
+    # 2. Atomic retarget back to target_a under forced os.scandir fallback (_DARWIN_GETATTRLISTBULK = None).
+    os.symlink(target_a, swap_tmp)
+    os.replace(swap_tmp, sym_link)
+    with pytest.MonkeyPatch.context() as mp_scandir:
+        mp_scandir.setattr(BUILDER, "_DARWIN_GETATTRLISTBULK", None)
+        BUILDER.build(out_dir)
+    assert dst_file.read_text(encoding="utf-8") == "Subsecond ALPHA!\n"
+
+    # 3. Subsequent clean warm rebuild (with link_ctime_ns < dst_ctime_ns) performs 0 opens & 0 writes!
+    opens: list[str] = []
+    writes: list[int] = []
+    real_open = os.open
+    real_write = os.write
+    with pytest.MonkeyPatch.context() as mp_zero:
+        mp_zero.setattr(
+            os,
+            "open",
+            lambda p, *a, **kw: (opens.append(os.fspath(p)), real_open(p, *a, **kw))[1],
+        )
+        mp_zero.setattr(
+            os,
+            "write",
+            lambda fd, d: (writes.append(fd), real_write(fd, d))[1],
+        )
+        BUILDER.build(out_dir)
+    assert opens == []
+    assert writes == []
+
+
+def test_cross_mount_exdev_circuit_breakers_for_copy_file_range_and_sync_clonefile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ctypes
+
+    # 1. build-preview-marketplace.py sticky per-build() cfr_disabled circuit-breaker on EXDEV.
+    preview, plugin, _ = _make_synthetic_marketplace_sources(tmp_path / "cfr_src")
+    extra_dir = plugin / "skills" / "inline-skill" / "references"
+    extra_dir.mkdir(parents=True, exist_ok=True)
+    for idx in range(30):
+        (extra_dir / f"ref-{idx:02d}.md").write_text(
+            f"# Ref {idx:02d}\nBody line.\n", encoding="utf-8"
+        )
+
+    monkeypatch.setattr(BUILDER, "PREVIEW", preview)
+    monkeypatch.setattr(BUILDER, "PLUGIN", plugin)
+
+    ref_out = tmp_path / "cfr_ref_out"
+    BUILDER.build(ref_out)
+    ref_snap = _snapshot_tree(ref_out)
+
+    cfr_exdev_calls = 0
+
+    def exdev_copy_file_range(fd_in: int, fd_out: int, count: int) -> int:
+        nonlocal cfr_exdev_calls
+        cfr_exdev_calls += 1
+        raise OSError(errno.EXDEV, "Cross-device link")
+
+    run_seq = 0
+    with pytest.MonkeyPatch.context() as mp_cfr_exdev:
+        mp_cfr_exdev.setattr(BUILDER, "_DARWIN_CLONEFILE", None)
+        mp_cfr_exdev.setattr(BUILDER, "_HAS_COPY_FILE_RANGE", True)
+        mp_cfr_exdev.setattr(
+            os, "copy_file_range", exdev_copy_file_range, raising=False
+        )
+
+        def _run_cfr_exdev_build() -> None:
+            nonlocal cfr_exdev_calls, run_seq
+            cfr_exdev_calls = 0
+            run_seq += 1
+            out_p = tmp_path / f"cfr_exdev_out_{run_seq}"
+            BUILDER.build(out_p)
+            assert _snapshot_tree(out_p) == ref_snap
+            assert cfr_exdev_calls == 1
+
+        elapsed_cfr_ms = _best_of_ms(_run_cfr_exdev_build, repeats=3)
+        assert elapsed_cfr_ms < 200.0
+
+    # Verify cfr_disabled is scoped per-build() so a subsequent same-mount build uses copy_file_range!
+    cfr_ok_calls = 0
+    real_read = os.read
+    real_write = os.write
+
+    def working_copy_file_range(fd_in: int, fd_out: int, count: int) -> int:
+        nonlocal cfr_ok_calls
+        cfr_ok_calls += 1
+        chunk = real_read(fd_in, count)
+        return real_write(fd_out, chunk) if chunk else 0
+
+    with pytest.MonkeyPatch.context() as mp_cfr_ok:
+        mp_cfr_ok.setattr(BUILDER, "_DARWIN_CLONEFILE", None)
+        mp_cfr_ok.setattr(BUILDER, "_HAS_COPY_FILE_RANGE", True)
+        mp_cfr_ok.setattr(
+            os, "copy_file_range", working_copy_file_range, raising=False
+        )
+        out_same_mount = tmp_path / "cfr_same_mount_out"
+        BUILDER.build(out_same_mount)
+        assert _snapshot_tree(out_same_mount) == ref_snap
+        assert cfr_ok_calls > 30
+
+    # 2. sync-shared-references.py sticky per-sync_shared_references() clone_disabled circuit-breaker on EXDEV.
+    sync_calls = 0
+
+    def exdev_sync_clonefile(_src_b: bytes, _dst_b: bytes, _flags: int) -> int:
+        nonlocal sync_calls
+        sync_calls += 1
+        ctypes.set_errno(errno.EXDEV)
+        return -1
+
+    for idx_u, test_umask in enumerate((0o022, 0o077)):
+        sync_repo = tmp_path / f"sync_exdev_{idx_u}"
+        _make_shared_sync_repo(sync_repo)
+        for src_md in (sync_repo / "shared").glob("*.md"):
+            os.chmod(src_md, 0o644)
+
+        old_u = os.umask(test_umask)
+        try:
+            with pytest.MonkeyPatch.context() as mp_sync_exdev:
+                mp_sync_exdev.setattr(
+                    SYNCER, "_DARWIN_CLONEFILE", exdev_sync_clonefile
+                )
+
+                def _run_sync_exdev() -> None:
+                    nonlocal sync_calls
+                    for sk in SYNCER.CONSUMING_SKILLS:
+                        refs = sync_repo / "skills" / sk / "references"
+                        if refs.exists():
+                            SYNCER._rmtree(os.fspath(refs))
+                    sync_calls = 0
+                    cnt, errs = SYNCER.sync_shared_references(
+                        sync_repo, check=False
+                    )
+                    assert errs == [] and cnt == 18
+                    assert sync_calls == 1
+
+                elapsed_sync_ms = _best_of_ms(_run_sync_exdev, repeats=3)
+                assert elapsed_sync_ms < 200.0
+        finally:
+            os.umask(old_u)
+
+        for sk in SYNCER.CONSUMING_SKILLS:
+            for fname in SYNCER.REQUIRED_SHARED_FILES:
+                dest = sync_repo / "skills" / sk / "references" / fname
+                assert dest.read_bytes() == (sync_repo / "shared" / fname).read_bytes()
+                assert stat.S_IMODE(os.lstat(dest).st_mode) == (0o666 & ~test_umask)
+
+    # Verify clone_disabled resets on the next sync_shared_references() invocation!
+    ok_clone_calls = 0
+
+    def working_sync_clonefile(src_b: bytes, dst_b: bytes, _flags: int) -> int:
+        nonlocal ok_clone_calls
+        ok_clone_calls += 1
+        src_s = os.fsdecode(src_b)
+        dst_s = os.fsdecode(dst_b)
+        src_mode = stat.S_IMODE(os.lstat(src_s).st_mode)
+        fd = SYNCER._ORIG_OS_OPEN(
+            dst_s, os.O_WRONLY | os.O_CREAT | os.O_EXCL, src_mode
+        )
+        try:
+            SYNCER._ORIG_OS_WRITE(fd, Path(src_s).read_bytes())
+        finally:
+            os.close(fd)
+        return 0
+
+    same_mount_repo = tmp_path / "sync_same_mount"
+    _make_shared_sync_repo(same_mount_repo)
+    old_u = os.umask(0o022)
+    try:
+        with pytest.MonkeyPatch.context() as mp_sync_ok:
+            mp_sync_ok.setattr(
+                SYNCER, "_DARWIN_CLONEFILE", working_sync_clonefile
+            )
+            cnt_ok, errs_ok = SYNCER.sync_shared_references(
+                same_mount_repo, check=False
+            )
+    finally:
+        os.umask(old_u)
+    assert errs_ok == [] and cnt_ok == 18
+    assert ok_clone_calls == 18
+

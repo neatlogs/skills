@@ -1937,3 +1937,414 @@ def test_versions_noop_zero_write_surgical_parity_and_enospc_two_phase_rollback(
             versions.set_group_version(adv_dir, "adv_corrupt", "3.0.0")
 
 
+def test_multipack_lazy_mru_open_large_300kb_commit_12_parent_octopus_and_orphan_idx_zero_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty_tpl = tmp_path / "empty_tpl"
+    empty_tpl.mkdir()
+    repo = tmp_path / "multipack_repo"
+    repo.mkdir()
+
+    subprocess.run(
+        ["git", "init", "--quiet", f"--template={empty_tpl}", "-b", "main"],
+        cwd=repo,
+        check=True,
+        timeout=30,
+    )
+    _write_version_group_files(repo, version="1.2.3")
+    pack_dir = repo / ".git" / "objects" / "pack"
+    pack_dir.mkdir(parents=True, exist_ok=True)
+
+    def _pack_current_loose(prefix_name: str) -> None:
+        loose = [
+            f"{bucket.name}{obj.name}"
+            for bucket in (repo / ".git" / "objects").iterdir()
+            if len(bucket.name) == 2 and bucket.is_dir()
+            for obj in bucket.iterdir()
+            if obj.is_file()
+        ]
+        assert loose
+        subprocess.run(
+            [
+                "git",
+                "pack-objects",
+                "--delta-base-offset",
+                "-q",
+                str(pack_dir / prefix_name),
+            ],
+            cwd=repo,
+            input=("\n".join(loose) + "\n").encode("ascii"),
+            capture_output=True,
+            check=True,
+            timeout=30,
+        )
+        for bucket in list((repo / ".git" / "objects").iterdir()):
+            if len(bucket.name) == 2 and bucket.is_dir():
+                shutil.rmtree(bucket)
+
+    # Create 32 historical packs (`pack-00` .. `pack-31`) that must NOT be opened during planning!
+    prev_sha: str | None = None
+    for p_idx in range(32):
+        fi_chunks: list[bytes] = []
+        for c_idx in range(4):
+            mark = c_idx + 1
+            msg = f"historical pack {p_idx:02d} commit {c_idx}".encode("ascii")
+            hdr = (
+                f"commit refs/heads/main\nmark :{mark}\nauthor ".encode("ascii")
+                + _FAST_IMPORT_IDENT
+                + b"\ncommitter "
+                + _FAST_IMPORT_IDENT
+                + f"\ndata {len(msg)}\n".encode("ascii")
+                + msg
+                + b"\n"
+            )
+            if c_idx == 0 and prev_sha is not None:
+                hdr += f"from {prev_sha}\n".encode("ascii")
+            elif c_idx > 0:
+                hdr += f"from :{c_idx}\n".encode("ascii")
+            if p_idx == 0 and c_idx == 0:
+                files = _version_group_payloads("1.2.3")
+                body = b"".join(
+                    f"M 100644 inline {rp}\ndata {len(pl)}\n".encode("ascii")
+                    + pl
+                    + b"\n"
+                    for rp, pl in files.items()
+                )
+            else:
+                pl = f"VAL = '{p_idx}_{c_idx}'\n".encode("ascii") + (b"#" * 256) + b"\n"
+                body = (
+                    f"M 100644 inline scripts/hist_{p_idx:02d}.py\ndata {len(pl)}\n".encode(
+                        "ascii"
+                    )
+                    + pl
+                    + b"\n"
+                )
+            fi_chunks.append(hdr + body)
+        subprocess.run(
+            ["git", "fast-import", "--quiet", "--date-format=raw"],
+            cwd=repo,
+            input=b"".join(fi_chunks),
+            check=True,
+            timeout=30,
+        )
+        prev_sha = (repo / ".git" / "refs" / "heads" / "main").read_text(encoding="utf-8").strip()
+        _pack_current_loose(f"pack-{p_idx:02d}")
+
+    # Pack 32: baseline release commit + annotated tag skills-v1.2.3.
+    assert prev_sha is not None
+    base_msg = b"release 1.2.3 baseline"
+    tag_msg = b"Annotated Skills 1.2.3"
+    fi_32 = (
+        b"commit refs/heads/main\nmark :1\nauthor "
+        + _FAST_IMPORT_IDENT
+        + b"\ncommitter "
+        + _FAST_IMPORT_IDENT
+        + f"\ndata {len(base_msg)}\n".encode("ascii")
+        + base_msg
+        + f"\nfrom {prev_sha}\n".encode("ascii")
+        + b"M 100644 inline scripts/tool.py\ndata 12\nVALUE = 100\n\n"
+        + b"tag skills-v1.2.3\nfrom :1\ntagger "
+        + _FAST_IMPORT_IDENT
+        + f"\ndata {len(tag_msg)}\n".encode("ascii")
+        + tag_msg
+        + b"\n"
+    )
+    subprocess.run(
+        ["git", "fast-import", "--quiet", "--date-format=raw"],
+        cwd=repo,
+        input=fi_32,
+        check=True,
+        timeout=30,
+    )
+    base_tag_commit = (
+        (repo / ".git" / "refs" / "heads" / "main").read_text(encoding="utf-8").strip()
+    )
+    _pack_current_loose("pack-32")
+
+    # Pack 33: 11 side commits + a 12-parent octopus merge commit (header > 620 bytes!).
+    fi_33_parts: list[bytes] = []
+    for s_idx in range(1, 12):
+        s_msg = f"side branch {s_idx}".encode("ascii")
+        s_pl = f"# side {s_idx}\n".encode("ascii")
+        fi_33_parts.append(
+            f"commit refs/heads/_side_{s_idx}\nmark :{s_idx}\nauthor ".encode("ascii")
+            + _FAST_IMPORT_IDENT
+            + b"\ncommitter "
+            + _FAST_IMPORT_IDENT
+            + f"\ndata {len(s_msg)}\n".encode("ascii")
+            + s_msg
+            + f"\nfrom {base_tag_commit}\n".encode("ascii")
+            + f"M 100644 inline scripts/side_{s_idx}.py\ndata {len(s_pl)}\n".encode("ascii")
+            + s_pl
+            + b"\n"
+        )
+    octo_msg = b"chore: 12-parent octopus merge commit"
+    merge_lines = b"".join(f"merge :{s_idx}\n".encode("ascii") for s_idx in range(1, 12))
+    fi_33_parts.append(
+        b"commit refs/heads/main\nmark :20\nauthor "
+        + _FAST_IMPORT_IDENT
+        + b"\ncommitter "
+        + _FAST_IMPORT_IDENT
+        + f"\ndata {len(octo_msg)}\n".encode("ascii")
+        + octo_msg
+        + f"\nfrom {base_tag_commit}\n".encode("ascii")
+        + merge_lines
+        + b"M 100644 inline scripts/octo.py\ndata 9\nOCTO = 1\n\n"
+    )
+    subprocess.run(
+        ["git", "fast-import", "--quiet", "--date-format=raw"],
+        cwd=repo,
+        input=b"".join(fi_33_parts),
+        check=True,
+        timeout=30,
+    )
+    for s_idx in range(1, 12):
+        (repo / ".git" / "refs" / "heads" / f"_side_{s_idx}").unlink()
+    octo_sha = (repo / ".git" / "refs" / "heads" / "main").read_text(encoding="utf-8").strip()
+    _pack_current_loose("pack-33")
+
+    # Pack 34 (newest): 300 KiB (> _MAX_PACK_OBJECT_BYTES = 256 KiB) changelog commit updating skills/!
+    huge_commit_msg = (
+        "feat: update skill with 300 KiB release changelog body\n\n"
+        + ("- Detailed release changelog line for verification.\n" * 6200)
+    ).encode("utf-8")
+    assert len(huge_commit_msg) > 300_000 > weekly._MAX_PACK_OBJECT_BYTES
+    updated_skill_b = (
+        b"---\nname: neatlogs-example\ndescription: Updated in 300KB commit.\n---\n\n# Updated\n"
+    )
+    fi_34 = (
+        b"commit refs/heads/main\nmark :1\nauthor "
+        + _FAST_IMPORT_IDENT
+        + b"\ncommitter "
+        + _FAST_IMPORT_IDENT
+        + f"\ndata {len(huge_commit_msg)}\n".encode("ascii")
+        + huge_commit_msg
+        + f"\nfrom {octo_sha}\n".encode("ascii")
+        + f"M 100644 inline skills/neatlogs-example/SKILL.md\ndata {len(updated_skill_b)}\n".encode(
+            "ascii"
+        )
+        + updated_skill_b
+        + b"\n"
+    )
+    subprocess.run(
+        ["git", "fast-import", "--quiet", "--date-format=raw"],
+        cwd=repo,
+        input=fi_34,
+        check=True,
+        timeout=30,
+    )
+    _pack_current_loose("pack-34")
+    subprocess.run(["git", "pack-refs", "--all"], cwd=repo, check=True, timeout=30)
+
+    idx_files = sorted(pack_dir.glob("pack-*.idx"))
+    assert len(idx_files) == 35
+    base_ts = time.time() - 500.0
+    for idx_pos, idx_f in enumerate(idx_files):
+        ts = base_ts + idx_pos * 5.0
+        os.utime(idx_f, (ts, ts))
+        pk_f = idx_f.with_suffix(".pack")
+        os.utime(pk_f, (ts, ts))
+
+    monkeypatch.setattr(weekly, "ROOT", repo)
+    monkeypatch.setattr(weekly, "PLUGIN", repo / ".claude-plugin" / "plugin.json")
+
+    git_calls: list[tuple[str, ...]] = []
+    real_git = weekly.git
+
+    def counting_git(*args: str, **kwargs):
+        git_calls.append(args)
+        return real_git(*args, **kwargs)
+
+    monkeypatch.setattr(weekly, "git", counting_git)
+
+    real_open = os.open
+    real_pread = os.pread
+    pack_opens: list[str] = []
+    pack_fds: set[int] = set()
+    pack_preads = 0
+    pack_dir_prefix = os.fspath(pack_dir)
+
+    def tracking_open(path, flags, mode=0o777):
+        fd = real_open(path, flags, mode)
+        p_str = os.fspath(path)
+        if p_str.startswith(pack_dir_prefix):
+            pack_opens.append(os.path.basename(p_str))
+            pack_fds.add(fd)
+        else:
+            pack_fds.discard(fd)
+        return fd
+
+    def tracking_pread(fd: int, n: int, offset: int) -> bytes:
+        nonlocal pack_preads
+        if fd in pack_fds:
+            pack_preads += 1
+        return real_pread(fd, n, offset)
+
+    monkeypatch.setattr(os, "open", tracking_open)
+    monkeypatch.setattr(os, "pread", tracking_pread)
+
+    def _run_multipack_plan():
+        nonlocal pack_preads
+        pack_opens.clear()
+        pack_fds.clear()
+        pack_preads = 0
+        return weekly.plan(False)
+
+    fast_res, elapsed_ms = _best_of_ms(_run_multipack_plan, repeats=3)
+    assert elapsed_ms < 200.0
+    assert git_calls == []
+    assert fast_res == {
+        "action": "publish",
+        "version": "1.2.4",
+        "bump": True,
+        "commit": True,
+        "baseline": "skills-v1.2.3",
+    }
+    # Lazy newest-first MRU opens ONLY the 3 newest packs (6 opens: 3 .idx + 3 .pack) out of 35 packs (70 files)!
+    assert len(pack_opens) <= 8, pack_opens
+    assert all(
+        name.startswith(("pack-34-", "pack-33-", "pack-32-")) for name in pack_opens
+    ), pack_opens
+    assert pack_preads <= 12
+
+    # Verify exact parity with forced git CLI!
+    with pytest.MonkeyPatch.context() as mp_cli:
+        mp_cli.setattr(weekly, "_resolve_git_dirs", lambda _root: None)
+        mp_cli.setattr(weekly, "git", real_git)
+        assert weekly.plan(False) == fast_res
+
+    # Verify orphan .idx (missing .pack) fails closed in 0 os.open calls on pack_dir and falls back to git CLI!
+    orphan_idx = pack_dir / "pack-99-orphan.idx"
+    orphan_idx.write_bytes(b"\xfftOc\x00\x00\x00\x02" + (b"\x00" * 1064))
+    try:
+        pack_opens.clear()
+        git_calls.clear()
+        store = weekly._FastPackStore(os.fspath(repo / ".git"))
+        assert store._ensure_loaded() is False
+        assert pack_opens == []
+        assert weekly.plan(False) == fast_res
+        assert pack_opens == []
+        assert len(git_calls) >= 2
+    finally:
+        orphan_idx.unlink()
+
+
+def test_versions_multi_mb_surgical_splice_perf_and_single_key_metadata_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench_dir = tmp_path / "multi_mb_versions"
+    bench_dir.mkdir()
+
+    # ~2.5 MiB multi-thousand-plugin array manifest + ~2.5 MiB single-key manifest
+    array_doc = {
+        "name": "neatlogs",
+        "description": "Multi-MB marketplace — UTF-8 em-dash parity.",
+        "plugins": [
+            {
+                "name": f"neatlogs-plugin-{idx:05d}",
+                "source": ".",
+                "description": "x" * 170,
+                "version": "1.0.0",
+            }
+            for idx in range(8500)
+        ],
+    }
+    single_doc = {
+        "name": "launch-support",
+        "channel": "stable",
+        "skills_version": "1.0.0",
+        "matrix": [f"entry-{idx:05d}-" + ("y" * 190) for idx in range(10000)],
+    }
+
+    mp_path = bench_dir / "marketplace.json"
+    sm_path = bench_dir / "support.json"
+    mp_initial = (json.dumps(array_doc, indent=2, ensure_ascii=False) + "\n").encode(
+        "utf-8"
+    )
+    sm_initial = (json.dumps(single_doc, indent=2, ensure_ascii=False) + "\n").encode(
+        "utf-8"
+    )
+    assert len(mp_initial) > 2_000_000
+    assert len(sm_initial) > 2_000_000
+    mp_path.write_bytes(mp_initial)
+    sm_path.write_bytes(sm_initial)
+
+    monkeypatch.setitem(
+        versions.VERSION_GROUPS,
+        "multi_mb_test",
+        {
+            "marketplace.json": ("plugins", "*", "version"),
+            "support.json": ("skills_version",),
+        },
+    )
+
+    # 1. Measure _try_surgical_splice directly on both >2 MiB manifests (< 200.0 ms).
+    for item in array_doc["plugins"]:
+        item["version"] = "1.0.1"
+    single_doc["skills_version"] = "1.0.1"
+
+    spliced_mp, mp_ms = _best_of_ms(
+        lambda: versions._try_surgical_splice(
+            mp_initial,
+            array_doc,
+            ("plugins", "*", "version"),
+            "1.0.0",
+            "1.0.1",
+            8500,
+            verify_full_loads=True,
+        ),
+        repeats=3,
+    )
+    assert spliced_mp is not None
+    assert mp_ms < 200.0
+
+    spliced_sm, sm_ms = _best_of_ms(
+        lambda: versions._try_surgical_splice(
+            sm_initial,
+            single_doc,
+            ("skills_version",),
+            "1.0.0",
+            "1.0.1",
+            1,
+            verify_full_loads=True,
+        ),
+        repeats=3,
+    )
+    assert spliced_sm is not None
+    assert sm_ms < 200.0
+
+    # 2. End-to-end set_group_version (both disk-only and pre-loaded payloads) produces canonical bytes.
+    payloads: dict[str, dict] = {}
+    assert {v for _, v in versions.group_versions(bench_dir, "multi_mb_test", payloads)} == {
+        "1.0.0"
+    }
+    versions.set_group_version(bench_dir, "multi_mb_test", "1.0.1", payloads)
+    assert mp_path.read_bytes() == (
+        json.dumps(array_doc, indent=2, ensure_ascii=False) + "\n"
+    ).encode("utf-8")
+    assert sm_path.read_bytes() == (
+        json.dumps(single_doc, indent=2, ensure_ascii=False) + "\n"
+    ).encode("utf-8")
+
+    # 3. Caller in-memory metadata mutation on >64 KiB single-key manifest falls back to json.dumps cleanly!
+    mut_payloads: dict[str, dict] = {}
+    versions.group_versions(bench_dir, "multi_mb_test", mut_payloads)
+    mut_payloads["support.json"]["channel"] = "canary"
+    mut_payloads["support.json"]["extra_flag"] = True
+    versions.set_group_version(bench_dir, "multi_mb_test", "1.0.2", mut_payloads)
+    parsed_sm = json.loads(sm_path.read_bytes())
+    assert parsed_sm["skills_version"] == "1.0.2"
+    assert parsed_sm["channel"] == "canary"
+    assert parsed_sm["extra_flag"] is True
+
+    # 4. Malformed JSON syntax in >2 MiB manifest ALWAYS raises JSONDecodeError on group_versions / --check!
+    sm_path.write_bytes(sm_path.read_bytes()[:-16] + b"BROKEN_JSON\n}\n")
+    with pytest.raises(json.JSONDecodeError):
+        versions.group_versions(bench_dir, "multi_mb_test")
+    assert (
+        versions.main(["--check", "--group", "multi_mb_test", "--root", str(bench_dir)])
+        == 1
+    )
+
+
+
