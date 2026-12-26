@@ -1164,3 +1164,246 @@ def test_wave5_enterprise_20x_skill_tree_cache_live_peer_reverify_and_non_utf8(
     for _ in range(2):
         with pytest.raises(UnicodeDecodeError):
             VALIDATOR.validate_skill(bad_utf8_skill, [])
+
+
+def test_wave6_lexical_symlink_boundary_scanner_benign_vs_dir_symlink_dotdot_escape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Direct unit checks on step-by-step `_lexical_intra_skill_norm`.
+    norm = VALIDATOR._lexical_intra_skill_norm
+    syms = {"references/in-sym.md", "references/dir_sym"}
+    assert norm("references", "guide_0.md", syms) == "references/guide_0.md"
+    assert norm("", "references/sub/../guide_0.md", syms) == "references/guide_0.md"
+    assert norm("references", "in-sym.md", syms) is None
+    # Crucial security invariant: symlink prefix checked BEFORE popping `..`!
+    assert norm("", "references/dir_sym/../outside.md", syms) is None
+    assert norm("references", "dir_sym/../../outside.md", syms) is None
+    assert norm("references", "../../outside.md", set()) is None
+    assert norm("references", "/etc/passwd", set()) is None
+    assert norm("references", "C:/outside.md", set()) is None
+
+    # 2. Benign internal file symlink + benign internal dir symlink (`dir_sym -> ..`, pointing to skill_root)
+    # do NOT trigger O(links) `_safe_resolve` calls on clean intra-skill links, while preserving 13,000 B budgets.
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", tmp_path / "skills")
+    plugin_skills = tmp_path / "plugins" / "neatlogs" / "skills"
+    monkeypatch.setattr(VALIDATOR, "PLUGIN_SKILLS_DIR", plugin_skills)
+    plugin_skills.mkdir(parents=True)
+
+    (tmp_path / "skills").mkdir(parents=True)
+    (tmp_path / "skills" / "outside.md").write_text("# Outside\n", encoding="utf-8")
+
+    ref_files = {
+        f"references/guide_{i}.md": "# Guide\n\n"
+        + "".join(f"- [g{k}](guide_{k}.md)\n" for k in range(20))
+        + "- [sym](in-sym.md)\n"
+        for i in range(20)
+    }
+    skill_dir = _write_skill(
+        tmp_path / "skills",
+        "neatlogs-symfast",
+        body=(
+            "# SymFast\n\n"
+            "See [g0](references/guide_0.md) and [sym](references/in-sym.md).\n"
+        ),
+        files=ref_files,
+    )
+    (skill_dir / "references" / "in-sym.md").symlink_to("guide_0.md")
+    (skill_dir / "references" / "dir_sym").symlink_to("..")
+
+    real_safe_resolve = VALIDATOR._safe_resolve
+    resolve_calls: list[Path] = []
+
+    def _counting_resolve(p: Path) -> Path:
+        resolve_calls.append(p)
+        return real_safe_resolve(p)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(VALIDATOR, "_safe_resolve", _counting_resolve)
+        assert VALIDATOR.links_outside(skill_dir) == set()
+        assert len(resolve_calls) <= 6  # 400+ clean links skipped realpath; memoized in-sym.md
+
+        resolve_calls.clear()
+        b_errs: list[str] = []
+        VALIDATOR.validate_standalone_boundaries(b_errs)
+        assert b_errs == []
+        assert len(resolve_calls) <= 6
+
+        resolve_calls.clear()
+        s_errs: list[str] = []
+        assert VALIDATOR.validate_skill(skill_dir, s_errs) == "neatlogs-symfast"
+        assert s_errs == []
+        assert len(resolve_calls) <= 8
+
+    assert _best_of_ms(lambda: VALIDATOR.links_outside(skill_dir), repeats=3) < 200.0
+
+    # Combined 13,000 B size budget still fires on clean `references/big.md` even when internal symlinks exist.
+    budget_sym = _write_skill(
+        tmp_path / "skills",
+        "neatlogs-symbudget",
+        body="# SymBudget\n\nSee [big](references/big.md).\n\n" + ("a" * 6100) + "\n",
+        files={"references/big.md": "# Big\n\n" + ("b" * 7100) + "\n"},
+    )
+    (budget_sym / "references" / "benign-sym.md").symlink_to("big.md")
+    budget_errs: list[str] = []
+    VALIDATOR.validate_skill(budget_sym, budget_errs)
+    assert any("exceeds 13000 B" in e for e in budget_errs), budget_errs
+    shutil_rm = budget_sym / "references" / "benign-sym.md"
+    shutil_rm.unlink()
+    (budget_sym / "references" / "big.md").unlink()
+    (budget_sym / "references").rmdir()
+    (budget_sym / "SKILL.md").unlink()
+    budget_sym.rmdir()
+
+    # 3. Escaping `references/dir_sym/../outside.md` (through benign `dir_sym -> ..`!) + `%`, `[id]:`, `\` escapes
+    # fail closed across `links_outside()`, `validate_standalone_boundaries()`, and `validate_skill()`.
+    (tmp_path / "pct_outside.md").write_text("# Pct\n", encoding="utf-8")
+    (tmp_path / "ref_outside.md").write_text("# Ref\n", encoding="utf-8")
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: neatlogs-symfast\ndescription: Concise.\n---\n\n"
+        "# SymFast\n\n"
+        "See [sneaky](references/dir_sym/../outside.md) and "
+        "[pct](%2e%2e/%2e%2e/pct_outside.md).\n\n"
+        "[ref-esc]: ../../ref_outside.md\n",
+        encoding="utf-8",
+    )
+    expected_outside = {
+        os.path.join("skills", "outside.md"),
+        "pct_outside.md",
+        "ref_outside.md",
+    }
+    assert VALIDATOR.links_outside(skill_dir) == expected_outside
+
+    bound_errs: list[str] = []
+    VALIDATOR.validate_standalone_boundaries(bound_errs)
+    assert len(bound_errs) == 1 and "outside.md" in bound_errs[0]
+
+    skill_errs: list[str] = []
+    VALIDATOR.validate_skill(skill_dir, skill_errs)
+    assert (
+        sum("escapes its published skill directory" in e for e in skill_errs) == 3
+    ), skill_errs
+
+    # Monkeypatching `links_outside` cleanly bypasses the hoisted fast path via `_DEFAULT_LINKS_OUTSIDE`.
+    custom_called: list[str] = []
+    with pytest.MonkeyPatch.context() as mp_lo:
+        mp_lo.setattr(
+            VALIDATOR,
+            "links_outside",
+            lambda p: (custom_called.append(p.name) or {"mock.md"}),
+        )
+        m_errs: list[str] = []
+        VALIDATOR.validate_standalone_boundaries(m_errs)
+        assert custom_called == ["neatlogs-symfast"]
+        assert m_errs == [
+            "skills/neatlogs-symfast: a standalone ZIP would omit ['mock.md']; bundle what it needs"
+        ]
+
+
+def test_wave6_preindexed_validate_shared_references_100x100_stale_names_and_single_sha16(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", tmp_path / "skills")
+    plugin_skills = tmp_path / "plugins" / "neatlogs" / "skills"
+    monkeypatch.setattr(VALIDATOR, "PLUGIN_SKILLS_DIR", plugin_skills)
+    plugin_skills.mkdir(parents=True)
+
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir(parents=True)
+    for fname in VALIDATOR.REQUIRED_SHARED_FILES:
+        (shared_dir / fname).write_text(f"# Shared {fname}\n", encoding="utf-8")
+
+    consumers = tuple(f"neatlogs-con-{i:03d}" for i in range(100))
+    monkeypatch.setattr(VALIDATOR, "SHARED_CONSUMING_SKILLS", consumers)
+    for cname in consumers:
+        cdir = _write_skill(
+            tmp_path / "skills",
+            cname,
+            files={
+                f"references/{fname}": f"# Shared {fname}\n"
+                for fname in VALIDATOR.REQUIRED_SHARED_FILES
+            },
+        )
+        (plugin_skills / cname).symlink_to(f"../../../skills/{cname}")
+
+    stale_list = [f"retired-{i:03d}.md" for i in range(100)]
+    (shared_dir / "manifest.json").write_text(
+        json.dumps(
+            {"synced_files": [*VALIDATOR.REQUIRED_SHARED_FILES, *stale_list]}
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Clean 100-consumer x 100-stale_names check in both active VFS context (0 Path.exists/is_symlink syscalls)
+    # and direct `ctx=None` mode (< 200.0 ms each).
+    ctx = VALIDATOR._ValidationPassContext()
+    for cname in consumers:
+        vfs = ctx.get_or_walk_vfs(ctx.standalone_non_symlink_roots[cname])
+        assert vfs is not None
+        # `get_tree_digest()` populates `file_sha16` once for every reference file as well as SKILL.md.
+        _ = vfs.get_tree_digest()
+        for fname in VALIDATOR.REQUIRED_SHARED_FILES:
+            assert len(vfs.file_sha16[f"references/{fname}"]) == 16
+
+    direct_clean_errs: list[str] = []
+
+    def _run_direct_100x100() -> None:
+        direct_clean_errs.clear()
+        VALIDATOR.validate_shared_references(direct_clean_errs)
+
+    assert _best_of_ms(_run_direct_100x100, repeats=3) < 200.0
+    assert direct_clean_errs == [
+        "shared/manifest.json: drifted from shared/*.md; run scripts/sync-shared-references.py"
+    ]
+
+    ctx_clean_errs: list[str] = []
+
+    def _forbid_path_probe(_self: Path) -> bool:
+        raise AssertionError("VFS-backed stale_names check must not stat/lstat per file")
+
+    with pytest.MonkeyPatch.context() as mp_vfs:
+        mp_vfs.setattr(Path, "exists", _forbid_path_probe)
+        mp_vfs.setattr(Path, "is_symlink", _forbid_path_probe)
+        VALIDATOR._set_active_vfs_ctx(ctx)
+        try:
+            def _run_ctx_100x100() -> None:
+                ctx_clean_errs.clear()
+                VALIDATOR.validate_shared_references(ctx_clean_errs)
+
+            assert _best_of_ms(_run_ctx_100x100, repeats=3) < 200.0
+        finally:
+            VALIDATOR._set_active_vfs_ctx(None)
+    assert ctx_clean_errs == direct_clean_errs
+
+    # 2. Leftover stale regular file + leftover dangling stale symlink are both detected with exact parity.
+    leftover_regular = (
+        tmp_path / "skills" / "neatlogs-con-007" / "references" / "retired-012.md"
+    )
+    leftover_regular.write_text("# Stale leftover\n", encoding="utf-8")
+    leftover_dangling_sym = (
+        tmp_path / "skills" / "neatlogs-con-042" / "references" / "retired-088.md"
+    )
+    leftover_dangling_sym.symlink_to("does-not-exist-target.md")
+    assert not leftover_dangling_sym.exists() and leftover_dangling_sym.is_symlink()
+
+    direct_stale_errs: list[str] = []
+    VALIDATOR.validate_shared_references(direct_stale_errs)
+
+    ctx2 = VALIDATOR._ValidationPassContext()
+    for cname in consumers:
+        ctx2.get_or_walk_vfs(ctx2.standalone_non_symlink_roots[cname])
+    ctx_stale_errs: list[str] = []
+    VALIDATOR._set_active_vfs_ctx(ctx2)
+    try:
+        VALIDATOR.validate_shared_references(ctx_stale_errs)
+    finally:
+        VALIDATOR._set_active_vfs_ctx(None)
+
+    expected_stale_errs = [
+        "skills/neatlogs-con-007/references/retired-012.md: stale synced file removed from shared/; run scripts/sync-shared-references.py",
+        "skills/neatlogs-con-042/references/retired-088.md: stale synced file removed from shared/; run scripts/sync-shared-references.py",
+        "shared/manifest.json: drifted from shared/*.md; run scripts/sync-shared-references.py",
+    ]
+    assert direct_stale_errs == expected_stale_errs
+    assert ctx_stale_errs == expected_stale_errs

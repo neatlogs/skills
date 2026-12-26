@@ -1843,9 +1843,11 @@ def _find_stale_doctor_phrases_from_bytes(
     data: bytes, decoded_opt: str | None = None
 ) -> tuple[str, ...]:
     # Fall back to Unicode str.lower() if phrases were overridden with non-ASCII entries
-    # or if U+212A KELVIN SIGN (\xe2\x84\xaa) appears in data.
-    if len(_STALE_DOCTOR_PHRASES_LOWER_BYTES) != len(STALE_DOCTOR_PHRASES) or (
-        b"\xaa" in data and b"\xe2\x84\xaa" in data
+    # or if U+212A KELVIN SIGN (\xe2\x84\xaa) or U+0130 ('İ', \xc4\xb0) appears in data.
+    if (
+        len(_STALE_DOCTOR_PHRASES_LOWER_BYTES) != len(STALE_DOCTOR_PHRASES)
+        or (b"\xaa" in data and b"\xe2\x84\xaa" in data)
+        or (b"\xb0" in data and b"\xc4\xb0" in data)
     ):
         text = (
             decoded_opt
@@ -2993,6 +2995,38 @@ def _eval_cli_shell_segment(segment: str) -> str | None:
     return f"neatlogs {bad}" if bad is not None else None
 
 
+_CLI_PRE_NEATLOGS_CHARS: frozenset[str] = frozenset(
+    (" ", "\t", "|", ";", "&", "(", "=", "$")
+)
+
+
+def _has_plausible_shell_neatlogs_token(line: str) -> bool:
+    if "BASE=(" in line:
+        return True
+    n = len(line)
+    pos = 0
+    while True:
+        idx = line.find("neatlogs", pos)
+        if idx == -1:
+            return False
+        after = idx + 8
+        if (
+            after < n
+            and (
+                line[after] == " "
+                or line[after] == "\t"
+                or (line[after] == "-" and line.startswith("-cli", after))
+            )
+            and (
+                idx == 0
+                or line[idx - 1] in _CLI_PRE_NEATLOGS_CHARS
+                or line[idx - 1].isspace()
+            )
+        ):
+            return True
+        pos = after
+
+
 def _eval_cli_shell_line(raw_line: str) -> tuple[str, ...]:
     cacheable = len(raw_line) <= _CLI_MEMO_MAX_CHARS
     if cacheable:
@@ -3001,7 +3035,15 @@ def _eval_cli_shell_line(raw_line: str) -> tuple[str, ...]:
             if cached is not None:
                 return cached
     stripped = _strip_shell_prompt(raw_line)
-    if not stripped or stripped.startswith("#") or not _has_neatlogs_cli_token(stripped):
+    if (
+        not stripped
+        or stripped.startswith("#")
+        or (
+            not _has_neatlogs_cli_token(stripped)
+            if cacheable
+            else not _has_plausible_shell_neatlogs_token(stripped)
+        )
+    ):
         res: tuple[str, ...] = ()
     else:
         acc: list[str] = []
@@ -3079,6 +3121,8 @@ def _eval_cli_inline_shorthand(inner: str) -> tuple[str, ...]:
 
 
 def _eval_cli_inline_span(span: str) -> tuple[str, ...]:
+    if "neatlogs" not in span and "/" not in span:
+        return ()
     cacheable = len(span) <= _CLI_MEMO_MAX_CHARS
     if cacheable:
         with _CLI_MEMO_LOCK:
@@ -3244,8 +3288,9 @@ def _find_disallowed_cli_040_commands_uncached(text: str) -> tuple[str, ...]:
                 for span in INLINE_CODE_RE.findall(part_chunk):
                     if span not in seen_spans:
                         seen_spans.add(span)
-                        for item in _eval_cli_inline_span(span):
-                            _record(item)
+                        if "neatlogs" in span or "/" in span:
+                            for item in _eval_cli_inline_span(span):
+                                _record(item)
         elif not has_cli_tok:
             pos_s = 0
             n_folded = len(folded_text)
@@ -3268,8 +3313,9 @@ def _find_disallowed_cli_040_commands_uncached(text: str) -> tuple[str, ...]:
                             _record(item)
         else:
             for span in dict.fromkeys(INLINE_CODE_RE.findall(folded_text)):
-                for item in _eval_cli_inline_span(span):
-                    _record(item)
+                if "neatlogs" in span or "/" in span:
+                    for item in _eval_cli_inline_span(span):
+                        _record(item)
 
     return tuple(findings)
 
@@ -3283,6 +3329,7 @@ def _find_stale_doctor_phrases_uncached(text: str) -> tuple[str, ...]:
     if (
         len(text) > 4096
         and "\u212a" not in text
+        and "\u0130" not in text
         and len(_STALE_DOCTOR_PHRASES_LOWER_BYTES) == len(STALE_DOCTOR_PHRASES)
     ):
         return _find_stale_doctor_phrases_from_bytes(
@@ -3441,6 +3488,43 @@ def _has_only_leading_parent_refs(rel_path: str) -> bool:
     return True
 
 
+def _lexical_intra_skill_norm(
+    rel_dir: str,
+    clean: str,
+    symlink_rel_paths: set[str] | frozenset[str],
+) -> str | None:
+    """Normalize an intra-skill relative link step-by-step, returning None if any traversed prefix is a symlink or pops above root."""
+    if _is_abs_link_target(clean):
+        return None
+    clean_posix = clean.replace("\\", "/") if "\\" in clean else clean
+    if not symlink_rel_paths:
+        joined = f"{rel_dir}/{clean_posix}" if rel_dir else clean_posix
+        rel_norm = posixpath.normpath(joined)
+        if rel_norm == ".." or rel_norm.startswith("../"):
+            return None
+        return rel_norm
+    parts: list[str] = []
+    if rel_dir:
+        for seg in rel_dir.split("/"):
+            if not seg or seg == ".":
+                continue
+            parts.append(seg)
+            if "/".join(parts) in symlink_rel_paths:
+                return None
+    for seg in clean_posix.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            if not parts:
+                return None
+            parts.pop()
+        else:
+            parts.append(seg)
+            if "/".join(parts) in symlink_rel_paths:
+                return None
+    return "/".join(parts) if parts else "."
+
+
 def _find_safety_gate_span(text: str) -> tuple[int, int] | None:
     n = len(text)
     pos = 0
@@ -3546,6 +3630,7 @@ class _SkillVFS:
         "symlink_rel_paths",
         "file_bytes",
         "file_sizes",
+        "file_sha16",
         "_tree_digest",
     )
 
@@ -3566,6 +3651,7 @@ class _SkillVFS:
         self.symlink_rel_paths: set[str] = set()
         self.file_bytes: dict[str, bytes] = {}
         self.file_sizes: dict[str, int] = {}
+        self.file_sha16: dict[str, bytes] = {}
         self._tree_digest: bytes | None = None
 
     @property
@@ -3590,19 +3676,31 @@ class _SkillVFS:
     def skill_root(self, value: Path | None) -> None:
         self._skill_root = value
 
+    def get_file_sha16(self, rel_posix: str) -> bytes:
+        s16 = self.file_sha16.get(rel_posix)
+        if s16 is None:
+            s16 = hashlib.sha256(self.file_bytes[rel_posix]).digest()[:16]
+            self.file_sha16[rel_posix] = s16
+        return s16
+
     def get_tree_digest(self) -> bytes:
         td = self._tree_digest
         if td is not None:
             return td
         h = hashlib.sha256()
         fb = self.file_bytes
+        f_sha16 = self.file_sha16
         for rel_posix, _is_sym, is_f in self.entries:
             if is_f:
                 data = fb[rel_posix]
+                s16 = f_sha16.get(rel_posix)
+                if s16 is None:
+                    s16 = hashlib.sha256(data).digest()[:16]
+                    f_sha16[rel_posix] = s16
                 h.update(
                     f"F:{len(rel_posix)}:{rel_posix}:{len(data)}:".encode("utf-8")
                 )
-                h.update(data)
+                h.update(s16)
             else:
                 h.update(f"D:{len(rel_posix)}:{rel_posix}\n".encode("utf-8"))
         td = h.digest()
@@ -3638,6 +3736,7 @@ def _walk_skill_vfs(scan_dir: Path, skill_root: Path | None = None) -> _SkillVFS
     vfs.manifest_bytes = manifest_bytes
     manifest_sha16 = hashlib.sha256(manifest_bytes).digest()[:16]
     vfs.manifest_sha16 = manifest_sha16
+    vfs.file_sha16["SKILL.md"] = manifest_sha16
     m_key = (len(manifest_bytes), manifest_sha16)
     cached_m = None
     with _VFS_CACHE_LOCK:
@@ -4236,6 +4335,41 @@ def validate_shared_references(errors: list[str]) -> None:
         if required not in found_names:
             errors.append(f"shared/{required}: canonical shared file is missing")
 
+    consumer_index: dict[str, tuple[str, object]] | None = None
+
+    def _get_consumer_index() -> dict[str, tuple[str, object]]:
+        nonlocal consumer_index
+        if consumer_index is not None:
+            return consumer_index
+        idx_map: dict[str, tuple[str, object]] = {}
+        can_use_ctx_vfs = ctx is not None and skills_dir == SKILLS_DIR
+        for skill_name in SHARED_CONSUMING_SKILLS:
+            if skill_name in idx_map:
+                continue
+            if can_use_ctx_vfs:
+                assert ctx is not None
+                non_sym_root = ctx.standalone_non_symlink_roots.get(skill_name)
+                if non_sym_root is not None:
+                    candidate_vfs = ctx.vfs_by_root.get(non_sym_root)
+                    if (
+                        candidate_vfs is not None
+                        and candidate_vfs.frontmatter_error is None
+                        and "references" not in candidate_vfs.symlink_rel_paths
+                    ):
+                        idx_map[skill_name] = ("vfs", candidate_vfs)
+                        continue
+            refs_dir = skills_dir / skill_name / "references"
+            try:
+                with os.scandir(refs_dir) as ref_it:
+                    entries_map = {e.name: e for e in ref_it}
+                idx_map[skill_name] = ("scandir", entries_map)
+            except (FileNotFoundError, NotADirectoryError):
+                idx_map[skill_name] = ("missing", None)
+            except OSError:
+                idx_map[skill_name] = ("fallback", refs_dir)
+        consumer_index = idx_map
+        return idx_map
+
     shared_root: Path | None = None
     for entry, is_sym in shared_entries:
         src_label = f"shared/{entry.name}"
@@ -4299,47 +4433,64 @@ def validate_shared_references(errors: list[str]) -> None:
             elif not resolved.exists():
                 errors.append(f"{src_label}: local link {target!r} does not exist")
 
-        rel_ref = f"references/{entry.name}"
-        for skill_name in SHARED_CONSUMING_SKILLS:
-            dest_label = f"skills/{skill_name}/references/{entry.name}"
-            vfs: _SkillVFS | None = None
-            if ctx is not None:
-                non_sym_root = ctx.standalone_non_symlink_roots.get(skill_name)
-                if non_sym_root is not None:
-                    candidate_vfs = ctx.vfs_by_root.get(non_sym_root)
-                    if (
-                        candidate_vfs is not None
-                        and candidate_vfs.frontmatter_error is None
-                        and "references" not in candidate_vfs.symlink_rel_paths
-                    ):
-                        vfs = candidate_vfs
-            if vfs is not None:
-                if rel_ref in vfs.symlink_rel_paths:
-                    errors.append(
-                        f"{dest_label}: synced shared reference must be a regular file, not a symlink"
-                    )
-                elif rel_ref not in vfs.file_bytes:
+        if SHARED_CONSUMING_SKILLS:
+            c_idx = _get_consumer_index()
+            rel_ref = f"references/{entry.name}"
+            for skill_name in SHARED_CONSUMING_SKILLS:
+                dest_label = f"skills/{skill_name}/references/{entry.name}"
+                mode, payload = c_idx[skill_name]
+                if mode == "vfs":
+                    vfs: _SkillVFS = payload  # type: ignore[assignment]
+                    if rel_ref in vfs.symlink_rel_paths:
+                        errors.append(
+                            f"{dest_label}: synced shared reference must be a regular file, not a symlink"
+                        )
+                    elif rel_ref not in vfs.file_bytes:
+                        errors.append(
+                            f"{dest_label}: missing synced copy of {src_label}; run scripts/sync-shared-references.py"
+                        )
+                    elif vfs.file_bytes[rel_ref] != src_bytes:
+                        errors.append(
+                            f"{dest_label}: drifted from {src_label}; run scripts/sync-shared-references.py"
+                        )
+                elif mode == "scandir":
+                    entries_map: dict[str, os.DirEntry[str]] = payload  # type: ignore[assignment]
+                    ref_de = entries_map.get(entry.name)
+                    if ref_de is None:
+                        errors.append(
+                            f"{dest_label}: missing synced copy of {src_label}; run scripts/sync-shared-references.py"
+                        )
+                    elif ref_de.is_symlink():
+                        errors.append(
+                            f"{dest_label}: synced shared reference must be a regular file, not a symlink"
+                        )
+                    elif not ref_de.is_file(follow_symlinks=False):
+                        errors.append(
+                            f"{dest_label}: missing synced copy of {src_label}; run scripts/sync-shared-references.py"
+                        )
+                    elif _read_raw_file_bytes(ref_de.path) != src_bytes:
+                        errors.append(
+                            f"{dest_label}: drifted from {src_label}; run scripts/sync-shared-references.py"
+                        )
+                elif mode == "missing":
                     errors.append(
                         f"{dest_label}: missing synced copy of {src_label}; run scripts/sync-shared-references.py"
                     )
-                elif vfs.file_bytes[rel_ref] != src_bytes:
-                    errors.append(
-                        f"{dest_label}: drifted from {src_label}; run scripts/sync-shared-references.py"
-                    )
-            else:
-                dest = skills_dir / skill_name / "references" / entry.name
-                if dest.is_symlink():
-                    errors.append(
-                        f"{dest_label}: synced shared reference must be a regular file, not a symlink"
-                    )
-                elif not dest.is_file():
-                    errors.append(
-                        f"{dest_label}: missing synced copy of {src_label}; run scripts/sync-shared-references.py"
-                    )
-                elif dest.read_bytes() != src_bytes:
-                    errors.append(
-                        f"{dest_label}: drifted from {src_label}; run scripts/sync-shared-references.py"
-                    )
+                else:
+                    refs_dir_fb: Path = payload  # type: ignore[assignment]
+                    dest = refs_dir_fb / entry.name
+                    if dest.is_symlink():
+                        errors.append(
+                            f"{dest_label}: synced shared reference must be a regular file, not a symlink"
+                        )
+                    elif not dest.is_file():
+                        errors.append(
+                            f"{dest_label}: missing synced copy of {src_label}; run scripts/sync-shared-references.py"
+                        )
+                    elif dest.read_bytes() != src_bytes:
+                        errors.append(
+                            f"{dest_label}: drifted from {src_label}; run scripts/sync-shared-references.py"
+                        )
 
     if manifest_entry is not None:
         if manifest_entry.is_symlink():
@@ -4368,13 +4519,31 @@ def validate_shared_references(errors: list[str]) -> None:
                 return
             current_names = sorted(found_names)
             stale_names = sorted(set(synced_files) - found_names)
-            for stale_name in stale_names:
-                for skill_name in SHARED_CONSUMING_SKILLS:
-                    stale_dest = skills_dir / skill_name / "references" / stale_name
-                    if stale_dest.exists() or stale_dest.is_symlink():
-                        errors.append(
-                            f"skills/{skill_name}/references/{stale_name}: stale synced file removed from shared/; run scripts/sync-shared-references.py"
-                        )
+            if stale_names and SHARED_CONSUMING_SKILLS:
+                c_idx = _get_consumer_index()
+                for stale_name in stale_names:
+                    rel_stale = f"references/{stale_name}"
+                    for skill_name in SHARED_CONSUMING_SKILLS:
+                        mode, payload = c_idx[skill_name]
+                        if mode == "vfs":
+                            vfs_s: _SkillVFS = payload  # type: ignore[assignment]
+                            has_stale = (
+                                rel_stale in vfs_s.existing_rel_paths
+                                or rel_stale in vfs_s.symlink_rel_paths
+                            )
+                        elif mode == "scandir":
+                            entries_map_s: dict[str, os.DirEntry[str]] = payload  # type: ignore[assignment]
+                            has_stale = stale_name in entries_map_s
+                        elif mode == "missing":
+                            has_stale = False
+                        else:
+                            refs_dir_s: Path = payload  # type: ignore[assignment]
+                            stale_dest = refs_dir_s / stale_name
+                            has_stale = stale_dest.exists() or stale_dest.is_symlink()
+                        if has_stale:
+                            errors.append(
+                                f"skills/{skill_name}/references/{stale_name}: stale synced file removed from shared/; run scripts/sync-shared-references.py"
+                            )
             if sorted(synced_files) != current_names:
                 errors.append(
                     "shared/manifest.json: drifted from shared/*.md; run scripts/sync-shared-references.py"
@@ -4401,6 +4570,7 @@ def _compute_public_doctor_boundary_from_bytes(
         len(_STALE_DOCTOR_PHRASES_LOWER_BYTES) != len(STALE_DOCTOR_PHRASES)
         or len(_INTERNAL_DOCTOR_TERMS_LOWER_BYTES) != len(INTERNAL_DOCTOR_TERMS)
         or (b"\xaa" in data and b"\xe2\x84\xaa" in data)
+        or (b"\xb0" in data and b"\xc4\xb0" in data)
     ):
         txt = (
             decoded_opt
@@ -4435,6 +4605,7 @@ def _compute_public_doctor_boundary_error_suffixes(text: str) -> tuple[str, ...]
     if (
         len(text) > 4096
         and "\u212a" not in text
+        and "\u0130" not in text
         and len(_STALE_DOCTOR_PHRASES_LOWER_BYTES) == len(STALE_DOCTOR_PHRASES)
         and len(_INTERNAL_DOCTOR_TERMS_LOWER_BYTES) == len(INTERNAL_DOCTOR_TERMS)
     ):
@@ -5098,6 +5269,8 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
     linked_ref_rels: set[str] = set()
     outside_md_links: set[str] = set()
     existing_rel_paths = vfs.existing_rel_paths
+    symlink_rel_paths = vfs.symlink_rel_paths
+    resolved_memo: dict[tuple[str, str], tuple[Path, bool]] = {}
 
     for rel_posix, is_sym, is_f in vfs.entries:
         path_label = (
@@ -5116,6 +5289,9 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
         is_markdown = lower_name.endswith(".md") or lower_name.endswith(".markdown")
         is_manifest = rel_posix == "SKILL.md"
         data = vfs.manifest_bytes if is_manifest else vfs.file_bytes[rel_posix]
+        file_sha16 = (
+            vfs.manifest_sha16 if is_manifest else vfs.get_file_sha16(rel_posix)
+        )
 
         if can_use_vfs_caches:
             err_suffixes, links_tup = _scan_vfs_file_cached(
@@ -5123,7 +5299,7 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
                 is_markdown=is_markdown,
                 check_cli_040=not is_plugin_only,
                 predecoded=vfs._manifest_text if is_manifest else None,
-                pre_sha16=vfs.manifest_sha16 if is_manifest else None,
+                pre_sha16=file_sha16,
             )
             for suf in err_suffixes:
                 errors.append(f"{path_label}: {suf}")
@@ -5153,7 +5329,7 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
                 manifest_digest_key
                 if is_manifest
                 else (
-                    _bytes_and_text_digest_key(data, decoded)
+                    (len(decoded), len(data) == len(decoded), file_sha16)
                     if is_markdown and len(decoded) <= _MAX_CACHED_MARKDOWN_CHARS
                     else None
                 )
@@ -5191,59 +5367,69 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
             if clean_target is None:
                 continue
 
-            if no_internal_symlinks and not _is_abs_link_target(clean_target):
-                joined = f"{rel_dir}/{clean_target}" if rel_dir else clean_target
-                rel_norm = posixpath.normpath(joined.replace("\\", "/"))
-                if rel_norm != ".." and not rel_norm.startswith("../"):
-                    if rel_norm in existing_rel_paths:
-                        if is_manifest and rel_norm.startswith("references/"):
+            rel_norm = _lexical_intra_skill_norm(
+                rel_dir, clean_target, symlink_rel_paths
+            )
+            if rel_norm is not None:
+                if rel_norm in existing_rel_paths:
+                    if is_manifest and rel_norm.startswith("references/"):
+                        if no_internal_symlinks:
                             linked_ref_rels.add(rel_norm)
-                        continue
-                    tree_cacheable = False
-                    s_root = _get_skill_root()
-                    resolved_intra = (
-                        s_root if rel_norm == "." else s_root / rel_norm
+                        else:
+                            linked_ref_paths.add(_get_skill_root() / rel_norm)
+                    continue
+                tree_cacheable = False
+                s_root = _get_skill_root()
+                resolved_intra = s_root if rel_norm == "." else s_root / rel_norm
+                if not resolved_intra.exists():
+                    errors.append(
+                        f"{path_label}: local link {target!r} does not exist"
                     )
-                    if not resolved_intra.exists():
+                elif is_manifest and rel_norm.startswith("references/"):
+                    if no_internal_symlinks:
+                        linked_ref_rels.add(rel_norm)
+                    else:
+                        linked_ref_paths.add(resolved_intra)
+                continue
+
+            if (
+                no_internal_symlinks
+                and is_plugin_only
+                and use_ctx_entry
+                and ctx is not None
+                and not _is_abs_link_target(clean_target)
+            ):
+                s_root = _get_skill_root()
+                peer_hit = _try_resolve_plugin_peer_link(ctx, rel_dir, clean_target)
+                if peer_hit is not None:
+                    peer_root, peer_rel_root, peer_rel, peer_exists = peer_hit
+                    if is_dot_md and peer_root != s_root:
+                        p_out = (
+                            f"{peer_rel_root}/{peer_rel}"
+                            if peer_rel
+                            else peer_rel_root
+                        )
+                        outside_md_links.add(
+                            p_out.replace("/", os.sep) if os.sep != "/" else p_out
+                        )
+                    if not peer_exists:
+                        tree_cacheable = False
                         errors.append(
                             f"{path_label}: local link {target!r} does not exist"
                         )
-                    elif is_manifest and rel_norm.startswith("references/"):
-                        linked_ref_rels.add(rel_norm)
-                    continue
-
-                if is_plugin_only and use_ctx_entry and ctx is not None:
-                    s_root = _get_skill_root()
-                    peer_hit = _try_resolve_plugin_peer_link(ctx, rel_dir, clean_target)
-                    if peer_hit is not None:
-                        peer_root, peer_rel_root, peer_rel, peer_exists = peer_hit
-                        if is_dot_md and peer_root != s_root:
-                            p_out = (
-                                f"{peer_rel_root}/{peer_rel}"
-                                if peer_rel
-                                else peer_rel_root
-                            )
-                            outside_md_links.add(
-                                p_out.replace("/", os.sep) if os.sep != "/" else p_out
-                            )
-                        if not peer_exists:
+                    else:
+                        if (
+                            is_manifest
+                            and peer_root == s_root
+                            and peer_rel.startswith("references/")
+                        ):
                             tree_cacheable = False
-                            errors.append(
-                                f"{path_label}: local link {target!r} does not exist"
-                            )
+                            linked_ref_rels.add(peer_rel)
                         else:
-                            if (
-                                is_manifest
-                                and peer_root == s_root
-                                and peer_rel.startswith("references/")
-                            ):
-                                tree_cacheable = False
-                                linked_ref_rels.add(peer_rel)
-                            else:
-                                recorded_peer_checks.append(
-                                    (rel_dir, is_dot_md, clean_target)
-                                )
-                        continue
+                            recorded_peer_checks.append(
+                                (rel_dir, is_dot_md, clean_target)
+                            )
+                    continue
 
             tree_cacheable = False
             s_root = _get_skill_root()
@@ -5251,7 +5437,14 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
                 file_path = skill_dir / rel_posix
             if resolved_md_parent is None and no_internal_symlinks:
                 resolved_md_parent = s_root / rel_dir if rel_dir else s_root
-            resolved = _safe_resolve(file_path.parent / clean_target)
+            memo_key = (rel_dir, clean_target)
+            cached_res = resolved_memo.get(memo_key)
+            if cached_res is not None:
+                resolved, res_exists = cached_res
+            else:
+                resolved = _safe_resolve(file_path.parent / clean_target)
+                res_exists = resolved.exists()
+                resolved_memo[memo_key] = (resolved, res_exists)
             if ctx is not None and is_dot_md and not resolved.is_relative_to(s_root):
                 outside_md_links.add(os.path.relpath(resolved, ctx.repo_root))
 
@@ -5269,7 +5462,7 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
                     errors.append(
                         f"{path_label}: local link {target!r} escapes the unified plugin skills directory"
                     )
-                elif not resolved.exists():
+                elif not res_exists:
                     errors.append(
                         f"{path_label}: local link {target!r} does not exist"
                     )
@@ -5279,7 +5472,7 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
                 errors.append(
                     f"{path_label}: local link {target!r} escapes its published skill directory"
                 )
-            elif not resolved.exists():
+            elif not res_exists:
                 errors.append(
                     f"{path_label}: local link {target!r} does not exist"
                 )
@@ -8835,6 +9028,182 @@ def validate_doctor_contract(errors: list[str]) -> None:
                 )
 
 
+_STDLIB_JSON_LOADS = json.loads
+_CANONICAL_V2_HEADER_KEYS: frozenset[str] = frozenset(
+    (
+        "schema_version",
+        "trace_id",
+        "span_id",
+        "parent_span_id",
+        "name",
+        "kind",
+        "start_time_unix_nano",
+        "end_time_unix_nano",
+    )
+)
+_CANONICAL_V2_REQUIRED_HEADER_KEYS: frozenset[str] = frozenset(
+    ("schema_version", "trace_id", "span_id", "parent_span_id", "name", "kind")
+)
+_CANONICAL_V2_TAIL_KEYS: frozenset[str] = frozenset(
+    (
+        "ownership",
+        "wrapper",
+        "input",
+        "output",
+        "status",
+        "error",
+        "code",
+        "provenance",
+        "conflicts",
+        "semantic",
+        "attributes",
+    )
+)
+_CANONICAL_V2_ALL_PROPS: frozenset[str] = (
+    _CANONICAL_V2_HEADER_KEYS | _CANONICAL_V2_TAIL_KEYS
+)
+_CANONICAL_V2_ALL_REQUIRED: frozenset[str] = (
+    _CANONICAL_V2_REQUIRED_HEADER_KEYS | _CANONICAL_V2_TAIL_KEYS
+)
+_CANONICAL_V2_ROOT_SCHEMA_KEYS: frozenset[str] = frozenset(
+    (
+        "$schema",
+        "$id",
+        "title",
+        "description",
+        "type",
+        "additionalProperties",
+        "required",
+        "properties",
+        "allOf",
+        "$defs",
+        "x-neatlogs-policy",
+    )
+)
+_V2_TRACE_ID_RE = re.compile(r"[0-9a-f]{32}")
+_V2_SPAN_ID_RE = re.compile(r"[0-9a-f]{16}")
+_V2_UINT64_STR_RE = re.compile(r"0|[1-9][0-9]*")
+
+
+def _schema_allows_v2_prefix_tail_fastpath(schema: dict) -> frozenset[str] | None:
+    if not (set(schema.keys()) <= _CANONICAL_V2_ROOT_SCHEMA_KEYS):
+        return None
+    if schema.get("type") != "object" or schema.get("additionalProperties") is not False:
+        return None
+    req = schema.get("required")
+    if (
+        not isinstance(req, list)
+        or len(req) != len(_CANONICAL_V2_ALL_REQUIRED)
+        or frozenset(req) != _CANONICAL_V2_ALL_REQUIRED
+    ):
+        return None
+    props = schema.get("properties")
+    defs = schema.get("$defs")
+    if (
+        not isinstance(props, dict)
+        or not isinstance(defs, dict)
+        or frozenset(props.keys()) != _CANONICAL_V2_ALL_PROPS
+    ):
+        return None
+    if (
+        props.get("schema_version") != {"const": 2}
+        or props.get("trace_id") != {"$ref": "#/$defs/traceId"}
+        or defs.get("traceId") != {"type": "string", "pattern": "^[0-9a-f]{32}$"}
+        or props.get("span_id") != {"$ref": "#/$defs/spanId"}
+        or defs.get("spanId") != {"type": "string", "pattern": "^[0-9a-f]{16}$"}
+        or props.get("parent_span_id")
+        != {"oneOf": [{"$ref": "#/$defs/spanId"}, {"type": "null"}]}
+        or props.get("name")
+        != {"type": "string", "minLength": 1, "maxLength": 1024}
+        or props.get("kind") != {"$ref": "#/$defs/spanKind"}
+        or props.get("start_time_unix_nano") != {"$ref": "#/$defs/uint64String"}
+        or props.get("end_time_unix_nano") != {"$ref": "#/$defs/uint64String"}
+        or defs.get("uint64String")
+        != {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}
+    ):
+        return None
+    sk_def = defs.get("spanKind")
+    if (
+        not isinstance(sk_def, dict)
+        or set(sk_def.keys()) != {"type", "enum"}
+        or sk_def.get("type") != "string"
+        or not isinstance(sk_def.get("enum"), list)
+        or not all(type(x) is str for x in sk_def["enum"])
+    ):
+        return None
+    all_of = schema.get("allOf")
+    if all_of is not None:
+        if not isinstance(all_of, list):
+            return None
+        for rule in all_of:
+            if not isinstance(rule, dict) or set(rule.keys()) != {"if", "then"}:
+                return None
+            if_sub = rule["if"]
+            then_sub = rule["then"]
+            if (
+                not isinstance(if_sub, dict)
+                or set(if_sub.keys()) != {"properties"}
+                or not isinstance(if_sub.get("properties"), dict)
+                or set(if_sub["properties"].keys()) != {"kind"}
+                or not isinstance(then_sub, dict)
+                or set(then_sub.keys()) != {"properties"}
+                or not isinstance(then_sub.get("properties"), dict)
+                or not (set(then_sub["properties"].keys()) <= _CANONICAL_V2_TAIL_KEYS)
+            ):
+                return None
+    return frozenset(sk_def["enum"])
+
+
+def _is_valid_canonical_v2_header(
+    hdr_pairs: list[tuple[str, object]],
+    expected_kind: str,
+    span_kinds: frozenset[str],
+) -> bool:
+    n_hdr = len(hdr_pairs) - 1
+    if n_hdr < 6 or n_hdr > 8:
+        return False
+    seen_keys: set[str] = set()
+    req_count = 0
+    for i in range(n_hdr):
+        pair = hdr_pairs[i]
+        if type(pair) is not tuple or len(pair) != 2:
+            return False
+        k, v = pair
+        if k in seen_keys or k not in _CANONICAL_V2_HEADER_KEYS:
+            return False
+        seen_keys.add(k)
+        if k == "schema_version":
+            if type(v) is not int or v != 2:
+                return False
+            req_count += 1
+        elif k == "trace_id":
+            if type(v) is not str or _V2_TRACE_ID_RE.fullmatch(v) is None:
+                return False
+            req_count += 1
+        elif k == "span_id":
+            if type(v) is not str or _V2_SPAN_ID_RE.fullmatch(v) is None:
+                return False
+            req_count += 1
+        elif k == "parent_span_id":
+            if v is not None and (
+                type(v) is not str or _V2_SPAN_ID_RE.fullmatch(v) is None
+            ):
+                return False
+            req_count += 1
+        elif k == "name":
+            if type(v) is not str or not (1 <= len(v) <= 1024):
+                return False
+            req_count += 1
+        elif k == "kind":
+            if type(v) is not str or v != expected_kind or v not in span_kinds:
+                return False
+            req_count += 1
+        else:
+            if type(v) is not str or _V2_UINT64_STR_RE.fullmatch(v) is None:
+                return False
+    return req_count == 6
+
+
 def validate_contract(errors: list[str]) -> None:
     schema_path = CONTRACT_DIR / "neatlogs-telemetry.schema.json"
     manifest_path = CONTRACT_DIR / "manifest.json"
@@ -8949,29 +9318,86 @@ def validate_contract(errors: list[str]) -> None:
     validator: _FastDraft202012Validator | None = None
     fixtures: dict[str, dict] = {}
     manifest_sv = manifest.get("schema_version")
+    fast_v2_span_kinds = (
+        _schema_allows_v2_prefix_tail_fastpath(schema)
+        if (manifest_sv == 2 and json.loads is _STDLIB_JSON_LOADS)
+        else None
+    )
+    validated_v2_tails: dict[
+        tuple[int, bytes, bytes, bytes], list[tuple[bytes, str]]
+    ] = {}
+
     for entry in golden_entries:
         fname = entry.name
+        is_post_loop = fname in _POST_LOOP_TELEMETRY_FIXTURES
         try:
-            with open(entry.path, "rb") as fh:
-                fixture_bytes = fh.read()
+            fixture_bytes = _read_raw_file_bytes(entry.path)
         except OSError as exc:
             errors.append(f"{(golden_dir / fname).relative_to(ROOT)}: unreadable: {exc}")
             continue
         fixture_digest = hashlib.sha256(fixture_bytes).hexdigest()
         pair_key = (val_digest, fixture_digest)
         already_passed = _lru_contains(_PASSED_SCHEMA_FIXTURE_DIGESTS, pair_key)
-        if (
-            already_passed
-            and manifest_sv == 2
-            and fname not in _POST_LOOP_TELEMETRY_FIXTURES
-        ):
+        if already_passed and manifest_sv == 2 and not is_post_loop:
             continue
+
+        t_idx = -1
+        fp_key: tuple[int, bytes, bytes, bytes] | None = None
+        if fast_v2_span_kinds is not None and len(fixture_bytes) >= 2048:
+            t_idx = fixture_bytes.find(b'"ownership":', 0, 2048)
+            if (
+                t_idx > 1
+                and fixture_bytes[t_idx - 1] in b" \t\r\n,"
+                and len(fixture_bytes) - t_idx >= 96
+            ):
+                tail_len = len(fixture_bytes) - t_idx
+                mid = t_idx + (tail_len >> 1) - 16
+                fp_key = (
+                    tail_len,
+                    fixture_bytes[t_idx : t_idx + 32],
+                    fixture_bytes[mid : mid + 32],
+                    fixture_bytes[-32:],
+                )
+                if not is_post_loop and not already_passed:
+                    tail_cands = validated_v2_tails.get(fp_key)
+                    if tail_cands:
+                        matched_kind: str | None = None
+                        for cand_tail, cand_kind in tail_cands:
+                            if fixture_bytes.endswith(cand_tail):
+                                matched_kind = cand_kind
+                                break
+                        if matched_kind is not None:
+                            try:
+                                hdr_pairs = _STDLIB_JSON_LOADS(
+                                    fixture_bytes[:t_idx] + b'"":0}',
+                                    object_pairs_hook=list,
+                                )
+                            except Exception:
+                                hdr_pairs = None
+                            if (
+                                type(hdr_pairs) is list
+                                and len(hdr_pairs) >= 7
+                                and hdr_pairs[-1] == ("", 0)
+                                and _is_valid_canonical_v2_header(
+                                    hdr_pairs,
+                                    matched_kind,
+                                    fast_v2_span_kinds,
+                                )
+                            ):
+                                _lru_record(
+                                    _PASSED_SCHEMA_FIXTURE_DIGESTS,
+                                    pair_key,
+                                    _MAX_PASSED_SCHEMA_FIXTURE_DIGESTS,
+                                )
+                                continue
+
         try:
             fixture = json.loads(fixture_bytes)
         except json.JSONDecodeError as exc:
             errors.append(f"{(golden_dir / fname).relative_to(ROOT)}: unreadable: {exc}")
             continue
-        fixtures[fname] = fixture
+        if is_post_loop:
+            fixtures[fname] = fixture
         errs_before = len(errors)
         if not already_passed:
             if validator is None:
@@ -8994,16 +9420,41 @@ def validate_contract(errors: list[str]) -> None:
             errors.append(
                 f"{(golden_dir / fname).relative_to(ROOT)}: semantic kind differs from envelope kind"
             )
-        if (
-            not already_passed
-            and len(errors) == errs_before
-            and fixture.get("schema_version") == 2
-        ):
-            _lru_record(
-                _PASSED_SCHEMA_FIXTURE_DIGESTS,
-                pair_key,
-                _MAX_PASSED_SCHEMA_FIXTURE_DIGESTS,
-            )
+        if len(errors) == errs_before and isinstance(fixture, dict) and fixture.get("schema_version") == 2:
+            if not already_passed:
+                _lru_record(
+                    _PASSED_SCHEMA_FIXTURE_DIGESTS,
+                    pair_key,
+                    _MAX_PASSED_SCHEMA_FIXTURE_DIGESTS,
+                )
+            if fp_key is not None and fp_key not in validated_v2_tails:
+                donor_kind = fixture.get("kind")
+                if type(donor_kind) is str:
+                    donor_tail = fixture_bytes[t_idx:]
+                    try:
+                        d_hdr = _STDLIB_JSON_LOADS(
+                            fixture_bytes[:t_idx] + b'"":0}',
+                            object_pairs_hook=list,
+                        )
+                        d_tail_pairs = _STDLIB_JSON_LOADS(
+                            b"{" + donor_tail,
+                            object_pairs_hook=list,
+                        )
+                    except Exception:
+                        d_hdr = None
+                        d_tail_pairs = None
+                    if (
+                        type(d_hdr) is list
+                        and len(d_hdr) >= 7
+                        and d_hdr[-1] == ("", 0)
+                        and _is_valid_canonical_v2_header(
+                            d_hdr, donor_kind, fast_v2_span_kinds  # type: ignore[arg-type]
+                        )
+                        and type(d_tail_pairs) is list
+                        and len(d_tail_pairs) == len(_CANONICAL_V2_TAIL_KEYS)
+                        and {k for k, _ in d_tail_pairs} == _CANONICAL_V2_TAIL_KEYS
+                    ):
+                        validated_v2_tails[fp_key] = [(donor_tail, donor_kind)]
 
     llm = fixtures.get("llm-tool-envelope.json", {})
     choices = llm.get("semantic", {}).get("response", {}).get("choices", [])
@@ -9189,6 +9640,151 @@ def plugin_only_skills() -> set[str]:
         }
 
 
+_POTENTIAL_OUTSIDE_LINK_BYTES_RE = re.compile(
+    rb"\.\.|%|\\|\]:|(?<![A-Za-z])[A-Za-z]:/|[\x00- (<>\x80-\xff]/"
+)
+
+
+def _raw_md_may_have_outside_link(
+    raw: bytes, sym_basenames_bytes: tuple[bytes, ...]
+) -> bool:
+    if sym_basenames_bytes:
+        for bname in sym_basenames_bytes:
+            if bname in raw:
+                return True
+    if b".." in raw or b"]:" in raw or b"\\" in raw or b"%" in raw:
+        return True
+    if b"/" not in raw:
+        return False
+    if (
+        b"(/" in raw
+        or b" /" in raw
+        or b"</" in raw
+        or b"\n/" in raw
+        or b"\t/" in raw
+        or b"\r/" in raw
+        or b">/" in raw
+    ):
+        return True
+    if b":/" in raw or b"<" in raw or not raw.isascii():
+        return _POTENTIAL_OUTSIDE_LINK_BYTES_RE.search(raw) is not None
+    return False
+
+
+def _links_outside_from_dir(
+    abs_skill_dir: str,
+    skill_dir: Path | None,
+    skill_root: Path | None,
+    repo_root: Path | None,
+    *,
+    _lazy_roots: list[Path | None] | None = None,
+    _nonsym_name: str | None = None,
+) -> set[str]:
+    md_files: list[tuple[str, str]] = []
+    symlink_rel_paths: set[str] = set()
+
+    def _scan_dir(abs_dir: str, rel_prefix: str) -> None:
+        subdirs: list[tuple[str, str]] = []
+        try:
+            with os.scandir(abs_dir) as it:
+                for entry in it:
+                    rel_posix = (
+                        f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
+                    )
+                    if entry.is_symlink():
+                        symlink_rel_paths.add(rel_posix)
+                        if entry.name.endswith(".md") and _direntry_is_file_following(
+                            entry
+                        ):
+                            md_files.append((rel_posix, entry.path))
+                    elif entry.is_dir(follow_symlinks=False):
+                        subdirs.append((entry.path, rel_posix))
+                    elif entry.name.endswith(".md") and entry.is_file(
+                        follow_symlinks=False
+                    ):
+                        md_files.append((rel_posix, entry.path))
+        except OSError:
+            return
+        for sub_abs, sub_rel in subdirs:
+            _scan_dir(sub_abs, sub_rel)
+
+    _scan_dir(abs_skill_dir, "")
+    if not md_files:
+        return set()
+
+    can_byte_prefilter = (
+        extract_markdown_links is _DEFAULT_EXTRACT_MARKDOWN_LINKS
+        and _strip_fenced_code_blocks is _DEFAULT_STRIP_FENCED_CODE_BLOCKS
+        and "unquote" not in _DELETED_LAZY_ATTRS
+    )
+    sym_basenames_bytes: tuple[bytes, ...] = (
+        tuple(
+            {
+                posixpath.basename(sp).encode("utf-8", "surrogatepass")
+                for sp in symlink_rel_paths
+            }
+        )
+        if symlink_rel_paths
+        else ()
+    )
+    resolved_memo: dict[tuple[str, str], Path] = {}
+    outside: set[str] = set()
+    for rel_posix, abs_path in md_files:
+        raw = _read_raw_file_bytes(abs_path)
+        if b"](" not in raw and b"]:" not in raw:
+            continue
+        if can_byte_prefilter and not _raw_md_may_have_outside_link(
+            raw, sym_basenames_bytes
+        ):
+            continue
+        text = raw.decode("utf-8")
+        dkey = (
+            _bytes_and_text_digest_key(raw, text)
+            if len(text) <= _MAX_CACHED_MARKDOWN_CHARS
+            else None
+        )
+        links = _extract_markdown_links_with_key(text, dkey)
+        if not links:
+            continue
+        rel_dir = posixpath.dirname(rel_posix)
+        abs_dir_str: str | None = None
+        for target in links:
+            clean = _clean_local_link_path(target)
+            if clean is None:
+                continue
+            if _lexical_intra_skill_norm(rel_dir, clean, symlink_rel_paths) is not None:
+                continue
+            if repo_root is None:
+                if _lazy_roots is not None:
+                    if _lazy_roots[0] is None:
+                        _lazy_roots[0] = _safe_resolve(ROOT)
+                        _lazy_roots[1] = _safe_resolve(SKILLS_DIR)
+                    repo_root = _lazy_roots[0]
+                else:
+                    repo_root = _safe_resolve(ROOT)
+            if skill_root is None:
+                if (
+                    _nonsym_name is not None
+                    and _lazy_roots is not None
+                    and _lazy_roots[1] is not None
+                ):
+                    skill_root = _lazy_roots[1] / _nonsym_name
+                else:
+                    skill_root = _safe_resolve(
+                        skill_dir if skill_dir is not None else Path(abs_skill_dir)
+                    )
+            memo_key = (rel_dir, clean)
+            resolved = resolved_memo.get(memo_key)
+            if resolved is None:
+                if abs_dir_str is None:
+                    abs_dir_str = os.path.dirname(abs_path)
+                resolved = _safe_resolve(Path(os.path.join(abs_dir_str, clean)))
+                resolved_memo[memo_key] = resolved
+            if not resolved.is_relative_to(skill_root):
+                outside.add(os.path.relpath(resolved, repo_root))
+    return outside
+
+
 def links_outside(skill_dir: Path) -> set[str]:
     """Local Markdown links that leave the skill's own folder."""
     ctx = _get_active_vfs_ctx()
@@ -9211,65 +9807,12 @@ def links_outside(skill_dir: Path) -> set[str]:
         cached = ctx.outside_md_links_by_root.get(skill_root)
         if cached is not None:
             return set(cached)
+    return _links_outside_from_dir(
+        os.fspath(skill_dir), skill_dir, skill_root, repo_root
+    )
 
-    md_files: list[tuple[str, str]] = []
-    has_internal_symlinks = False
 
-    def _scan_dir(abs_dir: str, rel_prefix: str) -> None:
-        nonlocal has_internal_symlinks
-        try:
-            with os.scandir(abs_dir) as it:
-                entries = sorted(it, key=lambda e: e.name)
-        except OSError:
-            return
-        for entry in entries:
-            rel_posix = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
-            is_sym = entry.is_symlink()
-            if is_sym:
-                has_internal_symlinks = True
-                if entry.name.endswith(".md") and _direntry_is_file_following(entry):
-                    md_files.append((rel_posix, entry.path))
-            elif entry.is_dir(follow_symlinks=False):
-                _scan_dir(entry.path, rel_posix)
-            elif entry.name.endswith(".md") and entry.is_file(follow_symlinks=False):
-                md_files.append((rel_posix, entry.path))
-
-    _scan_dir(os.fspath(skill_dir), "")
-    outside: set[str] = set()
-    for rel_posix, abs_path in md_files:
-        raw = _read_raw_file_bytes(abs_path)
-        if b"](" not in raw and b"]:" not in raw:
-            continue
-        text = raw.decode("utf-8")
-        dkey = (
-            _bytes_and_text_digest_key(raw, text)
-            if len(text) <= _MAX_CACHED_MARKDOWN_CHARS
-            else None
-        )
-        links = _extract_markdown_links_with_key(text, dkey)
-        if not links:
-            continue
-        rel_dir = posixpath.dirname(rel_posix)
-        abs_dir_str: str | None = None
-        for target in links:
-            clean = _clean_local_link_path(target)
-            if clean is None:
-                continue
-            if not has_internal_symlinks and not _is_abs_link_target(clean):
-                joined = f"{rel_dir}/{clean}" if rel_dir else clean
-                rel_norm = posixpath.normpath(joined.replace("\\", "/"))
-                if rel_norm != ".." and not rel_norm.startswith("../"):
-                    continue
-            if skill_root is None:
-                skill_root = _safe_resolve(skill_dir)
-            if repo_root is None:
-                repo_root = _safe_resolve(ROOT)
-            if abs_dir_str is None:
-                abs_dir_str = os.path.dirname(abs_path)
-            resolved = _safe_resolve(Path(os.path.join(abs_dir_str, clean)))
-            if not resolved.is_relative_to(skill_root):
-                outside.add(os.path.relpath(resolved, repo_root))
-    return outside
+_DEFAULT_LINKS_OUTSIDE = links_outside
 
 
 def standalone_skills() -> list[str]:
@@ -9285,10 +9828,13 @@ def standalone_skills() -> list[str]:
                 if not entry.is_symlink()
                 else _direntry_is_dir_following(entry)
             )
-            if is_dir and (SKILLS_DIR / entry.name / "SKILL.md").is_file():
+            if is_dir and os.path.isfile(f"{entry.path}/SKILL.md"):
                 names.append(entry.name)
     names.sort()
     return names
+
+
+_DEFAULT_STANDALONE_SKILLS = standalone_skills
 
 
 def validate_standalone_boundaries(errors: list[str]) -> None:
@@ -9303,6 +9849,37 @@ def validate_standalone_boundaries(errors: list[str]) -> None:
             )
             outside = (
                 cached if cached is not None else links_outside(SKILLS_DIR / name)
+            )
+            if outside:
+                errors.append(
+                    f"skills/{name}: a standalone ZIP would omit {sorted(outside)}; bundle what it needs"
+                )
+        return
+    if (
+        links_outside is _DEFAULT_LINKS_OUTSIDE
+        and standalone_skills is _DEFAULT_STANDALONE_SKILLS
+    ):
+        lazy_roots: list[Path | None] = [None, None]
+        skill_items: list[tuple[str, str, bool]] = []
+        with os.scandir(SKILLS_DIR) as it:
+            for entry in it:
+                is_sym = entry.is_symlink()
+                is_dir = (
+                    _direntry_is_dir_following(entry)
+                    if is_sym
+                    else entry.is_dir(follow_symlinks=False)
+                )
+                if is_dir and os.path.isfile(f"{entry.path}/SKILL.md"):
+                    skill_items.append((entry.name, entry.path, is_sym))
+        skill_items.sort(key=lambda item: item[0])
+        for name, entry_path, is_sym in skill_items:
+            outside = _links_outside_from_dir(
+                entry_path,
+                None,
+                None,
+                None,
+                _lazy_roots=lazy_roots,
+                _nonsym_name=None if is_sym else name,
             )
             if outside:
                 errors.append(

@@ -1767,4 +1767,234 @@ def test_monkeypatch_policy_globals_and_byte_caps_invalidate_vfs_and_cli_caches(
         VALIDATOR._set_active_vfs_ctx(None)
 
 
+def test_wave6_validate_contract_500_near_duplicate_16kb_envelopes_zero_gc_and_error_parity(
+    tmp_path: Path,
+) -> None:
+    import shutil
+
+    tmp_c = tmp_path / "contracts" / "v2"
+    shutil.copytree(ROOT / "contracts" / "v2", tmp_c)
+
+    base_env = json.loads(
+        (tmp_c / "golden" / "unlinked-tool-envelope.json").read_text(encoding="utf-8")
+    )
+    base_env["attributes"] = {
+        f"attr_{k:03d}": {
+            "nested": [k, f"value_{k}", True, None],
+            "payload": "x" * 96,
+        }
+        for k in range(85)
+    }
+    donor_bytes = json.dumps(base_env, indent=2).encode("utf-8")
+    assert len(donor_bytes) >= 16 * 1024
+    tail_idx = donor_bytes.find(b'"ownership":')
+    assert 0 < tail_idx < 2048
+    shared_tail = donor_bytes[tail_idx:]
+
+    for idx in range(500):
+        hdr = (
+            "{\n"
+            '  "schema_version": 2,\n'
+            f'  "trace_id": "{idx:032x}",\n'
+            f'  "span_id": "{idx:016x}",\n'
+            '  "parent_span_id": null,\n'
+            f'  "name": "direct_database_lookup_{idx}",\n'
+            '  "kind": "TOOL",\n'
+            '  "start_time_unix_nano": "1787184000030000000",\n'
+            '  "end_time_unix_nano": "1787184000040000000",\n  '
+        ).encode("utf-8")
+        (tmp_c / "golden" / f"span_{idx:04d}.json").write_bytes(hdr + shared_tail)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(VALIDATOR, "ROOT", tmp_path)
+        mp.setattr(VALIDATOR, "CONTRACT_DIR", tmp_c)
+
+        # Warm OS directory/file cache once, then benchmark cold digest-cleared validate_contract (< 200.0 ms)
+        # and verify O(1) memory retention (< 4 MiB peak traced heap across > 8 MiB of 500 JSON fixtures).
+        warm_probe: list[str] = []
+        VALIDATOR.validate_contract(warm_probe)
+        assert warm_probe == []
+
+        def _run_cold_500_16kb() -> None:
+            VALIDATOR._PASSED_SCHEMA_FIXTURE_DIGESTS.clear()
+            c_errs: list[str] = []
+            VALIDATOR.validate_contract(c_errs)
+            assert c_errs == []
+
+        assert _best_of_ms(_run_cold_500_16kb, repeats=3) < 200.0
+
+        VALIDATOR._PASSED_SCHEMA_FIXTURE_DIGESTS.clear()
+        gc.collect()
+        tracemalloc.start()
+        try:
+            mem_errs: list[str] = []
+            VALIDATOR.validate_contract(mem_errs)
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert mem_errs == []
+        assert peak_bytes < 4 * 1024 * 1024, f"Unexpected peak bytes: {peak_bytes}"
+
+        # Negative controls: invalid `span_id`, duplicate header key, `kind` mismatch against tail `semantic.kind`,
+        # missing required header key, and unexpected header key must produce 100% bit-for-bit identical errors
+        # to unoptimized full `json.loads` + `validator.iter_errors`.
+        bad_cases = {
+            "span_z_bad_span_id.json": (
+                "{\n"
+                '  "schema_version": 2,\n'
+                f'  "trace_id": "{"a" * 32}",\n'
+                '  "span_id": "NOT-16-LOWER-HEX",\n'
+                '  "parent_span_id": null,\n'
+                '  "name": "bad_span_id_case",\n'
+                '  "kind": "TOOL",\n  '
+            ).encode("utf-8")
+            + shared_tail,
+            "span_z_dup_key.json": (
+                "{\n"
+                '  "schema_version": 2,\n'
+                f'  "trace_id": "{"b" * 32}",\n'
+                '  "span_id": "INVALID_FIRST_ID",\n'
+                f'  "span_id": "{"1" * 16}",\n'
+                '  "parent_span_id": null,\n'
+                '  "name": "dup_span_id_case",\n'
+                '  "kind": "TOOL",\n  '
+            ).encode("utf-8")
+            + shared_tail,
+            "span_z_dup_bad_last.json": (
+                "{\n"
+                '  "schema_version": 2,\n'
+                f'  "trace_id": "{"c" * 32}",\n'
+                f'  "span_id": "{"2" * 16}",\n'
+                '  "parent_span_id": null,\n'
+                '  "name": "ok_first",\n'
+                '  "name": "",\n'
+                '  "kind": "TOOL",\n  '
+            ).encode("utf-8")
+            + shared_tail,
+            "span_z_kind_mismatch.json": (
+                "{\n"
+                '  "schema_version": 2,\n'
+                f'  "trace_id": "{"d" * 32}",\n'
+                f'  "span_id": "{"3" * 16}",\n'
+                '  "parent_span_id": null,\n'
+                '  "name": "kind_mismatch_case",\n'
+                '  "kind": "LLM",\n  '
+            ).encode("utf-8")
+            + shared_tail,
+            "span_z_extra_hdr.json": (
+                "{\n"
+                '  "schema_version": 2,\n'
+                f'  "trace_id": "{"e" * 32}",\n'
+                f'  "span_id": "{"4" * 16}",\n'
+                '  "parent_span_id": null,\n'
+                '  "name": "extra_key_case",\n'
+                '  "kind": "TOOL",\n'
+                '  "unexpected_header_prop": true,\n  '
+            ).encode("utf-8")
+            + shared_tail,
+        }
+        for b_name, b_payload in bad_cases.items():
+            (tmp_c / "golden" / b_name).write_bytes(b_payload)
+
+        VALIDATOR._PASSED_SCHEMA_FIXTURE_DIGESTS.clear()
+        fast_neg_errs: list[str] = []
+        VALIDATOR.validate_contract(fast_neg_errs)
+
+        # Force full `json.loads` fallback by wrapping `json.loads` so `json.loads is _STDLIB_JSON_LOADS` is False.
+        real_loads = json.loads
+        with pytest.MonkeyPatch.context() as mp_loads:
+            mp_loads.setattr(
+                json, "loads", lambda s, *a, **kw: real_loads(s, *a, **kw)
+            )
+            VALIDATOR._PASSED_SCHEMA_FIXTURE_DIGESTS.clear()
+            full_neg_errs: list[str] = []
+            VALIDATOR.validate_contract(full_neg_errs)
+
+        assert fast_neg_errs == full_neg_errs
+        assert any("span_z_bad_span_id.json:span_id:" in e for e in fast_neg_errs)
+        assert any("span_z_dup_bad_last.json:name:" in e for e in fast_neg_errs)
+        assert any(
+            "span_z_kind_mismatch.json: semantic kind differs from envelope kind" in e
+            for e in fast_neg_errs
+        )
+        assert any("unexpected_header_prop" in e for e in fast_neg_errs)
+
+
+def test_wave6_2mb_single_line_json_cli_guard_span_prelock_filter_and_u0130_doctor_override() -> None:
+    # 1. 2 MB single-line JSON blob with `"msg":"neatlogs span ok; status=200"` skips Python shell char-loop (< 200.0 ms).
+    rec = '{"id":1,"msg":"neatlogs span ok; status=200","svc":"neatlogs.api"}'
+    reps = (2 * 1024 * 1024) // (len(rec) + 1) + 1
+    json_2mb = '{"records":[' + ",".join([rec] * reps) + "]}\n"
+    assert len(json_2mb) >= 2 * 1024 * 1024
+
+    res_2mb: tuple[str, ...] = ("sentinel",)
+
+    def _run_json_2mb() -> None:
+        nonlocal res_2mb
+        res_2mb = VALIDATOR._find_disallowed_cli_040_commands_uncached(json_2mb)
+
+    assert _best_of_ms(_run_json_2mb, repeats=3) < 200.0
+    assert res_2mb == ()
+
+    # Positive controls > 256 chars for every shell separator / prefix (`;`, `|`, `&`, `BASE=(`, whitespace).
+    for long_shell_bad, expected_bad in (
+        (("echo ok; " * 35) + "neatlogs fixes delete fx_1\n", ["neatlogs fixes delete"]),
+        (("cat a|" * 55) + "neatlogs fixes delete fx_2\n", ["neatlogs fixes delete"]),
+        (("true&&" * 55) + "neatlogs fixes delete fx_3\n", ["neatlogs fixes delete"]),
+        ((" " * 280) + "BASE=(neatlogs --bogus-global)\n", ["neatlogs --bogus-global"]),
+    ):
+        assert len(long_shell_bad) > 256
+        assert (
+            VALIDATOR.find_disallowed_cli_040_commands(long_shell_bad) == expected_bad
+        )
+
+    # 2. Pre-lock `_CLI_SPAN_MEMO` filter skips benign non-CLI/non-slash inline backtick spans.
+    with VALIDATOR._CLI_MEMO_LOCK:
+        VALIDATOR._CLI_SPAN_MEMO.clear()
+    mixed_spans_doc = (
+        "Run `neatlogs ping` and inspect `trace_id`, `span_id`, `reason_code`, "
+        "`remediation_code`, and `alerts list/get`.\n"
+    )
+    assert VALIDATOR._find_disallowed_cli_040_commands_uncached(mixed_spans_doc) == ()
+    with VALIDATOR._CLI_MEMO_LOCK:
+        memo_keys = set(VALIDATOR._CLI_SPAN_MEMO.keys())
+    assert "neatlogs ping" in memo_keys
+    assert "alerts list/get" in memo_keys
+    assert "trace_id" not in memo_keys
+    assert "span_id" not in memo_keys
+
+    # 3. U+0130 ('İ' -> 'i\u0307') override parity on > 5,000-char Doctor boundary & stale phrase fast paths.
+    pad_5k = "Clean operational documentation line without violations.\n" * 95
+    assert len(pad_5k) > 5000
+    short_u0130 = "Avoid CUSTOM-AP\u0130 and SECRET-CL\u0130 in public docs.\n"
+    long_u0130 = pad_5k + short_u0130
+
+    with pytest.MonkeyPatch.context() as mp_u0130:
+        mp_u0130.setattr(VALIDATOR, "STALE_DOCTOR_PHRASES", ("custom-api",))
+        mp_u0130.setattr(VALIDATOR, "INTERNAL_DOCTOR_TERMS", ("secret-cli",))
+
+        short_errs: list[str] = []
+        long_errs: list[str] = []
+        VALIDATOR.validate_public_doctor_boundary(short_u0130, short_errs, "doc.md")
+        VALIDATOR.validate_public_doctor_boundary(long_u0130, long_errs, "doc.md")
+        assert short_errs == [
+            "doc.md: contains stale Doctor guidance 'custom-api'",
+            "doc.md: exposes internal Doctor term 'secret-cli'",
+        ]
+        assert long_errs == short_errs
+
+        assert VALIDATOR._compute_public_doctor_boundary_from_bytes(
+            long_u0130.encode("utf-8")
+        ) == (
+            "contains stale Doctor guidance 'custom-api'",
+            "exposes internal Doctor term 'secret-cli'",
+        )
+        assert VALIDATOR._find_stale_doctor_phrases_uncached(long_u0130) == (
+            "custom-api",
+        )
+        assert VALIDATOR._find_stale_doctor_phrases_from_bytes(
+            long_u0130.encode("utf-8")
+        ) == ("custom-api",)
+
+
 
