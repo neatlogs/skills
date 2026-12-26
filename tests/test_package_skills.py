@@ -1,0 +1,725 @@
+"""Comprehensive parity, determinism, security, C-locale, and atomic rollback tests for scripts/package-skills.py."""
+
+from __future__ import annotations
+
+import errno
+import fnmatch
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import zipfile
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from conftest import load_validator  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILLS_DIR = ROOT / "skills"
+PACKAGER_PATH = ROOT / "scripts" / "package-skills.py"
+VALIDATOR = load_validator()
+
+
+def _load_packager() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("package_skills", PACKAGER_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+PACKAGER = _load_packager()
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _write_skill(
+    skills_root: Path,
+    skill_id: str,
+    description: str | None = "Synthetic test skill description.",
+    extra_files: dict[str, bytes] | None = None,
+) -> Path:
+    sdir = skills_root / skill_id
+    sdir.mkdir(parents=True, exist_ok=True)
+    if description is None:
+        frontmatter = f"---\nname: {skill_id}\n---\n\n# {skill_id}\n"
+    else:
+        frontmatter = (
+            f"---\nname: {skill_id}\ndescription: {description}\n---\n\n# {skill_id}\n"
+        )
+    (sdir / "SKILL.md").write_text(frontmatter, encoding="utf-8")
+    if extra_files:
+        for rel, payload in extra_files.items():
+            target = sdir / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(payload)
+    return sdir
+
+
+def _collect_expected_skill_tree(skill_dir: Path, skill_id: str) -> dict[str, bytes | None]:
+    """Collect expected ZIP member paths -> bytes (None for explicit directory entries)."""
+    expected: dict[str, bytes | None] = {f"{skill_id}/": None}
+
+    def _walk(curr: Path, prefix: str) -> None:
+        for child in sorted(curr.iterdir(), key=lambda p: p.name):
+            if child.name == ".DS_Store":
+                continue
+            if child.is_dir():
+                arc = f"{prefix}{child.name}/"
+                expected[arc] = None
+                _walk(child, arc)
+            else:
+                expected[f"{prefix}{child.name}"] = child.read_bytes()
+
+    _walk(skill_dir, f"{skill_id}/")
+    return expected
+
+
+def test_real_repo_28_skills_archive_parity_unzip_and_menu_parity(
+    tmp_path: Path,
+) -> None:
+    standalone_ids = VALIDATOR.standalone_skills()
+    assert len(standalone_ids) == 28
+
+    skills_file = tmp_path / "standalone-skills.txt"
+    skills_file.write_text("\n".join(standalone_ids) + "\n", encoding="utf-8")
+
+    out_dir = tmp_path / "dist"
+    menu_out = out_dir / "skill-menu.json"
+    version = "0.4.0"
+
+    result = PACKAGER.package_skills(
+        skills_dir=SKILLS_DIR,
+        skills_file=skills_file,
+        out_dir=out_dir,
+        menu_out=menu_out,
+        version=version,
+        jobs=4,
+    )
+    assert result.skill_ids == tuple(standalone_ids)
+    assert len(result.zip_paths) == 28
+    assert result.menu_path == menu_out
+
+    # Zero temporary staging files left behind.
+    all_out_names = sorted(p.name for p in out_dir.iterdir())
+    expected_out_names = sorted([*(f"{sid}.zip" for sid in standalone_ids), "skill-menu.json"])
+    assert all_out_names == expected_out_names
+
+    unzip_bin = shutil.which("unzip")
+    zip_bin = shutil.which("zip")
+    infozip_dir = tmp_path / "infozip"
+    if zip_bin:
+        infozip_dir.mkdir()
+
+    for sid in standalone_ids:
+        zpath = out_dir / f"{sid}.zip"
+        assert zpath.is_file()
+
+        if unzip_bin:
+            proc = subprocess.run(
+                [unzip_bin, "-tq", str(zpath)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            assert proc.returncode == 0, f"unzip -tq failed for {sid}: {proc.stderr}"
+
+        expected_tree = _collect_expected_skill_tree(SKILLS_DIR / sid, sid)
+        with zipfile.ZipFile(zpath, "r") as zf:
+            assert zf.testzip() is None
+            infos = zf.infolist()
+            assert [zi.filename for zi in infos] == list(expected_tree.keys())
+            for zi in infos:
+                assert zi.date_time == PACKAGER.DEFAULT_ZIP_DATETIME
+                assert zi.create_system == 3
+                expected_payload = expected_tree[zi.filename]
+                if expected_payload is None:
+                    assert zi.filename.endswith("/")
+                    assert (zi.external_attr >> 16) == 0o40755
+                    assert zf.read(zi.filename) == b""
+                else:
+                    src_mode = os.stat(SKILLS_DIR / zi.filename).st_mode
+                    expected_mode = 0o100755 if (src_mode & 0o111) else 0o100644
+                    assert (zi.external_attr >> 16) == expected_mode
+                    assert zi.compress_type == zipfile.ZIP_DEFLATED
+                    assert zf.read(zi.filename) == expected_payload
+
+        if zip_bin:
+            ref_zip = infozip_dir / f"{sid}.zip"
+            subprocess.run(
+                [zip_bin, "-qr", str(ref_zip), f"{sid}/"],
+                cwd=str(SKILLS_DIR),
+                check=True,
+                timeout=30,
+            )
+            with zipfile.ZipFile(zpath, "r") as z_new, zipfile.ZipFile(ref_zip, "r") as z_ref:
+                ref_names = {
+                    name for name in z_ref.namelist() if not name.endswith("/.DS_Store")
+                }
+                assert set(z_new.namelist()) == ref_names
+                for member in sorted(ref_names):
+                    assert z_new.read(member) == z_ref.read(member)
+
+    # Byte-for-byte skill-menu.json parity against the reference publish-skills contract.
+    expected_entries = []
+    for sid in standalone_ids:
+        raw_md = (SKILLS_DIR / sid / "SKILL.md").read_text(encoding="utf-8")
+        desc = ""
+        for line in raw_md.splitlines():
+            if line.startswith("description:"):
+                desc = line[len("description:") :].strip().replace('"', "").strip()[:80]
+                break
+        expected_entries.append(
+            {
+                "id": sid,
+                "name": desc or sid,
+                "downloadUrl": f"{PACKAGER.DEFAULT_BASE_URL}/{sid}.zip",
+            }
+        )
+    expected_menu_bytes = json.dumps(
+        {"version": version, "categories": {"setup": expected_entries}},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    actual_menu_bytes = menu_out.read_bytes()
+    assert actual_menu_bytes == expected_menu_bytes
+    assert json.loads(actual_menu_bytes.decode("utf-8"))["version"] == version
+
+
+def test_deterministic_sha256_equality_between_jobs_1_and_jobs_4_and_source_date_epoch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("SOURCE_DATE_EPOCH", raising=False)
+    out_j1 = tmp_path / "j1"
+    out_j4 = tmp_path / "j4"
+
+    PACKAGER.package_skills(
+        skills_dir=SKILLS_DIR,
+        out_dir=out_j1,
+        menu_out=out_j1 / "skill-menu.json",
+        version="1.2.3",
+        jobs=1,
+    )
+    PACKAGER.package_skills(
+        skills_dir=SKILLS_DIR,
+        out_dir=out_j4,
+        menu_out=out_j4 / "skill-menu.json",
+        version="1.2.3",
+        jobs=4,
+    )
+
+    files_j1 = sorted(p.name for p in out_j1.iterdir())
+    files_j4 = sorted(p.name for p in out_j4.iterdir())
+    assert files_j1 == files_j4
+    assert len(files_j1) == 29  # 28 ZIPs + skill-menu.json
+
+    for fname in files_j1:
+        assert _sha256(out_j1 / fname) == _sha256(out_j4 / fname), fname
+
+    # Verify SOURCE_DATE_EPOCH support & clamping.
+    assert PACKAGER.resolve_zip_datetime("1700000000") == (2023, 11, 14, 22, 13, 20)
+    assert PACKAGER.resolve_zip_datetime("0") == (1980, 1, 1, 0, 0, 0)
+    with pytest.raises(PACKAGER.PackagingError):
+        PACKAGER.resolve_zip_datetime("not-an-epoch")
+
+
+def test_allowing_out_dir_equal_to_skills_dir_for_publish_workflow_and_idempotent_rerun(
+    tmp_path: Path,
+) -> None:
+    skills_copy = tmp_path / "skills"
+    s1 = _write_skill(skills_copy, "alpha-skill", "Alpha description.")
+    exec_script = s1 / "scripts" / "run.sh"
+    exec_script.parent.mkdir()
+    exec_script.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    os.chmod(exec_script, 0o755)
+    _write_skill(skills_copy, "beta-skill", "Beta description.")
+
+    skills_file = tmp_path / "standalone.txt"
+    skills_file.write_text("alpha-skill\nbeta-skill\n", encoding="utf-8")
+
+    # Run 1: --out-dir skills --menu-out skills/skill-menu.json (exact publish-skills.yml layout).
+    res1 = PACKAGER.package_skills(
+        skills_dir=skills_copy,
+        skills_file=skills_file,
+        out_dir=skills_copy,
+        menu_out=skills_copy / "skill-menu.json",
+        version="0.5.0",
+        jobs=2,
+    )
+    assert len(res1.zip_paths) == 2
+    alpha_sha = _sha256(skills_copy / "alpha-skill.zip")
+    beta_sha = _sha256(skills_copy / "beta-skill.zip")
+
+    with zipfile.ZipFile(skills_copy / "alpha-skill.zip") as zf:
+        exec_info = zf.getinfo("alpha-skill/scripts/run.sh")
+        assert (exec_info.external_attr >> 16) == 0o100755
+        md_info = zf.getinfo("alpha-skill/SKILL.md")
+        assert (md_info.external_attr >> 16) == 0o100644
+
+    # Run 2: discovery mode (no --skills-file) when *.zip and skill-menu.json already sit in skills/.
+    res2 = PACKAGER.package_skills(
+        skills_dir=skills_copy,
+        out_dir=skills_copy,
+        menu_out=skills_copy / "skill-menu.json",
+        version="0.5.0",
+        jobs=2,
+    )
+    assert res2.skill_ids == ("alpha-skill", "beta-skill")
+    assert _sha256(skills_copy / "alpha-skill.zip") == alpha_sha
+    assert _sha256(skills_copy / "beta-skill.zip") == beta_sha
+
+
+def test_utf8_em_dash_straddling_byte_80_under_strict_c_locale(tmp_path: Path) -> None:
+    skills_dir = tmp_path / "skills"
+    # Case A: 78 ASCII chars (bytes 0..77) + '—' (bytes 78, 79, 80 -> byte 80 splits inside 3-byte sequence) + " tail"
+    prefix_78 = "A" * 78
+    desc_a = f"{prefix_78}\u2014X trailing words"
+    assert len(desc_a[:80]) == 80
+    assert desc_a[:80].endswith("\u2014X")
+    assert len(desc_a[:80].encode("utf-8")) == 82
+
+    # Case B: 79 ASCII chars (bytes 0..78) + '—' (bytes 79, 80, 81 -> byte 80 splits right after lead byte 0xE2) + " tail"
+    prefix_79 = "B" * 79
+    desc_b = f'"{prefix_79}\u2014 trailing words"'
+    expected_b = f"{prefix_79}\u2014"
+    assert len(expected_b) == 80
+    assert len(expected_b.encode("utf-8")) == 82
+
+    # Case C: empty description falls back to skill_id; Case D: single-quoted YAML description
+    _write_skill(skills_dir, "straddle-78", desc_a)
+    _write_skill(skills_dir, "straddle-79", desc_b)
+    _write_skill(skills_dir, "empty-desc", '""')
+    _write_skill(skills_dir, "no-desc", None)
+    _write_skill(skills_dir, "single-quoted", "'Single quoted — value'")
+
+    out_dir = tmp_path / "out"
+    menu_out = out_dir / "skill-menu.json"
+
+    env = dict(os.environ)
+    env.update(
+        {
+            "LC_ALL": "C",
+            "LANG": "C",
+            "PYTHONCOERCECLOCALE": "0",
+            "PYTHONUTF8": "0",
+        }
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(PACKAGER_PATH),
+            "--skills-dir",
+            str(skills_dir),
+            "--out-dir",
+            str(out_dir),
+            "--menu-out",
+            str(menu_out),
+            "--version",
+            "2.1.0",
+            "--jobs",
+            "2",
+        ],
+        env=env,
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+
+    raw_menu = menu_out.read_bytes()
+    decoded = raw_menu.decode("utf-8")
+    assert "\ufffd" not in decoded
+    parsed = json.loads(decoded)
+    by_id = {item["id"]: item["name"] for item in parsed["categories"]["setup"]}
+    assert by_id["straddle-78"] == f"{prefix_78}\u2014X"
+    assert len(by_id["straddle-78"]) == 80
+    assert by_id["straddle-79"] == expected_b
+    assert len(by_id["straddle-79"]) == 80
+    assert by_id["empty-desc"] == "empty-desc"
+    assert by_id["no-desc"] == "no-desc"
+    assert by_id["single-quoted"] == "Single quoted \u2014 value"
+
+
+def test_ds_store_regular_file_excluded_but_ds_store_symlink_and_dir_fail_closed(
+    tmp_path: Path,
+) -> None:
+    # 1. Regular .DS_Store files at root and nested dirs are excluded cleanly.
+    clean_skills = tmp_path / "clean_skills"
+    sdir = _write_skill(
+        clean_skills,
+        "clean-skill",
+        "Clean skill.",
+        extra_files={
+            ".DS_Store": b"\x00\x00\x00\x01Bud1",
+            "references/.DS_Store": b"\x00\x00\x00\x01Bud1",
+            "references/guide.md": b"# Guide\n",
+        },
+    )
+    out_clean = tmp_path / "out_clean"
+    PACKAGER.package_skills(skills_dir=clean_skills, out_dir=out_clean, jobs=1)
+    with zipfile.ZipFile(out_clean / "clean-skill.zip") as zf:
+        assert zf.namelist() == [
+            "clean-skill/",
+            "clean-skill/SKILL.md",
+            "clean-skill/references/",
+            "clean-skill/references/guide.md",
+        ]
+
+    # 2. A symlink named .DS_Store MUST fail closed (checked BEFORE skipping .DS_Store!).
+    secret = tmp_path / "secret.txt"
+    secret.write_text("top-secret", encoding="utf-8")
+    (sdir / ".DS_Store").unlink()
+    os.symlink(secret, sdir / ".DS_Store")
+
+    out_sym = tmp_path / "out_sym"
+    with pytest.raises(PACKAGER.PackagingError, match="symlink rejected"):
+        PACKAGER.package_skills(skills_dir=clean_skills, out_dir=out_sym, jobs=1)
+    assert not list(out_sym.glob("*"))
+
+    # 3. A self-looping .DS_Store -> .DS_Store symlink also fails closed with PackagingError.
+    (sdir / ".DS_Store").unlink()
+    os.symlink(sdir / ".DS_Store", sdir / ".DS_Store")
+    with pytest.raises(PACKAGER.PackagingError, match="symlink rejected"):
+        PACKAGER.package_skills(skills_dir=clean_skills, out_dir=out_sym, jobs=1)
+
+    # 4. A directory named .DS_Store also fails closed.
+    (sdir / ".DS_Store").unlink()
+    (sdir / ".DS_Store").mkdir()
+    with pytest.raises(PACKAGER.PackagingError, match="non-regular .DS_Store"):
+        PACKAGER.package_skills(skills_dir=clean_skills, out_dir=out_sym, jobs=1)
+
+
+def test_symlinks_eloop_special_files_and_path_traversal_fail_closed(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside"
+    _write_skill(outside, "escaped-skill", "Outside.")
+    outside_file = tmp_path / "outside.md"
+    outside_file.write_text("secret", encoding="utf-8")
+
+    # 1. Root skill directory symlink (discovery mode and --skills-file mode).
+    s_root_sym = tmp_path / "s_root_sym"
+    _write_skill(s_root_sym, "good-skill")
+    os.symlink(outside / "escaped-skill", s_root_sym / "linked-skill")
+    with pytest.raises(PACKAGER.PackagingError, match="symlink"):
+        PACKAGER.package_skills(skills_dir=s_root_sym, out_dir=tmp_path / "o1")
+    sf_linked = tmp_path / "sf_linked.txt"
+    sf_linked.write_text("linked-skill\n", encoding="utf-8")
+    with pytest.raises(PACKAGER.PackagingError, match="symlink"):
+        PACKAGER.package_skills(
+            skills_dir=s_root_sym, skills_file=sf_linked, out_dir=tmp_path / "o1b"
+        )
+
+    # 2. Internal file symlink.
+    s_file_sym = tmp_path / "s_file_sym"
+    fdir = _write_skill(s_file_sym, "file-sym-skill")
+    os.symlink(outside_file, fdir / "leak.md")
+    with pytest.raises(PACKAGER.PackagingError, match="symlink rejected"):
+        PACKAGER.package_skills(skills_dir=s_file_sym, out_dir=tmp_path / "o2")
+
+    # 3. Internal directory symlink.
+    s_dir_sym = tmp_path / "s_dir_sym"
+    ddir = _write_skill(s_dir_sym, "dir-sym-skill")
+    os.symlink(outside, ddir / "references")
+    with pytest.raises(PACKAGER.PackagingError, match="symlink rejected"):
+        PACKAGER.package_skills(skills_dir=s_dir_sym, out_dir=tmp_path / "o3")
+
+    # 4. Self-referential and mutual ELOOP symlink cycles (Python 3.12 RuntimeError guard).
+    s_eloop = tmp_path / "s_eloop"
+    ldir = _write_skill(s_eloop, "eloop-skill")
+    loop_a = ldir / "loop-a"
+    loop_b = ldir / "loop-b"
+    os.symlink(loop_b, loop_a)
+    os.symlink(loop_a, loop_b)
+    with pytest.raises(PACKAGER.PackagingError):
+        PACKAGER.package_skills(skills_dir=s_eloop, out_dir=tmp_path / "o4")
+
+    top_loop = tmp_path / "top_loop"
+    os.symlink(top_loop, top_loop)
+    valid_skills = tmp_path / "valid_skills"
+    vdir = _write_skill(valid_skills, "valid-skill")
+    with pytest.raises(PACKAGER.PackagingError):
+        PACKAGER.package_skills(skills_dir=top_loop, out_dir=tmp_path / "o4b")
+    with pytest.raises(PACKAGER.PackagingError):
+        PACKAGER.package_skills(skills_dir=valid_skills, out_dir=top_loop / "nested")
+
+    # 5. --skills-file traversal & invalid IDs.
+    for bad_content in (
+        "../escaped-skill\n",
+        "valid-skill/../../outside\n",
+        "..\n",
+        ".hidden\n",
+        "Upper-Case\n",
+        "valid-skill\nvalid-skill\n",
+        "\n",
+    ):
+        bad_sf = tmp_path / "bad_sf.txt"
+        bad_sf.write_text(bad_content, encoding="utf-8")
+        with pytest.raises(PACKAGER.PackagingError):
+            PACKAGER.package_skills(
+                skills_dir=valid_skills,
+                skills_file=bad_sf,
+                out_dir=tmp_path / "o5",
+            )
+
+    # 6. --out-dir and --menu-out inside a skill subtree must fail closed BEFORE mkdir.
+    nested_inside_skill = vdir / "nested-dist"
+    with pytest.raises(PACKAGER.PackagingError, match="resolves inside skill subtree"):
+        PACKAGER.package_skills(skills_dir=valid_skills, out_dir=nested_inside_skill)
+    assert not nested_inside_skill.exists()
+
+    with pytest.raises(PACKAGER.PackagingError, match="resolves inside skill subtree"):
+        PACKAGER.package_skills(
+            skills_dir=valid_skills,
+            out_dir=tmp_path / "o6",
+            menu_out=vdir / "skill-menu.json",
+            version="1.0.0",
+        )
+
+    # 7. Special FIFO node inside skill directory fails closed without blocking.
+    if hasattr(os, "mkfifo"):
+        s_fifo = tmp_path / "s_fifo"
+        fifodir = _write_skill(s_fifo, "fifo-skill")
+        os.mkfifo(fifodir / "pipe.fifo")
+        with pytest.raises(PACKAGER.PackagingError, match="non-regular"):
+            PACKAGER.package_skills(skills_dir=s_fifo, out_dir=tmp_path / "o7")
+
+
+def test_two_phase_atomic_enospc_and_crc_rollback_preserves_existing_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skills_dir = tmp_path / "skills"
+    for idx in range(6):
+        _write_skill(
+            skills_dir,
+            f"skill-{idx}",
+            f"Skill {idx} initial description.",
+            extra_files={"references/doc.md": f"Payload {idx}\n".encode("utf-8") * 50},
+        )
+
+    out_dir = tmp_path / "out"
+    menu_out = out_dir / "skill-menu.json"
+
+    # Baseline v1.0.0 build that must remain 100% intact across rollbacks.
+    PACKAGER.package_skills(
+        skills_dir=skills_dir,
+        out_dir=out_dir,
+        menu_out=menu_out,
+        version="1.0.0",
+        jobs=4,
+    )
+    baseline_digests = {p.name: _sha256(p) for p in sorted(out_dir.iterdir())}
+    assert len(baseline_digests) == 7
+
+    # Modify source skills for v2.0.0 so a partial overwrite would change digests.
+    for idx in range(6):
+        (skills_dir / f"skill-{idx}" / "references" / "doc.md").write_text(
+            f"Updated v2 payload {idx}\n" * 80, encoding="utf-8"
+        )
+
+    # Verify staged temp names NEVER match *.zip globs, and inject ENOSPC on the 4th write.
+    real_os_open = os.open
+    real_os_write = os.write
+    observed_staged_names: list[str] = []
+    write_calls = 0
+    lock = threading.Lock()
+
+    def tracking_open(path, flags, mode=0o777):
+        name = os.path.basename(os.fspath(path))
+        if flags & os.O_CREAT:
+            with lock:
+                observed_staged_names.append(name)
+        return real_os_open(path, flags, mode)
+
+    def failing_write(fd: int, data: bytes | memoryview) -> int:
+        nonlocal write_calls
+        with lock:
+            write_calls += 1
+            current = write_calls
+        if current == 4:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_os_write(fd, data)
+
+    monkeypatch.setattr(os, "open", tracking_open)
+    monkeypatch.setattr(os, "write", failing_write)
+
+    with pytest.raises(PACKAGER.PackagingError, match="No space left on device"):
+        PACKAGER.package_skills(
+            skills_dir=skills_dir,
+            out_dir=out_dir,
+            menu_out=menu_out,
+            version="2.0.0",
+            jobs=4,
+        )
+
+    monkeypatch.undo()
+
+    assert observed_staged_names
+    for staged_name in observed_staged_names:
+        assert staged_name.startswith(".")
+        assert staged_name.endswith(".tmp")
+        assert not fnmatch.fnmatch(staged_name, "*.zip")
+
+    # 0 .tmp orphans and 100% unchanged v1.0.0 .zip + skill-menu.json digests.
+    after_enospc_digests = {p.name: _sha256(p) for p in sorted(out_dir.iterdir())}
+    assert after_enospc_digests == baseline_digests
+    assert not list(out_dir.glob("*.tmp"))
+    assert not list(out_dir.glob(".*"))
+
+    # Also test ENOSPC occurring specifically while staging skill-menu.json AFTER all ZIPs staged.
+    write_calls_menu = 0
+    total_skills = 6
+
+    def fail_on_menu_write(fd: int, data: bytes | memoryview) -> int:
+        nonlocal write_calls_menu
+        with lock:
+            write_calls_menu += 1
+            current = write_calls_menu
+        if current > total_skills:
+            raise OSError(errno.ENOSPC, "No space left on device during menu write")
+        return real_os_write(fd, data)
+
+    monkeypatch.setattr(os, "write", fail_on_menu_write)
+    with pytest.raises(PACKAGER.PackagingError, match="No space left on device"):
+        PACKAGER.package_skills(
+            skills_dir=skills_dir,
+            out_dir=out_dir,
+            menu_out=menu_out,
+            version="2.0.0",
+            jobs=2,
+        )
+    monkeypatch.undo()
+
+    assert {p.name: _sha256(p) for p in sorted(out_dir.iterdir())} == baseline_digests
+    assert not list(out_dir.glob(".*"))
+
+    # Also test on-disk CRC-32 corruption detection rolling back cleanly.
+    def corrupting_write(fd: int, data: bytes | memoryview) -> int:
+        raw = bytes(data)
+        if len(raw) > 32 and raw[:2] == b"PK":
+            # Flip payload bits inside compressed stream while leaving headers parseable.
+            mutated = bytearray(raw)
+            mutated[len(mutated) // 2] ^= 0xFF
+            return real_os_write(fd, bytes(mutated))
+        return real_os_write(fd, raw)
+
+    monkeypatch.setattr(os, "write", corrupting_write)
+    with pytest.raises(PACKAGER.PackagingError):
+        PACKAGER.package_skills(
+            skills_dir=skills_dir,
+            out_dir=out_dir,
+            menu_out=menu_out,
+            version="2.0.0",
+            jobs=1,
+        )
+    monkeypatch.undo()
+
+    assert {p.name: _sha256(p) for p in sorted(out_dir.iterdir())} == baseline_digests
+    assert not list(out_dir.glob(".*"))
+
+
+def test_offline_zero_socket_calls_and_cli_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _forbidden_network(*args, **kwargs):
+        raise AssertionError("network/socket call attempted during offline packaging")
+
+    monkeypatch.setattr(socket, "socket", _forbidden_network)
+    monkeypatch.setattr(socket, "create_connection", _forbidden_network)
+    monkeypatch.setattr(socket, "getaddrinfo", _forbidden_network)
+
+    skills_dir = tmp_path / "skills"
+    _write_skill(skills_dir, "offline-skill", "100% offline skill.")
+    out_dir = tmp_path / "out"
+
+    rc = PACKAGER.main(
+        [
+            "--skills-dir",
+            str(skills_dir),
+            "--out-dir",
+            str(out_dir),
+            "--menu-out",
+            str(out_dir / "skill-menu.json"),
+            "--version",
+            "0.4.0",
+            "--jobs",
+            "2",
+        ]
+    )
+    assert rc == 0
+    assert (out_dir / "offline-skill.zip").is_file()
+    assert (out_dir / "skill-menu.json").is_file()
+
+    # Missing --version when --menu-out is set must return exit code 1.
+    rc_missing_ver = PACKAGER.main(
+        [
+            "--skills-dir",
+            str(skills_dir),
+            "--out-dir",
+            str(out_dir),
+            "--menu-out",
+            str(out_dir / "skill-menu.json"),
+        ]
+    )
+    assert rc_missing_ver == 1
+
+    # Invalid --jobs <= 0 must return exit code 1.
+    rc_bad_jobs = PACKAGER.main(
+        [
+            "--skills-dir",
+            str(skills_dir),
+            "--out-dir",
+            str(out_dir),
+            "--jobs",
+            "0",
+        ]
+    )
+    assert rc_bad_jobs == 1
+
+
+def test_workflows_and_publishing_validator_contract() -> None:
+    errors: list[str] = []
+    VALIDATOR.validate_publishing_workflow(errors)
+    assert errors == []
+
+    validate_wf = (ROOT / ".github" / "workflows" / "validate-skills.yml").read_text(
+        encoding="utf-8"
+    )
+    assert 'cache: "pip"' in validate_wf
+    assert "cache-dependency-path: requirements-ci.txt" in validate_wf
+    assert (
+        'python scripts/package-skills.py --skills-dir skills --out-dir "$RUNNER_TEMP/neatlogs-skills" --jobs 4'
+        in validate_wf
+    )
+    assert "zip -qr" not in validate_wf
+    assert "unzip -tq" not in validate_wf
+
+    publish_wf = (ROOT / ".github" / "workflows" / "publish-skills.yml").read_text(
+        encoding="utf-8"
+    )
+    assert (
+        'python scripts/validate-skills.py --list-standalone > "$RUNNER_TEMP/standalone-skills.txt"'
+        in publish_wf
+    )
+    assert 'test -s "$RUNNER_TEMP/standalone-skills.txt"' in publish_wf
+    assert (
+        'python scripts/package-skills.py --skills-dir skills --skills-file "$RUNNER_TEMP/standalone-skills.txt" --out-dir skills --menu-out skills/skill-menu.json --version "$SKILLS_VERSION" --jobs 4'
+        in publish_wf
+    )
+    assert "zip -qr" not in publish_wf
+    assert "cut -c1-80" not in publish_wf
