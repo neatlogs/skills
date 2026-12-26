@@ -8,6 +8,8 @@ plugin metadata, and archive boundaries must be correct before publication.
 
 from __future__ import annotations
 
+import collections
+import functools
 import hashlib
 import json
 import math
@@ -901,6 +903,25 @@ CLI_DIRECT_CMD_RE = re.compile(
     r"neatlogs(?:-cli(?:@[^\s`\"']+)?)?[ \t]+(.+)$"
 )
 CLI_FLAG_TOKEN_RE = re.compile(r"^--[a-z][a-z0-9-]*$|^-[A-Za-z]$")
+FRONTMATTER_FIELD_RE = re.compile(r"^([A-Za-z0-9_-]+):\s*(.*)$")
+FRONTMATTER_DESCRIPTION_RE = re.compile(r"^description:\s*(.*)$")
+FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+CLI_SHELL_TOKEN_RE = re.compile(r'"[^"]*"|\'[^\']*\'|\S+')
+CLI_COMMAND_TOKEN_RE = re.compile(r"[a-z][a-z0-9-]*(?:(?:/|\\?\|)[a-z][a-z0-9-]+)*")
+CLI_TOKEN_ALT_SPLIT_RE = re.compile(r"/|\\?\|")
+SHELL_PROMPT_RE = re.compile(r"^\$[ \t]+")
+SHELL_ENV_PREFIX_RE = re.compile(
+    r"^(?:env[ \t]+(?:-u[ \t]+\S+[ \t]+)*|[A-Z_][A-Z0-9_]*=(?:\"[^\"]*\"|'[^']*'|\S+)[ \t]+)+"
+)
+LINE_CONTINUATION_RE = re.compile(r"\\\r?\n[ \t]*")
+INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+CLI_SHORTHAND_TOKEN_RE = re.compile(r"[a-z][a-z0-9-]*(?:/[a-z][a-z0-9-]+)*")
+SAFETY_GATE_HEADING_RE = re.compile(r"(?m)^## Safety gate\s*$")
+DOCTOR_GATE_HEADING_RE = re.compile(r"(?m)^## Doctor gate\s*$")
+SKILL_H1_RE = re.compile(r"(?m)^#\s+")
+SAFETY_GATE_BODY_RE = re.compile(
+    r"(?ms)^## Safety gate\s*$\n(?P<body>.*?)(?=^#{1,2}\s|\Z)"
+)
 SAFETY_GATE_SECTION = re.compile(r"(?ms)^## Safety gate\s*$\n.*?(?=^#{1,2}\s|\Z)")
 YAML_BLOCK_SCALAR_HEADER = re.compile(r"^[|>][0-9+-]*(?:\s+#.*)?$")
 EXPECTED_DIALECT_ORDER = [
@@ -959,6 +980,12 @@ INTERNAL_DOCTOR_TERMS = (
     "storage_consumer",
     "raw_write_failed",
 )
+_STALE_DOCTOR_PHRASES_LOWER: tuple[tuple[str, str], ...] = tuple(
+    (phrase, phrase.lower()) for phrase in STALE_DOCTOR_PHRASES
+)
+_INTERNAL_DOCTOR_TERMS_LOWER: tuple[tuple[str, str], ...] = tuple(
+    (term, term.lower()) for term in INTERNAL_DOCTOR_TERMS
+)
 EXPECTED_DOCTOR_FIXTURES = {
     "local-pass.json",
     "local-warning.json",
@@ -1011,8 +1038,8 @@ SDK_GENERATED_LOCAL_PASS_CHECKS = (
 )
 
 
-def frontmatter(path: Path) -> dict[str, str]:
-    lines = path.read_text(encoding="utf-8").splitlines()
+def _parse_frontmatter(text: str) -> dict[str, str]:
+    lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
         raise ValueError("missing opening YAML frontmatter delimiter")
 
@@ -1024,7 +1051,7 @@ def frontmatter(path: Path) -> dict[str, str]:
         if line[:1].isspace() and current_key is not None:
             fields[current_key] = f"{fields[current_key]} {line.strip()}".strip()
             continue
-        match = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", line)
+        match = FRONTMATTER_FIELD_RE.match(line)
         if match:
             current_key, value = match.groups()
             fields[current_key] = "" if value in {">", "|"} else value.strip("\"' ")
@@ -1034,8 +1061,14 @@ def frontmatter(path: Path) -> dict[str, str]:
     raise ValueError("missing closing YAML frontmatter delimiter")
 
 
-def validate_single_line_description(path: Path, errors: list[str], label: str) -> None:
-    lines = path.read_text(encoding="utf-8").splitlines()
+def frontmatter(path: Path) -> dict[str, str]:
+    return _parse_frontmatter(path.read_text(encoding="utf-8"))
+
+
+def _validate_single_line_description_text(
+    text: str, errors: list[str], label: str
+) -> None:
+    lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
         return
 
@@ -1052,7 +1085,7 @@ def validate_single_line_description(path: Path, errors: list[str], label: str) 
                 )
                 return
             in_description = False
-        match = re.match(r"^description:\s*(.*)$", line)
+        match = FRONTMATTER_DESCRIPTION_RE.match(line)
         if match:
             raw_value = match.group(1).strip()
             if not raw_value or YAML_BLOCK_SCALAR_HEADER.fullmatch(raw_value):
@@ -1063,39 +1096,69 @@ def validate_single_line_description(path: Path, errors: list[str], label: str) 
             in_description = True
 
 
+def validate_single_line_description(path: Path, errors: list[str], label: str) -> None:
+    _validate_single_line_description_text(
+        path.read_text(encoding="utf-8"), errors, label
+    )
+
+
+_MAX_CACHED_MARKDOWN_CHARS = 65_536
+
+
+@functools.lru_cache(maxsize=64)
+def _fence_close_re(fence_char: str, fence_len: int) -> re.Pattern[str]:
+    return re.compile(
+        rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*\r?\n?$"
+    )
+
+
 def _strip_fenced_code_blocks(text: str) -> str:
     """Remove lines inside backtick or tilde fenced code blocks."""
+    if "```" not in text and "~~~" not in text:
+        return text
     out: list[str] = []
     fence_char: str | None = None
-    fence_len = 0
+    close_re: re.Pattern[str] | None = None
     for line in text.splitlines(keepends=True):
         if fence_char is None:
-            open_match = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$", line)
-            if open_match:
-                marker, info = open_match.groups()
-                if marker[0] == "~" or "`" not in info:
-                    fence_char = marker[0]
-                    fence_len = len(marker)
-                    continue
+            if "```" in line or "~~~" in line:
+                open_match = FENCE_OPEN_RE.match(line)
+                if open_match:
+                    marker, info = open_match.groups()
+                    if marker[0] == "~" or "`" not in info:
+                        fence_char = marker[0]
+                        close_re = _fence_close_re(fence_char, len(marker))
+                        continue
             out.append(line)
-        else:
-            close_match = re.match(
-                rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*\r?\n?$",
-                line,
-            )
-            if close_match:
-                fence_char = None
-                fence_len = 0
+        elif close_re is not None and fence_char in line and close_re.match(line):
+            fence_char = None
+            close_re = None
     return "".join(out)
+
+
+def _extract_markdown_links_uncached(text: str) -> tuple[str, ...]:
+    inline_links = MARKDOWN_LINK.findall(text)
+    if "]:" not in text:
+        return tuple(inline_links)
+    outside_fences = _strip_fenced_code_blocks(text)
+    return (
+        *inline_links,
+        *MARKDOWN_REF_LINK.findall(outside_fences),
+    )
+
+
+@functools.lru_cache(maxsize=512)
+def _markdown_links(text: str) -> tuple[str, ...]:
+    return _extract_markdown_links_uncached(text)
 
 
 def extract_markdown_links(text: str) -> list[str]:
     """Return inline [label](target) and non-footnote reference-style [label]: target links."""
-    outside_fences = _strip_fenced_code_blocks(text)
-    return [
-        *MARKDOWN_LINK.findall(text),
-        *MARKDOWN_REF_LINK.findall(outside_fences),
-    ]
+    # Bounded LRU cache + length cap keeps 100% hit rate across normal repo rescan passes
+    # (links_outside and synced shared references) while bounding memory on huge catalogs.
+    if len(text) > _MAX_CACHED_MARKDOWN_CHARS:
+        return list(_extract_markdown_links_uncached(text))
+    return list(_markdown_links(text))
 
 
 def _is_cli_placeholder(token: str) -> bool:
@@ -1181,7 +1244,7 @@ def _extract_cli_command_tokens(
 
     Returns ``(kind, command_tokens, post_flags, global_flags, post_positionals)``.
     """
-    toks = re.findall(r'"[^"]*"|\'[^\']*\'|\S+', rest)
+    toks = CLI_SHELL_TOKEN_RE.findall(rest)
     global_flags: list[str] = []
     i = 0
     while i < len(toks):
@@ -1218,7 +1281,7 @@ def _extract_cli_command_tokens(
                 if cmd_toks
                 else ("meta", [tok], [], global_flags, [])
             )
-        if re.fullmatch(r"[a-z][a-z0-9-]*(?:(?:/|\\?\|)[a-z][a-z0-9-]+)*", tok):
+        if CLI_COMMAND_TOKEN_RE.fullmatch(tok):
             cmd_toks.append(tok)
             i += 1
         else:
@@ -1253,7 +1316,7 @@ def _extract_cli_command_tokens(
 def _expand_cli_token_branches(toks: list[str]) -> list[list[str]]:
     branches: list[list[str]] = [[]]
     for tok in toks:
-        alts = re.split(r"/|\\?\|", tok)
+        alts = CLI_TOKEN_ALT_SPLIT_RE.split(tok)
         branches = [branch + [alt] for branch in branches for alt in alts]
     return branches
 
@@ -1312,15 +1375,17 @@ def _check_cli_040_tokens(
 
 
 def _strip_shell_prompt(segment: str) -> str:
-    return re.sub(r"^\$[ \t]+", "", segment.strip())
+    stripped = segment.strip()
+    if stripped.startswith(("$ ", "$\t")):
+        return SHELL_PROMPT_RE.sub("", stripped)
+    return stripped
 
 
 def _strip_shell_env_prefix(segment: str) -> str:
-    return re.sub(
-        r"^(?:env[ \t]+(?:-u[ \t]+\S+[ \t]+)*|[A-Z_][A-Z0-9_]*=(?:\"[^\"]*\"|'[^']*'|\S+)[ \t]+)+",
-        "",
-        _strip_shell_prompt(segment),
-    )
+    stripped = _strip_shell_prompt(segment)
+    if "=" in stripped or stripped.startswith(("env ", "env\t")):
+        return SHELL_ENV_PREFIX_RE.sub("", stripped)
+    return stripped
 
 
 def find_disallowed_cli_040_commands(text: str) -> list[str]:
@@ -1333,7 +1398,7 @@ def find_disallowed_cli_040_commands(text: str) -> list[str]:
             seen.add(detail)
             findings.append(detail)
 
-    folded_text = re.sub(r"\\\r?\n[ \t]*", " ", text)
+    folded_text = LINE_CONTINUATION_RE.sub(" ", text) if "\\" in text else text
 
     # 1. Shell-array "${BASE[@]}" / ${BASE[@]} / $BASE invocations against 0.4.0 allowlist.
     for match in CLI_BASE_INVOKE_RE.finditer(folded_text):
@@ -1375,6 +1440,11 @@ def find_disallowed_cli_040_commands(text: str) -> list[str]:
         stripped = _strip_shell_prompt(raw_line)
         if not stripped or stripped.startswith("#"):
             return
+        # Every finding below needs CLI_BASE_ASSIGN_RE or CLI_DIRECT_CMD_RE to match a
+        # segment, and both require the literal "neatlogs"; segments are substrings of
+        # ``stripped``, so a line without it can never produce a finding.
+        if "neatlogs" not in stripped:
+            return
         for segment in _split_shell_segments(stripped):
             _check_shell_segment(segment)
 
@@ -1386,11 +1456,17 @@ def find_disallowed_cli_040_commands(text: str) -> list[str]:
             for line in block.group(2).splitlines():
                 _check_shell_line(line)
 
+    # fenced_spans come from finditer: sorted and non-overlapping, and line_start only
+    # grows, so one forward-moving index replaces a scan of every span per line.
     pos = 0
+    span_idx = 0
+    n_spans = len(fenced_spans)
     for line in folded_text.splitlines(keepends=True):
         line_start = pos
         pos += len(line)
-        if any(start <= line_start < end for start, end in fenced_spans):
+        while span_idx < n_spans and fenced_spans[span_idx][1] <= line_start:
+            span_idx += 1
+        if span_idx < n_spans and fenced_spans[span_idx][0] <= line_start:
             continue
         stripped = line.strip()
         if not stripped or stripped.startswith(("#", "-", "*", ">", "|")) or "`" in stripped:
@@ -1398,13 +1474,17 @@ def find_disallowed_cli_040_commands(text: str) -> list[str]:
         _check_shell_line(stripped)
 
     # 3. Inline backticked invocations and slash-expanded group shorthands.
-    for inline in re.finditer(r"`([^`\n]+)`", folded_text):
+    for inline in INLINE_CODE_RE.finditer(folded_text):
         raw_inner = _strip_shell_prompt(inline.group(1))
-        if len(_split_shell_segments(raw_inner)) > 1:
+        # _split_shell_segments only splits on ;, &&, || and |, so without any of those
+        # characters the result has at most one segment.
+        if (
+            "|" in raw_inner or ";" in raw_inner or "&" in raw_inner
+        ) and len(_split_shell_segments(raw_inner)) > 1:
             _check_shell_line(raw_inner)
             continue
         inner = _strip_shell_env_prefix(raw_inner)
-        dm = CLI_DIRECT_CMD_RE.match(inner)
+        dm = CLI_DIRECT_CMD_RE.match(inner) if "neatlogs" in inner else None
         if dm is not None:
             kind, toks, post_flags, global_flags, post_positionals = (
                 _extract_cli_command_tokens(dm.group(1))
@@ -1415,10 +1495,10 @@ def find_disallowed_cli_040_commands(text: str) -> list[str]:
             if bad is not None:
                 _record(f"neatlogs {bad}")
             continue
+        if "/" not in inner:
+            continue
         # Slash-expanded group shorthand (e.g. `projects list/current/context` or `fixes list/get/accept`).
-        shorthand_toks = re.findall(
-            r"[a-z][a-z0-9-]*(?:/[a-z][a-z0-9-]+)*", inner.split(" --", 1)[0]
-        )
+        shorthand_toks = CLI_SHORTHAND_TOKEN_RE.findall(inner.split(" --", 1)[0])
         if (
             len(shorthand_toks) >= 2
             and shorthand_toks[0] in SHIPPED_CLI_040_GROUPS
@@ -1646,11 +1726,11 @@ def doctor_language(name: str) -> str | None:
 
 def validate_public_doctor_boundary(text: str, errors: list[str], label: str) -> None:
     lowered = text.lower()
-    for phrase in STALE_DOCTOR_PHRASES:
-        if phrase.lower() in lowered:
+    for phrase, phrase_lower in _STALE_DOCTOR_PHRASES_LOWER:
+        if phrase_lower in lowered:
             errors.append(f"{label}: contains stale Doctor guidance {phrase!r}")
-    for term in INTERNAL_DOCTOR_TERMS:
-        if term.lower() in lowered:
+    for term, term_lower in _INTERNAL_DOCTOR_TERMS_LOWER:
+        if term_lower in lowered:
             errors.append(f"{label}: exposes internal Doctor term {term!r}")
 
 
@@ -1660,18 +1740,16 @@ def validate_doctor_guidance(
     language = doctor_language(name)
     if language is None:
         return
-    gates = list(re.finditer(r"(?m)^## Safety gate\s*$", manifest_text))
+    gates = list(SAFETY_GATE_HEADING_RE.finditer(manifest_text))
     if len(gates) != 1:
         errors.append(f"{label}: SDK skill must define exactly one Safety gate")
         return
-    if re.search(r"(?m)^## Doctor gate\s*$", manifest_text):
+    if DOCTOR_GATE_HEADING_RE.search(manifest_text):
         errors.append(f"{label}: superseded Doctor gate heading must be removed")
-    first_h1 = re.search(r"(?m)^#\s+", manifest_text)
+    first_h1 = SKILL_H1_RE.search(manifest_text)
     if first_h1 is None or first_h1.start() > gates[0].start():
         errors.append(f"{label}: Safety gate must follow the skill H1")
-    body_match = re.search(
-        r"(?ms)^## Safety gate\s*$\n(?P<body>.*?)(?=^#{1,2}\s|\Z)", manifest_text
-    )
+    body_match = SAFETY_GATE_BODY_RE.search(manifest_text)
     if body_match is None:
         errors.append(f"{label}: Safety gate body is unreadable")
         return
@@ -1730,26 +1808,36 @@ def local_link_target(markdown: Path, raw_target: str) -> Path | None:
         ("#", "http://", "https://", "mailto:", "app://")
     ):
         return None
-    target = unquote(target.split("#", 1)[0].split("?", 1)[0])
+    raw_path = target.split("#", 1)[0].split("?", 1)[0]
+    target = unquote(raw_path) if "%" in raw_path else raw_path
     if not target:
         return None
     return (markdown.parent / target).resolve()
 
 
 def _link_stays_in_plugin_skills(
-    markdown: Path, raw_target: str, resolved: Path
+    markdown: Path,
+    raw_target: str,
+    resolved: Path,
+    *,
+    plugin_skills_root: Path | None = None,
+    skills_root: Path | None = None,
 ) -> bool:
     target = raw_target.strip().strip("<>")
-    target = unquote(target.split("#", 1)[0].split("?", 1)[0])
+    raw_path = target.split("#", 1)[0].split("?", 1)[0]
+    target = unquote(raw_path) if "%" in raw_path else raw_path
     if not target:
         return True
-    plugin_skills_root = PLUGIN_SKILLS_DIR.resolve()
+    if plugin_skills_root is None:
+        plugin_skills_root = PLUGIN_SKILLS_DIR.resolve()
     normalized = Path(os.path.normpath(str(markdown.parent.resolve() / target)))
     if not normalized.is_relative_to(plugin_skills_root):
         return False
-    return resolved.is_relative_to(plugin_skills_root) or (
-        SKILLS_DIR.exists() and resolved.is_relative_to(SKILLS_DIR.resolve())
-    )
+    if resolved.is_relative_to(plugin_skills_root):
+        return True
+    if skills_root is None:
+        return SKILLS_DIR.exists() and resolved.is_relative_to(SKILLS_DIR.resolve())
+    return resolved.is_relative_to(skills_root)
 
 
 def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
@@ -1757,14 +1845,15 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
     if not manifest.is_file():
         return None
 
+    manifest_text = manifest.read_text(encoding="utf-8")
     try:
-        metadata = frontmatter(manifest)
+        metadata = _parse_frontmatter(manifest_text)
     except ValueError as exc:
         errors.append(f"{manifest.relative_to(ROOT)}: {exc}")
         return None
 
     label = str(manifest.relative_to(ROOT))
-    validate_single_line_description(manifest, errors, label)
+    _validate_single_line_description_text(manifest_text, errors, label)
     name = metadata.get("name", "").strip()
     description = metadata.get("description", "").strip()
     if name != skill_dir.name:
@@ -1781,12 +1870,15 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
         )
 
     skill_root = skill_dir.resolve()
+    plugin_skills_root = (
+        PLUGIN_SKILLS_DIR.resolve() if PLUGIN_SKILLS_DIR.exists() else None
+    )
+    skills_root = SKILLS_DIR.resolve() if SKILLS_DIR.exists() else None
     is_plugin_only = (
         not skill_dir.is_symlink()
-        and PLUGIN_SKILLS_DIR.exists()
-        and skill_root.is_relative_to(PLUGIN_SKILLS_DIR.resolve())
+        and plugin_skills_root is not None
+        and skill_root.is_relative_to(plugin_skills_root)
     )
-    manifest_text = manifest.read_text(encoding="utf-8")
     validate_doctor_guidance(name, manifest_text, errors, label)
     linked_ref_paths: set[Path] = set()
     for path in sorted(skill_dir.rglob("*")):
@@ -1798,8 +1890,16 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
                 )
         if not path.is_file():
             continue
-        data = path.read_bytes()
-        decoded = data.decode("utf-8", errors="ignore")
+        is_markdown = path.suffix.lower() in {".md", ".markdown"}
+        if path == manifest:
+            decoded = manifest_text
+        else:
+            data = path.read_bytes()
+            decoded = (
+                data.decode("utf-8")
+                if is_markdown
+                else data.decode("utf-8", errors="ignore")
+            )
         path_label = str(path.relative_to(ROOT))
         if AWS_ACCESS_KEY.search(decoded):
             errors.append(f"{path.relative_to(ROOT)}: looks like a live AWS access key")
@@ -1807,14 +1907,15 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
             errors.append(
                 f"{path_label}: skill commands must not put project credentials in arguments"
             )
-        for phrase in STALE_DOCTOR_PHRASES:
-            if phrase.lower() in decoded.lower():
+        decoded_lower = decoded.lower()
+        for phrase, phrase_lower in _STALE_DOCTOR_PHRASES_LOWER:
+            if phrase_lower in decoded_lower:
                 errors.append(
                     f"{path_label}: contains stale Doctor guidance {phrase!r}"
                 )
-        if path.suffix.lower() not in {".md", ".markdown"}:
+        if not is_markdown:
             continue
-        text = data.decode("utf-8")
+        text = decoded
         # Plugin-only preview skills target the unreleased preview CLI (see validate_preview_plugin),
         # whereas standalone public skills and shared/ stay pinned strictly to neatlogs-cli@0.4.0.
         validate_forbidden_markdown_content(
@@ -1825,7 +1926,13 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
             if resolved is None:
                 continue
             if is_plugin_only:
-                if not _link_stays_in_plugin_skills(path, target, resolved):
+                if not _link_stays_in_plugin_skills(
+                    path,
+                    target,
+                    resolved,
+                    plugin_skills_root=plugin_skills_root,
+                    skills_root=skills_root,
+                ):
                     errors.append(
                         f"{path_label}: local link {target!r} escapes the unified plugin skills directory"
                     )
@@ -2406,11 +2513,13 @@ def plugin_only_skills() -> set[str]:
 def links_outside(skill_dir: Path) -> set[str]:
     """Local Markdown links that leave the skill's own folder."""
     outside: set[str] = set()
+    skill_root = skill_dir.resolve()
+    repo_root = ROOT.resolve()
     for path in skill_dir.rglob("*.md"):
         for target in extract_markdown_links(path.read_text(encoding="utf-8")):
             resolved = local_link_target(path, target)
-            if resolved is not None and not resolved.is_relative_to(skill_dir.resolve()):
-                outside.add(os.path.relpath(resolved, ROOT.resolve()))
+            if resolved is not None and not resolved.is_relative_to(skill_root):
+                outside.add(os.path.relpath(resolved, repo_root))
     return outside
 
 
@@ -2496,7 +2605,9 @@ def main() -> int:
         if name:
             names.append(name)
 
-    duplicates = sorted({name for name in names if names.count(name) > 1})
+    duplicates = sorted(
+        name for name, count in collections.Counter(names).items() if count > 1
+    )
     for name in duplicates:
         errors.append(f"duplicate skill frontmatter name: {name}")
 
