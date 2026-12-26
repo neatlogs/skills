@@ -614,6 +614,18 @@ def test_linear_time_completion_under_10ms_on_pathological_regex_inputs(
         "pos-fixture: Doctor guidance must not download or execute a remote CLI"
     ]
 
+    # Unicode length-expanding .lower() (U+0130 'İ' -> 'i\u0307') before runner + doctor
+    unicode_expanding_doc = _valid_doctor_manifest(
+        "python", extra_gate=("İ" * 60) + " npx neatlogs doctor --local"
+    )
+    uni_doc_errs: list[str] = []
+    VALIDATOR.validate_doctor_guidance(
+        "neatlogs-py", unicode_expanding_doc, uni_doc_errs, "uni-fixture"
+    )
+    assert uni_doc_errs == [
+        "uni-fixture: Doctor guidance must not download or execute a remote CLI"
+    ]
+
     # CommonMark multiline-label & parenthesized-destination/title negative regression tests
     assert VALIDATOR.extract_markdown_links(
         "See [see\nguide](../../shared/phase-0-repo-scan.md) and "
@@ -627,15 +639,23 @@ def test_linear_time_completion_under_10ms_on_pathological_regex_inputs(
     esc_root = tmp_path / "esc_repo"
     (esc_root / "shared").mkdir(parents=True)
     esc_skill = esc_root / "skills" / "neatlogs-esc"
-    esc_skill.mkdir(parents=True)
+    (esc_skill / "assets").mkdir(parents=True)
+    (esc_skill / "assets" / "ok.png").write_bytes(b"png")
+    (esc_skill / "ok.md").write_text("# Ok\n", encoding="utf-8")
     (esc_root / "shared" / "phase-0-repo-scan.md").write_text("# Shared\n", encoding="utf-8")
     (esc_root / "skills" / "outside.md").write_text("# Outside\n", encoding="utf-8")
     (esc_root / "skills" / "outside_(1).md").write_text("# Outside 1\n", encoding="utf-8")
+    (esc_root / "skills" / "outside_badge.png").write_bytes(b"png")
+    (esc_root / "skills" / "outside_wrap.md").write_text("# Outside Wrap\n", encoding="utf-8")
+    (esc_root / "skills" / "outside_img_wrap.png").write_bytes(b"png")
     (esc_skill / "SKILL.md").write_text(
         "---\nname: neatlogs-esc\ndescription: Test.\n---\n\n# Esc\n\n"
         "1. [see\nguide](../../shared/phase-0-repo-scan.md)\n"
         '2. [doc](../outside.md "see (notes)")\n'
-        "3. [paren](../outside_(1).md)\n",
+        "3. [paren](../outside_(1).md)\n"
+        "4. [![alt](../outside_badge.png)](https://example.com)\n"
+        "5. [See ![icon](assets/ok.png) here](../outside_wrap.md)\n"
+        "6. ![See [doc](ok.md)](../outside_img_wrap.png)\n",
         encoding="utf-8",
     )
     with pytest.MonkeyPatch.context() as mp:
@@ -651,17 +671,23 @@ def test_linear_time_completion_under_10ms_on_pathological_regex_inputs(
             os.path.join("shared", "phase-0-repo-scan.md"),
             os.path.join("skills", "outside.md"),
             os.path.join("skills", "outside_(1).md"),
+            os.path.join("skills", "outside_badge.png"),
+            os.path.join("skills", "outside_wrap.md"),
+            os.path.join("skills", "outside_img_wrap.png"),
         }
         esc_errs: list[str] = []
         VALIDATOR.validate_skill(esc_skill, esc_errs)
         assert (
-            sum("escapes its published skill directory" in e for e in esc_errs) == 3
+            sum("escapes its published skill directory" in e for e in esc_errs) == 6
         ), esc_errs
 
-    # Badge links and full repository .md link parity against baseline patterns
+    # Badge links (recording both inner image and outer link targets) & nested CommonMark links
     assert VALIDATOR.extract_markdown_links(
         "[![CI Status](https://example.com/badge.svg)](references/guide.md)"
-    ) == ["references/guide.md"]
+    ) == ["https://example.com/badge.svg", "references/guide.md"]
+    assert VALIDATOR.extract_markdown_links(
+        "[outer [inner](ok.md)](../deactivated_outer.md)"
+    ) == ["ok.md"]
 
     legacy_link_re = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
     legacy_ref_re = re.compile(r"(?m)^[ \t]{0,3}\[(?!\^)[^\]]+\]:[ \t]*<?([^\s>]+)>?")
@@ -885,6 +911,15 @@ def test_grader_and_usability_guard_linear_scaling_and_ucs2_memory() -> None:
     assert graders.ESCAPING_LINK_RE.findall("[![alt](img.png)](../outside.md)") == [
         "../outside.md"
     ]
+    assert graders.ESCAPING_LINK_RE.findall(
+        "[![alt](../outside.png)](https://example.com)"
+    ) == ["../outside.png"]
+    assert graders.ESCAPING_LINK_RE.findall(
+        "[See ![icon](assets/ok.png) here](../outside.md)"
+    ) == ["../outside.md"]
+    assert graders.ESCAPING_LINK_RE.findall(
+        "![See [doc](ok.md)](../outside.png)"
+    ) == ["../outside.png"]
 
     # 2. ~60 KB repeated CLI commands followed by separate-line nli_ token.
     inp_nli_1x = "neatlogs traces list " * 700 + "\nnli_abc"

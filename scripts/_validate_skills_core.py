@@ -214,6 +214,17 @@ def _parse_inline_link_target(
     return None
 
 
+def _is_image_bracket_opener(text: str, open_b: int) -> bool:
+    if open_b <= 0 or text[open_b - 1] != "!":
+        return False
+    bs = 0
+    k = open_b - 2
+    while k >= 0 and text[k] == "\\":
+        bs += 1
+        k -= 1
+    return (bs & 1) == 0
+
+
 def _scan_inline_markdown_links(text: str) -> tuple[str, ...]:
     last_anchor = text.rfind("](")
     if last_anchor == -1:
@@ -221,6 +232,7 @@ def _scan_inline_markdown_links(text: str) -> tuple[str, ...]:
     n = len(text)
     results: list[str] = []
     bracket_stack: list[int] = []
+    min_non_image_open_pos = -1
     state: list[object] = [0, {}, {}]
     dead_ticks: dict[int, int] = {}
     para_end = -1
@@ -236,9 +248,9 @@ def _scan_inline_markdown_links(text: str) -> tuple[str, ...]:
             pb = text.rfind("\n\n", pos, anchor)
             if pb != -1 and (pb == 0 or text[pb - 1] not in ("\\", "\r")):
                 pos = pb + 2
-            open_b = text.rfind("[", pos, anchor)
+            first_b = text.find("[", pos, anchor)
             p_guard = pos - 1 if pos > 0 else 0
-            if open_b == -1:
+            if first_b == -1:
                 if text.find("`", pos, anchor) == -1 or (
                     text.find("``", pos, anchor) == -1
                     and text.find("\\`", p_guard, anchor) == -1
@@ -248,38 +260,42 @@ def _scan_inline_markdown_links(text: str) -> tuple[str, ...]:
                     pos = anchor + 2
                     continue
             elif (
-                (open_b == 0 or (text[open_b - 1] != "!" and text[open_b - 1] != "\\"))
-                and text.find("\n", open_b + 1, anchor) == -1
-                and text.find("\r", open_b + 1, anchor) == -1
+                text.find("[", first_b + 1, anchor) == -1
                 and (
-                    text.find("`", pos, open_b) == -1
+                    first_b == 0
+                    or (text[first_b - 1] != "!" and text[first_b - 1] != "\\")
+                )
+                and text.find("\n", first_b + 1, anchor) == -1
+                and text.find("\r", first_b + 1, anchor) == -1
+                and (
+                    text.find("`", pos, first_b) == -1
                     or (
-                        text.find("``", pos, open_b) == -1
-                        and text.find("\\`", p_guard, open_b) == -1
-                        and (text.count("`", pos, open_b) & 1) == 0
-                        and _MD_PARA_BREAK_RE.search(text, pos, open_b) is None
+                        text.find("``", pos, first_b) == -1
+                        and text.find("\\`", p_guard, first_b) == -1
+                        and (text.count("`", pos, first_b) & 1) == 0
+                        and _MD_PARA_BREAK_RE.search(text, pos, first_b) is None
                     )
                 )
             ):
                 lbl_ok = (
-                    text.find("`", open_b + 1, anchor) == -1
-                    and text.find("]", open_b + 1, anchor) == -1
-                    and (anchor == open_b + 1 or text[anchor - 1] != "\\")
+                    text.find("`", first_b + 1, anchor) == -1
+                    and text.find("]", first_b + 1, anchor) == -1
+                    and (anchor == first_b + 1 or text[anchor - 1] != "\\")
                 ) or (
-                    anchor - open_b >= 4
-                    and text[open_b + 1] == "`"
+                    anchor - first_b >= 4
+                    and text[first_b + 1] == "`"
                     and text[anchor - 1] == "`"
-                    and text.find("`", open_b + 2, anchor - 1) == -1
+                    and text.find("`", first_b + 2, anchor - 1) == -1
                 )
                 if lbl_ok:
                     parsed = _parse_inline_link_target(text, anchor + 1, n, state)
                     if parsed is not None:
                         results.append(parsed[0])
+                        min_non_image_open_pos = parsed[1] + 1
                         pos = parsed[1] + 1
                         continue
-                    if text.find("[", pos, open_b) == -1:
-                        pos = anchor + 2
-                        continue
+                    pos = anchor + 2
+                    continue
 
         m = search_tok(text, pos)
         if m is None:
@@ -331,24 +347,16 @@ def _scan_inline_markdown_links(text: str) -> tuple[str, ...]:
                 pos = t_start + 1
                 continue
             open_b = bracket_stack.pop()
-            if t_start + 1 < n and text[t_start + 1] == "(":
+            is_img = _is_image_bracket_opener(text, open_b)
+            if (is_img or open_b >= min_non_image_open_pos) and (
+                t_start + 1 < n and text[t_start + 1] == "("
+            ):
                 parsed = _parse_inline_link_target(text, t_start + 1, n, state)
                 if parsed is not None:
                     dest, close_p = parsed
-                    if (
-                        open_b > 0
-                        and text[open_b - 1] == "!"
-                        and bracket_stack
-                        and close_p + 2 < n
-                        and text[close_p + 1] == "]"
-                        and text[close_p + 2] == "("
-                        and _parse_inline_link_target(text, close_p + 2, n, state)
-                        is not None
-                    ):
-                        pos = close_p + 1
-                        continue
                     results.append(dest)
-                    bracket_stack.clear()
+                    if not is_img:
+                        min_non_image_open_pos = close_p + 1
                     pos = close_p + 1
                     continue
             pos = t_start + 1
@@ -3260,7 +3268,7 @@ def _segment_has_download_doctor_command(seg: str, seg_low: str) -> bool:
         pos = idx
     if last_doc_start <= 0:
         return False
-    return _DOWNLOAD_DOCTOR_RUNNER_RE.search(seg, 0, last_doc_start) is not None
+    return _DOWNLOAD_DOCTOR_RUNNER_RE.search(seg_low, 0, last_doc_start) is not None
 
 
 def _guidance_has_download_doctor_command(guidance: str, guidance_low: str) -> bool:

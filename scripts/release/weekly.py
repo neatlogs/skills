@@ -606,7 +606,7 @@ def _can_fast_diff_release_paths(paths: tuple[str, ...]) -> bool:
     return all(
         p not in ("", ".", "..")
         and not p.startswith(":")
-        and not any(ch in p for ch in ("/", "*", "?", "["))
+        and not any(ch in p for ch in "/?*[]")
         for p in paths
     )
 
@@ -936,7 +936,7 @@ def plan(apply: bool) -> dict:
         if changed is None:
             diff_cmd = (
                 ("diff-tree", "--quiet")
-                if all("/" not in path for path in RELEASE_PATHS)
+                if all(not any(ch in path for ch in "/?*[]") for path in RELEASE_PATHS)
                 else ("diff-tree", "-r", "--quiet")
             )
             diff = git(*diff_cmd, f"refs/tags/{tag}", "HEAD", "--", *RELEASE_PATHS, check=False)

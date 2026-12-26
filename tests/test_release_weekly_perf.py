@@ -855,3 +855,18 @@ def test_nested_tags_gpgsig_mode_diff_deep_bfs_fallback_and_publish_workflow_cac
         "baseline": "skills-v1.2.3",
     }
     assert [c[0] for c in git_calls] == ["merge-base"]
+
+    # 3. Wildcard metacharacters in RELEASE_PATHS bypass fast root-tree diff and pass `-r` to `git diff-tree`.
+    git_calls.clear()
+    (git_dir / "refs" / "heads" / "main").write_text(
+        f"{shas['c_rel']}\n", encoding="utf-8"
+    )
+    (repo / "skills" / "neatlogs-example" / "SKILL.md").write_text(
+        "---\nname: neatlogs-example\ndescription: Updated.\n---\n\n# Updated\n",
+        encoding="utf-8",
+    )
+    with pytest.MonkeyPatch.context() as mp_glob:
+        mp_glob.setattr(weekly, "RELEASE_PATHS", ("skill*",))
+        assert not weekly._can_fast_diff_release_paths(weekly.RELEASE_PATHS)
+        assert weekly.plan(False)["action"] == "publish"
+    assert len(git_calls) == 1 and git_calls[0][:3] == ("diff-tree", "-r", "--quiet")

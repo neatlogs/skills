@@ -206,7 +206,7 @@ def _write_all_fd(fd: int, payload: bytes) -> None:
 
 
 def extract_skill_description(skill_md_bytes: bytes, skill_id: str) -> str:
-    """Extract and slice the SKILL.md description to 80 Unicode codepoints."""
+    """Extract and slice the SKILL.md frontmatter description to 80 Unicode codepoints."""
     try:
         text = skill_md_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -214,18 +214,22 @@ def extract_skill_description(skill_md_bytes: bytes, skill_id: str) -> str:
             f"invalid UTF-8 in {skill_id}/SKILL.md: {exc}"
         ) from exc
 
-    if text.startswith("description:"):
-        start = 0
-    else:
-        nl_idx = text.find("\ndescription:")
-        if nl_idx == -1:
-            return skill_id
-        start = nl_idx + 1
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return skill_id
 
-    end = text.find("\n", start)
-    raw_line = text[start:] if end == -1 else text[start:end]
-    line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
-    val = line[len("description:") :].strip()
+    raw_desc: str | None = None
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        if raw_desc is None and line.startswith("description:"):
+            raw_desc = line[len("description:") :]
+    else:
+        return skill_id
+
+    if raw_desc is None:
+        return skill_id
+    val = raw_desc.strip()
     if (
         len(val) >= 2
         and val[0] == "'"

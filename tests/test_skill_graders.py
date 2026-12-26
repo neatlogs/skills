@@ -1319,6 +1319,15 @@ def test_grade_output_hygiene_catches_multiline_and_parenthesized_escaping_links
     assert grade_output_hygiene(dest_paren) == [
         ("escaping_markdown_link", "../outside_(1).md")
     ]
+    assert grade_output_hygiene("Badge [![alt](../outside.png)](https://example.com)\n") == [
+        ("escaping_markdown_link", "../outside.png")
+    ]
+    assert grade_output_hygiene("Link [See ![icon](assets/ok.png) here](../outside.md)\n") == [
+        ("escaping_markdown_link", "../outside.md")
+    ]
+    assert grade_output_hygiene("Image ![See [doc](ok.md)](../outside.png)\n") == [
+        ("escaping_markdown_link", "../outside.png")
+    ]
 
 
 def test_grade_output_hygiene_r1_inline_backtick_code_spans_and_no_ref_fence_skip(

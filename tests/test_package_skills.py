@@ -121,6 +121,9 @@ def test_real_repo_28_skills_archive_parity_unzip_and_menu_parity(
 
     unzip_bin = shutil.which("unzip")
     zip_bin = shutil.which("zip")
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        assert unzip_bin is not None, "Info-ZIP 'unzip' must be present in GitHub Actions CI"
+        assert zip_bin is not None, "Info-ZIP 'zip' must be present in GitHub Actions CI"
     if unzip_bin:
         proc = subprocess.run(
             [unzip_bin, "-tq", "*.zip"],
@@ -755,6 +758,18 @@ def test_extract_skill_description_yaml_single_quote_unquoting() -> None:
     # Unquoted scalar beginning and ending with separate single-quoted words keeps both quotes.
     multi_word_md = b"---\nname: s\ndescription: 'foo' and 'bar'\n---\n"
     assert PACKAGER.extract_skill_description(multi_word_md, "s") == "'foo' and 'bar'"
+
+    # Body `description:` lines outside opening YAML frontmatter must never be read.
+    body_only_md = (
+        b"---\nname: s\n---\n\n# Body\n\ndescription: leaked from body prose\n"
+    )
+    assert PACKAGER.extract_skill_description(body_only_md, "s") == "s"
+
+    no_frontmatter_md = b"# No frontmatter\n\ndescription: leaked from body\n"
+    assert PACKAGER.extract_skill_description(no_frontmatter_md, "s") == "s"
+
+    unclosed_frontmatter_md = b"---\nname: s\ndescription: unclosed frontmatter\n"
+    assert PACKAGER.extract_skill_description(unclosed_frontmatter_md, "s") == "s"
 
 
 def test_native_pkzip_encoder_bit_identical_to_stdlib_zipfile_on_real_and_utf8_trees(
