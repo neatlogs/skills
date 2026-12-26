@@ -46,8 +46,11 @@ MAX_SHARED_TOKENS = 1200
 MAX_MODULAR_SKILL_TOKENS = 1800
 MAX_COMBINED_SKILL_REF_TOKENS = 3500
 _MAX_CACHED_MARKDOWN_CHARS = 65_536
+_UTF8_HYGIENE_SCAN_THRESHOLD = 4096
+_BIT_CHUNK_BYTES = 65_536
 _CACHE_MAXSIZE = 512
 _CacheInfo = namedtuple("CacheInfo", ("hits", "misses", "maxsize", "currsize"))
+_sha256 = hashlib.sha256
 
 # Programmatic hygiene rule regexes (stdlib only, zero network).
 WORD_PUNCT_RE = re.compile(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]")
@@ -63,33 +66,34 @@ _ASCII_WORD_BYTES = frozenset(
 _WS_NON80_CONT_BYTES = frozenset(
     b"\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x9f\xa0\xa8\xa9\xaf"
 )
-# In valid UTF-8, continuation bytes (0x80..0xBF) only ever follow a lead byte
-# (0xC0..0xFF -> '!') or another continuation byte, never an ASCII word byte ('w').
-# Mapping safe continuation bytes to '.' avoids `delete=` buffer compaction in C.
-_UTF8_FAST_TRANSLATE = bytes(
-    ord("w")
+# Bitwise-SIMD word+punct byte encoding (eliminates `fastsearch` 0x20 collisions):
+# - ASCII word byte [A-Za-z0-9_] -> 0x81 (2 bits at intra-byte {0, 7}; bit 7<<1 crosses into next byte's bit 0)
+# - ASCII whitespace & UTF-8 continuation bytes (0x80..0xBF) -> 0x00 (0 bits)
+# - ASCII punctuation & UTF-8 lead bytes (0xC0..0xFF) -> 0x14 (2 non-adjacent bits at {2, 4}; <<1 lands on {3, 5})
+# Then `(x.bit_count() >> 1) - (x & (x << 1)).bit_count()` equals `W_runs + P` in O(N) C limb popcount.
+_UTF8_BIT_FAST_TRANSLATE = bytes(
+    0x81
     if b in _ASCII_WORD_BYTES
     else (
-        ord(" ")
+        0x00
         if b in _ASCII_WS_BYTES
         else (
-            ord("?")
+            0x3F
             if b in _WS_NON80_CONT_BYTES
-            else (ord(".") if 0x80 <= b < 0xC0 else ord("!"))
+            else (0x00 if 0x80 <= b < 0xC0 else 0x14)
         )
     )
     for b in range(256)
 )
-_UTF8_TOKEN_TRANSLATE = bytes(
-    ord("w")
+_UTF8_BIT_TOKEN_TRANSLATE = bytes(
+    0x81
     if b in _ASCII_WORD_BYTES
-    else (
-        ord(" ")
-        if b in _ASCII_WS_BYTES
-        else (ord(".") if 0x80 <= b < 0xC0 else ord("!"))
-    )
+    else (0x00 if (b in _ASCII_WS_BYTES or 0x80 <= b < 0xC0) else 0x14)
     for b in range(256)
 )
+_SPACE_RUN_128 = b" " * 128
+_BYTES_SPACE_32K = b" " * 32_768
+_BYTES_SPACE_8K = b" " * 8_192
 _NON_ASCII_UTF8_WS_RE = re.compile(
     b"\xc2[\x85\xa0]|\xe1\x9a\x80|\xe2\x80[\x80-\x8a\xa8\xa9\xaf]|\xe2\x81\x9f|\xe3\x80\x80"
 )
@@ -188,26 +192,57 @@ def compute_scenario_set_sha256(manifest: dict) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
+def _trim_trailing_space_bytes(utf8: bytes) -> bytes:
+    """Bijective in-place NEON memcmp trim of >=8 KiB trailing 0x20 runs."""
+    n = len(utf8)
+    if n >= 8_192 and utf8.endswith(_BYTES_SPACE_8K):
+        while n >= 32_768 and utf8.endswith(_BYTES_SPACE_32K, 0, n):
+            n -= 32_768
+        while n >= 8_192 and utf8.endswith(_BYTES_SPACE_8K, 0, n):
+            n -= 8_192
+        return utf8[:n].rstrip(b" ")
+    return utf8
+
+
 def _count_word_punct_from_utf8(utf8: bytes, is_ascii: bool) -> int:
-    """Count WORD_PUNCT_RE matches in C without allocating per-token Python strings."""
+    """Count WORD_PUNCT_RE matches in C without fastsearch 0x20 collisions or per-token strings."""
+    stripped = _trim_trailing_space_bytes(utf8).strip()
+    if not stripped:
+        return 0
+    if len(stripped) >= _UTF8_HYGIENE_SCAN_THRESHOLD and _SPACE_RUN_128 in stripped:
+        stripped = b" ".join(stripped.split())
     if is_ascii:
-        collapsed = utf8.translate(_UTF8_TOKEN_TRANSLATE)
+        mapped = stripped.translate(_UTF8_BIT_TOKEN_TRANSLATE)
     else:
-        collapsed = utf8.translate(_UTF8_FAST_TRANSLATE)
+        mapped = stripped.translate(_UTF8_BIT_FAST_TRANSLATE)
         if (
-            b"?" in collapsed
-            or b"\xe2\x80\x80" in utf8
-            or b"\xe3\x80\x80" in utf8
-            or b"\xe1\x9a\x80" in utf8
+            0x3F in mapped
+            or b"\xe2\x80\x80" in stripped
+            or b"\xe3\x80\x80" in stripped
+            or b"\xe1\x9a\x80" in stripped
         ):
-            cleaned = _NON_ASCII_UTF8_WS_RE.sub(b" ", utf8)
-            collapsed = cleaned.translate(_UTF8_TOKEN_TRANSLATE)
-    return (
-        collapsed.count(b"!")
-        + collapsed.count(b"w ")
-        + collapsed.count(b"w!")
-        + (1 if collapsed.endswith(b"w") else 0)
-    )
+            mapped = _NON_ASCII_UTF8_WS_RE.sub(b" ", stripped).translate(
+                _UTF8_BIT_TOKEN_TRANSLATE
+            )
+    n = len(mapped)
+    if n <= _BIT_CHUNK_BYTES:
+        x = int.from_bytes(mapped, "little")
+        return (x.bit_count() >> 1) - (x & (x << 1)).bit_count()
+    total = 0
+    for offset in range(0, n, _BIT_CHUNK_BYTES):
+        if offset and mapped[offset - 1] == 0x81 and mapped[offset] == 0x81:
+            total -= 1
+        x = int.from_bytes(mapped[offset : offset + _BIT_CHUNK_BYTES], "little")
+        total += (x.bit_count() >> 1) - (x & (x << 1)).bit_count()
+    return total
+
+
+def _encode_utf8_trim_spaces(text: str) -> tuple[bytes, int, bool]:
+    """Return (rstripped_utf8, full_utf8_byte_len, is_ascii) via bijective NEON memcmp space trim."""
+    char_len = len(text)
+    utf8 = text.encode("utf-8")
+    utf8_len = len(utf8)
+    return _trim_trailing_space_bytes(utf8), utf8_len, utf8_len == char_len
 
 
 def estimate_tokens(text: str) -> int:
@@ -217,35 +252,35 @@ def estimate_tokens(text: str) -> int:
     token count so dense Markdown tables and CLI flags cannot hide under a
     bytes-only heuristic.
     """
-    utf8 = text.encode("utf-8")
-    by_bytes = math.ceil(len(utf8) / 3.8)
-    by_word_punct = _count_word_punct_from_utf8(utf8, text.isascii())
+    r_utf8, utf8_len, is_ascii = _encode_utf8_trim_spaces(text)
+    by_bytes = math.ceil(utf8_len / 3.8)
+    by_word_punct = _count_word_punct_from_utf8(r_utf8, is_ascii)
     return max(by_bytes, by_word_punct)
 
 
 class _TokenStatsDigestCache:
-    """Bounded digest-keyed LRU cache for _token_stats_for_text with >64 KiB bypass."""
+    """Bounded SHA-256 digest-keyed LRU cache for _token_stats_for_text with >64 KiB bypass."""
 
     def __init__(self, maxsize: int = _CACHE_MAXSIZE) -> None:
         self._maxsize = maxsize
-        self._data: OrderedDict[tuple[int, bytes], tuple[int, int]] = OrderedDict()
+        self._data: OrderedDict[tuple[int, int, bytes], tuple[int, int]] = OrderedDict()
         self._hits = 0
         self._misses = 0
 
     def __call__(self, text: str) -> tuple[int, int]:
         char_len = len(text)
-        utf8 = text.encode("utf-8")
+        r_utf8, utf8_len, is_ascii = _encode_utf8_trim_spaces(text)
         if char_len > _MAX_CACHED_MARKDOWN_CHARS:
             self._misses += 1
-            return len(utf8), _count_word_punct_from_utf8(utf8, text.isascii())
-        key = (char_len, hashlib.blake2b(utf8, digest_size=16).digest())
+            return utf8_len, _count_word_punct_from_utf8(r_utf8, is_ascii)
+        key = (char_len, len(r_utf8), _sha256(r_utf8).digest()[:16])
         cached = self._data.get(key)
         if cached is not None:
             self._hits += 1
             self._data.move_to_end(key)
             return cached
         self._misses += 1
-        val = (len(utf8), _count_word_punct_from_utf8(utf8, text.isascii()))
+        val = (utf8_len, _count_word_punct_from_utf8(r_utf8, is_ascii))
         self._data[key] = val
         if len(self._data) > self._maxsize:
             self._data.popitem(last=False)
@@ -403,20 +438,63 @@ def _search_nli_key_in_cli(text: str) -> re.Match[str] | None:
     return a_match
 
 
-_DISALLOWED_CLI_DIGEST_CACHE: OrderedDict[tuple[int, bytes], tuple[str, ...]] = OrderedDict()
+_DISALLOWED_CLI_DIGEST_CACHE: OrderedDict[tuple[int, int, bytes], tuple[str, ...]] = OrderedDict()
+_DEFAULT_FIND_DISALLOWED_CLI_UNCACHED = getattr(
+    VALIDATOR, "_find_disallowed_cli_040_commands_uncached", None
+)
+
+
+def _may_have_disallowed_cli_utf8(
+    stripped_utf8: bytes, *, has_neatlogs: bool, has_slash: bool
+) -> bool:
+    return (
+        has_neatlogs
+        or (b"$" in stripped_utf8 and b"BASE" in stripped_utf8)
+        or (has_slash and b"`" in stripped_utf8)
+    )
 
 
 def _find_disallowed_cli_040_for_grader(
-    text: str, *, _skip_subcache: bool = False
+    text: str,
+    *,
+    _skip_subcache: bool = False,
+    _utf8: bytes | None = None,
+    _stripped_utf8: bytes | None = None,
+    _digest: bytes | None = None,
+    _has_neatlogs: bool | None = None,
+    _has_slash: bool | None = None,
 ) -> tuple[str, ...]:
     """Run disallowed CLI 0.4.0 check without retaining raw strings in global LRU memory."""
     uncached_fn = getattr(VALIDATOR, "_find_disallowed_cli_040_commands_uncached", None)
     if uncached_fn is None:
         return tuple(VALIDATOR.find_disallowed_cli_040_commands(text))
+    if (
+        uncached_fn is _DEFAULT_FIND_DISALLOWED_CLI_UNCACHED
+        and _stripped_utf8 is not None
+    ):
+        hn = (b"neatlogs" in _stripped_utf8) if _has_neatlogs is None else _has_neatlogs
+        hs = (b"/" in _stripped_utf8) if _has_slash is None else _has_slash
+        if not _may_have_disallowed_cli_utf8(
+            _stripped_utf8, has_neatlogs=hn, has_slash=hs
+        ):
+            return ()
     char_len = len(text)
     if _skip_subcache or char_len > _MAX_CACHED_MARKDOWN_CHARS:
         return tuple(uncached_fn(text))
-    key = (char_len, hashlib.blake2b(text.encode("utf-8"), digest_size=16).digest())
+    utf8 = _encode_utf8_trim_spaces(text)[0] if _utf8 is None else _utf8
+    if _digest is None:
+        if (
+            uncached_fn is _DEFAULT_FIND_DISALLOWED_CLI_UNCACHED
+            and _stripped_utf8 is None
+            and not _may_have_disallowed_cli_utf8(
+                utf8,
+                has_neatlogs=(b"neatlogs" in utf8),
+                has_slash=(b"/" in utf8),
+            )
+        ):
+            return ()
+        _digest = _sha256(utf8).digest()[:16]
+    key = (char_len, len(utf8), _digest)
     cached = _DISALLOWED_CLI_DIGEST_CACHE.get(key)
     if cached is not None:
         _DISALLOWED_CLI_DIGEST_CACHE.move_to_end(key)
@@ -428,14 +506,152 @@ def _find_disallowed_cli_040_for_grader(
     return res
 
 
+def _grade_output_hygiene_with_utf8(
+    text: str,
+    utf8: bytes,
+    stripped_utf8: bytes,
+    *,
+    is_skill_manifest: bool,
+    disabled_rules: set[str] | frozenset[str],
+    _skip_cli_subcache: bool,
+    _digest: bytes | None,
+) -> list[tuple[str, str]]:
+    violations: list[tuple[str, str]] = []
+    stripped_lower: bytes | None = None
+    has_underscore = b"_" in stripped_utf8
+    has_neatlogs = b"neatlogs" in stripped_utf8
+    has_slash = b"/" in stripped_utf8
+
+    if "raw_prompt_session_title" not in disabled_rules:
+        if b"m" in stripped_utf8 or b"M" in stripped_utf8:
+            stripped_lower = stripped_utf8.lower()
+            if (
+                b"on.name" in stripped_lower
+                or (has_underscore and b"on_name" in stripped_lower)
+                or b"onname" in stripped_lower
+                or b"prompt." in stripped_lower
+                or b"prompt?." in stripped_lower
+            ):
+                m = _search_raw_prompt_session_name(text)
+                if m:
+                    violations.append(("raw_prompt_session_title", m.group(0)))
+
+    if "forbidden_sdk_identifier" not in disabled_rules:
+        if b"CustomFields" in stripped_utf8 or (
+            has_underscore and b"custom_fields" in stripped_utf8
+        ):
+            m = VALIDATOR.FORBIDDEN_SDK_IDENTIFIERS.search(text)
+            if m:
+                violations.append(("forbidden_sdk_identifier", m.group(0)))
+
+    if "cli_api_key_flag" not in disabled_rules:
+        if b"--api-key" in stripped_utf8:
+            violations.append(("cli_api_key_flag", "--api-key"))
+
+    if "nli_ingest_key_in_cli" not in disabled_rules:
+        if has_underscore and b"nli_" in stripped_utf8:
+            m = _search_nli_key_in_cli(text)
+            if m:
+                violations.append(("nli_ingest_key_in_cli", m.group(0)))
+
+    if "root_equals_workflow" not in disabled_rules:
+        if has_neatlogs and b"neatlogs.workflow.name" in stripped_utf8:
+            m = ROOT_TRACE_WORKFLOW_PAIR_RE.search(text)
+            if m:
+                violations.append(("root_equals_workflow", m.group(2)))
+
+    if "fixed_generic_root_title" not in disabled_rules:
+        if b"(" in stripped_utf8 and (
+            b'"' in stripped_utf8 or b"'" in stripped_utf8
+        ):
+            has_root_call = (
+                b"trace" in stripped_utf8 or b"StartSpan" in stripped_utf8
+            )
+            if not has_root_call:
+                if stripped_lower is None:
+                    stripped_lower = stripped_utf8.lower()
+                has_root_call = b"trace" in stripped_lower or (
+                    b"tart" in stripped_lower and b"pan" in stripped_lower
+                )
+            if has_root_call:
+                m = FIXED_GENERIC_ROOT_RE.search(text)
+                if m:
+                    violations.append(("fixed_generic_root_title", m.group(0)))
+
+    if "escaping_markdown_link" not in disabled_rules:
+        if has_slash and b"../" in stripped_utf8 and (
+            b"](" in stripped_utf8 or b"]:" in stripped_utf8
+        ):
+            inline_targets = (
+                ESCAPING_LINK_RE.findall(text)
+                if b"](" in stripped_utf8
+                else ()
+            )
+            ref_targets = (
+                ESCAPING_REF_LINK_RE.findall(
+                    VALIDATOR._strip_fenced_code_blocks(text)
+                )
+                if b"]:" in stripped_utf8
+                else ()
+            )
+            for target in (*inline_targets, *ref_targets):
+                if not target.strip().startswith(("http://", "https://")):
+                    violations.append(("escaping_markdown_link", target))
+
+    if is_skill_manifest and "multiline_yaml_description" not in disabled_rules:
+        if b"---" in stripped_utf8 and b"description:" in stripped_utf8:
+            if _has_multiline_yaml_description(text):
+                violations.append(
+                    ("multiline_yaml_description", "multiline description")
+                )
+
+    if "disallowed_cli_040_command" not in disabled_rules:
+        disallowed = _find_disallowed_cli_040_for_grader(
+            text,
+            _skip_subcache=_skip_cli_subcache,
+            _utf8=utf8,
+            _stripped_utf8=stripped_utf8,
+            _digest=_digest,
+            _has_neatlogs=has_neatlogs,
+            _has_slash=has_slash,
+        )
+        if disallowed:
+            violations.append(("disallowed_cli_040_command", disallowed[0]))
+
+    return violations
+
+
 def grade_output_hygiene(
     text: str,
     *,
     is_skill_manifest: bool = False,
     disabled_rules: set[str] | frozenset[str] = frozenset(),
     _skip_cli_subcache: bool = False,
+    _utf8: bytes | None = None,
+    _digest: bytes | None = None,
 ) -> list[tuple[str, str]]:
     """Return list of (rule_id, detail) violations found in text."""
+    if (
+        _utf8 is None
+        and len(text) >= _UTF8_HYGIENE_SCAN_THRESHOLD
+        and not text.isascii()
+    ):
+        _utf8 = _encode_utf8_trim_spaces(text)[0]
+
+    if _utf8 is not None:
+        stripped_utf8 = _utf8.strip()
+        if not stripped_utf8:
+            return []
+        return _grade_output_hygiene_with_utf8(
+            text,
+            _utf8,
+            stripped_utf8,
+            is_skill_manifest=is_skill_manifest,
+            disabled_rules=disabled_rules,
+            _skip_cli_subcache=_skip_cli_subcache,
+            _digest=_digest,
+        )
+
     violations: list[tuple[str, str]] = []
 
     if "raw_prompt_session_title" not in disabled_rules:
@@ -465,10 +681,15 @@ def grade_output_hygiene(
                 violations.append(("root_equals_workflow", m.group(2)))
 
     if "fixed_generic_root_title" not in disabled_rules:
-        if "trace" in text or "StartSpan" in text:
-            m = FIXED_GENERIC_ROOT_RE.search(text)
-            if m:
-                violations.append(("fixed_generic_root_title", m.group(0)))
+        if "(" in text and ('"' in text or "'" in text):
+            has_root_call = "trace" in text or "StartSpan" in text
+            if not has_root_call:
+                tl = text.lower()
+                has_root_call = "trace" in tl or ("tart" in tl and "pan" in tl)
+            if has_root_call:
+                m = FIXED_GENERIC_ROOT_RE.search(text)
+                if m:
+                    violations.append(("fixed_generic_root_title", m.group(0)))
 
     if "escaping_markdown_link" not in disabled_rules:
         if "../" in text:
@@ -499,12 +720,12 @@ def grade_output_hygiene(
 # are disabled, so each distinct file shared across evaluation scenarios is graded once
 # while digest-keyed bounded LRU eviction + >64 KiB bypass prevents raw-string RAM retention.
 class _ScenarioViolationsDigestCache:
-    """Bounded digest-keyed LRU cache for _scenario_file_violations with >64 KiB bypass."""
+    """Bounded SHA-256 digest-keyed LRU cache for _scenario_file_violations with >64 KiB bypass."""
 
     def __init__(self, maxsize: int = _CACHE_MAXSIZE) -> None:
         self._maxsize = maxsize
         self._data: OrderedDict[
-            tuple[int, bytes, bool], tuple[tuple[str, str], ...]
+            tuple[int, int, bytes, bool], tuple[tuple[str, str], ...]
         ] = OrderedDict()
         self._hits = 0
         self._misses = 0
@@ -514,13 +735,19 @@ class _ScenarioViolationsDigestCache:
     ) -> tuple[tuple[str, str], ...]:
         char_len = len(text)
         manifest_flag = bool(is_skill_manifest)
+        r_utf8 = _encode_utf8_trim_spaces(text)[0]
         if char_len > _MAX_CACHED_MARKDOWN_CHARS:
             self._misses += 1
             return tuple(
-                grade_output_hygiene(text, is_skill_manifest=manifest_flag)
+                grade_output_hygiene(
+                    text,
+                    is_skill_manifest=manifest_flag,
+                    _skip_cli_subcache=True,
+                    _utf8=r_utf8,
+                )
             )
-        digest = hashlib.blake2b(text.encode("utf-8"), digest_size=16).digest()
-        key = (char_len, digest, manifest_flag)
+        digest = _sha256(r_utf8).digest()[:16]
+        key = (char_len, len(r_utf8), digest, manifest_flag)
         cached = self._data.get(key)
         if cached is not None:
             self._hits += 1
@@ -529,7 +756,11 @@ class _ScenarioViolationsDigestCache:
         self._misses += 1
         val = tuple(
             grade_output_hygiene(
-                text, is_skill_manifest=manifest_flag, _skip_cli_subcache=True
+                text,
+                is_skill_manifest=manifest_flag,
+                _skip_cli_subcache=True,
+                _utf8=r_utf8,
+                _digest=digest,
             )
         )
         self._data[key] = val
@@ -557,8 +788,18 @@ def _resolve_dir_cached(dir_path: str, mtime_ns: int, ino: int) -> str:
 
 @functools.lru_cache(maxsize=512)
 def _read_text_cached(resolved_path: str, mtime_ns: int, size: int) -> str:
-    with open(resolved_path, encoding="utf-8") as fh:
-        return fh.read()
+    with open(resolved_path, "rb") as fh:
+        raw = fh.read()
+    if b"\r" in raw:
+        return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    return raw.decode("utf-8")
+
+
+@functools.lru_cache(maxsize=512)
+def _token_stats_for_file_cached(
+    resolved_path: str, mtime_ns: int, size: int
+) -> tuple[int, int]:
+    return _token_stats_for_text(_read_text_cached(resolved_path, mtime_ns, size))
 
 
 @functools.lru_cache(maxsize=512)
@@ -933,6 +1174,13 @@ def _read_resolved_file_text(resolved_path_str: str) -> str:
     return _read_text_cached(resolved_path_str, st.st_mtime_ns, st.st_size)
 
 
+def _read_resolved_file_token_stats(resolved_path_str: str) -> tuple[int, int]:
+    st = os.stat(resolved_path_str)
+    return _token_stats_for_file_cached(
+        resolved_path_str, st.st_mtime_ns, st.st_size
+    )
+
+
 def test_offline_token_budgets_across_shared_and_modular_skills() -> None:
     shared_root_str = os.path.realpath(SHARED_DIR)
     with os.scandir(shared_root_str) as shared_it:
@@ -940,10 +1188,11 @@ def test_offline_token_budgets_across_shared_and_modular_skills() -> None:
             e.name for e in shared_it if e.name.endswith(".md") and e.is_file()
         )
     for shared_name in shared_names:
-        shared_text = _read_resolved_file_text(
-            os.path.join(shared_root_str, shared_name)
+        tokens = _tokens_from_stats(
+            _read_resolved_file_token_stats(
+                os.path.join(shared_root_str, shared_name)
+            )
         )
-        tokens = _tokens_from_stats(_token_stats_for_text(shared_text))
         assert tokens <= MAX_SHARED_TOKENS, (
             f"shared/{shared_name}: {tokens} est. tokens exceeds {MAX_SHARED_TOKENS}"
         )
@@ -962,7 +1211,10 @@ def test_offline_token_budgets_across_shared_and_modular_skills() -> None:
     for name in skill_names:
         skill_dir_str = os.path.join(skills_root_str, name)
         manifest_path_str = os.path.join(skill_dir_str, "SKILL.md")
-        manifest_text = _read_resolved_file_text(manifest_path_str)
+        manifest_st = os.stat(manifest_path_str)
+        manifest_text = _read_text_cached(
+            manifest_path_str, manifest_st.st_mtime_ns, manifest_st.st_size
+        )
 
         if VALIDATOR.doctor_language(name) is not None:
             # Doctor-gated skills: check non-Safety-gate SKILL.md + each synced shared ref <= 3,500 tokens.
@@ -977,9 +1229,7 @@ def test_offline_token_budgets_across_shared_and_modular_skills() -> None:
             for shared_name in VALIDATOR.REQUIRED_SHARED_FILES:
                 ref_path_str = os.path.join(refs_dir_str, shared_name)
                 if os.path.isfile(ref_path_str):
-                    ref_stats = _token_stats_for_text(
-                        _read_resolved_file_text(ref_path_str)
-                    )
+                    ref_stats = _read_resolved_file_token_stats(ref_path_str)
                     combined_tokens = _combined_tokens_with_newline(
                         non_sg_stats, ref_stats
                     )
@@ -997,7 +1247,9 @@ def test_offline_token_budgets_across_shared_and_modular_skills() -> None:
             )
             continue
 
-        manifest_stats = _token_stats_for_text(manifest_text)
+        manifest_stats = _token_stats_for_file_cached(
+            manifest_path_str, manifest_st.st_mtime_ns, manifest_st.st_size
+        )
         skill_tokens = _tokens_from_stats(manifest_stats)
         assert skill_tokens <= MAX_MODULAR_SKILL_TOKENS, (
             f"{name}/SKILL.md: {skill_tokens} est. tokens exceeds {MAX_MODULAR_SKILL_TOKENS}"
@@ -1035,7 +1287,7 @@ def test_offline_token_budgets_across_shared_and_modular_skills() -> None:
                     continue
                 resolved_str = str(resolved)
                 rel_display = os.path.relpath(resolved_str, skill_dir_str)
-            ref_stats = _token_stats_for_text(_read_resolved_file_text(resolved_str))
+            ref_stats = _read_resolved_file_token_stats(resolved_str)
             combined_tokens = _combined_tokens_with_newline(manifest_stats, ref_stats)
             assert combined_tokens <= MAX_COMBINED_SKILL_REF_TOKENS, (
                 f"{name}: SKILL.md + {rel_display} = "
@@ -1374,3 +1626,84 @@ def test_grade_output_hygiene_r1_inline_backtick_code_spans_and_no_ref_fence_ski
         )
         == []
     )
+
+
+def test_utf8_simd_word_punct_counter_exact_parity_across_all_repo_md_and_edge_cases() -> None:
+    md_files = sorted(ROOT.rglob("*.md"))
+    assert len(md_files) >= 305
+    for md_path in md_files:
+        text = md_path.read_text(encoding="utf-8")
+        utf8 = text.encode("utf-8")
+        expected_tokens = WORD_PUNCT_RE.subn("", text)[1]
+        assert _count_word_punct_from_utf8(utf8, text.isascii()) == expected_tokens, md_path
+        assert _token_stats_for_text(text) == (len(utf8), expected_tokens), md_path
+
+    # Edge cases: empty, ASCII/Unicode whitespace, combining marks, CJK, emoji,
+    # 60 KB space-padded UCS-2, interior space runs, and >64 KiB chunk boundaries.
+    boundary_word_crossing = ("a" * 65_530) + "word_across_boundary" + ("b" * 100)
+    boundary_non_crossing = ("a" * 65_535) + "!" + "next_word" + (" " * 200)
+    synthetic_cases = [
+        "",
+        " ",
+        "   \t\n\r\x0b\x0c   ",
+        "\x1c\x1d\x1e\x1f",
+        "\u0085\u00a0\u1680\u2000\u2005\u200a\u2028\u2029\u202f\u205f\u3000",
+        "single_word",
+        "--- !@#$%^&*() []{}",
+        "em\u2014dash arrow\u2192 cjk\u6f22\u5b57 emoji\U0001f680 combining_e\u0301",
+        "w1\u00a0w2\u2000w3\u2009w4\u2028w5\u2029w6\u202fw7\u205fw8\u3000w9\u1680w10\x85w11",
+        "0000 \u2014 prose line without violations " + (" " * 60_000),
+        "start_tok" + (" " * 60_000) + "end_tok \u2014!",
+        boundary_word_crossing,
+        boundary_non_crossing,
+    ]
+    for sample in synthetic_cases:
+        utf8 = sample.encode("utf-8")
+        expected = len(WORD_PUNCT_RE.findall(sample))
+        assert _count_word_punct_from_utf8(utf8, sample.isascii()) == expected
+        assert _token_stats_for_text(sample) == (len(utf8), expected)
+
+
+def test_utf8_byte_hygiene_preguards_and_mixed_case_generic_root_parity() -> None:
+    manifest = load_manifest()
+    ucs2_pad_5k = "\n# \u2014 Summary note (clean context / path)\n" + (" " * 4200)
+    ucs2_pad_70k = "\n# \u2014 Summary note (clean context / path)\n" + (" " * 66_000)
+
+    # Every negative control must produce identical (rule, detail) tuples on short str,
+    # >= 4,096 UCS-2 str, <= 65,536 cached SHA-256 path, and > 65,536 oversized bypass.
+    for control in manifest["negative_controls"]:
+        raw_sample = control["sample_output"]
+        is_manifest = bool(control.get("is_skill_manifest", False))
+        base_res = grade_output_hygiene(raw_sample, is_skill_manifest=is_manifest)
+        sample_5k = raw_sample + ucs2_pad_5k
+        sample_70k = raw_sample + ucs2_pad_70k
+        assert len(sample_5k) >= _UTF8_HYGIENE_SCAN_THRESHOLD and not sample_5k.isascii()
+        assert len(sample_70k) > _MAX_CACHED_MARKDOWN_CHARS and not sample_70k.isascii()
+        assert grade_output_hygiene(sample_5k, is_skill_manifest=is_manifest) == base_res
+        assert list(_scenario_file_violations(sample_5k, is_manifest)) == base_res
+        assert list(_scenario_file_violations(sample_70k, is_manifest)) == base_res
+
+    # Mixed-case FIXED_GENERIC_ROOT_RE (`re.IGNORECASE`) parity across short & UCS-2 paths.
+    mixed_case_roots = [
+        'with neatlogs.TRACE("chat", kind="WORKFLOW"):\n    pass\n',
+        'await TRACE({ name: "turn", kind: "WORKFLOW" }, run);\n',
+        'ctx, span := neatlogs.startspan(ctx, "chat_request")\n',
+        'ctx, span := neatlogs.\u017ftart\u017fpan(ctx, "run")\n',
+    ]
+    for sample in mixed_case_roots:
+        short_v = grade_output_hygiene(sample)
+        long_ucs2 = sample + ucs2_pad_5k
+        long_v = grade_output_hygiene(long_ucs2)
+        cached_v = list(_scenario_file_violations(long_ucs2, False))
+        assert any(r == "fixed_generic_root_title" for r, _ in short_v), sample
+        assert long_v == short_v
+        assert cached_v == short_v
+
+    # Clean >= 4,096 UCS-2 doc with 'm', '(', '/', '../', and backticks produces zero false positives.
+    clean_ucs2 = (
+        "# \u2014 Clean Summary (v2)\n\n"
+        "Operational note mentioning `status` and path `a/b` or `cd ../dir` in prose.\n"
+        + (" " * 5000)
+    )
+    assert grade_output_hygiene(clean_ucs2, is_skill_manifest=True) == []
+    assert _scenario_file_violations(clean_ucs2, True) == ()
