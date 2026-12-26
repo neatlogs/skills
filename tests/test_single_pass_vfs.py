@@ -1,30 +1,26 @@
 from __future__ import annotations
 
-import importlib.util
+import hashlib
+import importlib
 import json
 import os
 import re
 import socket
+import sys
+from collections import OrderedDict
 from pathlib import Path
 
 import pytest
 
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from conftest import load_syncer, load_validator  # noqa: E402
+
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def _load_module(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-VALIDATOR = _load_module("validate_skills_vfs", ROOT / "scripts" / "validate-skills.py")
-SYNCER = _load_module(
-    "sync_shared_references_vfs", ROOT / "scripts" / "sync-shared-references.py"
-)
+VALIDATOR = load_validator()
+SYNCER = load_syncer()
 
 
 def _write_skill(
@@ -75,7 +71,10 @@ def _minimal_doctor_gate(language: str = "python") -> str:
     )
 
 
-def _reference_find_disallowed_cli_040(text: str) -> list[str]:
+_REFERENCE_CLI_040_CACHE: OrderedDict[tuple[int, bytes], tuple[str, ...]] = OrderedDict()
+
+
+def _reference_find_disallowed_cli_040_uncached(text: str) -> tuple[str, ...]:
     """Uncached baseline reference implementation for differential parity verification."""
     findings: list[str] = []
     seen: set[str] = set()
@@ -179,7 +178,23 @@ def _reference_find_disallowed_cli_040(text: str) -> list[str]:
                         for k in range(2, len(br) + 1)
                     ):
                         _rec(" ".join(br[:2]))
-    return findings
+    return tuple(findings)
+
+
+def _reference_find_disallowed_cli_040(text: str) -> list[str]:
+    """Memoized baseline reference wrapper returning a fresh list per call."""
+    if len(text) > 65_536:
+        return list(_reference_find_disallowed_cli_040_uncached(text))
+    key = (len(text), hashlib.blake2b(text.encode("utf-8"), digest_size=16).digest())
+    cached = _REFERENCE_CLI_040_CACHE.get(key)
+    if cached is not None:
+        _REFERENCE_CLI_040_CACHE.move_to_end(key)
+        return list(cached)
+    res = _reference_find_disallowed_cli_040_uncached(text)
+    _REFERENCE_CLI_040_CACHE[key] = res
+    if len(_REFERENCE_CLI_040_CACHE) > 512:
+        _REFERENCE_CLI_040_CACHE.popitem(last=False)
+    return list(res)
 
 
 def _patch_minimal_repo_gates(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -682,8 +697,10 @@ def test_url_encoded_query_fragment_and_directory_markdown_links(
 
 
 def test_all_s1_cli_040_parametrized_cases_match_reference() -> None:
-    s1 = _load_module(
-        "test_validate_skills_s1_cases", ROOT / "tests" / "test_validate_skills_s1.py"
+    s1 = (
+        sys.modules.get("test_validate_skills_s1")
+        or sys.modules.get("tests.test_validate_skills_s1")
+        or importlib.import_module("test_validate_skills_s1")
     )
     disallowed_marks = getattr(
         s1.test_disallowed_non_040_cli_commands_and_flags_are_rejected,

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import errno
-import importlib.util
 import os
 import stat
 import subprocess
@@ -10,23 +9,14 @@ from pathlib import Path
 
 import pytest
 
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from conftest import load_marketplace_builder, load_syncer  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def _load_script_module(name: str, script_path: Path):
-    spec = importlib.util.spec_from_file_location(name, script_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-BUILDER = _load_script_module(
-    "build_preview_marketplace", ROOT / "scripts" / "build-preview-marketplace.py"
-)
-SYNCER = _load_script_module(
-    "sync_shared_references", ROOT / "scripts" / "sync-shared-references.py"
-)
+BUILDER = load_marketplace_builder()
+SYNCER = load_syncer()
 
 
 def _snapshot_tree(root: Path) -> dict[tuple[str, str], object]:

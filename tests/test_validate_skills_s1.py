@@ -1,28 +1,23 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
 from jsonschema import Draft202012Validator
 
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from conftest import load_syncer, load_validator  # noqa: E402
+
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def _load_module(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-VALIDATOR = _load_module("validate_skills_s1", ROOT / "scripts" / "validate-skills.py")
-SYNCER = _load_module("sync_shared_references", ROOT / "scripts" / "sync-shared-references.py")
+VALIDATOR = load_validator()
+SYNCER = load_syncer()
 
 
 def _write_minimal_skill(

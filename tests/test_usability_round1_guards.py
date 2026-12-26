@@ -28,13 +28,17 @@ RECONCILED_PLUGIN_SKILLS: tuple[str, ...] = (
     "traces",
 )
 ARGV_SECRET_HEADER_RE = re.compile(
-    r"""(?:^|\s)(?:-H\s*|--header(?:\s+|=))["']?[^"'\n]*\$(?:\{)?(?:NEATLOGS_INGEST_KEY|NEATLOGS_API_KEY|NEATLOGS_TOKEN)\b""",
+    r"""(?:^|[ \t])(?:-H[ \t]*|--header(?:[ \t]+|=))(?:["'][^"'\r\n]*|[^\s"']*)\$(?:\{)?(?:NEATLOGS_INGEST_KEY|NEATLOGS_API_KEY|NEATLOGS_TOKEN)\b""",
     re.MULTILINE,
 )
 INLINE_NEGATION_RE = re.compile(
     r"(?:\b(?:not(?:\s+a|\s+an)?|no|never)\s+(?:`[^`\n]+`\s+or\s+(?:bare\s+)?)?)$",
     re.IGNORECASE,
 )
+INLINE_SPAN_RE = re.compile(r"`([^`\n]+)`")
+SHELL_TOK_RE = re.compile(r'"[^"]*"|\'[^\']*\'|\S+')
+SUBCMD_WORD_RE = re.compile(r"[a-z][a-z0-9-]*")
+API_RUN_RE = re.compile(r"\bapi\s+run\b")
 
 
 def _iter_plugin_action_cli_rows(text: str) -> list[tuple[int, str, str]]:
@@ -58,7 +62,7 @@ def _validate_plugin_skill_cli_table(label: str, text: str) -> tuple[int, list[s
     errors: list[str] = []
     rows = _iter_plugin_action_cli_rows(text)
     for line_no, _action_col, cli_col in rows:
-        commands = re.findall(r"`([^`\n]+)`", cli_col)
+        commands = INLINE_SPAN_RE.findall(cli_col)
         if not commands:
             if cli_col.strip() == "—":
                 continue
@@ -70,7 +74,7 @@ def _validate_plugin_skill_cli_table(label: str, text: str) -> tuple[int, list[s
             cmd = raw_cmd.strip()
             if cmd.startswith("neatlogs "):
                 cmd = cmd[len("neatlogs ") :].strip()
-            tokens = re.findall(r'"[^"]*"|\'[^\']*\'|\S+', cmd)
+            tokens = SHELL_TOK_RE.findall(cmd)
             if not tokens:
                 errors.append(f"{label}:{line_no}: empty CLI command")
                 continue
@@ -86,7 +90,7 @@ def _validate_plugin_skill_cli_table(label: str, text: str) -> tuple[int, list[s
             for tok in tokens:
                 if tok.startswith("-") or VALIDATOR._is_cli_placeholder(tok):
                     break
-                if re.fullmatch(r"[a-z][a-z0-9-]*", tok):
+                if SUBCMD_WORD_RE.fullmatch(tok):
                     subcmd_toks.append(tok)
                 else:
                     break
@@ -114,7 +118,14 @@ def _validate_plugin_skill_cli_table(label: str, text: str) -> tuple[int, list[s
 
 
 def _find_argv_secret_headers(text: str) -> list[str]:
-    return [match.group(0).strip() for match in ARGV_SECRET_HEADER_RE.finditer(text)]
+    if "NEATLOGS_" not in text:
+        return []
+    findings: list[str] = []
+    for line in text.splitlines():
+        if "NEATLOGS_" in line and ("-H" in line or "--header" in line):
+            for match in ARGV_SECRET_HEADER_RE.finditer(line):
+                findings.append(match.group(0).strip())
+    return findings
 
 
 def _find_unshipped_plugin_cli_usage(text: str) -> list[str]:
@@ -137,60 +148,110 @@ def _find_unshipped_plugin_cli_usage(text: str) -> list[str]:
             stripped = raw_line.strip()
             if not stripped or stripped.startswith("#"):
                 continue
-            if re.search(r"\bapi\s+run\b", stripped):
+            if "api" in stripped and API_RUN_RE.search(stripped):
                 _record(f"api run (in `{stripped}`)")
 
     stripped_text = VALIDATOR._strip_fenced_code_blocks(text)
-    for match in re.finditer(r"`([^`\n]+)`", stripped_text):
+    line_start = 0
+    prev_end = 0
+    prev_prev_end = 0
+    last_pos = 0
+    shipped_groups = VALIDATOR.SHIPPED_CLI_040_GROUPS
+    shipped_prefixes = VALIDATOR.SHIPPED_CLI_040_PREFIXES
+    shipped_commands = VALIDATOR.SHIPPED_CLI_040_COMMANDS
+    flag_re_fullmatch = VALIDATOR.CLI_FLAG_TOKEN_RE.fullmatch
+
+    for match in INLINE_SPAN_RE.finditer(stripped_text):
+        m_start = match.start()
+        m_end = match.end()
+        nl = stripped_text.rfind("\n", last_pos, m_start)
+        if nl != -1:
+            line_start = nl + 1
+            prev_end = line_start
+            prev_prev_end = line_start
+        window_start = max(line_start, prev_prev_end - 32)
+        prev_prev_end = prev_end
+        prev_end = m_end
+        last_pos = m_end
+
         inner = match.group(1).strip()
         if not inner:
             continue
-        prefix = stripped_text[stripped_text.rfind("\n", 0, match.start()) + 1 : match.start()]
-        is_negated = bool(INLINE_NEGATION_RE.search(prefix))
+
+        if (
+            " " not in inner
+            and "\t" not in inner
+            and "\r" not in inner
+            and '"' not in inner
+            and "'" not in inner
+        ):
+            is_neatlogs_span = inner in ("neatlogs", "neatlogs-cli")
+            is_flag_or_cli_span = (
+                is_neatlogs_span
+                or inner.startswith("--")
+                or inner in shipped_groups
+            )
+            if not is_flag_or_cli_span:
+                continue
+            if INLINE_NEGATION_RE.search(stripped_text, window_start, m_start):
+                continue
+            if inner.startswith("-"):
+                flag = inner.split("=", 1)[0].rstrip(".,;)]}")
+                if flag_re_fullmatch(flag) and flag not in ALLOWED_PLUGIN_CLI_FLAGS:
+                    _record(f"unshipped flag {flag!r} in `{inner}`")
+            continue
 
         cleaned = VALIDATOR._strip_shell_env_prefix(inner)
-        tokens = re.findall(r'"[^"]*"|\'[^\']*\'|\S+', cleaned)
+        tokens = SHELL_TOK_RE.findall(cleaned)
         if not tokens:
             continue
 
-        # Catch unshipped `api run` in prose (validator treats `run` as `<operationId>`).
-        if re.search(r"\bapi\s+run\b", cleaned) and not is_negated:
-            _record(f"api run (in `{inner}`)")
-
-        is_neatlogs_span = tokens[0] in ("neatlogs", "neatlogs-cli") or (
-            tokens[0] == "npx" and len(tokens) > 1 and tokens[1].startswith("neatlogs-cli")
+        has_api_run = "api" in cleaned and bool(API_RUN_RE.search(cleaned))
+        tok0 = tokens[0]
+        is_neatlogs_span = tok0 in ("neatlogs", "neatlogs-cli") or (
+            tok0 == "npx" and len(tokens) > 1 and tokens[1].startswith("neatlogs-cli")
         )
         is_flag_or_cli_span = (
             is_neatlogs_span
-            or tokens[0].startswith("--")
-            or tokens[0] in VALIDATOR.SHIPPED_CLI_040_GROUPS
+            or tok0.startswith("--")
+            or tok0 in shipped_groups
         )
-        if not is_flag_or_cli_span or is_negated:
+        if not has_api_run and not is_flag_or_cli_span:
+            continue
+
+        if INLINE_NEGATION_RE.search(stripped_text, window_start, m_start):
+            continue
+
+        # Catch unshipped `api run` in prose (validator treats `run` as `<operationId>`).
+        if has_api_run:
+            _record(f"api run (in `{inner}`)")
+
+        if not is_flag_or_cli_span:
             continue
 
         if (
             not is_neatlogs_span
-            and tokens[0] in VALIDATOR.SHIPPED_CLI_040_GROUPS
+            and tok0 in shipped_groups
             and len(tokens) >= 2
-            and re.fullmatch(r"[a-z][a-z0-9-]*", tokens[1])
+            and SUBCMD_WORD_RE.fullmatch(tokens[1])
         ):
             subcmd_toks: list[str] = []
             for tok in tokens:
                 if tok.startswith("-") or VALIDATOR._is_cli_placeholder(tok):
                     break
-                if re.fullmatch(r"[a-z][a-z0-9-]*", tok):
+                if SUBCMD_WORD_RE.fullmatch(tok):
                     subcmd_toks.append(tok)
                 else:
                     break
             has_help = "--help" in tokens or "-h" in tokens
             if has_help:
-                if " ".join(subcmd_toks) not in VALIDATOR.SHIPPED_CLI_040_PREFIXES:
+                if " ".join(subcmd_toks) not in shipped_prefixes:
                     _record(
                         f"unshipped CLI command {' '.join(subcmd_toks)!r} in `{inner}`"
                     )
             else:
                 matched_cmd = any(
-                    " ".join(subcmd_toks[:k]) in VALIDATOR.SHIPPED_CLI_040_COMMANDS
+                    " ".join(subcmd_toks[:k]) in shipped_commands
                     for k in range(len(subcmd_toks), 1, -1)
                 )
                 if not matched_cmd:
@@ -202,7 +263,7 @@ def _find_unshipped_plugin_cli_usage(text: str) -> list[str]:
             if not tok.startswith("-"):
                 continue
             flag = tok.split("=", 1)[0].rstrip(".,;)]}")
-            if VALIDATOR.CLI_FLAG_TOKEN_RE.fullmatch(flag) and flag not in ALLOWED_PLUGIN_CLI_FLAGS:
+            if flag_re_fullmatch(flag) and flag not in ALLOWED_PLUGIN_CLI_FLAGS:
                 _record(f"unshipped flag {flag!r} in `{inner}`")
 
     return findings
@@ -742,3 +803,58 @@ def test_guard_helpers_are_able_to_fail_on_reintroduced_regressions() -> None:
         "curl -X POST \"$NEATLOGS_INGEST_URL/v1/trace\" --header 'x-api-key: ${NEATLOGS_API_KEY}' -d '{}'",
     ):
         assert _find_argv_secret_headers(bad_curl), f"Must catch argv secret leak: {bad_curl}"
+
+
+def test_argv_secret_header_and_inline_negation_guards_run_in_linear_time() -> None:
+    import time
+
+    # 1. 60 KB repeated -H flags without and with NEATLOGS_ line (previously O(N^2) ~4,965 ms).
+    inp_argv = "-H a " * 12000
+    assert len(inp_argv) == 60000
+    best_argv_ms = min(
+        (
+            lambda t0=time.perf_counter(): (
+                _find_argv_secret_headers(inp_argv),
+                (time.perf_counter() - t0) * 1000.0,
+            )[1]
+        )()
+        for _ in range(3)
+    )
+    assert _find_argv_secret_headers(inp_argv) == []
+    assert best_argv_ms < 15.0, f"_find_argv_secret_headers took {best_argv_ms:.2f} ms"
+
+    inp_argv_with_env = inp_argv + "\necho $NEATLOGS_TOKEN"
+    best_argv_env_ms = min(
+        (
+            lambda t0=time.perf_counter(): (
+                _find_argv_secret_headers(inp_argv_with_env),
+                (time.perf_counter() - t0) * 1000.0,
+            )[1]
+        )()
+        for _ in range(3)
+    )
+    assert _find_argv_secret_headers(inp_argv_with_env) == []
+    assert best_argv_env_ms < 15.0
+    assert _find_argv_secret_headers(
+        inp_argv + '\ncurl -H "x-api-key: $NEATLOGS_INGEST_KEY"'
+    ) == ['-H "x-api-key: $NEATLOGS_INGEST_KEY']
+
+    # 2. 87 KB single-line document with 3,000 backtick spans (previously O(K^2) ~2,288 ms).
+    inp_spans = "not `some_identifier_token`  " * 3000
+    assert len(inp_spans) == 87000
+    best_spans_ms = min(
+        (
+            lambda t0=time.perf_counter(): (
+                _find_unshipped_plugin_cli_usage(inp_spans),
+                (time.perf_counter() - t0) * 1000.0,
+            )[1]
+        )()
+        for _ in range(3)
+    )
+    assert _find_unshipped_plugin_cli_usage(inp_spans) == []
+    assert best_spans_ms < 15.0, (
+        f"_find_unshipped_plugin_cli_usage took {best_spans_ms:.2f} ms"
+    )
+    assert _find_unshipped_plugin_cli_usage(
+        inp_spans + " and `--bogus-unshipped-flag`"
+    ) == ["unshipped flag '--bogus-unshipped-flag' in `--bogus-unshipped-flag`"]

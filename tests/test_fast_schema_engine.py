@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import copy
-import importlib.util
 import json
 import socket
 import subprocess
@@ -9,26 +8,22 @@ import sys
 import threading
 import time
 import urllib.request
+from collections import OrderedDict
 from pathlib import Path
 
 import pytest
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from conftest import load_validator  # noqa: E402
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = ROOT / "scripts" / "validate-skills.py"
-
-
-def _load_validator():
-    spec = importlib.util.spec_from_file_location("validate_skills_fast_engine", SCRIPT_PATH)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-VALIDATOR = _load_validator()
+VALIDATOR = load_validator()
 
 
 def _error_signature(errors) -> list[tuple[tuple[object, ...], tuple[object, ...], str, str]]:
@@ -296,11 +291,12 @@ def test_compiled_closure_handles_bool_vs_int_and_draft202012_traps() -> None:
     ]
 
     for candidate in mutations:
-        expected_valid = stock_v.is_valid(candidate)
+        stock_errs = list(stock_v.iter_errors(candidate))
+        expected_valid = not stock_errs
         assert compiled(candidate) is expected_valid, candidate
         assert fast_v.is_valid(candidate) is expected_valid, candidate
         assert _error_signature(fast_v.iter_errors(candidate)) == _error_signature(
-            stock_v.iter_errors(candidate)
+            stock_errs
         )
 
 
@@ -347,11 +343,12 @@ def test_repo_schemas_valid_and_adversarial_invalid_instances_match_stock_jsonsc
         ]
     )
     for case in telemetry_cases:
-        exp = t_stock.is_valid(case)
+        stock_errs = list(t_stock.iter_errors(case))
+        exp = not stock_errs
         assert t_compiled(case) is exp
         assert t_fast.is_valid(case) is exp
         assert _error_signature(t_fast.iter_errors(case)) == _error_signature(
-            t_stock.iter_errors(case)
+            stock_errs
         )
 
     # 2. Doctor v2 fixtures + invalid mutations
@@ -381,11 +378,12 @@ def test_repo_schemas_valid_and_adversarial_invalid_instances_match_stock_jsonsc
     doctor_cases.extend([d_warn_in_pass, d_nested_detail, d_bad_prop_name, d_bool_span_count])
 
     for case in doctor_cases:
-        exp = d_stock.is_valid(case)
+        stock_errs = list(d_stock.iter_errors(case))
+        exp = not stock_errs
         assert d_compiled(case) is exp
         assert d_fast.is_valid(case) is exp
         assert _error_signature(d_fast.iter_errors(case)) == _error_signature(
-            d_stock.iter_errors(case)
+            stock_errs
         )
 
     # 3. MCP & Plugin schemas + valid/invalid manifests
@@ -414,11 +412,12 @@ def test_repo_schemas_valid_and_adversarial_invalid_instances_match_stock_jsonsc
         fv = VALIDATOR._get_fast_validator(s_obj)
         sv = Draft202012Validator(s_obj)
         for doc in (m_obj, bad_m):
-            exp = sv.is_valid(doc)
+            stock_errs = list(sv.iter_errors(doc))
+            exp = not stock_errs
             assert comp(doc) is exp
             assert fv.is_valid(doc) is exp
             assert _error_signature(fv.iter_errors(doc)) == _error_signature(
-                sv.iter_errors(doc)
+                stock_errs
             )
 
 
@@ -445,7 +444,9 @@ def test_validation_digest_ignores_x_metadata_but_preserves_x_property_names() -
     assert VALIDATOR._validation_schema_digest(s1) != VALIDATOR._validation_schema_digest(s3)
 
 
-def test_recursive_json_value_and_sibling_ref_and_conditionals_equivalence() -> None:
+def test_recursive_json_value_and_sibling_ref_and_conditionals_equivalence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     schema = {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -497,14 +498,16 @@ def test_recursive_json_value_and_sibling_ref_and_conditionals_equivalence() -> 
         {"val": 1, "code": "cafe", "extra_bool": "nope"},  # additionalProperties rejects str as bool
     ]
     for case in cases:
-        exp = sv.is_valid(case)
+        stock_errs = list(sv.iter_errors(case))
+        exp = not stock_errs
         assert comp(case) is exp, case
         assert fv.is_valid(case) is exp, case
         assert _error_signature(fv.iter_errors(case)) == _error_signature(
-            sv.iter_errors(case)
+            stock_errs
         )
 
     # Bounded compiled closure cache never exceeds _MAX_COMPILED_SCHEMA_CLOSURES
+    monkeypatch.setattr(VALIDATOR, "_COMPILED_SCHEMA_CLOSURES", OrderedDict())
     for idx in range(VALIDATOR._MAX_COMPILED_SCHEMA_CLOSURES + 10):
         mutated = {
             "$schema": "https://json-schema.org/draft/2020-12/schema",

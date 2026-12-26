@@ -8,7 +8,7 @@ import os
 import re
 import stat
 import sys
-from collections import Counter
+from collections import Counter, OrderedDict, namedtuple
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -41,13 +41,58 @@ EXPECTED_MANIFEST_V2_SCENARIO_SET_SHA256 = (
 # Share canonical validator patterns via sys.modules["validate_skills"].
 VALIDATOR = load_validator()
 
-# Offline deterministic token-budget limits.
+# Offline deterministic token-budget limits and markdown cache threshold.
 MAX_SHARED_TOKENS = 1200
 MAX_MODULAR_SKILL_TOKENS = 1800
 MAX_COMBINED_SKILL_REF_TOKENS = 3500
+_MAX_CACHED_MARKDOWN_CHARS = 65_536
+_CACHE_MAXSIZE = 512
+_CacheInfo = namedtuple("CacheInfo", ("hits", "misses", "maxsize", "currsize"))
 
 # Programmatic hygiene rule regexes (stdlib only, zero network).
 WORD_PUNCT_RE = re.compile(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]")
+_ASCII_WS_BYTES = frozenset(b"\t\n\x0b\x0c\r\x1c\x1d\x1e\x1f ")
+_ASCII_WORD_BYTES = frozenset(
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"
+)
+# Non-\x80 final continuation bytes of non-ASCII UTF-8 whitespace:
+# U+0085 (\xc2\x85), U+00A0 (\xc2\xa0), U+2001..U+200A (\xe2\x80[\x81-\x8a]),
+# U+2028 (\xe2\x80\xa8), U+2029 (\xe2\x80\xa9), U+202F (\xe2\x80\xaf), U+205F (\xe2\x81\x9f).
+# Excluding \x80 avoids false triggers on common punctuation like em-dash '—' (\xe2\x80\x94);
+# the three \x80-ending whitespace codepoints (\u1680, \u2000, \u3000) use C memmem checks.
+_WS_NON80_CONT_BYTES = frozenset(
+    b"\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x9f\xa0\xa8\xa9\xaf"
+)
+# In valid UTF-8, continuation bytes (0x80..0xBF) only ever follow a lead byte
+# (0xC0..0xFF -> '!') or another continuation byte, never an ASCII word byte ('w').
+# Mapping safe continuation bytes to '.' avoids `delete=` buffer compaction in C.
+_UTF8_FAST_TRANSLATE = bytes(
+    ord("w")
+    if b in _ASCII_WORD_BYTES
+    else (
+        ord(" ")
+        if b in _ASCII_WS_BYTES
+        else (
+            ord("?")
+            if b in _WS_NON80_CONT_BYTES
+            else (ord(".") if 0x80 <= b < 0xC0 else ord("!"))
+        )
+    )
+    for b in range(256)
+)
+_UTF8_TOKEN_TRANSLATE = bytes(
+    ord("w")
+    if b in _ASCII_WORD_BYTES
+    else (
+        ord(" ")
+        if b in _ASCII_WS_BYTES
+        else (ord(".") if 0x80 <= b < 0xC0 else ord("!"))
+    )
+    for b in range(256)
+)
+_NON_ASCII_UTF8_WS_RE = re.compile(
+    b"\xc2[\x85\xa0]|\xe1\x9a\x80|\xe2\x80[\x80-\x8a\xa8\xa9\xaf]|\xe2\x81\x9f|\xe3\x80\x80"
+)
 RAW_PROMPT_SESSION_NAME_RE = re.compile(
     r"""(?:"""
     r"""(?:["']neatlogs\.session\.name["']\s*[,:=]\s*|session_name\s*=\s*|sessionName\s*[:=]\s*)"""
@@ -76,24 +121,33 @@ NLI_KEY_IN_CLI_RE = re.compile(
     r"""(?:(?:export[ \t]+)?["']?NEATLOGS_TOKEN["']?\s*[:=]\s*["']?nli_[A-Za-z0-9_-]+|"""
     r"""(?:\bneatlogs(?:-cli)?\b|"\$\{BASE\[@\]\}"|\$\{BASE\[@\]\}|\$BASE)[^\n]*\bnli_[A-Za-z0-9_-]+)""",
 )
+_NLI_TOKEN_ASSIGN_RE = re.compile(
+    r"""(?:export[ \t]+)?["']?NEATLOGS_TOKEN["']?\s*[:=]\s*["']?nli_[A-Za-z0-9_-]+"""
+)
+_NLI_CLI_PREFIX_RE = re.compile(
+    r"""(?:\bneatlogs(?:-cli)?\b|"\$\{BASE\[@\]\}"|\$\{BASE\[@\]\}|\$BASE)"""
+)
+_NLI_WORD_TOKEN_RE = re.compile(r"\bnli_[A-Za-z0-9_-]+")
 _NLI_TOKEN_CHARS = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
 )
 _FOLDED_BACKSLASH_NEWLINE_RE = re.compile(r"\\\r?\n[ \t]*")
 ROOT_TRACE_WORKFLOW_PAIR_RE = re.compile(
-    r"""(?:neatlogs\.trace|trace\s*\(\s*\{?\s*(?:name\s*:\s*)?|StartSpan\s*\(\s*[^,\n]+,\s*)"""
+    r"""(?:neatlogs\.trace|trace\s*\(\s*\{?\s*(?:name\s*:\s*)?|StartSpan\s*\(\s*[^,()\n]{1,120},\s*)"""
     r"""(["'])([^"'\n]{2,80})\1[\s\S]{0,240}?"""
     r"""["']neatlogs\.workflow\.name["']\s*[,:=]\s*(["'])\2\3""",
 )
 FIXED_GENERIC_ROOT_RE = re.compile(
     r"""(?:neatlogs\.trace\s*\(\s*(["'])(?:turn|chat|chat_turn|chat_request|run)\1|"""
     r"""trace\s*\(\s*\{\s*name\s*:\s*(["'])(?:turn|chat|chat_turn|chat_request|run)\2|"""
-    r"""StartSpan\s*\(\s*[^,\n]+,\s*(["'])(?:turn|chat|chat_turn|chat_request|run)\3)""",
+    r"""StartSpan\s*\(\s*[^,()\n]{1,120},\s*(["'])(?:turn|chat|chat_turn|chat_request|run)\3)""",
     re.IGNORECASE,
 )
-ESCAPING_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]*\.\./[^)]*)\)")
+ESCAPING_LINK_RE = re.compile(
+    r"\[(?:\[[^\[\]\r\n]*\]|[^\[\]\r\n])*\]\(([^\r\n()]*\.\./[^\r\n()]*)\)"
+)
 ESCAPING_REF_LINK_RE = re.compile(
-    r"(?m)^[ \t]{0,3}\[(?!\^)[^\]]+\]:[ \t]*<?([^\s>]*\.\./[^\s>]*)>?"
+    r"(?m)^[ \t]{0,3}\[(?!\^)[^\[\]\r\n]+\]:[ \t]*<?([^\s>]*\.\./[^\s>]*)>?"
 )
 _INLINE_BACKTICK_REF_RE = re.compile(r"`(references/[A-Za-z0-9._/-]+\.md)`")
 
@@ -126,6 +180,28 @@ def compute_scenario_set_sha256(manifest: dict) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
+def _count_word_punct_from_utf8(utf8: bytes, is_ascii: bool) -> int:
+    """Count WORD_PUNCT_RE matches in C without allocating per-token Python strings."""
+    if is_ascii:
+        collapsed = utf8.translate(_UTF8_TOKEN_TRANSLATE)
+    else:
+        collapsed = utf8.translate(_UTF8_FAST_TRANSLATE)
+        if (
+            b"?" in collapsed
+            or b"\xe2\x80\x80" in utf8
+            or b"\xe3\x80\x80" in utf8
+            or b"\xe1\x9a\x80" in utf8
+        ):
+            cleaned = _NON_ASCII_UTF8_WS_RE.sub(b" ", utf8)
+            collapsed = cleaned.translate(_UTF8_TOKEN_TRANSLATE)
+    return (
+        collapsed.count(b"!")
+        + collapsed.count(b"w ")
+        + collapsed.count(b"w!")
+        + (1 if collapsed.endswith(b"w") else 0)
+    )
+
+
 def estimate_tokens(text: str) -> int:
     """Deterministic offline BPE-aligned upper-bound token estimator.
 
@@ -133,14 +209,50 @@ def estimate_tokens(text: str) -> int:
     token count so dense Markdown tables and CLI flags cannot hide under a
     bytes-only heuristic.
     """
-    by_bytes = math.ceil(len(text.encode("utf-8")) / 3.8)
-    by_word_punct = len(WORD_PUNCT_RE.findall(text))
+    utf8 = text.encode("utf-8")
+    by_bytes = math.ceil(len(utf8) / 3.8)
+    by_word_punct = _count_word_punct_from_utf8(utf8, text.isascii())
     return max(by_bytes, by_word_punct)
 
 
-@functools.lru_cache(maxsize=512)
-def _token_stats_for_text(text: str) -> tuple[int, int]:
-    return len(text.encode("utf-8")), len(WORD_PUNCT_RE.findall(text))
+class _TokenStatsDigestCache:
+    """Bounded digest-keyed LRU cache for _token_stats_for_text with >64 KiB bypass."""
+
+    def __init__(self, maxsize: int = _CACHE_MAXSIZE) -> None:
+        self._maxsize = maxsize
+        self._data: OrderedDict[tuple[int, bytes], tuple[int, int]] = OrderedDict()
+        self._hits = 0
+        self._misses = 0
+
+    def __call__(self, text: str) -> tuple[int, int]:
+        char_len = len(text)
+        utf8 = text.encode("utf-8")
+        if char_len > _MAX_CACHED_MARKDOWN_CHARS:
+            self._misses += 1
+            return len(utf8), _count_word_punct_from_utf8(utf8, text.isascii())
+        key = (char_len, hashlib.blake2b(utf8, digest_size=16).digest())
+        cached = self._data.get(key)
+        if cached is not None:
+            self._hits += 1
+            self._data.move_to_end(key)
+            return cached
+        self._misses += 1
+        val = (len(utf8), _count_word_punct_from_utf8(utf8, text.isascii()))
+        self._data[key] = val
+        if len(self._data) > self._maxsize:
+            self._data.popitem(last=False)
+        return val
+
+    def cache_info(self) -> _CacheInfo:
+        return _CacheInfo(self._hits, self._misses, self._maxsize, len(self._data))
+
+    def cache_clear(self) -> None:
+        self._data.clear()
+        self._hits = 0
+        self._misses = 0
+
+
+_token_stats_for_text = _TokenStatsDigestCache(maxsize=_CACHE_MAXSIZE)
 
 
 def _tokens_from_stats(stats: tuple[int, int]) -> int:
@@ -185,7 +297,11 @@ def _search_raw_prompt_session_name(text: str) -> re.Match[str] | None:
 
     Substrings avoid 'i' so lower/casefold matches Python re.IGNORECASE across
     all 1,114,112 Unicode codepoints (including U+017F long-s via casefold).
+    Both branches ('name' and 'prompt') require ASCII 'm'/'M' (the only two
+    Unicode codepoints whose lower/casefold contains 'm').
     """
+    if "m" not in text and "M" not in text:
+        return None
     cf = text.lower() if "\u017f" not in text else text.casefold()
     if len(cf) != len(text):
         return RAW_PROMPT_SESSION_NAME_RE.search(text)
@@ -242,7 +358,7 @@ def _search_raw_prompt_session_name(text: str) -> re.Match[str] | None:
 
 
 def _search_nli_key_in_cli(text: str) -> re.Match[str] | None:
-    """Exact literal pre-guard in front of NLI_KEY_IN_CLI_RE.
+    """Exact literal pre-guard + linear line-scoped matcher for NLI_KEY_IN_CLI_RE.
 
     Prose mentions like `` `nli_` `` or `nli_*` lack a token character after
     `nli_`; folding `\\<newline><indent>` -> `" "` never joins characters into
@@ -259,7 +375,49 @@ def _search_nli_key_in_cli(text: str) -> re.Match[str] | None:
             break
         start = after
     folded = _FOLDED_BACKSLASH_NEWLINE_RE.sub(" ", text) if "\\" in text else text
-    return NLI_KEY_IN_CLI_RE.search(folded)
+    a_match = _NLI_TOKEN_ASSIGN_RE.search(folded) if "NEATLOGS_TOKEN" in folded else None
+    line_offset = 0
+    for line in folded.split("\n"):
+        if a_match is not None and line_offset > a_match.start():
+            return a_match
+        if "nli_" in line:
+            pm = _NLI_CLI_PREFIX_RE.search(line)
+            if pm is not None:
+                last_tok: re.Match[str] | None = None
+                for tok_m in _NLI_WORD_TOKEN_RE.finditer(line, pm.end()):
+                    last_tok = tok_m
+                if last_tok is not None:
+                    b_abs_start = line_offset + pm.start()
+                    if a_match is not None and a_match.start() <= b_abs_start:
+                        return a_match
+                    return NLI_KEY_IN_CLI_RE.match(line, pm.start(), last_tok.end())
+        line_offset += len(line) + 1
+    return a_match
+
+
+_DISALLOWED_CLI_DIGEST_CACHE: OrderedDict[tuple[int, bytes], tuple[str, ...]] = OrderedDict()
+
+
+def _find_disallowed_cli_040_for_grader(
+    text: str, *, _skip_subcache: bool = False
+) -> tuple[str, ...]:
+    """Run disallowed CLI 0.4.0 check without retaining raw strings in global LRU memory."""
+    uncached_fn = getattr(VALIDATOR, "_find_disallowed_cli_040_commands_uncached", None)
+    if uncached_fn is None:
+        return tuple(VALIDATOR.find_disallowed_cli_040_commands(text))
+    char_len = len(text)
+    if _skip_subcache or char_len > _MAX_CACHED_MARKDOWN_CHARS:
+        return tuple(uncached_fn(text))
+    key = (char_len, hashlib.blake2b(text.encode("utf-8"), digest_size=16).digest())
+    cached = _DISALLOWED_CLI_DIGEST_CACHE.get(key)
+    if cached is not None:
+        _DISALLOWED_CLI_DIGEST_CACHE.move_to_end(key)
+        return cached
+    res = tuple(uncached_fn(text))
+    _DISALLOWED_CLI_DIGEST_CACHE[key] = res
+    if len(_DISALLOWED_CLI_DIGEST_CACHE) > _CACHE_MAXSIZE:
+        _DISALLOWED_CLI_DIGEST_CACHE.popitem(last=False)
+    return res
 
 
 def grade_output_hygiene(
@@ -267,6 +425,7 @@ def grade_output_hygiene(
     *,
     is_skill_manifest: bool = False,
     disabled_rules: set[str] | frozenset[str] = frozenset(),
+    _skip_cli_subcache: bool = False,
 ) -> list[tuple[str, str]]:
     """Return list of (rule_id, detail) violations found in text."""
     violations: list[tuple[str, str]] = []
@@ -277,9 +436,10 @@ def grade_output_hygiene(
             violations.append(("raw_prompt_session_title", m.group(0)))
 
     if "forbidden_sdk_identifier" not in disabled_rules:
-        m = VALIDATOR.FORBIDDEN_SDK_IDENTIFIERS.search(text)
-        if m:
-            violations.append(("forbidden_sdk_identifier", m.group(0)))
+        if "CustomFields" in text or "custom_fields" in text:
+            m = VALIDATOR.FORBIDDEN_SDK_IDENTIFIERS.search(text)
+            if m:
+                violations.append(("forbidden_sdk_identifier", m.group(0)))
 
     if "cli_api_key_flag" not in disabled_rules:
         if "--api-key" in text:
@@ -297,9 +457,10 @@ def grade_output_hygiene(
                 violations.append(("root_equals_workflow", m.group(2)))
 
     if "fixed_generic_root_title" not in disabled_rules:
-        m = FIXED_GENERIC_ROOT_RE.search(text)
-        if m:
-            violations.append(("fixed_generic_root_title", m.group(0)))
+        if "trace" in text or "StartSpan" in text:
+            m = FIXED_GENERIC_ROOT_RE.search(text)
+            if m:
+                violations.append(("fixed_generic_root_title", m.group(0)))
 
     if "escaping_markdown_link" not in disabled_rules:
         if "../" in text:
@@ -316,7 +477,9 @@ def grade_output_hygiene(
             violations.append(("multiline_yaml_description", "multiline description"))
 
     if "disallowed_cli_040_command" not in disabled_rules:
-        disallowed = VALIDATOR.find_disallowed_cli_040_commands(text)
+        disallowed = _find_disallowed_cli_040_for_grader(
+            text, _skip_subcache=_skip_cli_subcache
+        )
         if disallowed:
             violations.append(("disallowed_cli_040_command", disallowed[0]))
 
@@ -325,12 +488,57 @@ def grade_output_hygiene(
 
 # grade_output_hygiene is a pure function of (text, is_skill_manifest) when no rules
 # are disabled, so each distinct file shared across evaluation scenarios is graded once
-# while bounded LRU eviction prevents unbounded RAM growth on huge scenario suites.
-@functools.lru_cache(maxsize=512)
-def _scenario_file_violations(
-    text: str, is_skill_manifest: bool
-) -> tuple[tuple[str, str], ...]:
-    return tuple(grade_output_hygiene(text, is_skill_manifest=is_skill_manifest))
+# while digest-keyed bounded LRU eviction + >64 KiB bypass prevents raw-string RAM retention.
+class _ScenarioViolationsDigestCache:
+    """Bounded digest-keyed LRU cache for _scenario_file_violations with >64 KiB bypass."""
+
+    def __init__(self, maxsize: int = _CACHE_MAXSIZE) -> None:
+        self._maxsize = maxsize
+        self._data: OrderedDict[
+            tuple[int, bytes, bool], tuple[tuple[str, str], ...]
+        ] = OrderedDict()
+        self._hits = 0
+        self._misses = 0
+
+    def __call__(
+        self, text: str, is_skill_manifest: bool
+    ) -> tuple[tuple[str, str], ...]:
+        char_len = len(text)
+        manifest_flag = bool(is_skill_manifest)
+        if char_len > _MAX_CACHED_MARKDOWN_CHARS:
+            self._misses += 1
+            return tuple(
+                grade_output_hygiene(text, is_skill_manifest=manifest_flag)
+            )
+        digest = hashlib.blake2b(text.encode("utf-8"), digest_size=16).digest()
+        key = (char_len, digest, manifest_flag)
+        cached = self._data.get(key)
+        if cached is not None:
+            self._hits += 1
+            self._data.move_to_end(key)
+            return cached
+        self._misses += 1
+        val = tuple(
+            grade_output_hygiene(
+                text, is_skill_manifest=manifest_flag, _skip_cli_subcache=True
+            )
+        )
+        self._data[key] = val
+        if len(self._data) > self._maxsize:
+            self._data.popitem(last=False)
+        return val
+
+    def cache_info(self) -> _CacheInfo:
+        return _CacheInfo(self._hits, self._misses, self._maxsize, len(self._data))
+
+    def cache_clear(self) -> None:
+        self._data.clear()
+        self._hits = 0
+        self._misses = 0
+        _DISALLOWED_CLI_DIGEST_CACHE.clear()
+
+
+_scenario_file_violations = _ScenarioViolationsDigestCache(maxsize=_CACHE_MAXSIZE)
 
 
 @functools.lru_cache(maxsize=512)
@@ -1086,3 +1294,146 @@ def test_unicode_length_expanding_casefold_and_eloop_refs_dir_safety(
     (refs_dir / "self-loop.md").symlink_to("self-loop.md")
     st = os.stat(refs_dir)
     assert _list_refs_md_cached(str(refs_dir), st.st_mtime_ns, st.st_ino) == ("valid.md",)
+
+
+def test_hygiene_regexes_complete_in_linear_time_on_pathological_inputs() -> None:
+    import time
+
+    # 1. 9.6 KB unclosed escaping-link prefix chain (previously O(N^3) ~10,000 ms).
+    inp_escape = "[a](../b" * 1200
+    assert len(inp_escape) == 9600
+    best_escape_ms = min(
+        (
+            lambda t0=time.perf_counter(): (
+                ESCAPING_LINK_RE.findall(inp_escape),
+                (time.perf_counter() - t0) * 1000.0,
+            )[1]
+        )()
+        for _ in range(3)
+    )
+    assert ESCAPING_LINK_RE.findall(inp_escape) == []
+    assert best_escape_ms < 15.0, f"ESCAPING_LINK_RE took {best_escape_ms:.2f} ms"
+    assert ESCAPING_LINK_RE.findall(inp_escape + "[ok](../real.md)") == ["../real.md"]
+    assert ESCAPING_LINK_RE.findall("[![alt](img.png)](../outside.md)") == [
+        "../outside.md"
+    ]
+
+    # 2. ~60 KB repeated CLI commands followed by separate-line nli_ token (previously ~500 ms).
+    inp_nli = "neatlogs traces list " * 2800 + "\nnli_abc"
+    best_nli_ms = min(
+        (
+            lambda t0=time.perf_counter(): (
+                _search_nli_key_in_cli(inp_nli),
+                (time.perf_counter() - t0) * 1000.0,
+            )[1]
+        )()
+        for _ in range(3)
+    )
+    assert _search_nli_key_in_cli(inp_nli) is None
+    assert best_nli_ms < 15.0, f"_search_nli_key_in_cli took {best_nli_ms:.2f} ms"
+    pos_nli = _search_nli_key_in_cli(
+        inp_nli + "\nneatlogs ping --token nli_abc123"
+    )
+    assert pos_nli is not None and pos_nli.group(0) == "neatlogs ping --token nli_abc123"
+
+    # 3. 60 KB repeated unclosed Go StartSpan(ctx prefixes (previously O(N^2) ~630 ms each).
+    inp_root_pair = "StartSpan(ctx " * 4285 + "\nneatlogs.workflow.name"
+    inp_fixed_root = "StartSpan(ctx " * 4285
+    best_pair_ms = min(
+        (
+            lambda t0=time.perf_counter(): (
+                ROOT_TRACE_WORKFLOW_PAIR_RE.search(inp_root_pair),
+                (time.perf_counter() - t0) * 1000.0,
+            )[1]
+        )()
+        for _ in range(3)
+    )
+    best_fixed_ms = min(
+        (
+            lambda t0=time.perf_counter(): (
+                FIXED_GENERIC_ROOT_RE.search(inp_fixed_root),
+                (time.perf_counter() - t0) * 1000.0,
+            )[1]
+        )()
+        for _ in range(3)
+    )
+    assert ROOT_TRACE_WORKFLOW_PAIR_RE.search(inp_root_pair) is None
+    assert FIXED_GENERIC_ROOT_RE.search(inp_fixed_root) is None
+    assert best_pair_ms < 15.0, f"ROOT_TRACE_WORKFLOW_PAIR_RE took {best_pair_ms:.2f} ms"
+    assert best_fixed_ms < 15.0, f"FIXED_GENERIC_ROOT_RE took {best_fixed_ms:.2f} ms"
+    pos_pair = ROOT_TRACE_WORKFLOW_PAIR_RE.search(
+        inp_fixed_root
+        + '\nneatlogs.StartSpan(turnCtx, "BillingFlow", "workflow")\n'
+        + '"neatlogs.workflow.name": "BillingFlow"'
+    )
+    assert pos_pair is not None and pos_pair.group(2) == "BillingFlow"
+    assert (
+        FIXED_GENERIC_ROOT_RE.search(
+            inp_fixed_root + '\nneatlogs.StartSpan(ctx, "turn", "workflow")'
+        )
+        is not None
+    )
+
+
+def test_markdown_caches_retain_under_half_mib_across_ucs2_corpora() -> None:
+    import tracemalloc
+
+    _scenario_file_violations.cache_clear()
+    _token_stats_for_text.cache_clear()
+
+    try:
+        # 1. 256 x 115 KB UCS-2 em-dash docs (>65,536 chars bypasses retention completely).
+        chunk_115 = "— prose line without violations " + (" " * (115_000 - 37))
+
+        def _exercise_256() -> None:
+            for idx in range(256):
+                doc = f"{idx:04d} {chunk_115}"
+                assert _scenario_file_violations(doc, False) == ()
+                stats = _token_stats_for_text(doc)
+                assert stats[0] == 115_002 and stats[1] == 6
+
+        tracemalloc.start()
+        try:
+            _exercise_256()
+            retained_256_bytes, _ = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        retained_256_mib = retained_256_bytes / (1024.0 * 1024.0)
+        assert retained_256_mib < 0.5, (
+            f"Retained {retained_256_mib:.4f} MiB after 256 x 115 KB UCS-2 docs"
+        )
+        assert _scenario_file_violations.cache_info().currsize == 0
+        assert _token_stats_for_text.cache_info().currsize == 0
+
+        # 2. 512 x 60 KB UCS-2 em-dash docs (<=65,536 chars cached by 16-byte blake2b digest).
+        chunk_60 = "— prose line without violations " + (" " * (60_000 - 37))
+
+        def _exercise_512() -> None:
+            last_doc = ""
+            for idx in range(512):
+                doc = f"{idx:04d} {chunk_60}"
+                assert _scenario_file_violations(doc, False) == ()
+                _token_stats_for_text(doc)
+                if idx == 511:
+                    last_doc = doc
+            hits_before = _scenario_file_violations.cache_info().hits
+            assert _scenario_file_violations(last_doc, False) == ()
+            assert _scenario_file_violations.cache_info().hits == hits_before + 1
+
+        tracemalloc.start()
+        try:
+            _exercise_512()
+            retained_512_bytes, _ = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        retained_512_mib = retained_512_bytes / (1024.0 * 1024.0)
+        assert retained_512_mib < 0.5, (
+            f"Retained {retained_512_mib:.4f} MiB after 512 x 60 KB UCS-2 docs"
+        )
+        assert _scenario_file_violations.cache_info().currsize == 512
+        assert _token_stats_for_text.cache_info().currsize == 512
+    finally:
+        _scenario_file_violations.cache_clear()
+        _token_stats_for_text.cache_clear()

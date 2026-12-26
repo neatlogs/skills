@@ -464,7 +464,10 @@ def test_contract_digest_memoization_never_caches_failures_and_bounds_memory(
         VALIDATOR.validate_contract(schema_errors)
         assert any("invalid JSON Schema" in err for err in schema_errors)
 
-    # Bounded LRU eviction caps both digest caches.
+    # Bounded LRU eviction caps both digest caches without evicting shared repo digests.
+    from collections import OrderedDict
+
+    monkeypatch.setattr(VALIDATOR, "_PASSED_SCHEMA_DIGESTS", OrderedDict())
     for idx in range(VALIDATOR._MAX_PASSED_SCHEMA_DIGESTS + 20):
         VALIDATOR._lru_record(
             VALIDATOR._PASSED_SCHEMA_DIGESTS,

@@ -1,6 +1,7 @@
 """Release planner tests for tag discovery, fast-path diffing, ancestry guards, and C-locale safety."""
 from __future__ import annotations
 
+import errno
 import inspect
 import json
 import os
@@ -19,25 +20,56 @@ if str(RELEASE_DIR) not in sys.path:
 import weekly  # noqa: E402
 from versions import group_versions  # noqa: E402
 
+_FAST_IMPORT_IDENT = b"Release Test <release-test@example.invalid> 1700000000 +0000"
+_SEED_FIXTURE_SHAS: dict[Path, dict[str, str]] = {}
 
-def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    env = {
-        **os.environ,
-        "GIT_AUTHOR_NAME": "Release Test",
-        "GIT_AUTHOR_EMAIL": "release-test@example.invalid",
-        "GIT_COMMITTER_NAME": "Release Test",
-        "GIT_COMMITTER_EMAIL": "release-test@example.invalid",
+
+def _version_group_payloads(
+    version: str = "1.2.3",
+    *,
+    tool_value: int = 1,
+    skill_description: str = "Synthetic skill.",
+    skill_heading: str = "Skill",
+) -> dict[str, bytes]:
+    # Include non-ASCII UTF-8 em-dash (0xe2 0x80 0x94) matching real .claude-plugin/plugin.json.
+    return {
+        ".claude-plugin/plugin.json": (
+            json.dumps(
+                {
+                    "name": "neatlogs",
+                    "description": "Synthetic plugin — UTF-8 em-dash regression guard.",
+                    "version": version,
+                    "skills": "./skills",
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+            + "\n"
+        ).encode("utf-8"),
+        ".claude-plugin/marketplace.json": (
+            json.dumps(
+                {
+                    "name": "neatlogs",
+                    "description": "Synthetic marketplace — UTF-8 em-dash.",
+                    "plugins": [
+                        {"name": "neatlogs-skills", "source": ".", "version": version}
+                    ],
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+            + "\n"
+        ).encode("utf-8"),
+        "contracts/launch-support-manifest.json": (
+            json.dumps({"skills_version": version}, indent=2) + "\n"
+        ).encode("utf-8"),
+        "skills/neatlogs-example/SKILL.md": (
+            f"---\nname: neatlogs-example\ndescription: {skill_description}\n---\n\n# {skill_heading}\n"
+        ).encode("utf-8"),
+        "README.md": b"# Synthetic README\n",
+        "CHANGELOG.md": b"# Changelog\n",
+        "scripts/tool.py": f"VALUE = {tool_value}\n".encode("utf-8"),
     }
-    return subprocess.run(
-        ["git", *args],
-        cwd=cwd,
-        env=env,
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        check=True,
-        timeout=30,
-    )
 
 
 def _write_version_group_files(repo: Path, version: str = "1.2.3") -> None:
@@ -45,63 +77,178 @@ def _write_version_group_files(repo: Path, version: str = "1.2.3") -> None:
     (repo / "contracts").mkdir(parents=True, exist_ok=True)
     (repo / "skills" / "neatlogs-example").mkdir(parents=True, exist_ok=True)
     (repo / "scripts").mkdir(parents=True, exist_ok=True)
+    for rel_path, payload in _version_group_payloads(version=version).items():
+        (repo / rel_path).write_bytes(payload)
 
-    # Include non-ASCII UTF-8 em-dash (0xe2 0x80 0x94) matching real .claude-plugin/plugin.json.
-    (repo / ".claude-plugin" / "plugin.json").write_text(
-        json.dumps(
-            {
-                "name": "neatlogs",
-                "description": "Synthetic plugin — UTF-8 em-dash regression guard.",
-                "version": version,
-                "skills": "./skills",
-            },
-            indent=2,
-            ensure_ascii=False,
+
+def _fi_commit(
+    ref: str,
+    mark: int,
+    message: str,
+    files: dict[str, bytes],
+    *,
+    from_mark: int | None = None,
+) -> bytes:
+    msg_b = message.encode("utf-8")
+    parts = [
+        f"commit {ref}\nmark :{mark}\nauthor ".encode("utf-8")
+        + _FAST_IMPORT_IDENT
+        + b"\ncommitter "
+        + _FAST_IMPORT_IDENT
+        + f"\ndata {len(msg_b)}\n".encode("utf-8")
+        + msg_b
+        + b"\n"
+    ]
+    if from_mark is not None:
+        parts.append(f"from :{from_mark}\n".encode("utf-8"))
+    for rel_path, payload in files.items():
+        parts.append(
+            f"M 100644 inline {rel_path}\ndata {len(payload)}\n".encode("utf-8")
+            + payload
+            + b"\n"
         )
-        + "\n",
-        encoding="utf-8",
+    return b"".join(parts)
+
+
+def _fi_tag(name: str, from_mark: int, message: str) -> bytes:
+    msg_b = message.encode("utf-8")
+    return (
+        f"tag {name}\nfrom :{from_mark}\ntagger ".encode("utf-8")
+        + _FAST_IMPORT_IDENT
+        + f"\ndata {len(msg_b)}\n".encode("utf-8")
+        + msg_b
+        + b"\n"
     )
-    (repo / ".claude-plugin" / "marketplace.json").write_text(
-        json.dumps(
-            {
-                "name": "neatlogs",
-                "description": "Synthetic marketplace — UTF-8 em-dash.",
-                "plugins": [{"name": "neatlogs-skills", "source": ".", "version": version}],
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    (repo / "contracts" / "launch-support-manifest.json").write_text(
-        json.dumps({"skills_version": version}, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    (repo / "skills" / "neatlogs-example" / "SKILL.md").write_text(
-        "---\nname: neatlogs-example\ndescription: Synthetic skill.\n---\n\n# Skill\n",
-        encoding="utf-8",
-    )
-    (repo / "README.md").write_text("# Synthetic README\n", encoding="utf-8")
-    (repo / "CHANGELOG.md").write_text("# Changelog\n", encoding="utf-8")
-    (repo / "scripts" / "tool.py").write_text("VALUE = 1\n", encoding="utf-8")
 
 
 @pytest.fixture(scope="module")
 def _seed_repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    repo = tmp_path_factory.mktemp("weekly_seed") / "repo"
+    seed_root = tmp_path_factory.mktemp("weekly_seed")
+    empty_template = seed_root / "empty_tpl"
+    empty_template.mkdir()
+    repo = seed_root / "repo"
     repo.mkdir()
-    _git(repo, "init", "-b", "main")
+
+    # Build the entire fixture commit & annotated-tag DAG in 2 git subprocess spawns
+    # (zero reliance on ROOT having git tags, so shallow PR CI checkouts work identically).
+    subprocess.run(
+        ["git", "init", "--quiet", f"--template={empty_template}", "-b", "main"],
+        cwd=repo,
+        check=True,
+        timeout=30,
+    )
+    stream = b"".join(
+        [
+            _fi_commit(
+                "refs/heads/main",
+                1,
+                "initial release",
+                _version_group_payloads("1.2.3"),
+            ),
+            _fi_tag("skills-v1.2.3", 1, "Skills 1.2.3"),
+            _fi_tag("app-v9.9.9", 1, "Other product tag"),
+            _fi_commit(
+                "refs/heads/_c_1_2_10",
+                2,
+                "release 1.2.10",
+                _version_group_payloads("1.2.10", tool_value=2),
+                from_mark=1,
+            ),
+            _fi_tag("skills-v1.2.10", 2, "Skills 1.2.10"),
+            _fi_commit(
+                "refs/heads/_c_non_rel",
+                3,
+                "chore: internal script tweak",
+                {"scripts/tool.py": b"VALUE = 42\n"},
+                from_mark=1,
+            ),
+            _fi_commit(
+                "refs/heads/_c_rel",
+                4,
+                "feat: update skill",
+                {
+                    "skills/neatlogs-example/SKILL.md": (
+                        b"---\nname: neatlogs-example\n"
+                        b"description: Updated synthetic skill.\n---\n\n# Updated\n"
+                    )
+                },
+                from_mark=3,
+            ),
+            _fi_commit(
+                "refs/heads/_c_2_0_0",
+                5,
+                "diverged 2.0.0",
+                _version_group_payloads("2.0.0"),
+                from_mark=1,
+            ),
+            _fi_tag("skills-v2.0.0", 5, "Skills 2.0.0"),
+            _fi_commit(
+                "refs/heads/_c_c_locale",
+                6,
+                "feat: branch sharing tag name",
+                {
+                    "skills/neatlogs-example/SKILL.md": (
+                        "---\nname: neatlogs-example\n"
+                        "description: Updated — em-dash.\n---\n\n# Updated\n"
+                    ).encode("utf-8")
+                },
+                from_mark=1,
+            ),
+        ]
+    )
+    subprocess.run(
+        ["git", "fast-import", "--quiet", "--date-format=raw"],
+        cwd=repo,
+        input=stream,
+        check=True,
+        timeout=30,
+    )
+
+    refs_dir = repo / ".git" / "refs"
+    shas = {
+        "c_main": (refs_dir / "heads" / "main").read_text(encoding="utf-8").strip(),
+        "c_1_2_10": (refs_dir / "heads" / "_c_1_2_10").read_text(encoding="utf-8").strip(),
+        "c_non_rel": (refs_dir / "heads" / "_c_non_rel").read_text(encoding="utf-8").strip(),
+        "c_rel": (refs_dir / "heads" / "_c_rel").read_text(encoding="utf-8").strip(),
+        "c_2_0_0": (refs_dir / "heads" / "_c_2_0_0").read_text(encoding="utf-8").strip(),
+        "c_c_locale": (refs_dir / "heads" / "_c_c_locale").read_text(encoding="utf-8").strip(),
+        "t_1_2_3": (refs_dir / "tags" / "skills-v1.2.3").read_text(encoding="utf-8").strip(),
+        "t_app_9_9_9": (refs_dir / "tags" / "app-v9.9.9").read_text(encoding="utf-8").strip(),
+        "t_1_2_10": (refs_dir / "tags" / "skills-v1.2.10").read_text(encoding="utf-8").strip(),
+        "t_2_0_0": (refs_dir / "tags" / "skills-v2.0.0").read_text(encoding="utf-8").strip(),
+    }
+    for extra_head in ("_c_1_2_10", "_c_non_rel", "_c_rel", "_c_2_0_0", "_c_c_locale"):
+        (refs_dir / "heads" / extra_head).unlink()
+    for extra_tag in ("app-v9.9.9", "skills-v1.2.10", "skills-v2.0.0"):
+        (refs_dir / "tags" / extra_tag).unlink()
+
     _write_version_group_files(repo, version="1.2.3")
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "initial release")
-    _git(repo, "tag", "-a", "skills-v1.2.3", "-m", "Skills 1.2.3")
+    _SEED_FIXTURE_SHAS[repo] = shas
     return repo
+
+
+def _link_or_copy(src: str, dst: str) -> None:
+    try:
+        os.link(src, dst)
+    except OSError as exc:
+        if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EMLINK):
+            raise
+        shutil.copy2(src, dst)
 
 
 def _clone_seed(seed_repo: Path, tmp_path: Path) -> Path:
     dst = tmp_path / "repo"
-    shutil.copytree(seed_repo, dst)
+    shutil.copytree(
+        seed_repo,
+        dst,
+        ignore=shutil.ignore_patterns("objects"),
+        copy_function=shutil.copyfile,
+    )
+    shutil.copytree(
+        seed_repo / ".git" / "objects",
+        dst / ".git" / "objects",
+        copy_function=_link_or_copy,
+    )
     return dst
 
 
@@ -146,13 +293,20 @@ def test_head_equals_latest_tag_skips_in_single_git_subprocess(
 def test_tag_discovery_across_loose_packed_refs_worktree_and_reftable_fallback(
     _seed_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    shas = _SEED_FIXTURE_SHAS[_seed_repo]
     repo = _clone_seed(_seed_repo, tmp_path)
-    # Add non-semver and non-skills tags that must be ignored.
-    _git(repo, "tag", "-a", "app-v9.9.9", "-m", "Other product tag")
-    _git(repo, "tag", "skills-v1.2.99-rc1")
 
-    # Pack all existing refs so skills-v1.2.3 lives exclusively in packed-refs.
-    _git(repo, "pack-refs", "--all", "--prune")
+    # Pack skills-v1.2.3 alongside non-semver and non-skills tags that must be ignored.
+    (repo / ".git" / "packed-refs").write_text(
+        "# pack-refs with: peeled fully-peeled sorted \n"
+        f"{shas['t_app_9_9_9']} refs/tags/app-v9.9.9\n"
+        f"^{shas['c_main']}\n"
+        f"{shas['t_1_2_3']} refs/tags/skills-v1.2.3\n"
+        f"^{shas['c_main']}\n"
+        f"{shas['c_main']} refs/tags/skills-v1.2.99-rc1\n",
+        encoding="utf-8",
+    )
+    (repo / ".git" / "refs" / "tags" / "skills-v1.2.3").unlink()
     assert not (repo / ".git" / "refs" / "tags" / "skills-v1.2.3").exists()
     assert (repo / ".git" / "packed-refs").is_file()
 
@@ -167,15 +321,25 @@ def test_tag_discovery_across_loose_packed_refs_worktree_and_reftable_fallback(
     reftable_dir.rmdir()
 
     # Add a newer loose annotated tag (1.2.10 > 1.2.3) so semver tuple beats lexical order.
-    (repo / "scripts" / "tool.py").write_text("VALUE = 2\n", encoding="utf-8")
+    (repo / ".git" / "refs" / "heads" / "main").write_text(
+        f"{shas['c_1_2_10']}\n", encoding="utf-8"
+    )
+    (repo / ".git" / "refs" / "tags" / "skills-v1.2.10").write_text(
+        f"{shas['t_1_2_10']}\n", encoding="utf-8"
+    )
     _write_version_group_files(repo, version="1.2.10")
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "release 1.2.10")
-    _git(repo, "tag", "-a", "skills-v1.2.10", "-m", "Skills 1.2.10")
+    (repo / "scripts" / "tool.py").write_text("VALUE = 2\n", encoding="utf-8")
 
     # Verify discovery from a linked git worktree (.git file -> gitdir + commondir).
     wt = tmp_path / "linked-worktree"
-    _git(repo, "worktree", "add", "--detach", str(wt), "HEAD")
+    wt.mkdir()
+    wt_admin = repo / ".git" / "worktrees" / "linked-worktree"
+    wt_admin.mkdir(parents=True)
+    (wt_admin / "HEAD").write_text(f"{shas['c_1_2_10']}\n", encoding="utf-8")
+    (wt_admin / "commondir").write_text("../..\n", encoding="utf-8")
+    (wt_admin / "gitdir").write_text(f"{wt / '.git'}\n", encoding="utf-8")
+    (wt / ".git").write_text(f"gitdir: {wt_admin}\n", encoding="utf-8")
+    _write_version_group_files(wt, version="1.2.10")
     assert (wt / ".git").is_file()
 
     monkeypatch.setattr(weekly, "ROOT", wt)
@@ -190,13 +354,15 @@ def test_tag_discovery_across_loose_packed_refs_worktree_and_reftable_fallback(
 def test_head_ahead_skips_non_release_paths_and_bumps_release_paths(
     _seed_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    shas = _SEED_FIXTURE_SHAS[_seed_repo]
     repo = _clone_seed(_seed_repo, tmp_path)
     monkeypatch.setattr(weekly, "ROOT", repo)
 
     # Commit touching only scripts/ (outside RELEASE_PATHS) must skip.
     (repo / "scripts" / "tool.py").write_text("VALUE = 42\n", encoding="utf-8")
-    _git(repo, "add", "scripts/tool.py")
-    _git(repo, "commit", "-m", "chore: internal script tweak")
+    (repo / ".git" / "refs" / "heads" / "main").write_text(
+        f"{shas['c_non_rel']}\n", encoding="utf-8"
+    )
 
     assert weekly.plan(False) == {
         "action": "skip",
@@ -209,8 +375,9 @@ def test_head_ahead_skips_non_release_paths_and_bumps_release_paths(
         "---\nname: neatlogs-example\ndescription: Updated synthetic skill.\n---\n\n# Updated\n",
         encoding="utf-8",
     )
-    _git(repo, "add", "skills/neatlogs-example/SKILL.md")
-    _git(repo, "commit", "-m", "feat: update skill")
+    (repo / ".git" / "refs" / "heads" / "main").write_text(
+        f"{shas['c_rel']}\n", encoding="utf-8"
+    )
 
     dry_run = weekly.plan(False)
     assert dry_run == {
@@ -245,15 +412,12 @@ def test_head_ahead_skips_non_release_paths_and_bumps_release_paths(
 def test_non_ancestor_higher_release_tag_raises_value_error(
     _seed_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    shas = _SEED_FIXTURE_SHAS[_seed_repo]
     repo = _clone_seed(_seed_repo, tmp_path)
-    _git(repo, "checkout", "-b", "side-release")
-    _write_version_group_files(repo, version="2.0.0")
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "diverged 2.0.0")
-    _git(repo, "tag", "-a", "skills-v2.0.0", "-m", "Skills 2.0.0")
-
-    # Return HEAD to main (where 2.0.0 is NOT an ancestor of HEAD).
-    _git(repo, "checkout", "main")
+    # Attach annotated tag skills-v2.0.0 pointing to diverged side-release commit (not an ancestor of main).
+    (repo / ".git" / "refs" / "tags" / "skills-v2.0.0").write_text(
+        f"{shas['t_2_0_0']}\n", encoding="utf-8"
+    )
     monkeypatch.setattr(weekly, "ROOT", repo)
 
     with pytest.raises(
@@ -268,20 +432,25 @@ def test_weekly_cli_succeeds_under_strict_c_locale(
 ) -> None:
     # Run the real CLI script inside an isolated tagged repo (with UTF-8 em-dashes in
     # .claude-plugin/*.json) so shallow fetch-depth=1 PR CI checkouts without tags work.
+    shas = _SEED_FIXTURE_SHAS[_seed_repo]
     repo = _clone_seed(_seed_repo, tmp_path)
     rel_dir = repo / "scripts" / "release"
     rel_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(ROOT / "scripts" / "release" / "weekly.py", rel_dir / "weekly.py")
-    shutil.copy2(ROOT / "scripts" / "release" / "versions.py", rel_dir / "versions.py")
-    # Also create a conflicting branch named skills-v1.2.3 ahead of the tag to verify
+    shutil.copyfile(ROOT / "scripts" / "release" / "weekly.py", rel_dir / "weekly.py")
+    shutil.copyfile(ROOT / "scripts" / "release" / "versions.py", rel_dir / "versions.py")
+
+    # Point HEAD to a conflicting branch named skills-v1.2.3 ahead of the tag to verify
     # refs/tags/<tag> disambiguation in merge-base and diff-tree.
-    _git(repo, "checkout", "-b", "skills-v1.2.3")
+    (repo / ".git" / "refs" / "heads" / "skills-v1.2.3").write_text(
+        f"{shas['c_c_locale']}\n", encoding="utf-8"
+    )
+    (repo / ".git" / "HEAD").write_text(
+        "ref: refs/heads/skills-v1.2.3\n", encoding="utf-8"
+    )
     (repo / "skills" / "neatlogs-example" / "SKILL.md").write_text(
         "---\nname: neatlogs-example\ndescription: Updated — em-dash.\n---\n\n# Updated\n",
         encoding="utf-8",
     )
-    _git(repo, "add", "skills/neatlogs-example/SKILL.md")
-    _git(repo, "commit", "-m", "feat: branch sharing tag name")
 
     env = {
         **os.environ,
