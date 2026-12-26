@@ -38,6 +38,12 @@ interface SpanOptions {
   parameters?: Record<string, any>;  // TOOL: tool parameters
   toolJsonSchema?: Record<string, any>;  // MCP_TOOL: JSON schema
 
+  // Session & end-user (root WORKFLOW span)
+  sessionId?: string;
+  parentSessionId?: string;
+  endUserId?: string;
+  endUserMetadata?: Record<string, string | number | boolean>;
+
   // Embedding-specific
   model?: string;           // EMBEDDING: model name
   dimension?: number;       // EMBEDDING: embedding dimension
@@ -276,6 +282,10 @@ interface TraceOptions {
   kind?: SpanKind;               // Span kind (default: 'CHAIN')
   mask?: MaskFunction;           // Per-trace mask function
   attributes?: Record<string, any>;  // Custom span attributes
+  sessionId?: string;            // Immutable session identifier
+  parentSessionId?: string;      // Optional parent session identifier
+  endUserId?: string;            // End-user identifier
+  endUserMetadata?: Record<string, any>; // Optional end-user metadata
 }
 ```
 
@@ -291,7 +301,7 @@ Per turn, set them on the root `trace()` or `span()`:
 
 ```typescript
 await trace(
-  { name: 'turn', sessionId: 'conv_123', endUserId: 'u_456', endUserMetadata: { plan: 'pro' } },
+  { name: `Billing inquiry · Turn ${turnNumber}`, kind: 'WORKFLOW', sessionId: 'conv_123', endUserId: 'u_456', endUserMetadata: { plan: 'pro' } },
   async () => { /* this turn's work */ },
 );
 

@@ -6,9 +6,10 @@ instrumented explicitly.
 
 ## A. Gemini via `WrapGenAI`
 
-Wrap a `*genai.Client` (from `google.golang.org/genai`) once, then call the
-wrapped client **exactly like the raw one** — every `GenerateContent` becomes a
-traced LLM span with prompt/response text under an auto `workflow` root.
+Wrap a `*genai.Client` (from `google.golang.org/genai`) once with `nlgenai.WrapGenAI(client)`.
+`WrapGenAI` returns `*nlgenai.GenAIModels`, so call `gc.GenerateContent(ctx, ...)` directly
+(**never** `gc.Models.GenerateContent(...)` like raw `*genai.Client`) — every `GenerateContent`
+becomes a traced LLM span with prompt/response text under an auto `workflow` root.
 `WrapGenAI` lives in the `contrib/genai` module (alias it `nlgenai`):
 
 ```go

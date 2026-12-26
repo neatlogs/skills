@@ -1,42 +1,47 @@
 from __future__ import annotations
 
-import importlib.util
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 from jsonschema import Draft202012Validator
 
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from conftest import (  # noqa: E402
+    get_built_preview_marketplace,
+    get_repo_markdown_corpus,
+    load_marketplace_builder,
+    load_validator,
+)
+
 
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location(
-    "validate_skills", ROOT / "scripts" / "validate-skills.py"
-)
-assert SPEC and SPEC.loader
-VALIDATOR = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(VALIDATOR)
+VALIDATOR = load_validator()
 
 
 def test_plugin_hooks_do_nothing_outside_a_setup_session(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     plugin = ROOT / "plugins/neatlogs"
-    assert "hooks" not in json.loads((plugin / ".claude-plugin/plugin.json").read_text())
-    events = json.loads((plugin / "hooks/codex.json").read_text())["hooks"]
+    assert "hooks" not in json.loads((plugin / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
+    events = json.loads((plugin / "hooks/codex.json").read_text(encoding="utf-8"))["hooks"]
     assert set(events) == {"Stop"}
     ((group,),) = events.values()
     (hook,) = group["hooks"]
 
     marker = tmp_path / "ran"
     entry = tmp_path / "cli"
-    entry.write_text(f'printf "%s" "$1" > "{marker}"')
+    entry.write_text(f'printf "%s" "$1" > "{marker}"', encoding="utf-8")
     monkeypatch.setenv("NEATLOGS_SETUP_CLI_NODE", "/bin/sh")
     monkeypatch.setenv("NEATLOGS_SETUP_CLI_ENTRY", str(entry))
     monkeypatch.delenv("NEATLOGS_SETUP_KEY_DIR", raising=False)
-    subprocess.run(["/bin/sh", "-c", hook["command"]], check=True)
+    subprocess.run(["/bin/sh", "-c", hook["command"]], check=True, timeout=30)
     assert not marker.exists()
     monkeypatch.setenv("NEATLOGS_SETUP_KEY_DIR", str(tmp_path))
-    subprocess.run(["/bin/sh", "-c", hook["command"]], check=True)
-    assert marker.read_text() == "setup-gate"
+    subprocess.run(["/bin/sh", "-c", hook["command"]], check=True, timeout=30)
+    assert marker.read_text(encoding="utf-8") == "setup-gate"
 
 
 def guidance(language: str) -> str:
@@ -76,12 +81,16 @@ The probe emits a controlled four-span trace through `/v1/traces` and reads
 
 def doctor_schema() -> dict:
     return json.loads(
-        (VALIDATOR.DOCTOR_CONTRACT_DIR / "neatlogs-doctor.schema.json").read_text()
+        (VALIDATOR.DOCTOR_CONTRACT_DIR / "neatlogs-doctor.schema.json").read_text(
+            encoding="utf-8"
+        )
     )
 
 
 def doctor_fixture(name: str) -> dict:
-    return json.loads((VALIDATOR.DOCTOR_CONTRACT_DIR / "fixtures" / name).read_text())
+    return json.loads(
+        (VALIDATOR.DOCTOR_CONTRACT_DIR / "fixtures" / name).read_text(encoding="utf-8")
+    )
 
 
 @pytest.mark.parametrize("language", ["python", "typescript", "go"])
@@ -134,7 +143,8 @@ description: Example skill.
 # Example
 
 `tool configure --api-key <PROJECT_KEY>`
-"""
+""",
+        encoding="utf-8",
     )
     errors: list[str] = []
     VALIDATOR.validate_skill(skill_dir, errors)
@@ -240,7 +250,7 @@ def test_launch_manifest_and_publishing_guards_validate() -> None:
 
 
 def test_launch_manifest_uses_sdk_capabilities_without_wizard_coupling() -> None:
-    manifest = json.loads(VALIDATOR.SUPPORT_MANIFEST.read_text())
+    manifest = json.loads(VALIDATOR.SUPPORT_MANIFEST.read_text(encoding="utf-8"))
 
     assert "wizard" not in manifest
     for language, sdk in manifest["sdks"].items():
@@ -277,7 +287,7 @@ def test_sdk_skill_gates_do_not_pin_one_patch_release() -> None:
     ]
 
     for path in sdk_skills:
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         normalized = " ".join(text.split())
         assert "latest published stable" in normalized
         assert "never downgrade" in normalized
@@ -294,14 +304,14 @@ def test_typescript_skills_use_cross_platform_local_runners() -> None:
     )
 
     for path in typescript_skills:
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         assert "./node_modules/.bin/neatlogs" not in text
         for command in expected_commands:
             assert command in text
 
 
 def test_go_skill_has_approved_version_matched_cli_installation() -> None:
-    text = (ROOT / "skills" / "neatlogs-go" / "SKILL.md").read_text()
+    text = (ROOT / "skills" / "neatlogs-go" / "SKILL.md").read_text(encoding="utf-8")
     normalized = " ".join(text.split())
 
     assert "go list -m -f '{{.Version}}' github.com/neatlogs/neatlogs-go" in text
@@ -314,13 +324,13 @@ def test_go_skill_has_approved_version_matched_cli_installation() -> None:
 
 
 def test_go_skill_uses_private_provider_adk_integration() -> None:
-    skill = (ROOT / "skills" / "neatlogs-go" / "SKILL.md").read_text()
+    skill = (ROOT / "skills" / "neatlogs-go" / "SKILL.md").read_text(encoding="utf-8")
     install = (
         ROOT / "skills" / "neatlogs-go" / "references" / "1-install.md"
-    ).read_text()
+    ).read_text(encoding="utf-8")
     capture = (
         ROOT / "skills" / "neatlogs-go" / "references" / "4-wrap-genai-adk.md"
-    ).read_text()
+    ).read_text(encoding="utf-8")
     combined = "\n".join((skill, install, capture))
 
     assert "github.com/neatlogs/neatlogs-go/contrib/adk" in combined
@@ -331,20 +341,19 @@ def test_go_skill_uses_private_provider_adk_integration() -> None:
 
 
 def test_version_groups_are_explicit_and_consistent() -> None:
-    import sys
     sys.path.insert(0, str(ROOT / "scripts" / "release"))
     from versions import VERSION_GROUPS, group_versions
 
     assert set(VERSION_GROUPS) == {"skills", "neatlogs-plugin-preview"}
     for group in VERSION_GROUPS:
         assert len({value for _, value in group_versions(ROOT, group)}) == 1, group
-    released = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text())
+    released = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
     assert "neatlogs" not in {entry["name"] for entry in released["plugins"]}
 
 
 def test_set_group_version_updates_every_file_in_the_group(tmp_path: Path) -> None:
     import shutil
-    import sys
+
     sys.path.insert(0, str(ROOT / "scripts" / "release"))
     from versions import VERSION_GROUPS, group_versions, set_group_version
 
@@ -357,9 +366,9 @@ def test_set_group_version_updates_every_file_in_the_group(tmp_path: Path) -> No
 
 def test_public_installs_load_only_the_public_skills() -> None:
     """Public marketplace entries use the repository root, whose manifest loads all of skills/."""
-    public = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text())["plugins"]
+    public = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))["plugins"]
     assert {entry["source"] for entry in public} == {"."} and not any("skills" in entry for entry in public)
-    assert json.loads((ROOT / ".claude-plugin/plugin.json").read_text())["skills"] == "./skills"
+    assert json.loads((ROOT / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))["skills"] == "./skills"
     loaded = {path.parent.name for path in (ROOT / "skills").glob("*/SKILL.md")}
     assert loaded and all(name.startswith("neatlogs-") for name in loaded)
     assert {"setup", "verify", "maintain", "incidents"} <= VALIDATOR.plugin_only_skills()
@@ -369,7 +378,7 @@ def test_preview_skill_in_the_public_folder_is_rejected(tmp_path: Path, monkeypa
     public, plugin = tmp_path / "skills", tmp_path / "plugin"
     for folder in (public / "neatlogs-py", public / "setup", plugin / "setup"):
         folder.mkdir(parents=True)
-        (folder / "SKILL.md").write_text("x")
+        (folder / "SKILL.md").write_text("x", encoding="utf-8")
     (plugin / "neatlogs-py").symlink_to(public / "neatlogs-py")
     monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", public)
     monkeypatch.setattr(VALIDATOR, "PLUGIN_SKILLS_DIR", plugin)
@@ -389,20 +398,92 @@ def test_standalone_packages_exclude_plugin_only_skills() -> None:
 
 def test_codex_manifests_match_the_published_agent_plugin_schemas() -> None:
     for manifest, schema in (("mcp.json", "agent-plugins-mcp-1.0.0.json"), ("plugin.json", "agent-plugins-plugin-1.0.0.json")):
-        validator = Draft202012Validator(json.loads((ROOT / "contracts/schemas" / schema).read_text()))
-        assert not list(validator.iter_errors(json.loads((ROOT / "plugins/neatlogs" / manifest).read_text())))
-    server = json.loads((ROOT / "plugins/neatlogs/mcp.json").read_text())["mcpServers"]["NeatLogs"]
+        validator = Draft202012Validator(json.loads((ROOT / "contracts/schemas" / schema).read_text(encoding="utf-8")))
+        assert not list(validator.iter_errors(json.loads((ROOT / "plugins/neatlogs" / manifest).read_text(encoding="utf-8"))))
+    server = json.loads((ROOT / "plugins/neatlogs/mcp.json").read_text(encoding="utf-8"))["mcpServers"]["NeatLogs"]
     assert server["type"] == "stdio"
 
 
-def test_preview_marketplace_build_is_self_contained(tmp_path: Path) -> None:
-    out = tmp_path / "preview"
-    subprocess.run(["python3", str(ROOT / "scripts/build-preview-marketplace.py"), "--out", str(out)], check=True)
+def test_preview_marketplace_build_is_self_contained(
+    built_preview_marketplace: Path,
+) -> None:
+    out = built_preview_marketplace
     plugin = out / "neatlogs"
     assert not [path for path in plugin.rglob("*") if path.is_symlink()]
     assert (plugin / "skills/setup/SKILL.md").is_file() and (plugin / "skills/verify/SKILL.md").is_file()
-    for name in ("plugin.json", "mcp.json", ".mcp.json", ".claude-plugin/plugin.json", "hooks/codex.json", "hooks/codex.json"):
+    for name in ("plugin.json", "mcp.json", ".mcp.json", ".claude-plugin/plugin.json", "hooks/codex.json"):
         assert (plugin / name).is_file(), name
-    assert json.loads((out / ".claude-plugin/marketplace.json").read_text())["plugins"][0]["source"] == "./neatlogs"
+    assert json.loads((out / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))["plugins"][0]["source"] == "./neatlogs"
     # Rebuilding replaces only a folder this script created.
-    subprocess.run(["python3", str(ROOT / "scripts/build-preview-marketplace.py"), "--out", str(out)], check=True)
+    assert load_marketplace_builder().main(["--out", str(out)]) == 0
+
+
+def test_shared_session_fixtures_cache_preview_marketplace_and_markdown_corpus(
+    built_preview_marketplace: Path,
+    repo_markdown_corpus: tuple[tuple[Path, str], ...],
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    assert get_built_preview_marketplace(tmp_path_factory) == built_preview_marketplace
+    assert get_repo_markdown_corpus() is repo_markdown_corpus
+    expected_md_paths = [p for p in sorted(ROOT.rglob("*.md")) if p.is_file()]
+    assert [path for path, _ in repo_markdown_corpus] == expected_md_paths
+    assert len(repo_markdown_corpus) >= 300
+    sample_path, sample_text = repo_markdown_corpus[0]
+    assert sample_text == sample_path.read_text(encoding="utf-8")
+
+
+def test_contract_digest_memoization_never_caches_failures_and_bounds_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import shutil
+
+    tmp_telemetry = tmp_path / "contracts" / "v2"
+    tmp_doctor = tmp_path / "contracts" / "doctor" / "v2"
+    shutil.copytree(ROOT / "contracts" / "v2", tmp_telemetry)
+    shutil.copytree(ROOT / "contracts" / "doctor" / "v2", tmp_doctor)
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    monkeypatch.setattr(VALIDATOR, "CONTRACT_DIR", tmp_telemetry)
+    monkeypatch.setattr(VALIDATOR, "DOCTOR_CONTRACT_DIR", tmp_doctor)
+
+    errors: list[str] = []
+    VALIDATOR.validate_contract(errors)
+    VALIDATOR.validate_doctor_contract(errors)
+    assert errors == []
+
+    # Invalid golden fixture fails identically on repeated calls (failures are never cached).
+    golden_file = tmp_telemetry / "golden" / "unlinked-tool-envelope.json"
+    bad_fixture = json.loads(golden_file.read_text(encoding="utf-8"))
+    bad_fixture["unexpected_field"] = True
+    golden_file.write_text(json.dumps(bad_fixture), encoding="utf-8")
+    for _ in range(2):
+        fixture_errors: list[str] = []
+        VALIDATOR.validate_contract(fixture_errors)
+        assert any("unexpected_field" in err for err in fixture_errors)
+
+    # Invalid JSON Schema fails identically on repeated calls (failures are never cached).
+    schema_path = tmp_telemetry / "neatlogs-telemetry.schema.json"
+    manifest_path = tmp_telemetry / "manifest.json"
+    bad_schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    bad_schema["type"] = "not-a-valid-json-schema-type"
+    bad_bytes = json.dumps(bad_schema).encode("utf-8")
+    schema_path.write_bytes(bad_bytes)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["schema_sha256"] = hashlib.sha256(bad_bytes).hexdigest()
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    for _ in range(2):
+        schema_errors: list[str] = []
+        VALIDATOR.validate_contract(schema_errors)
+        assert any("invalid JSON Schema" in err for err in schema_errors)
+
+    # Bounded LRU eviction caps both digest caches without evicting shared repo digests.
+    from collections import OrderedDict
+
+    monkeypatch.setattr(VALIDATOR, "_PASSED_SCHEMA_DIGESTS", OrderedDict())
+    for idx in range(VALIDATOR._MAX_PASSED_SCHEMA_DIGESTS + 20):
+        VALIDATOR._lru_record(
+            VALIDATOR._PASSED_SCHEMA_DIGESTS,
+            f"synthetic-digest-{idx}",
+            VALIDATOR._MAX_PASSED_SCHEMA_DIGESTS,
+        )
+    assert len(VALIDATOR._PASSED_SCHEMA_DIGESTS) <= VALIDATOR._MAX_PASSED_SCHEMA_DIGESTS

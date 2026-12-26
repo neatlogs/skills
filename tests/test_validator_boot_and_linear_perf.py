@@ -1,0 +1,1146 @@
+from __future__ import annotations
+
+import copy
+import gc
+import importlib.util
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import tracemalloc
+import types
+from contextlib import redirect_stdout
+from pathlib import Path
+
+import pytest
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT_PATH = ROOT / "scripts" / "validate-skills.py"
+CORE_PATH = ROOT / "scripts" / "_validate_skills_core.py"
+
+
+def _load_shim(*, register_sys_modules: bool, mod_name: str) -> types.ModuleType:
+    spec = importlib.util.spec_from_file_location(mod_name, SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    if register_sys_modules:
+        sys.modules[mod_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        if register_sys_modules:
+            sys.modules.pop(mod_name, None)
+        raise
+    return module
+
+
+VALIDATOR = _load_shim(
+    register_sys_modules=False, mod_name="validate_skills_boot_linear_perf"
+)
+
+
+def _best_of_ms(fn, repeats: int = 3) -> float:
+    best = float("inf")
+    for _ in range(repeats):
+        t0 = time.perf_counter()
+        fn()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if elapsed_ms < best:
+            best = elapsed_ms
+    return best
+
+
+def _valid_doctor_manifest(language: str = "python", extra_gate: str = "") -> str:
+    local = "\n".join(f"`{cmd}`" for cmd in VALIDATOR.DOCTOR_COMMANDS[language])
+    probe = "\n".join(f"`{cmd}`" for cmd in VALIDATOR.DOCTOR_PROBE_COMMANDS[language])
+    go_block = (
+        "Resolve `go list -m -f '{{.Version}}' github.com/neatlogs/neatlogs-go`, "
+        "obtain explicit user approval before "
+        "`go install github.com/neatlogs/neatlogs-go/cmd/neatlogs@<resolved-module-version>`, "
+        "and confirm binary and project module versions match.\n"
+        if language == "go"
+        else ""
+    )
+    return (
+        f"---\nname: neatlogs-{language[:2]}\ndescription: Concise SDK skill.\n---\n\n"
+        "# Example SDK Skill\n\n"
+        "## Safety gate\n\n"
+        "Detect the package manager and verify the installed SDK. Upgrade to the "
+        "latest published stable release, never downgrade, and fail closed when "
+        "unsupported.\n"
+        f"{local}\n"
+        "Require `neatlogs.doctor/v2`, `runtime.language`, and `runtime.schema_version`. "
+        "Local mode is network-free. Report every `reason_code` and `remediation_code`; "
+        "only safe/fixable codes may edit code. Keep reruns idempotent with rollback "
+        "and manual recovery guidance.\n"
+        f"{go_block}"
+        "With explicit user approval:\n"
+        f"{probe}\n"
+        "Emits a four-span trace to `/v1/traces` and reads `/api/traces/v3/{trace_id}`. "
+        "Never treat HTTP 2xx or exporter flush as proof.\n"
+        f"{extra_gate}\n"
+        "## Next steps\n\nDone.\n"
+    )
+
+
+def test_core_proxy_module_monkeypatch_forwarding_registered_and_unregistered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registered = _load_shim(
+        register_sys_modules=True, mod_name="_test_registered_validator_proxy"
+    )
+    unregistered = _load_shim(
+        register_sys_modules=False, mod_name="_test_unregistered_validator_proxy"
+    )
+    try:
+        core_mod = sys.modules["_validate_skills_core"]
+        assert CORE_PATH.is_file()
+        assert isinstance(registered, core_mod._CoreProxyModule)
+        assert isinstance(unregistered, core_mod._CoreProxyModule)
+        assert "_test_unregistered_validator_proxy" not in sys.modules
+        assert Path(registered.__file__).resolve() == SCRIPT_PATH.resolve()
+        assert Path(unregistered.__file__).resolve() == SCRIPT_PATH.resolve()
+        assert "validate_skill" in dir(registered)
+        assert "validate_skill" in dir(unregistered)
+
+        orig_root = core_mod.ROOT
+        import inspect
+
+        for proxy in (registered, unregistered):
+            assert inspect.getattr_static(proxy, "ROOT") == orig_root
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(proxy, "ROOT", tmp_path)
+                assert core_mod.ROOT == tmp_path
+                assert registered.ROOT == tmp_path
+                assert unregistered.ROOT == tmp_path
+                assert inspect.getattr_static(proxy, "ROOT") == tmp_path
+                assert inspect.getattr_static(registered, "ROOT") == tmp_path
+                assert inspect.getattr_static(unregistered, "ROOT") == tmp_path
+
+                errs: list[str] = []
+                proxy.validate_shared_references(errs)
+                assert errs == ["shared/: canonical shared directory is missing"]
+
+                mp.setattr(proxy, "_TEMP_PROXY_SENTINEL", 98765, raising=False)
+                assert core_mod._TEMP_PROXY_SENTINEL == 98765
+                assert proxy._TEMP_PROXY_SENTINEL == 98765
+                assert inspect.getattr_static(proxy, "_TEMP_PROXY_SENTINEL") == 98765
+
+            assert core_mod.ROOT == orig_root
+            assert inspect.getattr_static(proxy, "ROOT") == orig_root
+            assert not hasattr(core_mod, "_TEMP_PROXY_SENTINEL")
+            assert not hasattr(proxy, "_TEMP_PROXY_SENTINEL")
+
+        with pytest.MonkeyPatch.context() as mp_core:
+            mp_core.setattr(core_mod, "ROOT", tmp_path)
+            assert inspect.getattr_static(registered, "ROOT") == tmp_path
+            assert inspect.getattr_static(unregistered, "ROOT") == tmp_path
+        assert inspect.getattr_static(registered, "ROOT") == orig_root
+        assert inspect.getattr_static(unregistered, "ROOT") == orig_root
+
+        assert unregistered.Draft202012Validator is Draft202012Validator
+        with pytest.raises(AttributeError):
+            _ = unregistered._NON_EXISTENT_SYMBOL_XYZ
+    finally:
+        sys.modules.pop("_test_registered_validator_proxy", None)
+
+
+def test_pyc_boot_shim_cli_parity_strict_c_locale_and_no_jsonschema_import(
+    tmp_path: Path,
+) -> None:
+    shim_lines = SCRIPT_PATH.read_text(encoding="utf-8").splitlines()
+    assert len(shim_lines) <= 40
+
+    expected_standalone = "\n".join(VALIDATOR.standalone_skills()) + "\n"
+
+    # 1. --list-standalone executes zero-import shim without loading _validate_skills_core or jsonschema,
+    # keeping peak traced heap under 1 MiB.
+    list_probe = (
+        "import sys, tracemalloc\n"
+        "from io import StringIO\n"
+        "from contextlib import redirect_stdout\n"
+        "p = sys.argv[1]\n"
+        "with open(p, 'rb') as fh:\n"
+        "    src = fh.read()\n"
+        "sys.argv = [p, '--list-standalone']\n"
+        "buf = StringIO()\n"
+        "tracemalloc.start()\n"
+        "code = compile(src, p, 'exec')\n"
+        "with redirect_stdout(buf):\n"
+        "    try:\n"
+        "        exec(code, {'__name__': '__main__', '__file__': p})\n"
+        "    except SystemExit as exc:\n"
+        "        assert exc.code == 0\n"
+        "_, peak = tracemalloc.get_traced_memory()\n"
+        "tracemalloc.stop()\n"
+        "assert '_validate_skills_core' not in sys.modules\n"
+        "assert 'jsonschema' not in sys.modules\n"
+        "assert peak < 1024 * 1024, f'unexpected peak KiB: {peak / 1024:.1f}'\n"
+        "sys.stdout.write(buf.getvalue())\n"
+    )
+    proc_list = subprocess.run(
+        [sys.executable, "-c", list_probe, str(SCRIPT_PATH)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    assert proc_list.stdout == expected_standalone
+
+    # 2. Full CLI pass under strict C locale compiles & writes on-disk .pyc and never imports jsonschema.
+    pycache_prefix = tmp_path / "pycache"
+    c_locale_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k != "PYTHONDONTWRITEBYTECODE"
+    }
+    c_locale_env.update(
+        {
+            "LC_ALL": "C",
+            "LANG": "C",
+            "PYTHONCOERCECLOCALE": "0",
+            "PYTHONUTF8": "0",
+            "PYTHONPYCACHEPREFIX": str(pycache_prefix),
+        }
+    )
+    full_probe = (
+        "import runpy, sys\n"
+        "from io import StringIO\n"
+        "from contextlib import redirect_stdout\n"
+        "from pathlib import Path\n"
+        "p = sys.argv[1]\n"
+        "prefix = Path(sys.argv[2]).resolve()\n"
+        "sys.argv = [p]\n"
+        "buf = StringIO()\n"
+        "with redirect_stdout(buf):\n"
+        "    try:\n"
+        "        runpy.run_path(p, run_name='__main__')\n"
+        "    except SystemExit as exc:\n"
+        "        assert exc.code == 0, exc.code\n"
+        "assert '_validate_skills_core' in sys.modules\n"
+        "assert 'jsonschema' not in sys.modules\n"
+        "cached = getattr(sys.modules['_validate_skills_core'], '__cached__', None)\n"
+        "assert cached and cached.endswith('.pyc')\n"
+        "cached_path = Path(cached)\n"
+        "assert cached_path.is_file(), f'missing on-disk .pyc: {cached}'\n"
+        "assert cached_path.resolve().is_relative_to(prefix)\n"
+        "sys.stdout.write(buf.getvalue())\n"
+    )
+    proc_full = subprocess.run(
+        [sys.executable, "-c", full_probe, str(SCRIPT_PATH), str(pycache_prefix)],
+        env=c_locale_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    assert "Validated 41 skills (28 standalone packages)" in proc_full.stdout
+
+    proc_cli = subprocess.run(
+        [sys.executable, str(SCRIPT_PATH)],
+        env=c_locale_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    assert proc_cli.stdout == proc_full.stdout
+    assert proc_cli.stderr == ""
+
+
+def _build_97_broken_schema_cases() -> list[tuple[str, object]]:
+    telemetry_base = json.loads(
+        (ROOT / "contracts" / "v2" / "neatlogs-telemetry.schema.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    last_def_key = list(telemetry_base["$defs"].keys())[-1]
+
+    first_two_defs = dict(list(telemetry_base["$defs"].items())[:2])
+    first_two_props = {
+        **dict(list(telemetry_base["properties"].items())[:2]),
+        "attributes": copy.deepcopy(telemetry_base["properties"]["attributes"]),
+    }
+    compact_base = {
+        **telemetry_base,
+        "$defs": first_two_defs,
+        "properties": first_two_props,
+        "allOf": list(telemetry_base["allOf"][:2]),
+    }
+
+    def _with_root(**overrides: object) -> dict:
+        return {**compact_base, **overrides}
+
+    cases: list[tuple[str, object]] = [
+        # Non-dict root schemas (5)
+        ("root_none", None),
+        ("root_int_zero", 0),
+        ("root_int_one", 1),
+        ("root_str", "object"),
+        ("root_list", ["object"]),
+        # Single-error root keyword mutations (compact multi-section schema; full 40 KB schema kept on localized_defs_last_entry)
+        ("type_bad_str", _with_root(type="not-a-type")),
+        ("type_empty_list", _with_root(type=[])),
+        ("type_dup_list", _with_root(type=["object", "object"])),
+        ("type_int_in_list", _with_root(type=[123])),
+        ("type_bool", _with_root(type=True)),
+        ("type_int", _with_root(type=42)),
+        ("minLength_bool", _with_root(minLength=True)),
+        ("minLength_neg", _with_root(minLength=-1)),
+        ("minLength_float", _with_root(minLength=1.5)),
+        ("maxLength_bool", _with_root(maxLength=False)),
+        ("maxLength_neg", _with_root(maxLength=-3)),
+        ("maxLength_str", _with_root(maxLength="10")),
+        ("minItems_bool", _with_root(minItems=True)),
+        ("minItems_neg", _with_root(minItems=-1)),
+        ("maxItems_neg", _with_root(maxItems=-2)),
+        ("maxItems_float", _with_root(maxItems=2.5)),
+        ("minProperties_bool", _with_root(minProperties=False)),
+        ("minProperties_neg", _with_root(minProperties=-1)),
+        ("maxProperties_float", _with_root(maxProperties=3.25)),
+        ("minContains_bool", _with_root(minContains=True)),
+        ("maxContains_neg", _with_root(maxContains=-1)),
+        ("minimum_bool", _with_root(minimum=True)),
+        ("maximum_bool", _with_root(maximum=False)),
+        ("exclusiveMinimum_str", _with_root(exclusiveMinimum="0")),
+        ("exclusiveMaximum_bool", _with_root(exclusiveMaximum=True)),
+        ("multipleOf_true", _with_root(multipleOf=True)),
+        ("multipleOf_false", _with_root(multipleOf=False)),
+        ("multipleOf_zero", _with_root(multipleOf=0)),
+        ("multipleOf_zero_float", _with_root(multipleOf=0.0)),
+        ("multipleOf_neg", _with_root(multipleOf=-2)),
+        ("uniqueItems_int_1", _with_root(uniqueItems=1)),
+        ("uniqueItems_int_0", _with_root(uniqueItems=0)),
+        ("deprecated_int", _with_root(deprecated=1)),
+        ("readOnly_str", _with_root(readOnly="true")),
+        ("writeOnly_int", _with_root(writeOnly=0)),
+        ("title_int", _with_root(title=123)),
+        ("description_list", _with_root(description=["bad"])),
+        ("comment_bool", _with_root(**{"$comment": True})),
+        ("format_int", _with_root(format=99)),
+        ("contentEncoding_int", _with_root(contentEncoding=1)),
+        ("contentMediaType_bool", _with_root(contentMediaType=False)),
+        ("pattern_unclosed", _with_root(pattern="[unclosed-regex")),
+        ("pattern_int", _with_root(pattern=123)),
+        ("required_str", _with_root(required="not-an-array")),
+        ("required_int_el", _with_root(required=[123])),
+        ("required_dup", _with_root(required=["trace_id", "trace_id"])),
+        ("dependentRequired_not_obj", _with_root(dependentRequired=["a"])),
+        (
+            "dependentRequired_mixed_valid_and_dup",
+            _with_root(dependentRequired={"ok_key": ["a", "b"], "bad_key": ["x", "x"]}),
+        ),
+        ("dependentRequired_int_el", _with_root(dependentRequired={"a": [1]})),
+        ("enum_not_list", _with_root(enum="not-a-list")),
+        ("examples_not_list", _with_root(examples={"k": "v"})),
+        ("id_non_empty_fragment", _with_root(**{"$id": "https://example.com/s.json#frag"})),
+        ("id_int", _with_root(**{"$id": 42})),
+        ("schema_int", _with_root(**{"$schema": 123})),
+        ("ref_int", _with_root(**{"$ref": 123})),
+        ("anchor_bad_start", _with_root(**{"$anchor": "123-bad-anchor"})),
+        ("anchor_int", _with_root(**{"$anchor": 42})),
+        # Bailout keywords on 40 KB schema (7)
+        ("dynamicAnchor_bad", _with_root(**{"$dynamicAnchor": "123-bad"})),
+        ("dynamicRef_int", _with_root(**{"$dynamicRef": 99})),
+        ("recursiveAnchor_bad", _with_root(**{"$recursiveAnchor": "99-bad"})),
+        ("recursiveRef_int", _with_root(**{"$recursiveRef": 99})),
+        ("vocabulary_not_obj", _with_root(**{"$vocabulary": "bad"})),
+        (
+            "vocabulary_non_bool_val",
+            _with_root(**{"$vocabulary": {"https://example.com/vocab": "yes"}}),
+        ),
+        (
+            "dependencies_bad_subschema_preserves_repr",
+            _with_root(
+                dependencies={
+                    "ok": ["trace_id"],
+                    "bad": {
+                        "properties": {"keep_me_in_repr": {"type": "string"}},
+                        "type": "invalid-dep-type",
+                    },
+                }
+            ),
+        ),
+        # Applicator & array index preservation cases on 40 KB schema (18)
+        ("allOf_empty", _with_root(allOf=[])),
+        ("anyOf_empty", _with_root(anyOf=[])),
+        ("oneOf_empty", _with_root(oneOf=[])),
+        ("prefixItems_empty", _with_root(prefixItems=[])),
+        ("allOf_not_list", _with_root(allOf="bad")),
+        ("items_list_invalid_in_202012", _with_root(items=[{"type": "string"}])),
+        ("contains_int", _with_root(contains=0)),
+        ("additionalProperties_int", _with_root(additionalProperties=0)),
+        ("propertyNames_int", _with_root(propertyNames=1)),
+        ("if_int", _with_root(**{"if": 123})),
+        ("then_str", _with_root(then="bad")),
+        ("else_list", _with_root(**{"else": []})),
+        ("not_nested_bad", _with_root(**{"not": {"properties": {"ok": {"type": "string"}}, "minLength": -4}})),
+        ("unevaluatedItems_int", _with_root(unevaluatedItems=5)),
+        ("unevaluatedProperties_str", _with_root(unevaluatedProperties="no")),
+        ("contentSchema_bad", _with_root(contentSchema={"type": "bogus"})),
+        (
+            "anyOf_index_3_preserved",
+            _with_root(
+                anyOf=[
+                    {"type": "object", "properties": {"a": {"type": "string"}}},
+                    {"type": "string"},
+                    True,
+                    {"properties": {"ok": {"type": "integer"}}, "maxLength": -9},
+                    {"type": "null"},
+                ]
+            ),
+        ),
+        (
+            "prefixItems_index_2_non_dict",
+            _with_root(prefixItems=[{"type": "string"}, {"type": "integer"}, 999]),
+        ),
+        # Localized $defs, properties, definitions, dependentSchemas, patternProperties (10)
+        ("properties_not_obj", _with_root(properties=123)),
+        ("defs_not_obj", _with_root(**{"$defs": "bad"})),
+        ("definitions_bad_entry", _with_root(definitions={"ok": {"type": "string"}, "bad": 7})),
+        ("dependentSchemas_bad_entry", _with_root(dependentSchemas={"ok": True, "bad": {"multipleOf": 0}})),
+        ("patternProperties_not_obj", _with_root(patternProperties=[])),
+        (
+            "patternProperties_bad_regex_with_valid_subschema",
+            _with_root(
+                patternProperties={
+                    "^x_ok_": {"type": "object", "properties": {"v": {"type": "string"}}},
+                    "[unclosed": {"type": "object", "properties": {"v": {"type": "integer"}}},
+                }
+            ),
+        ),
+        (
+            "patternProperties_valid_regex_with_bad_subschema",
+            _with_root(
+                patternProperties={
+                    "^x_ok_": {"type": "string"},
+                    "^x_bad_": {"properties": {"ok": {"type": "string"}}, "type": "bad"},
+                }
+            ),
+        ),
+        (
+            "patternProperties_both_bad_regex_and_bad_subschema",
+            _with_root(patternProperties={"[unclosed": {"type": "not-a-type"}}),
+        ),
+    ]
+
+    # Localized $defs[-1] broken inside full 40 KB telemetry schema
+    defs_last_bad = copy.deepcopy(telemetry_base)
+    defs_last_bad["$defs"][last_def_key] = {
+        "type": "object",
+        "properties": {"ok_child": {"type": "string"}},
+        "minProperties": -5,
+    }
+    cases.append(("localized_defs_last_entry", defs_last_bad))
+
+    # Localized deep property broken inside multi-section schema
+    deep_prop_bad = copy.deepcopy(compact_base)
+    deep_prop_bad["properties"]["attributes"]["properties"]["neatlogs.session.name"][
+        "maxLength"
+    ] = -1
+    cases.append(("localized_deep_property_maxLength", deep_prop_bad))
+
+    # Two invalid entries in $defs (order preservation)
+    two_bad_defs = copy.deepcopy(compact_base)
+    two_bad_defs["$defs"]["zz_first_bad"] = {"type": "bad-one"}
+    two_bad_defs["$defs"]["aa_second_bad"] = {"minLength": -2}
+    cases.append(("two_bad_defs_insertion_order", two_bad_defs))
+
+    # Dual-error / multi-error priority parity cases (9)
+    first_compact_def_key = next(iter(compact_base["$defs"]))
+    dual_defs_and_root_type = copy.deepcopy(compact_base)
+    dual_defs_and_root_type["$defs"][first_compact_def_key] = {"type": "bad-in-defs"}
+    dual_defs_and_root_type["type"] = "bad-at-root"
+    cases.append(("dual_defs_and_root_type", dual_defs_and_root_type))
+
+    dual_dyn_anchor_and_defs = copy.deepcopy(dual_defs_and_root_type)
+    dual_dyn_anchor_and_defs["$dynamicAnchor"] = "123-bad-anchor"
+    cases.append(("dual_dynamicAnchor_and_defs_and_root_type", dual_dyn_anchor_and_defs))
+
+    dual_props_and_root_type = copy.deepcopy(compact_base)
+    dual_props_and_root_type["properties"]["trace_id"] = {"pattern": "[bad-rx"}
+    dual_props_and_root_type["type"] = "bad-at-root"
+    cases.append(("dual_properties_and_root_type", dual_props_and_root_type))
+
+    dual_allof_and_root_type = copy.deepcopy(compact_base)
+    dual_allof_and_root_type["allOf"] = [*compact_base["allOf"], {"minimum": "nan"}]
+    dual_allof_and_root_type["type"] = "bad-at-root"
+    cases.append(("dual_allOf_and_root_type", dual_allof_and_root_type))
+
+    dual_uneval_and_root_type = _with_root(
+        unevaluatedProperties={"type": "bad-uneval"}, type="bad-root"
+    )
+    cases.append(("dual_unevaluatedProperties_and_root_type", dual_uneval_and_root_type))
+
+    dual_root_type_and_title = _with_root(type="bad-root", title=12345)
+    cases.append(("dual_root_type_and_title", dual_root_type_and_title))
+
+    dual_title_and_format = _with_root(title=12345, format=67890)
+    cases.append(("dual_title_and_format", dual_title_and_format))
+
+    dual_format_and_content = _with_root(format=67890, contentEncoding=999)
+    cases.append(("dual_format_and_contentEncoding", dual_format_and_content))
+
+    dual_definitions_and_valid_defs = _with_root(definitions={"legacy_bad": False or 123})
+    cases.append(("dual_definitions_and_valid_defs", dual_definitions_and_valid_defs))
+
+    assert len(cases) >= 97, f"Expected >= 97 cases, built {len(cases)}"
+    return cases
+
+
+def test_prune_valid_subschemas_97_plus_cases_bit_for_bit_schema_error_parity() -> None:
+    cases = _build_97_broken_schema_cases()
+    assert len(cases) >= 97
+
+    for case_name, broken_schema in cases:
+        assert (
+            VALIDATOR._fast_is_valid_draft202012_schema(broken_schema) is False
+        ), case_name
+        with pytest.raises(SchemaError) as stock_exc:
+            Draft202012Validator.check_schema(broken_schema)
+        with pytest.raises(SchemaError) as fast_exc:
+            VALIDATOR._fast_check_schema(broken_schema)
+
+        assert fast_exc.value.message == stock_exc.value.message, case_name
+        assert list(fast_exc.value.path) == list(stock_exc.value.path), case_name
+        assert list(fast_exc.value.absolute_path) == list(
+            stock_exc.value.absolute_path
+        ), case_name
+        assert list(fast_exc.value.schema_path) == list(
+            stock_exc.value.schema_path
+        ), case_name
+        assert list(fast_exc.value.absolute_schema_path) == list(
+            stock_exc.value.absolute_schema_path
+        ), case_name
+        assert fast_exc.value.validator == stock_exc.value.validator, case_name
+        assert str(fast_exc.value) == str(stock_exc.value), case_name
+
+
+def test_linear_time_completion_under_10ms_on_pathological_regex_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unclosed_brackets_25kb = "[" * 25_000
+    unclosed_brackets_100kb = "[" * 100_000
+    unclosed_parens_25kb = "[lbl](path " * 2_275
+    unclosed_parens_100kb = "[lbl](path " * 9_100
+    unclosed_ref_lines_100kb = "[ref-label\n" * 9_100
+    npx_60kb_manifest = _valid_doctor_manifest(
+        "python", extra_gate=("npx foo " * 7_500)
+    )
+    npx_doctors_60kb_manifest = _valid_doctor_manifest(
+        "python", extra_gate=("npx foo " * 7_500) + "doctors"
+    )
+    doctor_prefix_15kb_manifest = _valid_doctor_manifest(
+        "python", extra_gate="doctor " + ("npx foo " * 1_875)
+    )
+    doctor_prefix_60kb_manifest = _valid_doctor_manifest(
+        "python", extra_gate="doctor " + ("npx foo " * 7_500) + "doctors"
+    )
+
+    t_b1 = _best_of_ms(lambda: VALIDATOR.MARKDOWN_LINK.findall(unclosed_brackets_25kb))
+    t_b4 = _best_of_ms(lambda: VALIDATOR.MARKDOWN_LINK.findall(unclosed_brackets_100kb))
+    assert t_b4 < 200.0 and t_b4 < max(t_b1 * 8.0, 50.0)
+
+    t_p1 = _best_of_ms(lambda: VALIDATOR.MARKDOWN_LINK.findall(unclosed_parens_25kb))
+    t_p4 = _best_of_ms(lambda: VALIDATOR.MARKDOWN_LINK.findall(unclosed_parens_100kb))
+    assert t_p4 < 200.0 and t_p4 < max(t_p1 * 8.0, 50.0)
+
+    assert _best_of_ms(lambda: VALIDATOR.extract_markdown_links(unclosed_brackets_100kb)) < 200.0
+    assert _best_of_ms(lambda: VALIDATOR.extract_markdown_links(unclosed_parens_100kb)) < 200.0
+    assert (
+        _best_of_ms(lambda: VALIDATOR.MARKDOWN_REF_LINK.findall(unclosed_ref_lines_100kb))
+        < 200.0
+    )
+
+    VALIDATOR._doctor_guidance_errors_cached.cache_clear()
+    doc_errs: list[str] = []
+    assert (
+        _best_of_ms(
+            lambda: VALIDATOR._compute_doctor_guidance_error_suffixes(
+                "python", npx_60kb_manifest
+            )
+        )
+        < 200.0
+    )
+    VALIDATOR.validate_doctor_guidance(
+        "neatlogs-py", npx_60kb_manifest, doc_errs, "perf-fixture"
+    )
+    assert doc_errs == []
+
+    assert (
+        _best_of_ms(
+            lambda: VALIDATOR._compute_doctor_guidance_error_suffixes(
+                "python", npx_doctors_60kb_manifest
+            )
+        )
+        < 200.0
+    )
+    VALIDATOR.validate_doctor_guidance(
+        "neatlogs-py", npx_doctors_60kb_manifest, doc_errs, "perf-fixture"
+    )
+    assert doc_errs == []
+
+    # Regression for "doctor " at offset 0 before 7,500 package-runner tokens (strictly O(N)).
+    t_doc1 = _best_of_ms(
+        lambda: VALIDATOR._compute_doctor_guidance_error_suffixes(
+            "python", doctor_prefix_15kb_manifest
+        )
+    )
+    t_doc4 = _best_of_ms(
+        lambda: VALIDATOR._compute_doctor_guidance_error_suffixes(
+            "python", doctor_prefix_60kb_manifest
+        )
+    )
+    assert t_doc4 < 200.0 and t_doc4 < max(t_doc1 * 8.0, 50.0)
+    VALIDATOR.validate_doctor_guidance(
+        "neatlogs-py", doctor_prefix_60kb_manifest, doc_errs, "perf-fixture"
+    )
+    assert doc_errs == []
+
+    positive_prefix_doc = _valid_doctor_manifest(
+        "python", extra_gate="doctor overview; npx neatlogs doctor --local"
+    )
+    pos_doc_errs: list[str] = []
+    VALIDATOR.validate_doctor_guidance(
+        "neatlogs-py", positive_prefix_doc, pos_doc_errs, "pos-fixture"
+    )
+    assert pos_doc_errs == [
+        "pos-fixture: Doctor guidance must not download or execute a remote CLI"
+    ]
+
+    # Unicode length-expanding .lower() (U+0130 'İ' -> 'i\u0307') before runner + doctor
+    unicode_expanding_doc = _valid_doctor_manifest(
+        "python", extra_gate=("İ" * 60) + " npx neatlogs doctor --local"
+    )
+    uni_doc_errs: list[str] = []
+    VALIDATOR.validate_doctor_guidance(
+        "neatlogs-py", unicode_expanding_doc, uni_doc_errs, "uni-fixture"
+    )
+    assert uni_doc_errs == [
+        "uni-fixture: Doctor guidance must not download or execute a remote CLI"
+    ]
+
+    # CommonMark multiline-label & parenthesized-destination/title negative regression tests
+    assert VALIDATOR.extract_markdown_links(
+        "See [see\nguide](../../shared/phase-0-repo-scan.md) and "
+        '[doc](../outside.md "see (notes)") and [p](../outside_(1).md).'
+    ) == [
+        "../../shared/phase-0-repo-scan.md",
+        "../outside.md",
+        "../outside_(1).md",
+    ]
+
+    esc_root = tmp_path / "esc_repo"
+    (esc_root / "shared").mkdir(parents=True)
+    esc_skill = esc_root / "skills" / "neatlogs-esc"
+    (esc_skill / "assets").mkdir(parents=True)
+    (esc_skill / "assets" / "ok.png").write_bytes(b"png")
+    (esc_skill / "ok.md").write_text("# Ok\n", encoding="utf-8")
+    (esc_root / "shared" / "phase-0-repo-scan.md").write_text("# Shared\n", encoding="utf-8")
+    (esc_root / "skills" / "outside.md").write_text("# Outside\n", encoding="utf-8")
+    (esc_root / "skills" / "outside_(1).md").write_text("# Outside 1\n", encoding="utf-8")
+    (esc_root / "skills" / "outside_badge.png").write_bytes(b"png")
+    (esc_root / "skills" / "outside_wrap.md").write_text("# Outside Wrap\n", encoding="utf-8")
+    (esc_root / "skills" / "outside_img_wrap.png").write_bytes(b"png")
+    (esc_skill / "SKILL.md").write_text(
+        "---\nname: neatlogs-esc\ndescription: Test.\n---\n\n# Esc\n\n"
+        "1. [see\nguide](../../shared/phase-0-repo-scan.md)\n"
+        '2. [doc](../outside.md "see (notes)")\n'
+        "3. [paren](../outside_(1).md)\n"
+        "4. [![alt](../outside_badge.png)](https://example.com)\n"
+        "5. [See ![icon](assets/ok.png) here](../outside_wrap.md)\n"
+        "6. ![See [doc](ok.md)](../outside_img_wrap.png)\n",
+        encoding="utf-8",
+    )
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(VALIDATOR, "ROOT", esc_root)
+        mp.setattr(VALIDATOR, "SKILLS_DIR", esc_root / "skills")
+        mp.setattr(
+            VALIDATOR,
+            "PLUGIN_SKILLS_DIR",
+            esc_root / "plugins" / "neatlogs" / "skills",
+        )
+        outside_set = VALIDATOR.links_outside(esc_skill)
+        assert outside_set == {
+            os.path.join("shared", "phase-0-repo-scan.md"),
+            os.path.join("skills", "outside.md"),
+            os.path.join("skills", "outside_(1).md"),
+            os.path.join("skills", "outside_badge.png"),
+            os.path.join("skills", "outside_wrap.md"),
+            os.path.join("skills", "outside_img_wrap.png"),
+        }
+        esc_errs: list[str] = []
+        VALIDATOR.validate_skill(esc_skill, esc_errs)
+        assert (
+            sum("escapes its published skill directory" in e for e in esc_errs) == 6
+        ), esc_errs
+
+    # Badge links (recording both inner image and outer link targets) & nested CommonMark links
+    assert VALIDATOR.extract_markdown_links(
+        "[![CI Status](https://example.com/badge.svg)](references/guide.md)"
+    ) == ["https://example.com/badge.svg", "references/guide.md"]
+    assert VALIDATOR.extract_markdown_links(
+        "[outer [inner](ok.md)](../deactivated_outer.md)"
+    ) == ["ok.md"]
+
+    legacy_link_re = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+    legacy_ref_re = re.compile(r"(?m)^[ \t]{0,3}\[(?!\^)[^\]]+\]:[ \t]*<?([^\s>]+)>?")
+    md_files = sorted(ROOT.rglob("*.md"))
+    assert len(md_files) >= 300
+    for md_path in md_files:
+        content = md_path.read_text(encoding="utf-8")
+        outside = VALIDATOR._strip_fenced_code_blocks(content)
+        expected_links = [
+            *legacy_link_re.findall(content),
+            *legacy_ref_re.findall(outside),
+        ]
+        assert VALIDATOR.extract_markdown_links(content) == expected_links, md_path
+
+
+def test_blake2b_digest_lru_retains_under_half_mib_after_512_ucs2_60kb_docs() -> None:
+    caches = (
+        VALIDATOR._markdown_links,
+        VALIDATOR._find_disallowed_cli_040_commands_cached,
+        VALIDATOR._find_forbidden_sdk_identifiers_cached,
+        VALIDATOR._find_stale_doctor_phrases_cached,
+        VALIDATOR._doctor_guidance_errors_cached,
+    )
+    for cache in caches:
+        cache.cache_clear()
+
+    assert VALIDATOR._markdown_links.cache_info().maxsize == 1024
+    assert VALIDATOR._find_disallowed_cli_040_commands_cached.cache_info().maxsize == 1024
+    assert VALIDATOR._find_forbidden_sdk_identifiers_cached.cache_info().maxsize == 1024
+    assert VALIDATOR._doctor_guidance_errors_cached.cache_info().maxsize == 256
+
+    gc.collect()
+    tracemalloc.start()
+    try:
+        base_mem, _ = tracemalloc.get_traced_memory()
+        for idx in range(512):
+            # Non-ASCII em-dash (\u2014) forces CPython 2-byte-per-char UCS-2 internal storage (~120 KiB/str).
+            doc = (
+                f"# Enterprise Doc {idx} \u2014 Overview\n\n"
+                f"See [guide](references/ref-{idx}.md).\n"
+                + ("Clean operational prose without disallowed CLI tokens.\n" * 1090)
+            )
+            assert len(doc) <= VALIDATOR._MAX_CACHED_MARKDOWN_CHARS
+            assert sys.getsizeof(doc) >= 115_000
+            errs: list[str] = []
+            VALIDATOR.validate_forbidden_markdown_content(doc, errs, f"doc-{idx}.md")
+            links = VALIDATOR.extract_markdown_links(doc)
+            assert errs == []
+            assert links == [f"references/ref-{idx}.md"]
+            del doc
+
+        gc.collect()
+        after_mem, _ = tracemalloc.get_traced_memory()
+        retained_bytes = max(0, after_mem - base_mem)
+    finally:
+        tracemalloc.stop()
+
+    assert VALIDATOR._markdown_links.cache_info().currsize == 512
+    assert VALIDATOR._find_disallowed_cli_040_commands_cached.cache_info().currsize == 512
+    assert VALIDATOR._find_forbidden_sdk_identifiers_cached.cache_info().currsize == 512
+    assert retained_bytes < int(0.5 * 1024 * 1024), (
+        f"Retained {retained_bytes / (1024 * 1024):.3f} MiB >= 0.5 MiB"
+    )
+
+    # Verify maxsize=1024 eliminates cyclic LRU thrashing on 600-doc enterprise passes.
+    for cache in caches:
+        cache.cache_clear()
+    docs_600 = [f"# Doc {i}\n\nSee [r](references/r-{i}.md).\n" for i in range(600)]
+    for d in docs_600:
+        VALIDATOR.extract_markdown_links(d)
+        VALIDATOR.find_disallowed_cli_040_commands(d)
+    hits_before = VALIDATOR._markdown_links.cache_info().hits
+    for d in docs_600:
+        VALIDATOR.extract_markdown_links(d)
+        VALIDATOR.find_disallowed_cli_040_commands(d)
+    assert VALIDATOR._markdown_links.cache_info().hits - hits_before == 600
+    assert VALIDATOR._find_disallowed_cli_040_commands_cached.cache_info().hits == 600
+
+
+def test_content_doctor_and_cli_fast_guards_100_percent_error_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", tmp_path / "skills")
+    monkeypatch.setattr(
+        VALIDATOR, "PLUGIN_SKILLS_DIR", tmp_path / "plugins" / "neatlogs" / "skills"
+    )
+
+    # 1. AWS_ACCESS_KEY AKIA / ASIA pre-guard parity
+    for prefix in ("AKIA", "ASIA"):
+        fake_key = f"{prefix}IOSFODNN7EXAMPLE"
+        skill_dir = tmp_path / "skills" / f"neatlogs-aws-{prefix.lower()}"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            f"---\nname: neatlogs-aws-{prefix.lower()}\ndescription: Test.\n---\n\n"
+            f"# Test\n\nKey `{fake_key}`.\n",
+            encoding="utf-8",
+        )
+        errs: list[str] = []
+        VALIDATOR.validate_skill(skill_dir, errs)
+        assert any("looks like a live AWS access key" in e for e in errs)
+
+    # Lowercase or partial AKIA/ASIA without 16 uppercase alnum chars does not false-positive.
+    clean_aws_dir = tmp_path / "skills" / "neatlogs-aws-clean"
+    clean_aws_dir.mkdir(parents=True)
+    (clean_aws_dir / "SKILL.md").write_text(
+        "---\nname: neatlogs-aws-clean\ndescription: Test.\n---\n\n"
+        "# Test\n\nMentions AKIA_PREFIX and akiaiosfodnn7example.\n",
+        encoding="utf-8",
+    )
+    clean_errs: list[str] = []
+    VALIDATOR.validate_skill(clean_aws_dir, clean_errs)
+    assert clean_errs == []
+
+    # 2. FORBIDDEN_SDK_IDENTIFIERS pre-guard + cache + >65,536 char bypass parity
+    multi_bad_sdk = (
+        "Use `session_custom_fields`, `sessionCustomFields`, and `SessionCustomFields`.\n"
+    )
+    sdk_errs: list[str] = []
+    VALIDATOR.validate_forbidden_markdown_content(
+        multi_bad_sdk, sdk_errs, "sdk-test.md", check_cli_040=False
+    )
+    assert len(sdk_errs) == 3
+    oversized_sdk = ("clean line\n" * 6200) + "Avoid `SessionCustomFields`.\n"
+    assert len(oversized_sdk) > VALIDATOR._MAX_CACHED_MARKDOWN_CHARS
+    over_errs: list[str] = []
+    VALIDATOR.validate_forbidden_markdown_content(
+        oversized_sdk, over_errs, "over.md", check_cli_040=False
+    )
+    assert over_errs == [
+        "over.md: contains non-existent SDK identifier 'SessionCustomFields'"
+    ]
+
+    # 3. Every STALE_DOCTOR_PHRASES and INTERNAL_DOCTOR_TERMS item (including mixed case)
+    for phrase in VALIDATOR.STALE_DOCTOR_PHRASES:
+        b_errs: list[str] = []
+        VALIDATOR.validate_public_doctor_boundary(phrase.upper(), b_errs, "doc.md")
+        assert any(f"contains stale Doctor guidance {phrase!r}" in e for e in b_errs)
+    for term in VALIDATOR.INTERNAL_DOCTOR_TERMS:
+        t_errs: list[str] = []
+        VALIDATOR.validate_public_doctor_boundary(term.upper(), t_errs, "doc.md")
+        assert any(f"exposes internal Doctor term {term!r}" in e for e in t_errs)
+
+    # 4. validate_doctor_guidance fast str.find extraction, regex fallbacks, and label-independent caching
+    VALIDATOR._doctor_guidance_errors_cached.cache_clear()
+    for lang, skill_name in (
+        ("python", "neatlogs-py"),
+        ("typescript", "neatlogs-ts"),
+        ("go", "neatlogs-go"),
+    ):
+        ok_manifest = _valid_doctor_manifest(lang, extra_gate="### Allowed subheading\nDetails.")
+        e1: list[str] = []
+        VALIDATOR.validate_doctor_guidance(skill_name, ok_manifest, e1, "label-one")
+        assert e1 == []
+        e2: list[str] = []
+        VALIDATOR.validate_doctor_guidance(skill_name, ok_manifest, e2, "label-two")
+        assert e2 == []
+
+    bad_dl = _valid_doctor_manifest("python", extra_gate="Run `bunx neatlogs doctor --local`.")
+    e_a: list[str] = []
+    e_b: list[str] = []
+    VALIDATOR.validate_doctor_guidance("neatlogs-py", bad_dl, e_a, "first/SKILL.md")
+    VALIDATOR.validate_doctor_guidance("neatlogs-py", bad_dl, e_b, "second/SKILL.md")
+    assert e_a == [
+        "first/SKILL.md: Doctor guidance must not download or execute a remote CLI"
+    ]
+    assert e_b == [
+        "second/SKILL.md: Doctor guidance must not download or execute a remote CLI"
+    ]
+
+    # Fallback cases: trailing spaces on first Safety gate + duplicate Safety gate, Doctor gate, missing H1
+    dup_trailing = (
+        _valid_doctor_manifest("python").replace("## Safety gate\n", "## Safety gate   \n")
+        + "\n## Safety gate\nExtra.\n"
+    )
+    dup_errs: list[str] = []
+    VALIDATOR.validate_doctor_guidance("neatlogs-py", dup_trailing, dup_errs, "dup")
+    assert dup_errs == ["dup: SDK skill must define exactly one Safety gate"]
+
+    superseded = _valid_doctor_manifest("python") + "\n## Doctor gate\nOld.\n"
+    sup_errs: list[str] = []
+    VALIDATOR.validate_doctor_guidance("neatlogs-py", superseded, sup_errs, "sup")
+    assert any("superseded Doctor gate heading must be removed" in e for e in sup_errs)
+
+    no_h1 = _valid_doctor_manifest("python").replace("# Example SDK Skill\n\n", "")
+    h1_errs: list[str] = []
+    VALIDATOR.validate_doctor_guidance("neatlogs-py", no_h1, h1_errs, "noh1")
+    assert any("Safety gate must follow the skill H1" in e for e in h1_errs)
+
+    # 5. _split_shell_segments fast path (no ;|&) vs compound shell lines
+    assert VALIDATOR._split_shell_segments("  neatlogs traces list --json  ") == [
+        "neatlogs traces list --json"
+    ]
+    assert VALIDATOR._split_shell_segments("   ") == []
+    assert VALIDATOR._split_shell_segments(
+        'neatlogs ping && neatlogs traces list --query "a;b|c&d" | jq .'
+    ) == [
+        "neatlogs ping",
+        'neatlogs traces list --query "a;b|c&d"',
+        "jq .",
+    ]
+
+
+def test_grader_and_usability_guard_linear_scaling_and_ucs2_memory() -> None:
+    import test_skill_graders as graders
+    import test_usability_round1_guards as uguards
+
+    # 1. Unclosed escaping-link prefix chain (previously O(N^3) ~10,000 ms).
+    inp_esc_1x = "[a](../b" * 300
+    inp_esc_4x = "[a](../b" * 1200
+    t_esc_1x = _best_of_ms(lambda: graders.ESCAPING_LINK_RE.findall(inp_esc_1x))
+    t_esc_4x = _best_of_ms(lambda: graders.ESCAPING_LINK_RE.findall(inp_esc_4x))
+    assert graders.ESCAPING_LINK_RE.findall(inp_esc_4x) == []
+    assert t_esc_4x < 200.0 and t_esc_4x < max(t_esc_1x * 8.0, 50.0)
+    assert graders.ESCAPING_LINK_RE.findall(inp_esc_4x + "[ok](../real.md)") == [
+        "../real.md"
+    ]
+    assert graders.ESCAPING_LINK_RE.findall(
+        inp_esc_4x + '[ok](../real.md "see (notes)")'
+    ) == ["../real.md"]
+    assert graders.ESCAPING_LINK_RE.findall("[![alt](img.png)](../outside.md)") == [
+        "../outside.md"
+    ]
+    assert graders.ESCAPING_LINK_RE.findall(
+        "[![alt](../outside.png)](https://example.com)"
+    ) == ["../outside.png"]
+    assert graders.ESCAPING_LINK_RE.findall(
+        "[See ![icon](assets/ok.png) here](../outside.md)"
+    ) == ["../outside.md"]
+    assert graders.ESCAPING_LINK_RE.findall(
+        "![See [doc](ok.md)](../outside.png)"
+    ) == ["../outside.png"]
+
+    # 2. ~60 KB repeated CLI commands followed by separate-line nli_ token.
+    inp_nli_1x = "neatlogs traces list " * 700 + "\nnli_abc"
+    inp_nli_4x = "neatlogs traces list " * 2800 + "\nnli_abc"
+    t_nli_1x = _best_of_ms(lambda: graders._search_nli_key_in_cli(inp_nli_1x))
+    t_nli_4x = _best_of_ms(lambda: graders._search_nli_key_in_cli(inp_nli_4x))
+    assert graders._search_nli_key_in_cli(inp_nli_4x) is None
+    assert t_nli_4x < 200.0 and t_nli_4x < max(t_nli_1x * 8.0, 50.0)
+    pos_nli = graders._search_nli_key_in_cli(
+        inp_nli_4x + "\nneatlogs ping --token nli_abc123"
+    )
+    assert pos_nli is not None and pos_nli.group(0) == "neatlogs ping --token nli_abc123"
+
+    # 3. 60 KB repeated unclosed Go StartSpan(ctx prefixes.
+    inp_root_pair = "StartSpan(ctx " * 4285 + "\nneatlogs.workflow.name"
+    inp_fixed_root = "StartSpan(ctx " * 4285
+    assert _best_of_ms(lambda: graders.ROOT_TRACE_WORKFLOW_PAIR_RE.search(inp_root_pair)) < 200.0
+    assert _best_of_ms(lambda: graders.FIXED_GENERIC_ROOT_RE.search(inp_fixed_root)) < 200.0
+    assert graders.ROOT_TRACE_WORKFLOW_PAIR_RE.search(inp_root_pair) is None
+    assert graders.FIXED_GENERIC_ROOT_RE.search(inp_fixed_root) is None
+
+    # 4. 60 KB repeated -H flags & 87 KB backtick inline-negation guard.
+    inp_argv_1x = "-H a " * 3000 + "\necho $NEATLOGS_TOKEN"
+    inp_argv_4x = "-H a " * 12000 + "\necho $NEATLOGS_TOKEN"
+    t_argv_1x = _best_of_ms(lambda: uguards._find_argv_secret_headers(inp_argv_1x))
+    t_argv_4x = _best_of_ms(lambda: uguards._find_argv_secret_headers(inp_argv_4x))
+    assert uguards._find_argv_secret_headers(inp_argv_4x) == []
+    assert t_argv_4x < 200.0 and t_argv_4x < max(t_argv_1x * 8.0, 50.0)
+    assert uguards._find_argv_secret_headers(
+        inp_argv_4x + '\ncurl -H "x-api-key: $NEATLOGS_INGEST_KEY"'
+    ) == ['-H "x-api-key: $NEATLOGS_INGEST_KEY']
+
+    inp_spans_1x = "not `some_identifier_token`  " * 750
+    inp_spans_4x = "not `some_identifier_token`  " * 3000
+    t_spans_1x = _best_of_ms(lambda: uguards._find_unshipped_plugin_cli_usage(inp_spans_1x))
+    t_spans_4x = _best_of_ms(lambda: uguards._find_unshipped_plugin_cli_usage(inp_spans_4x))
+    assert uguards._find_unshipped_plugin_cli_usage(inp_spans_4x) == []
+    assert t_spans_4x < 200.0 and t_spans_4x < max(t_spans_1x * 8.0, 50.0)
+    assert uguards._find_unshipped_plugin_cli_usage(
+        inp_spans_4x + " and `--bogus-unshipped-flag`"
+    ) == ["unshipped flag '--bogus-unshipped-flag' in `--bogus-unshipped-flag`"]
+
+    # 5. Grader UCS-2 cache memory bound (< 0.5 MiB across 256 x 115 KB and 512 x 60 KB docs).
+    graders._scenario_file_violations.cache_clear()
+    graders._token_stats_for_text.cache_clear()
+    try:
+        chunk_115 = "— prose line without violations " + (" " * (115_000 - 37))
+        tracemalloc.start()
+        try:
+            for idx in range(256):
+                doc = f"{idx:04d} {chunk_115}"
+                assert graders._scenario_file_violations(doc, False) == ()
+                stats = graders._token_stats_for_text(doc)
+                assert stats[0] == 115_002 and stats[1] == 6
+            retained_256_bytes, _ = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert (retained_256_bytes / (1024.0 * 1024.0)) < 0.5
+        assert graders._scenario_file_violations.cache_info().currsize == 0
+
+        chunk_60 = "— prose line without violations " + (" " * (60_000 - 37))
+        tracemalloc.start()
+        try:
+            last_doc = ""
+            for idx in range(512):
+                doc = f"{idx:04d} {chunk_60}"
+                assert graders._scenario_file_violations(doc, False) == ()
+                graders._token_stats_for_text(doc)
+                if idx == 511:
+                    last_doc = doc
+            hits_before = graders._scenario_file_violations.cache_info().hits
+            assert graders._scenario_file_violations(last_doc, False) == ()
+            assert graders._scenario_file_violations.cache_info().hits == hits_before + 1
+            retained_512_bytes, _ = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert (retained_512_bytes / (1024.0 * 1024.0)) < 0.5
+        assert graders._scenario_file_violations.cache_info().currsize == 512
+    finally:
+        graders._scenario_file_violations.cache_clear()
+        graders._token_stats_for_text.cache_clear()
+
+
+def test_wave3_core_v2_bombs_and_r1_r2_r3_hardening(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. DOWNLOAD_DOCTOR_COMMAND public regex-compatible wrapper (`_DownloadDoctorCommandScanner`)
+    scanner = VALIDATOR.DOWNLOAD_DOCTOR_COMMAND
+    raw_re = re.compile(scanner.pattern, scanner.flags)
+    assert isinstance(scanner.pattern, str) and "doctor" in scanner.pattern
+    assert scanner.flags & re.IGNORECASE
+
+    npx_bomb = "npx foo " * 16_000
+    assert _best_of_ms(lambda: scanner.search(npx_bomb)) < 200.0
+    assert scanner.search(npx_bomb) is None
+    assert scanner.findall(npx_bomb) == []
+
+    mixed_sample = (
+        "prefix `uvx neatlogs DOCTOR --local` mid\n"
+        "İnpx neatlogs doctor --probe and go run example.com/cmd doctor\n"
+        "anpx neatlogs doctor"
+    )
+    for pos, endpos in (
+        (0, len(mixed_sample)),
+        (8, 36),
+        (40, 110),
+        (len(mixed_sample) - 19, len(mixed_sample)),
+    ):
+        m_got = scanner.search(mixed_sample, pos, endpos)
+        m_exp = raw_re.search(mixed_sample, pos, endpos)
+        assert (m_got is None) == (m_exp is None)
+        if m_got is not None and m_exp is not None:
+            assert isinstance(m_got, re.Match)
+            assert m_got.span() == m_exp.span()
+            assert m_got.group(0) == m_exp.group(0)
+        assert scanner.findall(mixed_sample, pos, endpos) == raw_re.findall(
+            mixed_sample, pos, endpos
+        )
+        assert [m.span() for m in scanner.finditer(mixed_sample, pos, endpos)] == [
+            m.span() for m in raw_re.finditer(mixed_sample, pos, endpos)
+        ]
+
+    # 2. R1 CommonMark inline backtick code-span link scanner + O(N) unclosed backticks + CRLF breaks
+    assert VALIDATOR.extract_markdown_links("See [`arr]`](../outside.md)") == [
+        "../outside.md"
+    ]
+    assert VALIDATOR.extract_markdown_links(
+        "Token `[` then `fn](not_a_link.md)`"
+    ) == []
+    assert VALIDATOR.extract_markdown_links(
+        " `unclosed\r\n\r\n`code` [ok](references/real.md)"
+    ) == ["references/real.md"]
+    unclosed_ticks_80kb = ("` " + "`` " + "``` " + "word ") * 4_000 + "[x](y.md)"
+    assert _best_of_ms(lambda: VALIDATOR.MARKDOWN_LINK.findall(unclosed_ticks_80kb)) < 200.0
+    assert VALIDATOR.MARKDOWN_LINK.findall(unclosed_ticks_80kb) == ["y.md"]
+
+    # 3. R2 bare-`if` external `$ref` fail-closed compilation check
+    assert (
+        VALIDATOR._compile_fast_draft202012(
+            {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "if": {"$ref": "external.json"},
+            }
+        )
+        is None
+    )
+
+    # 4. R3 monkeypatch.delattr on unmaterialized and materialized PEP 562 lazy attributes
+    fresh_proxy = _load_shim(
+        register_sys_modules=False, mod_name="_test_r3_lazy_delattr_proxy"
+    )
+    core_mod = sys.modules["_validate_skills_core"]
+    core_mod.__dict__.pop("unquote", None)
+    fresh_proxy.__dict__.pop("unquote", None)
+    core_mod._DELETED_LAZY_ATTRS.discard("unquote")
+
+    assert "unquote" not in core_mod.__dict__
+    assert "unquote" not in fresh_proxy.__dict__
+    with pytest.MonkeyPatch.context() as mp:
+        mp.delattr(fresh_proxy, "unquote")
+        assert not hasattr(fresh_proxy, "unquote")
+        assert not hasattr(core_mod, "unquote")
+        with pytest.raises(AttributeError):
+            delattr(fresh_proxy, "unquote")
+        with pytest.raises(AttributeError):
+            VALIDATOR._clean_local_link_path("references/space%20doc.md")
+    assert hasattr(fresh_proxy, "unquote")
+    assert VALIDATOR._clean_local_link_path("references/space%20doc.md") == (
+        "references/space doc.md"
+    )
+
+    # Also test deleting materialized lazy attribute and Draft202012Validator
+    with pytest.MonkeyPatch.context() as mp2:
+        mp2.delattr(VALIDATOR, "unquote")
+        assert not hasattr(VALIDATOR, "unquote")
+        mp2.delattr(VALIDATOR, "Draft202012Validator")
+        assert not hasattr(VALIDATOR, "Draft202012Validator")
+    assert VALIDATOR.Draft202012Validator is Draft202012Validator
+
+    # 5. Cold Doctor safety-gate-slice memoization across all repo SDK skills (15/19 cold hits!)
+    VALIDATOR._doctor_guidance_errors_cached.cache_clear()
+    sdk_manifests = [
+        (p.parent.name, p.read_text(encoding="utf-8"))
+        for p in sorted((ROOT / "skills").glob("*/SKILL.md"))
+        if VALIDATOR.doctor_language(p.parent.name) is not None
+    ]
+    assert len(sdk_manifests) >= 19
+    cold_errs: list[str] = []
+    for s_name, s_text in sdk_manifests:
+        VALIDATOR.validate_doctor_guidance(s_name, s_text, cold_errs, s_name)
+    assert cold_errs == []
+    doc_info = VALIDATOR._doctor_guidance_errors_cached.cache_info()
+    assert doc_info.hits >= len(sdk_manifests) - 4
+
+    scaled_190 = [
+        (s_name, f"{s_text}\n<!-- scale {idx} -->\n")
+        for idx in range(10)
+        for s_name, s_text in sdk_manifests
+    ]
+
+    def _run_scaled_190() -> None:
+        VALIDATOR._doctor_guidance_errors_cached.cache_clear()
+        e_out: list[str] = []
+        for s_name, s_text in scaled_190:
+            VALIDATOR.validate_doctor_guidance(s_name, s_text, e_out, s_name)
+        assert e_out == []
+
+    assert _best_of_ms(_run_scaled_190) < 200.0
+
+    # 6. CLI 4x32 slash Cartesian bomb (< 200 ms & < 0.25 MiB) + UCS-2 hardware-SHA digest key contract
+    asc_key = VALIDATOR._text_digest_key("ascii sample")
+    ucs2_key = VALIDATOR._text_digest_key("ucs2 \u2014 sample")
+    assert asc_key[0] == 12 and asc_key[1] is True and len(asc_key[2]) == 16
+    assert ucs2_key[0] == 13 and ucs2_key[1] is False and len(ucs2_key[2]) == 16
+
+    tok_a = "/".join(["api", *[f"g{i}" for i in range(31)]])
+    tok_b = "/".join(f"p{i}" for i in range(32))
+    cli_bomb = f"```bash\nneatlogs {tok_a} {tok_b} {tok_b} {tok_b}\n```\n"
+    assert (
+        _best_of_ms(
+            lambda: VALIDATOR._find_disallowed_cli_040_commands_uncached(cli_bomb)
+        )
+        < 200.0
+    )

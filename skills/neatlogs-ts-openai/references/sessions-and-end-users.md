@@ -1,17 +1,23 @@
 # Sessions & End-Users Reference — NeatLogs TypeScript SDK
 
-Lineage uses `parentSessionId`. Application-specific session data belongs in the
-arbitrary `sessionCustomFields` object and is stored as
-`neatlogs.session.custom_fields`; never add a fixed SDK option for an individual
-custom key:
+Bind request-scoped session identity with `identify({ sessionId, ... }, fn)`
+(plus optional `parentSessionId` for lineage and `endUserId` / `endUserMetadata`).
+To attach an optional human-readable, PII-safe session title (`<= 255` characters;
+never default to a raw user prompt), pass `neatlogs.session.name` in root-span
+attributes:
 
 ```typescript
-await identify({
-  sessionId: 'child_123',
-  parentSessionId: 'parent_456',
-  sessionCustomFields: { feature_name: 'chat', entry_point: 'slack', tenant: 'acme' },
-  endUserId: 'u_456',
-}, runTurn);
+await trace(
+  {
+    name: 'Billing inquiry · Turn 1',
+    kind: 'WORKFLOW',
+    sessionId: 'conv_123',
+    parentSessionId: 'parent_456',
+    endUserId: 'u_456',
+    attributes: { 'neatlogs.session.name': 'Billing inquiry #4821' },
+  },
+  runTurn,
+);
 ```
 
 
@@ -69,7 +75,7 @@ When you already wrap the turn in `trace()` or `span()`, set the same fields the
 
 ```typescript
 await trace(
-  { name: 'turn', sessionId: 'conv_123', endUserId: 'u_456', endUserMetadata: { plan: 'pro' } },
+  { name: `Billing inquiry · Turn ${turnNumber}`, kind: 'WORKFLOW', sessionId: 'conv_123', endUserId: 'u_456', endUserMetadata: { plan: 'pro' } },
   async () => { /* this turn's LLM calls */ },
 );
 

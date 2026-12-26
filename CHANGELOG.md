@@ -9,11 +9,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- Upgraded the modular `neatlogs-cli` hub, `neatlogs-public-api-cli` compatibility stub, `neatlogs-local-testing`, `shared/cli-readability-gate.md`, and all four Ring-3 operational and coding-harness skills (`neatlogs-telemetry-audit`, `neatlogs-incident-triage`, `neatlogs-detection-engineering`, `neatlogs-coding-harnesses`) to **`neatlogs-cli@0.4.0`** (`ping`, two-phase keychain Device OAuth `--device --no-wait` / `--wait` exit `14`, `nli_*` fast-fail exit `3`, global `--dry-run` for online Public API requests and `ping` / `--debug` / `--allow-file-custody`, exit codes `0..15` with `13 = EvalIncomplete` and `NEATLOGS_CLI_COMPAT_EXIT_CODES=0.3`, negotiated `Prefer: return=session-name` `sessionName` readback when both CLI negotiation and host `SESSION_TITLE_ROLLUP_ENABLED` are enabled, `traces log` up to `700 KiB`, `traces diagnostics` / `compare`, `findings create`, `fixes` / `triage`, `incidents`, `alerts fire-evidence`, `analytics compare`, `projects context` / `set-context`, and `neatlogs agent list/guide/install/check` targeting `claude-code|cursor|codex|generic`).
+- Registered `neatlogs-cli` and all four Ring-3 skills in `README.md` and `.claude-plugin/marketplace.json` at `1.2.13`.
+- Added frozen `evals/manifest.v2.json` (`N_dev = 30`, `N_test = 60`) for `neatlogs-cli@0.4.0` with hardcoded `EXPECTED_MANIFEST_V2_SHA256` and immutable `evals/manifest.v1.json` digest locks plus hardened negative controls (`prompt.substring(...)`, bare `prompt.slice(...)`, YAML `NEATLOGS_TOKEN: nli_...`, and reference-style `[x]: ../a.md` links) in `tests/test_skill_graders.py` and `evals/README.md`.
+- Upgraded `scripts/validate-skills.py` to enforce the exact `neatlogs-cli@0.4.0` command (`497` canonical + `11` `triage` aliases = `508`) and flag (`246`) allowlists, `BUNDLED_AGENT_TARGETS` (`claude-code`, `cursor`, `codex`, `generic`) validation on `agent guide`/`install`, command-scoped `--allow-file-credentials` (`auth login` only) and `--dry-run` checks, pipe `|` shell-segment splitting, `$ `-prefixed `text`/`console` fence scanning, and non-footnote/non-fenced reference-style Markdown link escape checks.
 - Added a Public API and CLI skill aligned with the `neatlogs-app` staging contract: app-origin authentication, the separate `neatlogs-cli` package, safe trace reads, cursor pagination, and terminal trace states.
 
 ### Changed
 
+- Updated `shared/cli-readability-gate.md` (removing internal `S7` shorthand, adding unauthenticated `neatlogs ping` and conditional negotiated `sessions list --json` `sessionName` verification) and synced byte-identical copies across all six consuming SDK/ingest skills.
+- Updated `skills/neatlogs-coding-harnesses/` to gate semantic naming expectations on `neatlogs.session.name` presence (`planned for / enabled in`) rather than brittle patch-version-only checks.
+- Converted `neatlogs-public-api-cli` into a self-contained `neatlogs-cli@0.4.0` compatibility and forwarding stub graduated to standard modular byte caps, and aligned `neatlogs-local-testing` to `neatlogs-cli@0.4.0`.
 - Pointed the primary SDK and direct-ingest skills to the supported public trace-read skill for post-instrumentation verification.
+- Versioned the canonical telemetry contract at 2.2.0 with optional `neatlogs.session.name` (max 255 chars) and `neatlogs.session.*` / `neatlogs.end_user.*` compatibility patterns, alongside synced `shared/` Phase 0, 6-level naming, and CLI readability gates.
 
 ## [1.2.11] - 2026-10-02
 

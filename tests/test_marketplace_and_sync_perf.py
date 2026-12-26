@@ -1,0 +1,883 @@
+from __future__ import annotations
+
+import errno
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from conftest import load_marketplace_builder, load_syncer  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+BUILDER = load_marketplace_builder()
+SYNCER = load_syncer()
+
+
+def _snapshot_tree(root: Path) -> dict[tuple[str, str], object]:
+    snap: dict[tuple[str, str], object] = {}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        rel_dir = os.path.relpath(dirpath, root)
+        for dname in dirnames:
+            full = os.path.join(dirpath, dname)
+            st = os.lstat(full)
+            assert not stat.S_ISLNK(st.st_mode), f"unexpected symlink dir: {full}"
+            rel = os.path.normpath(os.path.join(rel_dir, dname))
+            snap[("dir", rel)] = stat.S_IMODE(st.st_mode)
+        for fname in filenames:
+            full = os.path.join(dirpath, fname)
+            st = os.lstat(full)
+            assert not stat.S_ISLNK(st.st_mode), f"unexpected symlink file: {full}"
+            rel = os.path.normpath(os.path.join(rel_dir, fname))
+            with open(full, "rb") as fp:
+                payload = fp.read()
+            mtime = None if rel == ".neatlogs-preview" else st.st_mtime_ns
+            snap[("file", rel)] = (payload, stat.S_IMODE(st.st_mode), mtime)
+    return snap
+
+
+def _make_synthetic_marketplace_sources(base: Path) -> tuple[Path, Path, Path]:
+    preview = base / "preview"
+    (preview / ".claude-plugin").mkdir(parents=True)
+    (preview / ".agents" / "plugins").mkdir(parents=True)
+    (preview / ".claude-plugin" / "marketplace.json").write_text(
+        '{"plugins":[{"source":"./neatlogs"}]}\n', encoding="utf-8"
+    )
+    (preview / ".agents" / "plugins" / "marketplace.json").write_text(
+        '{"name":"neatlogs-preview"}\n', encoding="utf-8"
+    )
+
+    shared_skills = base / "skills"
+    (shared_skills / "linked-skill" / "references").mkdir(parents=True)
+    (shared_skills / "linked-skill" / "scripts").mkdir(parents=True)
+    (shared_skills / "linked-skill" / "evals").mkdir(parents=True)
+    (shared_skills / "linked-skill" / "evals" / "ignored.md").write_text(
+        "must be ignored\n", encoding="utf-8"
+    )
+    (shared_skills / "linked-skill" / "SKILL.md").write_text(
+        "# Linked Skill\n", encoding="utf-8"
+    )
+    (shared_skills / "linked-skill" / "references" / "guide.md").write_text(
+        "Guide content\n", encoding="utf-8"
+    )
+    helper_sh = shared_skills / "linked-skill" / "scripts" / "run.sh"
+    helper_sh.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    os.chmod(helper_sh, 0o755)
+
+    external_file = base / "external-doc.md"
+    external_file.write_text("External file symlink target\n", encoding="utf-8")
+    os.chmod(external_file, 0o640)
+
+    plugin = base / "plugins" / "neatlogs"
+    (plugin / "skills" / "inline-skill").mkdir(parents=True)
+    (plugin / "evals" / "case-1").mkdir(parents=True)
+    (plugin / "evals" / "case-1" / "prompt.md").write_text(
+        "top-level eval ignored\n", encoding="utf-8"
+    )
+    (plugin / "plugin.json").write_text('{"name":"neatlogs"}\n', encoding="utf-8")
+    (plugin / "skills" / "inline-skill" / "SKILL.md").write_text(
+        "# Inline Skill\n", encoding="utf-8"
+    )
+    group_writable = plugin / "skills" / "inline-skill" / "notes.md"
+    group_writable.write_text("Group writable mode test\n", encoding="utf-8")
+    os.chmod(group_writable, 0o664)
+
+    os.symlink(
+        shared_skills / "linked-skill",
+        plugin / "skills" / "linked-skill",
+    )
+    os.symlink(
+        external_file,
+        plugin / "skills" / "inline-skill" / "linked-doc.md",
+    )
+    return preview, plugin, shared_skills
+
+
+def _make_shared_sync_repo(root: Path, extra_shared: tuple[str, ...] = ()) -> None:
+    shared_dir = root / "shared"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    for idx, fname in enumerate((*SYNCER.REQUIRED_SHARED_FILES, *extra_shared)):
+        (shared_dir / fname).write_text(
+            f"# Canonical {fname} v{idx}\nShared body.\n", encoding="utf-8"
+        )
+    for skill in SYNCER.CONSUMING_SKILLS:
+        (root / "skills" / skill).mkdir(parents=True, exist_ok=True)
+
+
+def test_cold_and_warm_build_parity_on_real_plugin_and_zero_write_clean_rebuild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cold_out = tmp_path / "cold"
+    empty_preexisting_out = tmp_path / "empty_preexisting"
+    empty_preexisting_out.mkdir()
+
+    assert BUILDER.build(cold_out) == cold_out
+    assert BUILDER.build(empty_preexisting_out) == empty_preexisting_out
+
+    cold_snap = _snapshot_tree(cold_out)
+    assert cold_snap == _snapshot_tree(empty_preexisting_out)
+    assert len([k for k in cold_snap if k[0] == "file"]) >= 269
+
+    marker_path = cold_out / ".neatlogs-preview"
+    marker_ino_before = os.lstat(marker_path).st_ino
+    file_inodes_before = {
+        str(p.relative_to(cold_out)): os.lstat(p).st_ino
+        for p in cold_out.rglob("*")
+        if p.is_file()
+    }
+
+    open_calls: list[str] = []
+    write_calls: list[int] = []
+    unlink_calls: list[str] = []
+    chmod_calls: list[object] = []
+    replace_calls: list[tuple[str, str]] = []
+    real_open = os.open
+    real_write = os.write
+    real_unlink = os.unlink
+    real_chmod = os.chmod
+    real_fchmod = os.fchmod
+    real_replace = os.replace
+
+    monkeypatch.setattr(
+        os, "open", lambda p, *a, **kw: (open_calls.append(str(p)), real_open(p, *a, **kw))[1]
+    )
+    monkeypatch.setattr(
+        os, "write", lambda fd, data: (write_calls.append(fd), real_write(fd, data))[1]
+    )
+    monkeypatch.setattr(
+        os, "unlink", lambda p, *a, **kw: (unlink_calls.append(str(p)), real_unlink(p, *a, **kw))[1]
+    )
+    monkeypatch.setattr(
+        os, "chmod", lambda p, *a, **kw: (chmod_calls.append(p), real_chmod(p, *a, **kw))[1]
+    )
+    monkeypatch.setattr(
+        os, "fchmod", lambda fd, mode: (chmod_calls.append(fd), real_fchmod(fd, mode))[1]
+    )
+    monkeypatch.setattr(
+        os,
+        "replace",
+        lambda s, d, *a, **kw: (replace_calls.append((str(s), str(d))), real_replace(s, d, *a, **kw))[1],
+    )
+
+    assert BUILDER.build(cold_out) == cold_out
+    assert open_calls == []
+    assert write_calls == []
+    assert unlink_calls == []
+    assert chmod_calls == []
+    assert replace_calls == []
+    assert os.lstat(marker_path).st_ino == marker_ino_before
+    assert _snapshot_tree(cold_out) == cold_snap
+
+    file_inodes_after = {
+        str(p.relative_to(cold_out)): os.lstat(p).st_ino
+        for p in cold_out.rglob("*")
+        if p.is_file()
+    }
+    assert file_inodes_after == file_inodes_before
+
+
+def test_warm_incremental_updates_modes_mtimes_and_matches_fresh_cold_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    preview, plugin, shared_skills = _make_synthetic_marketplace_sources(tmp_path / "src")
+    monkeypatch.setattr(BUILDER, "PREVIEW", preview)
+    monkeypatch.setattr(BUILDER, "PLUGIN", plugin)
+
+    warm_out = tmp_path / "warm_out"
+    BUILDER.build(warm_out)
+
+    marker_ino = os.lstat(warm_out / ".neatlogs-preview").st_ino
+    untouched_ino = os.lstat(
+        warm_out / "neatlogs" / "skills" / "inline-skill" / "SKILL.md"
+    ).st_ino
+
+    # 1. Edit content of one symlinked skill file
+    guide = shared_skills / "linked-skill" / "references" / "guide.md"
+    guide.write_text("Updated guide content with extra details\n", encoding="utf-8")
+    # 2. Change mode only (without changing content) on executable script
+    helper_sh = shared_skills / "linked-skill" / "scripts" / "run.sh"
+    st_before = os.stat(helper_sh)
+    os.chmod(helper_sh, 0o644)
+    os.utime(helper_sh, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+    # 3. Change mtime only (same size & mode) on plugin.json
+    plugin_json = plugin / "plugin.json"
+    pj_st = os.stat(plugin_json)
+    os.utime(plugin_json, ns=(pj_st.st_atime_ns, pj_st.st_mtime_ns + 5_000_000))
+    # 4. Add a brand-new skill subdirectory
+    new_skill = plugin / "skills" / "brand-new"
+    new_skill.mkdir()
+    (new_skill / "SKILL.md").write_text("# Brand New\n", encoding="utf-8")
+
+    BUILDER.build(warm_out)
+
+    fresh_cold_out = tmp_path / "fresh_cold_out"
+    BUILDER.build(fresh_cold_out)
+
+    assert _snapshot_tree(warm_out) == _snapshot_tree(fresh_cold_out)
+    assert not (warm_out / "neatlogs" / "evals").exists()
+    assert not (warm_out / "neatlogs" / "skills" / "linked-skill" / "evals").exists()
+    assert os.lstat(warm_out / ".neatlogs-preview").st_ino == marker_ino
+    assert (
+        os.lstat(warm_out / "neatlogs" / "skills" / "inline-skill" / "SKILL.md").st_ino
+        == untouched_ino
+    )
+
+
+def test_warm_rebuild_prunes_stale_entries_tmp_files_and_rogue_symlinks_everywhere(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    preview, plugin, _ = _make_synthetic_marketplace_sources(tmp_path / "src")
+    monkeypatch.setattr(BUILDER, "PREVIEW", preview)
+    monkeypatch.setattr(BUILDER, "PLUGIN", plugin)
+
+    out = tmp_path / "out"
+    BUILDER.build(out)
+    expected_snap = _snapshot_tree(out)
+
+    external_protected_dir = tmp_path / "external_protected"
+    external_protected_dir.mkdir()
+    protected_file = external_protected_dir / "keep.txt"
+    protected_file.write_text("do not touch\n", encoding="utf-8")
+
+    # Inject stale files, stale dirs, leftover .neatlogs-tmp-* files, and rogue symlinks at every level.
+    for level_dir in (
+        out,
+        out / ".claude-plugin",
+        out / ".agents",
+        out / ".agents" / "plugins",
+        out / "neatlogs",
+        out / "neatlogs" / "skills" / "linked-skill",
+    ):
+        (level_dir / "stale.txt").write_text("stale\n", encoding="utf-8")
+        stale_sub = level_dir / "stale_dir"
+        stale_sub.mkdir()
+        (stale_sub / "nested.txt").write_text("nested stale\n", encoding="utf-8")
+        (level_dir / ".neatlogs-tmp-99999-leftover").write_text("crash leftover\n", encoding="utf-8")
+        os.symlink(external_protected_dir, level_dir / "rogue_dir_link")
+        os.symlink(tmp_path / "nonexistent-target", level_dir / "dangling_link")
+
+    # Replace expected files and directories with rogue symlinks and wrong entry types.
+    (out / ".claude-plugin" / "marketplace.json").unlink()
+    os.symlink(protected_file, out / ".claude-plugin" / "marketplace.json")
+
+    target_skill_md = out / "neatlogs" / "skills" / "inline-skill" / "SKILL.md"
+    target_skill_md.unlink()
+    os.symlink(external_protected_dir, target_skill_md)
+
+    # Replace expected directory with a rogue symlink to external_protected_dir.
+    linked_skill_out = out / "neatlogs" / "skills" / "linked-skill"
+    BUILDER._rmtree(str(linked_skill_out))
+    os.symlink(external_protected_dir, linked_skill_out)
+
+    BUILDER.build(out)
+
+    assert _snapshot_tree(out) == expected_snap
+    # Protected external directory and file must remain completely untouched.
+    assert protected_file.read_text(encoding="utf-8") == "do not touch\n"
+
+    # Also replace top-level subtrees (.claude-plugin, .agents, neatlogs) with rogue symlinks/files.
+    BUILDER._rmtree(str(out / ".claude-plugin"))
+    os.symlink(external_protected_dir, out / ".claude-plugin")
+    BUILDER._rmtree(str(out / ".agents"))
+    (out / ".agents").write_text("rogue file instead of dir\n", encoding="utf-8")
+    BUILDER._rmtree(str(out / "neatlogs"))
+    os.symlink(external_protected_dir, out / "neatlogs")
+
+    BUILDER.build(out)
+    assert _snapshot_tree(out) == expected_snap
+    assert protected_file.read_text(encoding="utf-8") == "do not touch\n"
+
+
+def test_special_files_and_symlink_cycles_are_rejected_without_corrupting_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    preview, plugin, _ = _make_synthetic_marketplace_sources(tmp_path / "src")
+    monkeypatch.setattr(BUILDER, "PREVIEW", preview)
+    monkeypatch.setattr(BUILDER, "PLUGIN", plugin)
+
+    fifo_path = plugin / "skills" / "inline-skill" / "rogue.fifo"
+    os.mkfifo(fifo_path)
+    cold_out = tmp_path / "cold_fifo_out"
+    with pytest.raises(SystemExit, match="unsupported non-regular entry"):
+        BUILDER.build(cold_out)
+    assert not cold_out.exists()
+    fifo_path.unlink()
+
+    # Build cleanly, then introduce a symlink cycle and verify warm build rejects it.
+    BUILDER.build(cold_out)
+    os.symlink(plugin, plugin / "skills" / "cycle-back")
+    with pytest.raises(SystemExit, match="symlink cycle"):
+        BUILDER.build(cold_out)
+
+
+def test_foreign_non_empty_directory_and_spoofed_marker_rejected(tmp_path: Path) -> None:
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    user_file = foreign / "important.txt"
+    user_file.write_text("keep me\n", encoding="utf-8")
+
+    with pytest.raises(SystemExit, match="is not empty and was not built by this script"):
+        BUILDER.build(foreign)
+    assert user_file.read_text(encoding="utf-8") == "keep me\n"
+
+    # Spoofed symlink .neatlogs-preview in foreign directory must also be rejected.
+    real_marker = tmp_path / "elsewhere-marker"
+    real_marker.write_text("built by scripts/build-preview-marketplace.py\n", encoding="utf-8")
+    os.symlink(real_marker, foreign / ".neatlogs-preview")
+    with pytest.raises(SystemExit, match="is not empty and was not built by this script"):
+        BUILDER.build(foreign)
+    assert user_file.read_text(encoding="utf-8") == "keep me\n"
+
+    # Regular file passed as `out` must also be rejected cleanly.
+    file_out = tmp_path / "not_a_dir"
+    file_out.write_text("plain file\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="is not empty and was not built by this script"):
+        BUILDER.build(file_out)
+    assert file_out.read_text(encoding="utf-8") == "plain file\n"
+
+
+def test_enospc_mid_write_atomicity_for_cold_warm_and_sync_shared_references(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    preview, plugin, shared_skills = _make_synthetic_marketplace_sources(tmp_path / "src")
+    monkeypatch.setattr(BUILDER, "PREVIEW", preview)
+    monkeypatch.setattr(BUILDER, "PLUGIN", plugin)
+
+    real_write = os.write
+
+    # 1. Cold build ENOSPC when `out` does not exist: `out` stays absent, zero leftover stage dirs.
+    cold_out = tmp_path / "workspace" / "cold_out"
+    calls = 0
+
+    def fail_on_third_write(fd: int, data: bytes) -> int:
+        nonlocal calls
+        calls += 1
+        if calls >= 3:
+            raise OSError(errno.ENOSPC, "Simulated ENOSPC during cold stage")
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "write", fail_on_third_write)
+    with pytest.raises(OSError) as exc_info:
+        BUILDER.build(cold_out)
+    assert exc_info.value.errno == errno.ENOSPC
+    assert not cold_out.exists()
+    assert list(cold_out.parent.iterdir()) == []
+
+    # Recover once disk space returns.
+    monkeypatch.setattr(os, "write", real_write)
+    BUILDER.build(cold_out)
+    baseline_snap = _snapshot_tree(cold_out)
+
+    # 2. Warm build ENOSPC mid-update: `.neatlogs-preview` intact, target file NOT truncated, zero `.neatlogs-tmp-*`.
+    guide_src = shared_skills / "linked-skill" / "references" / "guide.md"
+    guide_dst = cold_out / "neatlogs" / "skills" / "linked-skill" / "references" / "guide.md"
+    original_guide_bytes = guide_dst.read_bytes()
+    assert len(original_guide_bytes) > 0
+    guide_src.write_text("New content that hits ENOSPC mid-write\n" * 20, encoding="utf-8")
+
+    def fail_immediately(fd: int, data: bytes) -> int:
+        raise OSError(errno.ENOSPC, "Simulated ENOSPC during warm file replace")
+
+    monkeypatch.setattr(os, "write", fail_immediately)
+    with pytest.raises(OSError) as warm_exc:
+        BUILDER.build(cold_out)
+    assert warm_exc.value.errno == errno.ENOSPC
+    assert (cold_out / ".neatlogs-preview").is_file()
+    assert guide_dst.read_bytes() == original_guide_bytes
+    assert not [p for p in cold_out.rglob(".neatlogs-tmp-*")]
+    assert _snapshot_tree(cold_out) == baseline_snap
+
+    # Warm build succeeds atomically once space recovers (never bricked!).
+    monkeypatch.setattr(os, "write", real_write)
+    BUILDER.build(cold_out)
+    assert guide_dst.read_bytes() == guide_src.read_bytes()
+
+    # 3. sync-shared-references ENOSPC mid-write: never zero-truncates existing reference files!
+    sync_root = tmp_path / "sync_repo"
+    _make_shared_sync_repo(sync_root)
+    count, errors = SYNCER.sync_shared_references(sync_root, check=False)
+    assert errors == [] and count == 18
+
+    target_ref = (
+        sync_root / "skills" / "neatlogs-py" / "references" / "phase-0-repo-scan.md"
+    )
+    prior_ref_bytes = target_ref.read_bytes()
+    assert len(prior_ref_bytes) > 0
+
+    (sync_root / "shared" / "phase-0-repo-scan.md").write_text(
+        "# Updated canonical phase-0 content\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(os, "write", fail_immediately)
+    with pytest.raises(OSError) as sync_exc:
+        SYNCER.sync_shared_references(sync_root, check=False)
+    assert sync_exc.value.errno == errno.ENOSPC
+    assert target_ref.read_bytes() == prior_ref_bytes
+    assert not list((sync_root / "skills" / "neatlogs-py" / "references").glob(".neatlogs-sync-tmp-*"))
+
+    monkeypatch.setattr(os, "write", real_write)
+    count2, errors2 = SYNCER.sync_shared_references(sync_root, check=False)
+    assert errors2 == [] and count2 == 18
+    assert target_ref.read_bytes() == (sync_root / "shared" / "phase-0-repo-scan.md").read_bytes()
+
+
+def test_sync_shared_references_zero_mtime_churn_and_readonly_directory_behavior(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _make_shared_sync_repo(tmp_path)
+    count, errors = SYNCER.sync_shared_references(tmp_path, check=False)
+    assert errors == []
+    assert count == len(SYNCER.REQUIRED_SHARED_FILES) * len(SYNCER.CONSUMING_SKILLS)
+
+    tracked_paths = [tmp_path / "shared" / "manifest.json"] + [
+        tmp_path / "skills" / skill / "references" / fname
+        for skill in SYNCER.CONSUMING_SKILLS
+        for fname in SYNCER.REQUIRED_SHARED_FILES
+    ]
+    before_stats = {
+        p: (os.lstat(p).st_mtime_ns, os.lstat(p).st_ino) for p in tracked_paths
+    }
+
+    # Clean write-mode re-run must do 0 writes and cause 0 mtime/inode churn.
+    writes: list[int] = []
+    real_write = os.write
+    monkeypatch.setattr(
+        os, "write", lambda fd, data: (writes.append(fd), real_write(fd, data))[1]
+    )
+    count_clean, errors_clean = SYNCER.sync_shared_references(tmp_path, check=False)
+    assert errors_clean == [] and count_clean == count
+    assert writes == []
+    after_stats = {
+        p: (os.lstat(p).st_mtime_ns, os.lstat(p).st_ino) for p in tracked_paths
+    }
+    assert after_stats == before_stats
+    monkeypatch.setattr(os, "write", real_write)
+
+    # Read-only synced files (0o444) inside read-only synced directories (0o555):
+    # both check=True and check=False succeed cleanly when already in sync!
+    ro_dirs = [tmp_path / "shared"] + [
+        tmp_path / "skills" / skill / "references" for skill in SYNCER.CONSUMING_SKILLS
+    ]
+    try:
+        for p in tracked_paths:
+            os.chmod(p, 0o444)
+        for d in ro_dirs:
+            os.chmod(d, 0o555)
+
+        ro_check_count, ro_check_errors = SYNCER.sync_shared_references(tmp_path, check=True)
+        assert ro_check_errors == [] and ro_check_count == count
+
+        ro_write_count, ro_write_errors = SYNCER.sync_shared_references(tmp_path, check=False)
+        assert ro_write_errors == [] and ro_write_count == count
+
+        # Unlock `shared/` only to introduce canonical drift while keeping skill `references/` 0o555.
+        os.chmod(tmp_path / "shared", 0o755)
+        os.chmod(tmp_path / "shared" / "phase-0-repo-scan.md", 0o644)
+        (tmp_path / "shared" / "phase-0-repo-scan.md").write_text(
+            "# Canonical drift while references dir is read-only\n", encoding="utf-8"
+        )
+
+        _, drift_errors = SYNCER.sync_shared_references(tmp_path, check=True)
+        assert len(drift_errors) == len(SYNCER.CONSUMING_SKILLS)
+
+        with pytest.raises(PermissionError):
+            SYNCER.sync_shared_references(tmp_path, check=False)
+
+        # Unlock `references/` dirs (0o755) while keeping synced files 0o444: atomic os.replace repairs 0o444 files!
+        for d in ro_dirs:
+            os.chmod(d, 0o755)
+        repaired_count, repaired_errors = SYNCER.sync_shared_references(tmp_path, check=False)
+        assert repaired_errors == [] and repaired_count == count
+    finally:
+        for d in ro_dirs:
+            if d.exists():
+                os.chmod(d, 0o755)
+        for p in tracked_paths:
+            if p.exists():
+                os.chmod(p, 0o644)
+
+
+def test_cli_fast_paths_skip_argparse_and_preserve_help_and_error_parity(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. build-preview-marketplace CLI parity & lazy argparse/shutil avoidance
+    cli_preview_src, cli_plugin_src, _ = _make_synthetic_marketplace_sources(
+        tmp_path / "cli_src"
+    )
+    monkeypatch.setattr(BUILDER, "PREVIEW", cli_preview_src)
+    monkeypatch.setattr(BUILDER, "PLUGIN", cli_plugin_src)
+
+    out_dir = tmp_path / "cli_preview"
+    assert BUILDER.main(["--out", str(out_dir)]) == 0
+    printed = capsys.readouterr().out.strip()
+    assert Path(printed) == out_dir.resolve()
+    assert (out_dir / ".neatlogs-preview").is_file()
+
+    assert BUILDER.main([f"--out={out_dir}"]) == 0
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit) as help_exc:
+        BUILDER.main(["--help"])
+    assert help_exc.value.code == 0
+    assert "--out" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit) as bad_exc:
+        BUILDER.main(["--out", "--help"])
+    assert bad_exc.value.code == 2
+    capsys.readouterr()
+
+    probe_build = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import importlib.util, sys; from pathlib import Path; "
+                f"s = importlib.util.spec_from_file_location('m', {str(ROOT / 'scripts/build-preview-marketplace.py')!r}); "
+                "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+                f"m.PREVIEW = Path({str(cli_preview_src)!r}); m.PLUGIN = Path({str(cli_plugin_src)!r}); "
+                f"m.main(['--out', {str(out_dir)!r}]); "
+                "assert 'argparse' not in sys.modules and 'shutil' not in sys.modules"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert probe_build.returncode == 0
+
+    # 2. sync-shared-references CLI parity & lazy argparse/shutil avoidance
+    sync_repo = tmp_path / "cli_sync_repo"
+    _make_shared_sync_repo(sync_repo)
+    assert SYNCER.main(["--root", str(sync_repo)]) == 0
+    assert "Synced 18 shared reference copies across 6 skills" in capsys.readouterr().out
+
+    assert SYNCER.main(["--root", str(sync_repo), "--check"]) == 0
+    assert "Verified 18 synced shared reference copies across 6 skills" in capsys.readouterr().out
+
+    (sync_repo / "skills" / "neatlogs-py" / "references" / "phase-0-repo-scan.md").write_text(
+        "drifted\n", encoding="utf-8"
+    )
+    assert SYNCER.main(["--root", str(sync_repo), "--check"]) == 1
+    assert "ERROR:" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as sync_help_exc:
+        SYNCER.main(["--help"])
+    assert sync_help_exc.value.code == 0
+    assert "--check" in capsys.readouterr().out
+
+    probe_sync = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import importlib.util, sys; "
+                f"s = importlib.util.spec_from_file_location('s', {str(ROOT / 'scripts/sync-shared-references.py')!r}); "
+                "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+                "assert m.main(['--check']) == 0; "
+                "assert 'argparse' not in sys.modules and 'shutil' not in sys.modules"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert probe_sync.returncode == 0
+
+
+def test_eloop_shared_discovery_manifest_dir_rejection_and_interior_subdir_cycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. ELOOP symlink inside shared/ must not crash discover_shared_files, and a directory
+    # at shared/manifest.json must fail --check mode.
+    sync_repo = tmp_path / "sync_edge"
+    _make_shared_sync_repo(sync_repo)
+    assert SYNCER.sync_shared_references(sync_repo, check=False)[1] == []
+
+    (sync_repo / "shared" / "loop.md").symlink_to("loop.md")
+    (sync_repo / "shared" / "manifest.json").unlink()
+    (sync_repo / "shared" / "manifest.json").mkdir()
+    _, check_errors = SYNCER.sync_shared_references(sync_repo, check=True)
+    assert any("shared/manifest.json" in err for err in check_errors), check_errors
+
+    # 2. Interior real-subdirectory symlink cycle in preview plugin source fails closed.
+    src_plugin = tmp_path / "plugin_src"
+    src_preview = tmp_path / "preview_src"
+    (src_plugin / "skills" / "setup" / "nested").mkdir(parents=True)
+    (src_plugin / "skills" / "setup" / "SKILL.md").write_text("# Setup\n", encoding="utf-8")
+    (src_plugin / "skills" / "setup" / "nested" / "cycle").symlink_to("../../setup")
+    for rel in (".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"):
+        p = src_preview / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('{"plugins":[{"source":"./neatlogs"}]}\n', encoding="utf-8")
+
+    monkeypatch.setattr(BUILDER, "PLUGIN", src_plugin)
+    monkeypatch.setattr(BUILDER, "PREVIEW", src_preview)
+    with pytest.raises(SystemExit, match="symlink cycle in preview source"):
+        BUILDER.build(tmp_path / "out_cold_cycle")
+
+    # Warm rebuild also detects interior real-subdirectory cycle added after initial build.
+    (src_plugin / "skills" / "setup" / "nested" / "cycle").unlink()
+    warm_out = tmp_path / "out_warm_cycle"
+    BUILDER.build(warm_out)
+    (src_plugin / "skills" / "setup" / "nested" / "cycle").symlink_to("../../setup")
+    with pytest.raises(SystemExit, match="symlink cycle in preview source"):
+        BUILDER.build(warm_out)
+
+
+def test_warm_preview_rebuild_detects_same_size_same_mtime_edits_on_coarse_or_recent_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src_plugin = tmp_path / "coarse_plugin_src"
+    src_preview = tmp_path / "coarse_preview_src"
+    skill_md = src_plugin / "skills" / "setup" / "SKILL.md"
+    skill_md.parent.mkdir(parents=True)
+    skill_md.write_text("# Version A\n", encoding="utf-8")
+    for rel in (".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"):
+        p = src_preview / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('{"plugins":[{"source":"./neatlogs"}]}\n', encoding="utf-8")
+
+    monkeypatch.setattr(BUILDER, "PLUGIN", src_plugin)
+    monkeypatch.setattr(BUILDER, "PREVIEW", src_preview)
+
+    out_dir = tmp_path / "coarse_out"
+    # Case 1: whole-second coarse mtime (sub-second ns == 0) in the past with same byte length.
+    coarse_ns = 1_700_000_000 * 1_000_000_000
+    os.utime(skill_md, ns=(coarse_ns, coarse_ns))
+    BUILDER.build(out_dir)
+    dst_md = out_dir / "neatlogs" / "skills" / "setup" / "SKILL.md"
+    assert dst_md.read_text(encoding="utf-8") == "# Version A\n"
+
+    skill_md.write_text("# Version B\n", encoding="utf-8")
+    os.utime(skill_md, ns=(coarse_ns, coarse_ns))
+    assert os.stat(skill_md).st_mtime_ns == os.stat(dst_md).st_mtime_ns
+    assert os.stat(skill_md).st_size == os.stat(dst_md).st_size
+    BUILDER.build(out_dir)
+    assert dst_md.read_text(encoding="utf-8") == "# Version B\n"
+
+    # Case 2: sub-second mtime within 1s of current wall clock with same byte length.
+    import time
+
+    recent_ns = time.time_ns() - 50_000_000 + 123  # non-zero sub-second ns, <1s old
+    os.utime(skill_md, ns=(recent_ns, recent_ns))
+    BUILDER.build(out_dir)
+    skill_md.write_text("# Version C\n", encoding="utf-8")
+    os.utime(skill_md, ns=(recent_ns, recent_ns))
+    BUILDER.build(out_dir)
+    assert dst_md.read_text(encoding="utf-8") == "# Version C\n"
+
+
+def test_cold_clonefile_bulk_donor_permissions_evals_cycles_and_exdev_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    preview = tmp_path / "preview"
+    for rel in (".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"):
+        p = preview / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('{"plugins":[{"source":"./neatlogs"}]}\n', encoding="utf-8")
+
+    donor_skills = tmp_path / "donor_skills"
+    donor_skills.mkdir()
+    # Extra siblings inside donor_parent that must NOT appear in staged output.
+    (donor_skills / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1")
+    unlinked_dir = donor_skills / "unlinked-extra-skill"
+    unlinked_dir.mkdir()
+    (unlinked_dir / "SKILL.md").write_text("# Unlinked\n", encoding="utf-8")
+
+    plugin = tmp_path / "plugins" / "neatlogs"
+    (plugin / "skills").mkdir(parents=True)
+    (plugin / "plugin.json").write_text('{"name":"neatlogs"}\n', encoding="utf-8")
+
+    # 10 pure symlinked donor skills (>= 8 triggers 1-syscall bulk donor-parent clonefile)
+    # with diverse file modes: 0o755, 0o640, 0o664, 0o644.
+    modes = (0o755, 0o640, 0o664, 0o644)
+    for idx in range(10):
+        sname = f"donor-skill-{idx:02d}"
+        sdir = donor_skills / sname
+        (sdir / "references").mkdir(parents=True)
+        md = sdir / "SKILL.md"
+        md.write_text(f"# {sname}\n", encoding="utf-8")
+        os.chmod(md, 0o644)
+        payload_file = sdir / "references" / "asset.sh"
+        payload_file.write_text(f"#!/bin/sh\necho {idx}\n", encoding="utf-8")
+        os.chmod(payload_file, modes[idx % len(modes)])
+        os.symlink(sdir, plugin / "skills" / sname)
+
+    # Inline pure skill + inline impure skill (contains evals + interior file symlink).
+    inline_pure = plugin / "skills" / "setup"
+    inline_pure.mkdir()
+    (inline_pure / "SKILL.md").write_text("# Setup\n", encoding="utf-8")
+
+    ext_target = tmp_path / "shared-note.md"
+    ext_target.write_text("Shared note\n", encoding="utf-8")
+    os.chmod(ext_target, 0o640)
+
+    inline_impure = plugin / "skills" / "verify"
+    (inline_impure / "evals").mkdir(parents=True)
+    (inline_impure / "evals" / "case.md").write_text("exclude me\n", encoding="utf-8")
+    (inline_impure / "SKILL.md").write_text("# Verify\n", encoding="utf-8")
+    os.symlink(ext_target, inline_impure / "note.md")
+
+    monkeypatch.setattr(BUILDER, "PREVIEW", preview)
+    monkeypatch.setattr(BUILDER, "PLUGIN", plugin)
+
+    # 1. Cold build using native clonefile (on darwin) vs pure stream fallback.
+    clone_calls: list[tuple[str, str]] = []
+    real_clone_syscall = BUILDER._clonefile_syscall
+
+    def recording_clone(src: str, dst: str, flags: int = BUILDER.CLONE_NOFOLLOW) -> None:
+        clone_calls.append((src, dst))
+        real_clone_syscall(src, dst, flags)
+
+    monkeypatch.setattr(BUILDER, "_clonefile_syscall", recording_clone)
+    out_cloned = tmp_path / "out_cloned"
+    BUILDER.build(out_cloned)
+
+    if BUILDER._DARWIN_CLONEFILE is not None:
+        # Donor parent cloned in 1 single bulk call rather than 10 per-skill calls.
+        assert any(
+            os.path.realpath(src) == os.path.realpath(donor_skills)
+            for src, _ in clone_calls
+        ), clone_calls
+
+    monkeypatch.setattr(BUILDER, "_DARWIN_CLONEFILE", None)
+    out_stream = tmp_path / "out_stream"
+    BUILDER.build(out_stream)
+    monkeypatch.undo()
+
+    monkeypatch.setattr(BUILDER, "PREVIEW", preview)
+    monkeypatch.setattr(BUILDER, "PLUGIN", plugin)
+
+    assert _snapshot_tree(out_cloned) == _snapshot_tree(out_stream)
+    assert not (out_cloned / "neatlogs" / "skills" / ".DS_Store").exists()
+    assert not (out_cloned / "neatlogs" / "skills" / "unlinked-extra-skill").exists()
+    assert not (out_cloned / "neatlogs" / "skills" / "verify" / "evals").exists()
+    for idx in range(10):
+        asset = (
+            out_cloned
+            / "neatlogs"
+            / "skills"
+            / f"donor-skill-{idx:02d}"
+            / "references"
+            / "asset.sh"
+        )
+        assert stat.S_IMODE(os.lstat(asset).st_mode) == modes[idx % len(modes)]
+
+    # 2. Direct _is_pure_cloneable_subtree validator checks: evals, symlink, cycle, FIFO.
+    pure_dir = donor_skills / "donor-skill-00"
+    pst = os.lstat(pure_dir)
+    assert (
+        BUILDER._is_pure_cloneable_subtree(
+            str(pure_dir), frozenset({(pst.st_dev, pst.st_ino)}), 0o755
+        )
+        is True
+    )
+    assert (
+        BUILDER._is_pure_cloneable_subtree(str(inline_impure), frozenset(), 0o755)
+        is False
+    )
+    sub_st = os.lstat(pure_dir / "references")
+    with pytest.raises(SystemExit, match="symlink cycle in preview source"):
+        BUILDER._is_pure_cloneable_subtree(
+            str(pure_dir), frozenset({(sub_st.st_dev, sub_st.st_ino)}), 0o755
+        )
+    if hasattr(os, "mkfifo"):
+        fifo_dir = tmp_path / "fifo_pure_check"
+        fifo_dir.mkdir()
+        os.mkfifo(fifo_dir / "bad.fifo")
+        with pytest.raises(
+            SystemExit, match="unsupported non-regular entry in preview source"
+        ):
+            BUILDER._is_pure_cloneable_subtree(str(fifo_dir), frozenset(), 0o755)
+
+    # 3. EXDEV cross-device fallback (including partial destination cleanup) matches byte-for-byte.
+    def simulated_exdev_clone(
+        src: str, dst: str, flags: int = BUILDER.CLONE_NOFOLLOW
+    ) -> None:
+        if os.path.isdir(src):
+            os.mkdir(dst, 0o755)
+            (Path(dst) / "partial.tmp").write_text("partial", encoding="utf-8")
+        else:
+            Path(dst).write_text("partial", encoding="utf-8")
+        raise OSError(errno.EXDEV, "Cross-device link", src, None, dst)
+
+    monkeypatch.setattr(BUILDER, "_clonefile_syscall", simulated_exdev_clone)
+    out_exdev = tmp_path / "out_exdev"
+    BUILDER.build(out_exdev)
+    assert _snapshot_tree(out_exdev) == _snapshot_tree(out_stream)
+
+
+def test_sync_shared_references_size_drift_zero_read_and_missing_clonefile_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    _make_shared_sync_repo(tmp_path)
+    # Sync missing copies from scratch (exercises APFS clonefile fast path on darwin).
+    t0 = time.perf_counter()
+    count, errors = SYNCER.sync_shared_references(tmp_path, check=False)
+    elapsed_create_ms = (time.perf_counter() - t0) * 1000.0
+    assert errors == []
+    assert count == len(SYNCER.REQUIRED_SHARED_FILES) * len(SYNCER.CONSUMING_SKILLS)
+    assert elapsed_create_ms < 200.0
+
+    for skill in SYNCER.CONSUMING_SKILLS:
+        for fname in SYNCER.REQUIRED_SHARED_FILES:
+            dest = tmp_path / "skills" / skill / "references" / fname
+            src = tmp_path / "shared" / fname
+            assert dest.read_bytes() == src.read_bytes()
+            assert stat.S_IMODE(os.lstat(dest).st_mode) == 0o644
+
+    # Introduce size drift on all copies and verify --check rejects via size check with 0 os.open / 0 os.read calls on drifted copies.
+    drifted_paths: set[str] = set()
+    for skill in SYNCER.CONSUMING_SKILLS:
+        for fname in SYNCER.REQUIRED_SHARED_FILES:
+            dest = tmp_path / "skills" / skill / "references" / fname
+            dest.write_bytes(dest.read_bytes() + b"\nextra line\n")
+            drifted_paths.add(os.fspath(dest))
+
+    drifted_fds: set[int] = set()
+    drifted_opens: list[str] = []
+    drifted_reads: list[int] = []
+    real_open = os.open
+    real_read = os.read
+    real_close = os.close
+
+    def tracking_open(path, flags, mode=0o777):
+        fd = real_open(path, flags, mode)
+        p_str = os.fspath(path)
+        if p_str in drifted_paths:
+            drifted_opens.append(p_str)
+            drifted_fds.add(fd)
+        else:
+            drifted_fds.discard(fd)
+        return fd
+
+    def tracking_read(fd: int, n: int) -> bytes:
+        if fd in drifted_fds:
+            drifted_reads.append(fd)
+        return real_read(fd, n)
+
+    def tracking_close(fd: int) -> None:
+        drifted_fds.discard(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(os, "open", tracking_open)
+    monkeypatch.setattr(os, "read", tracking_read)
+    monkeypatch.setattr(os, "close", tracking_close)
+
+    t1 = time.perf_counter()
+    _, drift_errors = SYNCER.sync_shared_references(tmp_path, check=True)
+    elapsed_drift_ms = (time.perf_counter() - t1) * 1000.0
+    assert len(drift_errors) == len(drifted_paths)
+    assert drifted_opens == []
+    assert drifted_reads == []
+    assert elapsed_drift_ms < 200.0

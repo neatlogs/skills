@@ -31,6 +31,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: "pip"
+          cache-dependency-path: requirements-ci.txt
 
       - name: Plan the daily release
         id: plan
@@ -39,6 +41,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          cp scripts/package-skills.py "$RUNNER_TEMP/package-skills.py"
           python scripts/release/weekly.py --apply > "$RUNNER_TEMP/release-plan.json"
           cat "$RUNNER_TEMP/release-plan.json"
           action=$(jq -r .action "$RUNNER_TEMP/release-plan.json")
@@ -117,40 +120,21 @@ jobs:
           fi
           git push origin "refs/tags/${tag}"
 
-      - name: Package skills
-        if: steps.plan.outputs.action == 'publish'
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Only the public skills in skills/. Preview skills live in plugins/neatlogs/skills.
-          python scripts/validate-skills.py --list-standalone > "$RUNNER_TEMP/standalone-skills.txt"
-          test -s "$RUNNER_TEMP/standalone-skills.txt"
-          cd skills
-          while read -r skill_id; do
-            zip -qr "${skill_id}.zip" "${skill_id}/"
-            unzip -tq "${skill_id}.zip"
-          done < "$RUNNER_TEMP/standalone-skills.txt"
-
-      - name: Generate skill-menu.json
+      - name: Package skills and generate skill-menu.json
         if: steps.plan.outputs.action == 'publish'
         shell: bash
         env:
           SKILLS_VERSION: ${{ steps.plan.outputs.version }}
         run: |
           set -euo pipefail
-          cd skills
-          base="https://github.com/neatlogs/skills/releases/latest/download"
-          entries=""
-          while read -r skill_id; do
-            dir="${skill_id}/"
-            name=$(grep -m1 '^description:' "${dir}SKILL.md" | sed 's/^description:[[:space:]]*//' | tr -d '"' | cut -c1-80)
-            [[ -n "$name" ]] || name="$skill_id"
-            name=$(printf '%s' "$name" | sed 's/\\/\\\\/g; s/"/\\"/g')
-            [[ -z "$entries" ]] || entries="${entries},"
-            entries="${entries}{\"id\":\"${skill_id}\",\"name\":\"${name}\",\"downloadUrl\":\"${base}/${skill_id}.zip\"}"
-          done < "$RUNNER_TEMP/standalone-skills.txt"
-          printf '{"version":"%s","categories":{"setup":[%s]}}' "$SKILLS_VERSION" "$entries" > skill-menu.json
-          python3 -m json.tool skill-menu.json >/dev/null
+          # Only the public skills in skills/. Preview skills live in plugins/neatlogs/skills.
+          if [[ -f scripts/package-skills.py ]]; then
+            python scripts/validate-skills.py --list-standalone > "$RUNNER_TEMP/standalone-skills.txt"
+            test -s "$RUNNER_TEMP/standalone-skills.txt"
+            python scripts/package-skills.py --skills-dir skills --skills-file "$RUNNER_TEMP/standalone-skills.txt" --out-dir skills --menu-out skills/skill-menu.json --version "$SKILLS_VERSION" --jobs 4
+          else
+            python "$RUNNER_TEMP/package-skills.py" --skills-dir skills --out-dir skills --menu-out skills/skill-menu.json --version "$SKILLS_VERSION" --jobs 4
+          fi
 
       - name: Create the GitHub Release
         if: steps.plan.outputs.action == 'publish'

@@ -111,6 +111,13 @@
     "attributes": {
       "type": "object",
       "description": "Non-canonical source attributes retained for compatibility and debugging. They never override canonical fields.",
+      "properties": {
+        "neatlogs.session.name": {
+          "type": "string",
+          "maxLength": 255,
+          "description": "Optional human-readable, PII-safe session title (<= 255 characters). Never default to raw user prompts."
+        }
+      },
       "additionalProperties": {
         "$ref": "#/$defs/jsonValue"
       }
@@ -1855,7 +1862,7 @@
     }
   },
   "x-neatlogs-policy": {
-    "contract_version": "2.1.0",
+    "contract_version": "2.2.0",
     "attribute_prefix": "neatlogs.v2",
     "conflict_precedence": [
       "native-v2",
@@ -1904,6 +1911,8 @@
         "patterns": [
           "neatlogs.span.kind",
           "neatlogs.workflow.*",
+          "neatlogs.session.*",
+          "neatlogs.end_user.*",
           "neatlogs.agent.*",
           "neatlogs.llm.*",
           "neatlogs.tool.*",

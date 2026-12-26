@@ -106,7 +106,7 @@
     {
       "name": "neatlogs-public-api-cli",
       "source": ".",
-      "description": "Use the NeatLogs Public API and neatlogs-cli to read project-scoped traces and other supported cloud resources safely.",
+      "description": "Compatibility quickstart and forwarding stub for NeatLogs Public API and neatlogs-cli@0.4.0 reads; directs users to neatlogs-cli for the full modular reference.",
       "version": "1.2.13",
       "category": "observability",
       "keywords": [
@@ -114,6 +114,117 @@
         "public-api",
         "cli",
         "traces",
+        "observability"
+      ],
+      "author": {
+        "name": "NeatLogs",
+        "email": "neatlogs-support@neatlogs.com"
+      },
+      "homepage": "https://neatlogs.com",
+      "repository": "https://github.com/neatlogs/skills",
+      "license": "MIT"
+    },
+    {
+      "name": "neatlogs-cli",
+      "source": ".",
+      "description": "Modular neatlogs-cli@0.4.0 hub for inspecting NeatLogs traces, sessions, fixes, findings, incidents, detections, analytics, alerts, prompts, datasets, evals, and agent guides across all 15 AI archetypes.",
+      "version": "1.2.13",
+      "category": "observability",
+      "keywords": [
+        "neatlogs",
+        "cli",
+        "public-api",
+        "traces",
+        "sessions",
+        "analytics",
+        "observability"
+      ],
+      "author": {
+        "name": "NeatLogs",
+        "email": "neatlogs-support@neatlogs.com"
+      },
+      "homepage": "https://neatlogs.com",
+      "repository": "https://github.com/neatlogs/skills",
+      "license": "MIT"
+    },
+    {
+      "name": "neatlogs-telemetry-audit",
+      "source": ".",
+      "description": "Audit already-instrumented codebases and live neatlogs-cli@0.4.0 traces and sessions against the 6-level semantic naming contract and 4-case readability gate.",
+      "version": "1.2.13",
+      "category": "observability",
+      "keywords": [
+        "neatlogs",
+        "audit",
+        "telemetry",
+        "naming",
+        "observability",
+        "cli"
+      ],
+      "author": {
+        "name": "NeatLogs",
+        "email": "neatlogs-support@neatlogs.com"
+      },
+      "homepage": "https://neatlogs.com",
+      "repository": "https://github.com/neatlogs/skills",
+      "license": "MIT"
+    },
+    {
+      "name": "neatlogs-incident-triage",
+      "source": ".",
+      "description": "Triage AI incidents, fixes, findings, alert fires, and failing traces using neatlogs-cli@0.4.0 commands and hosted MCP triage tools with evidence-first root-cause analysis.",
+      "version": "1.2.13",
+      "category": "observability",
+      "keywords": [
+        "neatlogs",
+        "incidents",
+        "triage",
+        "debugging",
+        "traces",
+        "observability"
+      ],
+      "author": {
+        "name": "NeatLogs",
+        "email": "neatlogs-support@neatlogs.com"
+      },
+      "homepage": "https://neatlogs.com",
+      "repository": "https://github.com/neatlogs/skills",
+      "license": "MIT"
+    },
+    {
+      "name": "neatlogs-detection-engineering",
+      "source": ".",
+      "description": "Author, validate, backtest, calibrate, and wire alerts for NeatLogs detections using neatlogs-cli@0.4.0 detection and alert dry-run workflows.",
+      "version": "1.2.13",
+      "category": "observability",
+      "keywords": [
+        "neatlogs",
+        "detections",
+        "alerts",
+        "calibration",
+        "observability",
+        "cli"
+      ],
+      "author": {
+        "name": "NeatLogs",
+        "email": "neatlogs-support@neatlogs.com"
+      },
+      "homepage": "https://neatlogs.com",
+      "repository": "https://github.com/neatlogs/skills",
+      "license": "MIT"
+    },
+    {
+      "name": "neatlogs-coding-harnesses",
+      "source": ".",
+      "description": "Set up and verify NeatLogs tracing for @neatlogs/claude-code, @neatlogs/codex, and the OpenCode plugin with strict privacy-safe non-prompt session naming.",
+      "version": "1.2.13",
+      "category": "observability",
+      "keywords": [
+        "neatlogs",
+        "claude-code",
+        "codex",
+        "opencode",
+        "coding-harness",
         "observability"
       ],
       "author": {

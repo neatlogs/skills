@@ -23,6 +23,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements-ci.txt
 
       - name: Install validation dependencies
         run: python -m pip install -r requirements-ci.txt
@@ -36,11 +38,4 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          artifact_dir="$RUNNER_TEMP/neatlogs-skills"
-          mkdir -p "$artifact_dir"
-          for manifest in skills/*/SKILL.md; do
-            skill_dir=$(dirname "$manifest")
-            skill_id=$(basename "$skill_dir")
-            (cd skills && zip -qr "$artifact_dir/$skill_id.zip" "$skill_id")
-            unzip -tq "$artifact_dir/$skill_id.zip"
-          done
+          python scripts/package-skills.py --skills-dir skills --out-dir "$RUNNER_TEMP/neatlogs-skills" --jobs 4

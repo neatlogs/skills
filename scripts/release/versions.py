@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 VERSION_GROUPS: dict[str, dict[str, tuple[str, ...]]] = {
@@ -23,8 +24,9 @@ VERSION_GROUPS: dict[str, dict[str, tuple[str, ...]]] = {
 }
 
 
-def _read(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8"))
+def _read(path: Path | str) -> dict:
+    with open(path, "rb") as fh:
+        return json.loads(fh.read())
 
 
 def _values(data: object, keys: tuple[str, ...]) -> list[object]:
@@ -36,11 +38,19 @@ def _values(data: object, keys: tuple[str, ...]) -> list[object]:
     return _values(data.get(key) if isinstance(data, dict) else None, rest)
 
 
-def group_versions(root: Path, group: str) -> list[tuple[str, object]]:
+def group_versions(
+    root: Path,
+    group: str,
+    payloads: dict[str, dict] | None = None,
+) -> list[tuple[str, object]]:
     """Every (file, version) in the group, one entry per versioned value."""
     found: list[tuple[str, object]] = []
+    root_str = os.fspath(root)
     for relative, keys in VERSION_GROUPS[group].items():
-        for value in _values(_read(root / relative), keys):
+        data = _read(os.path.join(root_str, relative))
+        if payloads is not None:
+            payloads[relative] = data
+        for value in _values(data, keys):
             found.append((relative, value))
     return found
 
@@ -56,9 +66,14 @@ def _assign(data: object, keys: tuple[str, ...], version: str) -> None:
         data[key] = version
 
 
-def set_group_version(root: Path, group: str, version: str) -> None:
+def set_group_version(
+    root: Path,
+    group: str,
+    version: str,
+    payloads: dict[str, dict] | None = None,
+) -> None:
     for relative, keys in VERSION_GROUPS[group].items():
         path = root / relative
-        data = _read(path)
+        data = payloads[relative] if payloads is not None and relative in payloads else _read(path)
         _assign(data, keys, version)
         path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

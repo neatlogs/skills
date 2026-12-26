@@ -1,18 +1,20 @@
 # Sessions & End-Users
 
-Lineage is modeled with `parent_session_id`. Application-specific session data is
-not hardcoded into SDK parameters: pass any JSON-compatible keys through
-`session_custom_fields={...}`. The SDK stores that object as
-`neatlogs.session.custom_fields` on the root span. For example:
+Bind request-scoped session and end-user identity with `neatlogs.identify(...)`
+using an immutable opaque `session_id` (reused across every turn of the
+conversation). To attach an optional human-readable, PII-safe session title
+(`<= 255` characters; never default to a raw user prompt), set
+`neatlogs.session.name` on the root span:
 
 ```python
 with neatlogs.identify(
-    session_id="child_123",
-    parent_session_id="parent_456",
-    session_custom_fields={"feature_name": "chat", "entry_point": "slack", "tenant": "acme"},
+    session_id="conv_123",
     end_user_id="u_456",
+    end_user_metadata={"plan": "pro"},
 ):
-    run_turn()
+    with neatlogs.trace("Billing inquiry · Turn 1", kind="WORKFLOW") as root:
+        root.set_attribute("neatlogs.session.name", "Billing inquiry #4821")
+        run_turn()
 ```
 
 
