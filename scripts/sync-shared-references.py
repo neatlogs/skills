@@ -12,8 +12,10 @@ Usage:
 
 from __future__ import annotations
 
-import argparse
+import errno
 import json
+import os
+import stat
 import sys
 from pathlib import Path
 
@@ -34,28 +36,178 @@ CONSUMING_SKILLS = (
 )
 MAX_SHARED_BYTES = 4500
 
+_HAS_O_NOFOLLOW = hasattr(os, "O_NOFOLLOW")
+_OPEN_REGULAR_READ_FLAGS = (
+    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+)
+_STATE_MATCH = 0
+_STATE_MISSING = 1
+_STATE_SYMLINK = 2
+_STATE_DRIFTED = 3
+
 
 def discover_shared_files(shared_dir: Path) -> list[Path]:
-    if not shared_dir.is_dir():
+    try:
+        scandir_it = os.scandir(shared_dir)
+    except (FileNotFoundError, NotADirectoryError):
         return []
-    return sorted(
-        path for path in shared_dir.iterdir() if path.is_file() and path.suffix == ".md"
+    with scandir_it as it:
+        names = sorted(
+            entry.name
+            for entry in it
+            if entry.name.endswith(".md")
+            and entry.is_file()
+            and Path(entry.name).suffix == ".md"
+        )
+    return [shared_dir / name for name in names]
+
+
+def _read_all_fd(fd: int, size_hint: int) -> bytes:
+    read_hint = size_hint + 1 if size_hint >= 0 else 8192
+    buf = os.read(fd, max(read_hint, 1))
+    if not buf or (size_hint > 0 and len(buf) == size_hint):
+        return buf
+    chunks = [buf]
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _atomic_write_bytes(parent_dir: str, name: str, dest_path: str, payload: bytes) -> None:
+    pid = os.getpid()
+    safe_name = name[:180]
+    attempt = 0
+    while True:
+        suffix = f"{pid}-{safe_name}" if attempt == 0 else f"{pid}-{attempt}-{safe_name}"
+        tmp_path = os.path.join(parent_dir, f".neatlogs-sync-tmp-{suffix}")
+        try:
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            break
+        except FileExistsError:
+            attempt += 1
+
+    fd_open = True
+    try:
+        total = len(payload)
+        if total:
+            written = os.write(fd, payload)
+            if written < total:
+                view = memoryview(payload)
+                while written < total:
+                    written += os.write(fd, view[written:])
+        os.close(fd)
+        fd_open = False
+        os.replace(tmp_path, dest_path)
+    except BaseException:
+        if fd_open:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+_SYMLINK_NOFOLLOW_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "ELOOP", None),
+        getattr(errno, "EMLINK", None),
+        getattr(errno, "EFTYPE", None),
     )
+    if code is not None
+)
 
 
-def _read_sync_manifest(manifest_path: Path, errors: list[str]) -> list[str] | None:
-    if manifest_path.is_symlink():
+def _classify_dest_file(dest_path: str, src_bytes: bytes) -> int:
+    src_len = len(src_bytes)
+    if _HAS_O_NOFOLLOW:
+        try:
+            fd = os.open(dest_path, _OPEN_REGULAR_READ_FLAGS)
+        except (FileNotFoundError, NotADirectoryError):
+            return _STATE_MISSING
+        except IsADirectoryError:
+            return _STATE_MISSING
+        except OSError as exc:
+            if exc.errno not in _SYMLINK_NOFOLLOW_ERRNOS:
+                raise
+        else:
+            try:
+                if src_len == 0:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        return _STATE_MISSING
+                buf = os.read(fd, src_len + 1)
+                if len(buf) == src_len and buf == src_bytes:
+                    return _STATE_MATCH
+                if 0 < len(buf) < src_len and src_bytes.startswith(buf):
+                    chunks = [buf]
+                    total = len(buf)
+                    while total <= src_len:
+                        chunk = os.read(fd, (src_len + 1) - total)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        total += len(chunk)
+                    if total == src_len and b"".join(chunks) == src_bytes:
+                        return _STATE_MATCH
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return _STATE_MISSING
+                return _STATE_DRIFTED
+            except IsADirectoryError:
+                return _STATE_MISSING
+            finally:
+                os.close(fd)
+
+    try:
+        st = os.lstat(dest_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return _STATE_MISSING
+    if stat.S_ISLNK(st.st_mode):
+        return _STATE_SYMLINK
+    if not stat.S_ISREG(st.st_mode):
+        return _STATE_MISSING
+    if st.st_size != src_len:
+        return _STATE_DRIFTED
+    fd = os.open(dest_path, os.O_RDONLY)
+    try:
+        data = _read_all_fd(fd, src_len)
+    finally:
+        os.close(fd)
+    return _STATE_MATCH if data == src_bytes else _STATE_DRIFTED
+
+
+def _read_sync_manifest_with_raw(
+    manifest_path: Path, errors: list[str]
+) -> tuple[list[str] | None, str | None]:
+    manifest_str = os.fspath(manifest_path)
+    try:
+        st = os.lstat(manifest_str)
+    except (FileNotFoundError, NotADirectoryError):
+        return None, None
+    if stat.S_ISLNK(st.st_mode):
         errors.append(
             f"shared/{SYNC_MANIFEST_NAME}: sync manifest must not be a symlink"
         )
-        return None
-    if not manifest_path.is_file():
-        return None
+        return None, None
+    if not stat.S_ISREG(st.st_mode):
+        return None, None
     try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        fd = os.open(manifest_str, os.O_RDONLY)
+        try:
+            raw_bytes = _read_all_fd(fd, st.st_size)
+        finally:
+            os.close(fd)
+        raw_text = raw_bytes.decode("utf-8")
+        data = json.loads(raw_text)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         errors.append(f"shared/{SYNC_MANIFEST_NAME}: unreadable: {exc}")
-        return None
+        return None, None
     synced = data.get("synced_files") if isinstance(data, dict) else None
     if not isinstance(synced, list) or not all(
         isinstance(item, str) and Path(item).name == item and item.endswith(".md")
@@ -64,7 +216,12 @@ def _read_sync_manifest(manifest_path: Path, errors: list[str]) -> list[str] | N
         errors.append(
             f"shared/{SYNC_MANIFEST_NAME}: synced_files must be a list of .md filenames"
         )
-        return None
+        return None, None
+    return synced, raw_text
+
+
+def _read_sync_manifest(manifest_path: Path, errors: list[str]) -> list[str] | None:
+    synced, _ = _read_sync_manifest_with_raw(manifest_path, errors)
     return synced
 
 
@@ -86,69 +243,97 @@ def sync_shared_references(root: Path = ROOT, *, check: bool = False) -> tuple[i
     if errors:
         return 0, errors
 
+    shared_dir_str = os.fspath(shared_dir)
+    skills_dir_str = os.fspath(skills_dir)
     manifest_path = shared_dir / SYNC_MANIFEST_NAME
-    previous_synced = _read_sync_manifest(manifest_path, errors)
+    manifest_str = os.fspath(manifest_path)
+    previous_synced, raw_manifest_text = _read_sync_manifest_with_raw(
+        manifest_path, errors
+    )
     current_names = sorted(found_names)
     stale_names = sorted(set(previous_synced or ()) - found_names)
 
     for stale_name in stale_names:
         for skill in CONSUMING_SKILLS:
-            refs_dir = skills_dir / skill / "references"
-            stale_dest = refs_dir / stale_name
-            if not (stale_dest.exists() or stale_dest.is_symlink()):
+            refs_dir_str = os.path.join(skills_dir_str, skill, "references")
+            stale_dest_str = os.path.join(refs_dir_str, stale_name)
+            try:
+                stale_st = os.lstat(stale_dest_str)
+            except (FileNotFoundError, NotADirectoryError):
                 continue
             if check:
                 errors.append(
                     f"skills/{skill}/references/{stale_name}: stale synced file removed from shared/; "
                     "run `python3 -B scripts/sync-shared-references.py`"
                 )
-            elif stale_dest.parent == refs_dir and (
-                stale_dest.is_symlink() or stale_dest.is_file()
-            ):
-                stale_dest.unlink()
+            elif stat.S_ISLNK(stale_st.st_mode) or stat.S_ISREG(stale_st.st_mode):
+                os.unlink(stale_dest_str)
+
+    skill_targets: list[tuple[str, str, bool]] = []
+    for skill in CONSUMING_SKILLS:
+        skill_dir_str = os.path.join(skills_dir_str, skill)
+        skill_targets.append(
+            (
+                skill,
+                os.path.join(skill_dir_str, "references"),
+                os.path.isdir(skill_dir_str),
+            )
+        )
+    ensured_refs_dirs: set[str] = set()
 
     count = 0
     for src in shared_files:
-        if src.is_symlink():
-            errors.append(f"shared/{src.name}: canonical shared file must not be a symlink")
+        src_name = src.name
+        src_str = os.fspath(src)
+        src_lst = os.lstat(src_str)
+        if stat.S_ISLNK(src_lst.st_mode):
+            errors.append(f"shared/{src_name}: canonical shared file must not be a symlink")
             continue
-        src_bytes = src.read_bytes()
+        fd_src = os.open(src_str, os.O_RDONLY)
+        try:
+            src_bytes = _read_all_fd(fd_src, src_lst.st_size)
+        finally:
+            os.close(fd_src)
         if len(src_bytes) > MAX_SHARED_BYTES:
             errors.append(
-                f"shared/{src.name}: size {len(src_bytes)} B exceeds limit {MAX_SHARED_BYTES} B"
+                f"shared/{src_name}: size {len(src_bytes)} B exceeds limit {MAX_SHARED_BYTES} B"
             )
-        for skill in CONSUMING_SKILLS:
-            skill_dir = skills_dir / skill
-            if not skill_dir.is_dir():
+        for skill, refs_dir_str, skill_exists in skill_targets:
+            if not skill_exists:
                 errors.append(f"skills/{skill}: consuming skill directory is missing")
                 continue
-            dest = skill_dir / "references" / src.name
-            if check:
-                if dest.is_symlink():
+            dest_str = os.path.join(refs_dir_str, src_name)
+            state = _classify_dest_file(dest_str, src_bytes)
+            if state == _STATE_MATCH:
+                count += 1
+            elif check:
+                if state == _STATE_SYMLINK:
                     errors.append(
-                        f"skills/{skill}/references/{src.name}: must be a regular file copy, not a symlink"
+                        f"skills/{skill}/references/{src_name}: must be a regular file copy, not a symlink"
                     )
-                elif not dest.is_file():
+                elif state == _STATE_MISSING:
                     errors.append(
-                        f"skills/{skill}/references/{src.name}: missing synced copy of shared/{src.name}"
-                    )
-                elif dest.read_bytes() != src_bytes:
-                    errors.append(
-                        f"skills/{skill}/references/{src.name}: drifted from shared/{src.name}; "
-                        "run `python3 -B scripts/sync-shared-references.py`"
+                        f"skills/{skill}/references/{src_name}: missing synced copy of shared/{src_name}"
                     )
                 else:
-                    count += 1
+                    errors.append(
+                        f"skills/{skill}/references/{src_name}: drifted from shared/{src_name}; "
+                        "run `python3 -B scripts/sync-shared-references.py`"
+                    )
             else:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                if dest.is_symlink():
-                    dest.unlink()
-                dest.write_bytes(src_bytes)
+                if refs_dir_str not in ensured_refs_dirs:
+                    os.makedirs(refs_dir_str, exist_ok=True)
+                    ensured_refs_dirs.add(refs_dir_str)
+                _atomic_write_bytes(refs_dir_str, src_name, dest_str, src_bytes)
                 count += 1
 
     expected_manifest = json.dumps({"synced_files": current_names}, indent=2) + "\n"
     if check:
-        if previous_synced is None and not manifest_path.is_symlink() and not manifest_path.exists():
+        if (
+            previous_synced is None
+            and raw_manifest_text is None
+            and not os.path.lexists(manifest_str)
+        ):
             errors.append(
                 f"shared/{SYNC_MANIFEST_NAME}: missing sync manifest; "
                 "run `python3 -B scripts/sync-shared-references.py`"
@@ -159,35 +344,53 @@ def sync_shared_references(root: Path = ROOT, *, check: bool = False) -> tuple[i
                 "run `python3 -B scripts/sync-shared-references.py`"
             )
     elif not errors:
-        manifest_path.write_text(expected_manifest, encoding="utf-8")
+        if raw_manifest_text != expected_manifest:
+            _atomic_write_bytes(
+                shared_dir_str,
+                SYNC_MANIFEST_NAME,
+                manifest_str,
+                expected_manifest.encode("utf-8"),
+            )
 
     return count, errors
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Sync or check byte-identical shared/*.md copies in consuming skills."
-    )
-    parser.add_argument(
-        "--check",
-        action="store_true",
-        help="Verify copies are byte-identical without writing files.",
-    )
-    parser.add_argument(
-        "--root",
-        type=Path,
-        default=ROOT,
-        help=argparse.SUPPRESS,
-    )
-    args = parser.parse_args(argv)
+    raw_args = sys.argv[1:] if argv is None else list(argv)
+    if not raw_args:
+        root_path = ROOT.resolve()
+        check = False
+    elif len(raw_args) == 1 and raw_args[0] == "--check":
+        root_path = ROOT.resolve()
+        check = True
+    else:
+        import argparse
 
-    count, errors = sync_shared_references(args.root.resolve(), check=args.check)
+        parser = argparse.ArgumentParser(
+            description="Sync or check byte-identical shared/*.md copies in consuming skills."
+        )
+        parser.add_argument(
+            "--check",
+            action="store_true",
+            help="Verify copies are byte-identical without writing files.",
+        )
+        parser.add_argument(
+            "--root",
+            type=Path,
+            default=ROOT,
+            help=argparse.SUPPRESS,
+        )
+        args = parser.parse_args(raw_args)
+        root_path = args.root.resolve()
+        check = args.check
+
+    count, errors = sync_shared_references(root_path, check=check)
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
 
-    if args.check:
+    if check:
         print(f"Verified {count} synced shared reference copies across {len(CONSUMING_SKILLS)} skills")
     else:
         print(f"Synced {count} shared reference copies across {len(CONSUMING_SKILLS)} skills")
