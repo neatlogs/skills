@@ -973,16 +973,23 @@ def test_empty_existing_out_dir_preserves_inode_and_permissions_and_sync_honors_
     finally:
         os.chmod(ro_parent, 0o755)
 
-    # 2. sync-shared-references normalizes cloned missing-file permissions to 0o666 & ~umask.
+    # 2. sync-shared-references normalizes cloned missing-file permissions to 0o666 & ~umask
+    # without mutating process-wide os.umask.
     sync_repo = tmp_path / "umask_sync_repo"
     _make_shared_sync_repo(sync_repo)
     for src_md in (sync_repo / "shared").glob("*.md"):
         os.chmod(src_md, 0o644)
-    old_umask = os.umask(0o077)
+    orig_umask = os.umask
+    old_umask = orig_umask(0o077)
     try:
-        cnt, errs = SYNCER.sync_shared_references(sync_repo, check=False)
+        with pytest.MonkeyPatch.context() as mp_u:
+            def _forbid_umask(_mask: int) -> int:
+                raise AssertionError("sync_shared_references must not mutate os.umask")
+
+            mp_u.setattr(os, "umask", _forbid_umask)
+            cnt, errs = SYNCER.sync_shared_references(sync_repo, check=False)
     finally:
-        os.umask(old_umask)
+        orig_umask(old_umask)
     assert errs == [] and cnt > 0
     for skill in SYNCER.CONSUMING_SKILLS:
         for fname in SYNCER.REQUIRED_SHARED_FILES:

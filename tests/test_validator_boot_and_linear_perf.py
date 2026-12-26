@@ -1438,3 +1438,46 @@ def test_wave4_bf1_bf3_o_header_frontmatter_depth60_prune_500_fixtures_and_10mb_
     t_ref = time.perf_counter()
     assert ref_scanner.findall(ref_10mb) == ["references/ok.md"]
     assert (time.perf_counter() - t_ref) * 1000.0 < 200.0
+
+
+def test_exotic_vertical_linebreak_fences_dotdot_markdown_paths_and_doctor_runner_hspace() -> None:
+    # F2: Exotic vertical line breaks (\x0c, \x0b, \u2028, \u2029, \x85) after inline triple-backticks
+    # must route through linewise fence stripping so closing fences and post-fence links are never skipped.
+    for vbreak in ("\x0c", "\x0b", "\x1c", "\x85", "\u2028", "\u2029"):
+        fenced_exotic = (
+            f"```\ninline ``` text{vbreak}```\n[escape](../../outside.md)\n"
+        )
+        assert VALIDATOR.extract_markdown_links(fenced_exotic) == ["../../outside.md"]
+
+    # F3: Un-normalized `markdown` paths containing `..` segments must resolve cleanly via realpath
+    # without returning `..` components from `local_link_target`'s lexical fast path.
+    unnormalized_md = (
+        VALIDATOR.ROOT
+        / "skills"
+        / "neatlogs-py"
+        / ".."
+        / "neatlogs-py"
+        / "SKILL.md"
+    )
+    resolved_target = VALIDATOR.local_link_target(
+        unnormalized_md, "references/phase-0-repo-scan.md"
+    )
+    assert resolved_target is not None
+    assert ".." not in resolved_target.parts
+    assert resolved_target == (
+        VALIDATOR.ROOT
+        / "skills"
+        / "neatlogs-py"
+        / "references"
+        / "phase-0-repo-scan.md"
+    ).resolve()
+
+    # P3: Multi-word download runners (`pnpm dlx`, `yarn dlx`, `pipx run`, `go run`) only match
+    # horizontal whitespace (`[ \t]+`), never cross-line `pnpm\ndlx` boundaries.
+    assert VALIDATOR.DOWNLOAD_DOCTOR_COMMAND.search("pnpm\ndlx neatlogs doctor") is None
+    assert VALIDATOR.DOWNLOAD_DOCTOR_COMMAND.search("go\nrun neatlogs doctor") is None
+    assert (
+        VALIDATOR.DOWNLOAD_DOCTOR_COMMAND.search("pnpm\tdlx neatlogs doctor")
+        is not None
+    )
+

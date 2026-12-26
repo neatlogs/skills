@@ -748,6 +748,14 @@ def test_workflows_and_publishing_validator_contract() -> None:
         in publish_wf
     )
     assert (
+        'cp requirements-ci.txt "$RUNNER_TEMP/requirements-ci.txt"'
+        in publish_wf
+    )
+    assert (
+        'python -m pip install -r "$RUNNER_TEMP/requirements-ci.txt"'
+        in publish_wf
+    )
+    assert (
         'python scripts/validate-skills.py --list-standalone > "$RUNNER_TEMP/standalone-skills.txt"'
         in publish_wf
     )

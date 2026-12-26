@@ -1440,13 +1440,13 @@ DOCTOR_PROBE_COMMANDS = {
     for language, commands in DOCTOR_COMMANDS.items()
 }
 _RAW_DOWNLOAD_DOCTOR_COMMAND_RE = re.compile(
-    r"(?:\bnpx\b|\bpnpm\s+dlx\b|\byarn\s+dlx\b|\bbunx\b|\buvx\b|"
-    r"\bpipx\s+run\b|\bgo\s+run\b)[^\n`]*\bdoctor\b",
+    r"(?:\bnpx\b|\bpnpm[ \t]+dlx\b|\byarn[ \t]+dlx\b|\bbunx\b|\buvx\b|"
+    r"\bpipx[ \t]+run\b|\bgo[ \t]+run\b)[^\n`]*\bdoctor\b",
     re.IGNORECASE,
 )
 _DOWNLOAD_DOCTOR_RUNNER_RE = re.compile(
-    r"\bnpx\b|\bpnpm\s+dlx\b|\byarn\s+dlx\b|\bbunx\b|\buvx\b|"
-    r"\bpipx\s+run\b|\bgo\s+run\b",
+    r"\bnpx\b|\bpnpm[ \t]+dlx\b|\byarn[ \t]+dlx\b|\bbunx\b|\buvx\b|"
+    r"\bpipx[ \t]+run\b|\bgo[ \t]+run\b",
     re.IGNORECASE,
 )
 _DOCTOR_WORD_CI_RE = re.compile(r"\bdoctor\b", re.IGNORECASE)
@@ -1992,7 +1992,7 @@ def _strip_fenced_code_blocks(text: str) -> str:
     has_tl = "~~~" in text
     if not has_bt and not has_tl:
         return text
-    if (has_bt and has_tl) or "\r" in text:
+    if (has_bt and has_tl) or _has_non_lf_linebreaks(text):
         return _strip_fenced_code_blocks_linewise(text)
 
     fch = "`" if has_bt else "~"
@@ -3945,20 +3945,21 @@ def local_link_target(markdown: Path, raw_target: str) -> Path | None:
         and ".." not in target
     ):
         sub = joined_str[len(_INIT_REPO_ROOT_PREFIX) :]
-        cur = _INIT_REPO_ROOT_STR
-        clean = True
-        for part in sub.split(os.sep):
-            if not part or part == ".":
-                continue
-            cur = f"{cur}{os.sep}{part}"
-            try:
-                if os.path.islink(cur):
-                    clean = False
-                    break
-            except OSError:
-                pass
-        if clean:
-            return Path(cur)
+        if ".." not in sub:
+            cur = _INIT_REPO_ROOT_STR
+            clean = True
+            for part in sub.split(os.sep):
+                if not part or part == ".":
+                    continue
+                cur = f"{cur}{os.sep}{part}"
+                try:
+                    if os.path.islink(cur):
+                        clean = False
+                        break
+                except OSError:
+                    pass
+            if clean:
+                return Path(cur)
     try:
         return Path(os.path.realpath(joined_str))
     except OSError:

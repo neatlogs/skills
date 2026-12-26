@@ -68,8 +68,40 @@ def _bind_darwin_clonefile():
 _DARWIN_CLONEFILE = _bind_darwin_clonefile()
 
 
+def _probe_target_imode(parent_dir: str, cache: list[int | None]) -> int:
+    cached = cache[0]
+    if cached is not None:
+        return cached
+    pid = os.getpid()
+    attempt = 0
+    while True:
+        suffix = f"{pid}" if attempt == 0 else f"{pid}-{attempt}"
+        probe_path = os.path.join(parent_dir, f".neatlogs-umask-probe-{suffix}")
+        try:
+            fd = os.open(probe_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            break
+        except FileExistsError:
+            attempt += 1
+    try:
+        imode = stat.S_IMODE(os.fstat(fd).st_mode)
+    finally:
+        try:
+            os.close(fd)
+        finally:
+            try:
+                os.unlink(probe_path)
+            except OSError:
+                pass
+    cache[0] = imode
+    return imode
+
+
 def _try_clonefile_missing(
-    src_path: str, dest_path: str, src_imode: int, target_imode: int
+    src_path: str,
+    dest_path: str,
+    parent_dir: str,
+    src_imode: int,
+    imode_cache: list[int | None],
 ) -> bool:
     if (
         _DARWIN_CLONEFILE is None
@@ -82,6 +114,7 @@ def _try_clonefile_missing(
     )
     if rc != 0:
         return False
+    target_imode = _probe_target_imode(parent_dir, imode_cache)
     if src_imode != target_imode:
         try:
             os.chmod(dest_path, target_imode)
@@ -368,11 +401,7 @@ def sync_shared_references(root: Path = ROOT, *, check: bool = False) -> tuple[i
         )
     skill_exists_cache: dict[str, bool] = {}
     ensured_refs_dirs: set[str] = set()
-    target_imode = 0o644
-    if not check:
-        cur_umask = os.umask(0)
-        os.umask(cur_umask)
-        target_imode = 0o666 & ~cur_umask
+    imode_cache: list[int | None] = [None]
 
     count = 0
     for src in shared_files:
@@ -426,7 +455,7 @@ def sync_shared_references(root: Path = ROOT, *, check: bool = False) -> tuple[i
                 if not (
                     state == _STATE_MISSING
                     and _try_clonefile_missing(
-                        src_str, dest_str, src_imode, target_imode
+                        src_str, dest_str, refs_dir_str, src_imode, imode_cache
                     )
                 ):
                     _atomic_write_bytes(refs_dir_str, src_name, dest_str, src_bytes)
