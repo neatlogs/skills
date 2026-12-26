@@ -1,0 +1,736 @@
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import re
+import socket
+from pathlib import Path
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+VALIDATOR = _load_module("validate_skills_vfs", ROOT / "scripts" / "validate-skills.py")
+SYNCER = _load_module(
+    "sync_shared_references_vfs", ROOT / "scripts" / "sync-shared-references.py"
+)
+
+
+def _write_skill(
+    base_dir: Path,
+    skill_name: str,
+    *,
+    frontmatter_name: str | None = None,
+    description: str = "Concise single-line skill description.",
+    body: str = "# Example\n\nGuidance.\n",
+    files: dict[str, str] | None = None,
+) -> Path:
+    skill_dir = base_dir / skill_name
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    fm_name = skill_name if frontmatter_name is None else frontmatter_name
+    manifest = f"---\nname: {fm_name}\ndescription: {description}\n---\n\n{body}"
+    (skill_dir / "SKILL.md").write_text(manifest, encoding="utf-8")
+    if files:
+        for rel_path, content in files.items():
+            dest = skill_dir / rel_path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content, encoding="utf-8")
+    return skill_dir
+
+
+def _minimal_doctor_gate(language: str = "python") -> str:
+    local = "\n".join(f"`{cmd}`" for cmd in VALIDATOR.DOCTOR_COMMANDS[language])
+    probe = "\n".join(f"`{cmd}`" for cmd in VALIDATOR.DOCTOR_PROBE_COMMANDS[language])
+    go_extra = (
+        "Resolve `go list -m -f '{{.Version}}' github.com/neatlogs/neatlogs-go`, "
+        "request explicit user approval before "
+        "`go install github.com/neatlogs/neatlogs-go/cmd/neatlogs@<resolved-module-version>`, "
+        "and verify binary and project module versions match.\n"
+        if language == "go"
+        else ""
+    )
+    return (
+        "## Safety gate\n\n"
+        "Detect the package manager and verify the installed SDK. Use the latest published "
+        "stable release, never downgrade, and fail closed when unsupported.\n"
+        f"{local}\n"
+        "Require `neatlogs.doctor/v2`, `runtime.language`, and `runtime.schema_version`. "
+        "Local mode is network-free. Report every `reason_code` and `remediation_code`; "
+        "only safe/fixable codes may edit code. Keep reruns idempotent with rollback and "
+        f"manual recovery steps.\n{go_extra}With explicit user approval:\n"
+        f"{probe}\n"
+        "Emits a four-span trace to `/v1/traces` and reads `/api/traces/v3/{trace_id}`. "
+        "Never treat HTTP 2xx or exporter flush as proof.\n"
+    )
+
+
+def _reference_find_disallowed_cli_040(text: str) -> list[str]:
+    """Uncached baseline reference implementation for differential parity verification."""
+    findings: list[str] = []
+    seen: set[str] = set()
+
+    def _rec(detail: str) -> None:
+        if detail not in seen:
+            seen.add(detail)
+            findings.append(detail)
+
+    folded = (
+        VALIDATOR.LINE_CONTINUATION_RE.sub(" ", text) if "\\" in text else text
+    )
+    for match in VALIDATOR.CLI_BASE_INVOKE_RE.finditer(folded):
+        parsed = VALIDATOR._extract_cli_command_tokens(match.group(1))
+        bad = VALIDATOR._check_cli_040_tokens(*parsed)
+        if bad is not None:
+            _rec(f"$BASE {bad}")
+
+    def _seg(segment: str) -> None:
+        sp = VALIDATOR._strip_shell_prompt(segment)
+        if not sp:
+            return
+        bm = VALIDATOR.CLI_BASE_ASSIGN_RE.match(sp)
+        if bm is not None:
+            kind, toks, _, _, _ = VALIDATOR._extract_cli_command_tokens(bm.group(1))
+            if kind == "bad_flag" and toks:
+                _rec(f"neatlogs {toks[0]}")
+            return
+        cleaned = VALIDATOR._strip_shell_env_prefix(sp)
+        if not cleaned or cleaned.startswith("BASE="):
+            return
+        dm = VALIDATOR.CLI_DIRECT_CMD_RE.match(cleaned)
+        if dm is None:
+            return
+        bad = VALIDATOR._check_cli_040_tokens(
+            *VALIDATOR._extract_cli_command_tokens(dm.group(1))
+        )
+        if bad is not None:
+            _rec(f"neatlogs {bad}")
+
+    def _line(raw_line: str) -> None:
+        st = VALIDATOR._strip_shell_prompt(raw_line)
+        if not st or st.startswith("#") or "neatlogs" not in st:
+            return
+        for s in VALIDATOR._split_shell_segments(st):
+            _seg(s)
+
+    spans: list[tuple[int, int]] = []
+    for block in VALIDATOR.CLI_SHELL_FENCE_RE.finditer(folded):
+        spans.append((block.start(), block.end()))
+        if block.group(1).lower() in VALIDATOR.CLI_SHELL_LANGS:
+            for ln in block.group(2).splitlines():
+                _line(ln)
+
+    pos = 0
+    idx = 0
+    for ln in folded.splitlines(keepends=True):
+        start = pos
+        pos += len(ln)
+        while idx < len(spans) and spans[idx][1] <= start:
+            idx += 1
+        if idx < len(spans) and spans[idx][0] <= start:
+            continue
+        st = ln.strip()
+        if not st or st.startswith(("#", "-", "*", ">", "|")) or "`" in st:
+            continue
+        _line(st)
+
+    for inline in VALIDATOR.INLINE_CODE_RE.finditer(folded):
+        raw_inner = VALIDATOR._strip_shell_prompt(inline.group(1))
+        if (
+            "|" in raw_inner or ";" in raw_inner or "&" in raw_inner
+        ) and len(VALIDATOR._split_shell_segments(raw_inner)) > 1:
+            _line(raw_inner)
+            continue
+        inner = VALIDATOR._strip_shell_env_prefix(raw_inner)
+        dm = VALIDATOR.CLI_DIRECT_CMD_RE.match(inner) if "neatlogs" in inner else None
+        if dm is not None:
+            bad = VALIDATOR._check_cli_040_tokens(
+                *VALIDATOR._extract_cli_command_tokens(dm.group(1))
+            )
+            if bad is not None:
+                _rec(f"neatlogs {bad}")
+            continue
+        if "/" not in inner:
+            continue
+        sh = VALIDATOR.CLI_SHORTHAND_TOKEN_RE.findall(inner.split(" --", 1)[0])
+        if (
+            len(sh) >= 2
+            and sh[0] in VALIDATOR.SHIPPED_CLI_040_GROUPS
+            and any("/" in t for t in sh[1:3])
+        ):
+            branches = VALIDATOR._expand_cli_token_branches(sh[:3])
+            if any(
+                " ".join(branches[0][:k]) in VALIDATOR.SHIPPED_CLI_040_PREFIXES
+                for k in range(2, len(branches[0]) + 1)
+            ):
+                for br in branches:
+                    if not any(
+                        " ".join(br[:k]) in VALIDATOR.SHIPPED_CLI_040_PREFIXES
+                        for k in range(2, len(br) + 1)
+                    ):
+                        _rec(" ".join(br[:2]))
+    return findings
+
+
+def _patch_minimal_repo_gates(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", tmp_path / "skills")
+    monkeypatch.setattr(
+        VALIDATOR, "PLUGIN_SKILLS_DIR", tmp_path / "plugins" / "neatlogs" / "skills"
+    )
+    for fn_name in (
+        "validate_plugin_metadata",
+        "validate_version_groups",
+        "validate_preview_plugin",
+        "validate_contract",
+        "validate_doctor_contract",
+        "validate_launch_support_manifest",
+        "validate_publishing_workflow",
+    ):
+        monkeypatch.setattr(VALIDATOR, fn_name, lambda *a, **kw: None)
+
+
+def _setup_shared_and_consuming_skills(tmp_path: Path) -> None:
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    for fname in VALIDATOR.REQUIRED_SHARED_FILES:
+        (shared_dir / fname).write_text(f"# Shared {fname}\n", encoding="utf-8")
+    plugin_skills = tmp_path / "plugins" / "neatlogs" / "skills"
+    plugin_skills.mkdir(parents=True, exist_ok=True)
+    for skill_name in VALIDATOR.SHARED_CONSUMING_SKILLS:
+        gate = (
+            f"{_minimal_doctor_gate(VALIDATOR.doctor_language(skill_name))}\n"
+            if VALIDATOR.doctor_language(skill_name) is not None
+            else ""
+        )
+        pub = _write_skill(
+            tmp_path / "skills",
+            skill_name,
+            body=f"# {skill_name}\n\n{gate}## Guide\n\nConcise.\n",
+        )
+        rel_target = os.path.relpath(pub, plugin_skills)
+        (plugin_skills / skill_name).symlink_to(rel_target)
+    count, errs = SYNCER.sync_shared_references(tmp_path, check=False)
+    assert errs == []
+    assert count == len(VALIDATOR.REQUIRED_SHARED_FILES) * len(
+        VALIDATOR.SHARED_CONSUMING_SKILLS
+    )
+
+
+def test_scandir_preorder_matches_sorted_rglob_error_ordering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", tmp_path / "skills")
+    monkeypatch.setattr(
+        VALIDATOR, "PLUGIN_SKILLS_DIR", tmp_path / "plugins" / "neatlogs" / "skills"
+    )
+    files = {
+        "a/1.md": "bad `tool --api-key x`\n",
+        "a/z.md": "bad `tool --api-key x`\n",
+        "a-b.md": "bad `tool --api-key x`\n",
+        "a.md": "bad `tool --api-key x`\n",
+        "a_b/0.md": "bad `tool --api-key x`\n",
+        "a.b/0.md": "bad `tool --api-key x`\n",
+        "references/sub/doc.md": "bad `tool --api-key x`\n",
+    }
+    skill_dir = _write_skill(tmp_path / "skills", "neatlogs-order", files=files)
+    vfs = VALIDATOR._walk_skill_vfs(skill_dir)
+    assert vfs is not None
+    walked_paths = [rel for rel, _, _ in vfs.entries]
+    rglob_paths = [
+        p.relative_to(skill_dir).as_posix() for p in sorted(skill_dir.rglob("*"))
+    ]
+    assert walked_paths == rglob_paths
+
+    errors: list[str] = []
+    VALIDATOR.validate_skill(skill_dir, errors)
+    expected_file_order = [
+        f"skills/neatlogs-order/{rel}"
+        for rel in rglob_paths
+        if (skill_dir / rel).is_file() and rel != "SKILL.md"
+    ]
+    emitted_labels = [err.split(":", 1)[0] for err in errors]
+    assert emitted_labels == expected_file_order
+
+
+def test_symlinked_skill_traversal_and_internal_symlink_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", tmp_path / "skills")
+    plugin_skills = tmp_path / "plugins" / "neatlogs" / "skills"
+    monkeypatch.setattr(VALIDATOR, "PLUGIN_SKILLS_DIR", plugin_skills)
+    plugin_skills.mkdir(parents=True)
+
+    outside_file = tmp_path / "outside-secret.md"
+    outside_file.write_text("# Outside\n", encoding="utf-8")
+
+    pub_dir = _write_skill(
+        tmp_path / "skills",
+        "neatlogs-sym",
+        body=(
+            "# Symlink test\n\n"
+            "See [internal](references/in-link.md) and [ok](references/real.md).\n"
+        ),
+        files={"references/real.md": "# Real\n"},
+    )
+    # 1. Valid internal symlink pointing inside skill_root is allowed.
+    (pub_dir / "references" / "in-link.md").symlink_to("real.md")
+    plugin_link = plugin_skills / "neatlogs-sym"
+    plugin_link.symlink_to("../../../skills/neatlogs-sym")
+
+    ok_errors: list[str] = []
+    assert VALIDATOR.validate_skill(plugin_link, ok_errors) == "neatlogs-sym"
+    assert ok_errors == []
+
+    # 2. Internal symlink escaping outside skill_root (both existing and broken) is rejected.
+    (pub_dir / "references" / "escape-existing.md").symlink_to(outside_file)
+    (pub_dir / "references" / "escape-broken.md").symlink_to(
+        tmp_path / "nonexistent-outside.md"
+    )
+    # 3. Self-referential symlink loop fails closed without raising ELOOP.
+    (pub_dir / "references" / "self-loop.md").symlink_to("self-loop.md")
+    (pub_dir / "SKILL.md").write_text(
+        "---\nname: neatlogs-sym\ndescription: Test.\n---\n\n"
+        "# Symlink test\n\nSee [loop](references/self-loop.md).\n",
+        encoding="utf-8",
+    )
+
+    bad_errors: list[str] = []
+    VALIDATOR.validate_skill(plugin_link, bad_errors)
+    assert any(
+        "escape-existing.md: symlink escapes its published skill directory" in e
+        for e in bad_errors
+    )
+    assert any(
+        "escape-broken.md: symlink escapes its published skill directory" in e
+        for e in bad_errors
+    )
+    assert any(
+        "local link 'references/self-loop.md' does not exist" in e for e in bad_errors
+    )
+
+
+def test_internal_dir_symlink_disables_lexical_shortcut_and_catches_escape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An internal directory symlink pointing outside must reject both the symlink and links through it."""
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", tmp_path / "skills")
+    monkeypatch.setattr(
+        VALIDATOR, "PLUGIN_SKILLS_DIR", tmp_path / "plugins" / "neatlogs" / "skills"
+    )
+    ext_dir = tmp_path / "ext"
+    ext_dir.mkdir()
+    (ext_dir / "secret.md").write_text("# Secret\n", encoding="utf-8")
+
+    skill_dir = _write_skill(
+        tmp_path / "skills",
+        "neatlogs-dirsym",
+        body="# Test\n\nSee [via-sym](references/ext_link/secret.md).\n",
+        files={"references/ok.md": "# OK\n"},
+    )
+    (skill_dir / "references" / "ext_link").symlink_to(ext_dir)
+
+    errors: list[str] = []
+    VALIDATOR.validate_skill(skill_dir, errors)
+    assert any("symlink escapes its published skill directory" in e for e in errors)
+    assert any(
+        "local link 'references/ext_link/secret.md' escapes its published skill directory"
+        in e
+        for e in errors
+    )
+
+
+def test_escaping_parent_links_and_plugin_peer_links_in_main_and_direct(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_minimal_repo_gates(monkeypatch, tmp_path)
+    _setup_shared_and_consuming_skills(tmp_path)
+    plugin_skills = tmp_path / "plugins" / "neatlogs" / "skills"
+    (tmp_path / "outside.md").write_text("# Outside\n", encoding="utf-8")
+
+    # Plugin-only peer skills with valid peer links (both 1-level ../ and 2-level ../../ from references/).
+    _write_skill(
+        plugin_skills,
+        "setup",
+        files={"references/actions.md": "# Actions\n"},
+    )
+    verify_dir = _write_skill(
+        plugin_skills,
+        "verify",
+        body=(
+            "# Verify\n\n"
+            "See [setup](../setup/SKILL.md), [actions](../setup/references/actions.md#top), "
+            "and [py](../neatlogs-py/SKILL.md).\n"
+        ),
+        files={
+            "references/sub.md": "# Sub\n\nSee [back](../../setup/references/actions.md).\n"
+        },
+    )
+    verify_errs: list[str] = []
+    assert VALIDATOR.validate_skill(verify_dir, verify_errs) == "verify"
+    assert verify_errs == []
+    assert VALIDATOR.main() == 0
+
+    # Sneaky peer link traversing into symlinked standalone skill and then ../../ out past skills/.
+    sneaky_dir = _write_skill(
+        plugin_skills,
+        "sneaky",
+        body=(
+            "# Sneaky\n\n"
+            "See [missing-peer](../setup/references/missing.md), "
+            "[via-sym-escape](../neatlogs-py/../../outside.md), and "
+            "[escape](../../../../outside.md).\n"
+        ),
+    )
+    sneaky_errs: list[str] = []
+    VALIDATOR.validate_skill(sneaky_dir, sneaky_errs)
+    assert any("missing.md' does not exist" in e for e in sneaky_errs)
+    assert (
+        sum(
+            1
+            for e in sneaky_errs
+            if "escapes the unified plugin skills directory" in e
+        )
+        == 2
+    )
+    assert VALIDATOR.main() == 1
+
+
+def test_size_budgets_zero_redundant_reads_and_direct_call_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", tmp_path / "skills")
+    plugin_skills = tmp_path / "plugins" / "neatlogs" / "skills"
+    monkeypatch.setattr(VALIDATOR, "PLUGIN_SKILLS_DIR", plugin_skills)
+
+    # 1. Non-Doctor modular skill: verify direct validate_skill_size_budgets (no _vfs)
+    # and VFS-backed validate_skill produce identical combined-byte errors, with zero Path.read_bytes calls in VFS mode.
+    skill_dir = _write_skill(
+        tmp_path / "skills",
+        "neatlogs-budget",
+        body="# Budget\n\nSee [big](references/big.md).\n\n" + ("a" * 6100) + "\n",
+        files={"references/big.md": "# Big\n\n" + ("b" * 7100) + "\n"},
+    )
+    manifest_text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+    ref_resolved = (skill_dir / "references" / "big.md").resolve()
+
+    direct_errs: list[str] = []
+    VALIDATOR.validate_skill_size_budgets(
+        "neatlogs-budget",
+        skill_dir,
+        manifest_text,
+        {ref_resolved},
+        direct_errs,
+        "skills/neatlogs-budget/SKILL.md",
+    )
+    assert len(direct_errs) == 1
+    assert "exceeds 13000 B" in direct_errs[0]
+
+    def _forbid_read_bytes(_self: Path) -> bytes:
+        raise AssertionError("validate_skill must not invoke Path.read_bytes()")
+
+    monkeypatch.setattr(Path, "read_bytes", _forbid_read_bytes)
+    vfs_errs: list[str] = []
+    VALIDATOR.validate_skill(skill_dir, vfs_errs)
+    assert vfs_errs == direct_errs
+
+    # 2. Doctor-gated SDK skill combined shared-reference byte budget via VFS (zero Path.read_bytes).
+    doc_dir = _write_skill(
+        tmp_path / "skills",
+        "neatlogs-py",
+        body=(
+            f"# Python SDK\n\n{_minimal_doctor_gate('python')}\n"
+            "## Details\n\n" + ("x" * 9200) + "\n"
+        ),
+        files={"references/phase-0-repo-scan.md": "# Scan\n\n" + ("y" * 4100) + "\n"},
+    )
+    doc_vfs_errs: list[str] = []
+    VALIDATOR.validate_skill(doc_dir, doc_vfs_errs)
+    assert any("exceeds 13000 B" in e for e in doc_vfs_errs)
+
+
+def test_shared_references_vfs_dedup_and_cross_run_mutation_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _patch_minimal_repo_gates(monkeypatch, tmp_path)
+    _setup_shared_and_consuming_skills(tmp_path)
+
+    assert VALIDATOR.main() == 0
+    assert VALIDATOR._ACTIVE_VFS_CTX is None
+    capsys.readouterr()
+
+    # 1. Mutate a synced shared copy between main() calls; fresh VFS pass must catch drift.
+    drifted = (
+        tmp_path / "skills" / "neatlogs-go" / "references" / "cli-readability-gate.md"
+    )
+    drifted.write_text("# Mutated after first main()\n", encoding="utf-8")
+    assert VALIDATOR.main() == 1
+    assert "drifted from shared/cli-readability-gate.md" in capsys.readouterr().err
+
+    # 2. Replace synced shared copy with a symlink; VFS pass must reject symlinked copy.
+    drifted.unlink()
+    drifted.symlink_to(tmp_path / "shared" / "cli-readability-gate.md")
+    assert VALIDATOR.main() == 1
+    assert (
+        "synced shared reference must be a regular file, not a symlink"
+        in capsys.readouterr().err
+    )
+
+    # 3. Remove synced copy; VFS pass must report missing synced copy.
+    drifted.unlink()
+    assert VALIDATOR.main() == 1
+    assert "missing synced copy" in capsys.readouterr().err
+
+
+def test_links_outside_direct_fresh_read_vs_main_context_deduplication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _patch_minimal_repo_gates(monkeypatch, tmp_path)
+    _setup_shared_and_consuming_skills(tmp_path)
+    (tmp_path / "outside-doc.md").write_text("# Outside\n", encoding="utf-8")
+
+    # Direct links_outside reads fresh on disk without _ACTIVE_VFS_CTX.
+    target_skill = tmp_path / "skills" / "neatlogs-ingest"
+    assert VALIDATOR.links_outside(target_skill) == set()
+
+    (target_skill / "references" / "escape.md").write_text(
+        "# Escape\n\nSee [out](../../../outside-doc.md).\n", encoding="utf-8"
+    )
+    assert VALIDATOR.links_outside(target_skill) == {"outside-doc.md"}
+
+    # Inside main(), both validate_skill and validate_standalone_boundaries report the escape,
+    # while validate_standalone_boundaries uses the O(1) cached outside-link set without re-opening files.
+    real_open = open
+    opened_during_boundaries: list[str] = []
+    orig_boundaries = VALIDATOR.validate_standalone_boundaries
+
+    def _tracked_boundaries(errors: list[str]) -> None:
+        def _spy_open(file, *args, **kwargs):
+            opened_during_boundaries.append(str(file))
+            return real_open(file, *args, **kwargs)
+
+        monkeypatch.setattr("builtins.open", _spy_open)
+        try:
+            orig_boundaries(errors)
+        finally:
+            monkeypatch.setattr("builtins.open", real_open)
+
+    monkeypatch.setattr(
+        VALIDATOR, "validate_standalone_boundaries", _tracked_boundaries
+    )
+    assert VALIDATOR.main() == 1
+    err_out = capsys.readouterr().err
+    assert "escapes its published skill directory" in err_out
+    assert "skills/neatlogs-ingest: a standalone ZIP would omit ['outside-doc.md']" in err_out
+    assert opened_during_boundaries == []
+
+    # Also verify an unlinked standalone skill in skills/ (missing from plugins/neatlogs/skills/)
+    # falls back cleanly to disk scanning during validate_standalone_boundaries.
+    monkeypatch.setattr(VALIDATOR, "validate_standalone_boundaries", orig_boundaries)
+    _write_skill(
+        tmp_path / "skills",
+        "neatlogs-unlinked",
+        body="# Unlinked\n\nSee [out](../../outside-doc.md).\n",
+    )
+    boundary_errs: list[str] = []
+    VALIDATOR.validate_standalone_boundaries(boundary_errs)
+    assert any(
+        "skills/neatlogs-unlinked: a standalone ZIP would omit ['outside-doc.md']" in e
+        for e in boundary_errs
+    )
+
+
+def test_find_disallowed_cli_040_commands_100_percent_repo_and_adversarial_parity() -> None:
+    VALIDATOR._find_disallowed_cli_040_commands_cached.cache_clear()
+
+    # 1. Differential parity across every .md file in the repository.
+    md_paths = sorted(ROOT.rglob("*.md"))
+    assert len(md_paths) >= 250
+    for md_path in md_paths:
+        text = md_path.read_text(encoding="utf-8")
+        expected = _reference_find_disallowed_cli_040(text)
+        actual = VALIDATOR.find_disallowed_cli_040_commands(text)
+        assert actual == expected, f"Parity mismatch in {md_path.relative_to(ROOT)}"
+
+    # 2. Warm pass hits the bounded LRU cache and caller list mutations never corrupt cached tuples.
+    info_after_cold = VALIDATOR._find_disallowed_cli_040_commands_cached.cache_info()
+    assert info_after_cold.currsize <= 512
+    assert info_after_cold.hits >= 18  # At least the 18 synced shared/*.md copies hit on cold scan!
+
+    sample_bad = "```bash\nneatlogs fixes delete fx_1\n```\n"
+    first = VALIDATOR.find_disallowed_cli_040_commands(sample_bad)
+    assert first == ["neatlogs fixes delete"]
+    first.append("mutated-by-caller")
+    assert VALIDATOR.find_disallowed_cli_040_commands(sample_bad) == [
+        "neatlogs fixes delete"
+    ]
+
+    # 3. Adversarial edge cases for follower-gated fast paths and oversized (>65,536 chars) bypass.
+    adversarial_cases = [
+        "Pure prose with neatlogs.trace() and neatlogs-py and `string | null` union types.\n",
+        "`fixes list/delete | cat`\n",
+        "`fixes list/get/delete --json`\n",
+        "```sh\nneatlogs\tfixes delete fx_1\n```\n",
+        "```sh\nneatlogs-cli@0.4.0 findings list\n```\n",
+        "```sh\nneatlogs \\\n  fixes delete fx_1\n```\n",
+        '```sh\n"${BASE[@]}" triage run\n```\n',
+        "```sh\n$BASE agent start\n```\n",
+        '```sh\nBASE=(neatlogs --bogus-global)\n```\n',
+        "Run `ENV_VAR=1 neatlogs --quiet ping` now.\n",
+        ("# Padding\n" + ("prose line without commands\n" * 2600) + sample_bad),
+    ]
+    assert len(adversarial_cases[-1]) > VALIDATOR._MAX_CACHED_MARKDOWN_CHARS
+    size_before_oversized = (
+        VALIDATOR._find_disallowed_cli_040_commands_cached.cache_info().currsize
+    )
+    for snippet in adversarial_cases:
+        assert VALIDATOR.find_disallowed_cli_040_commands(
+            snippet
+        ) == _reference_find_disallowed_cli_040(snippet)
+    size_after_oversized = (
+        VALIDATOR._find_disallowed_cli_040_commands_cached.cache_info().currsize
+    )
+    # Oversized snippet (> 65,536 chars) bypassed the LRU cache while still detecting findings.
+    assert VALIDATOR.find_disallowed_cli_040_commands(adversarial_cases[-1]) == [
+        "neatlogs fixes delete"
+    ]
+    assert size_after_oversized <= 512
+
+
+def test_plugin_skills_mismatch_and_broken_symlink_parity_in_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", tmp_path / "skills")
+    plugin_skills = tmp_path / "plugins" / "neatlogs" / "skills"
+    monkeypatch.setattr(VALIDATOR, "PLUGIN_SKILLS_DIR", plugin_skills)
+    for fn_name in (
+        "validate_shared_references",
+        "validate_plugin_metadata",
+        "validate_version_groups",
+        "validate_standalone_boundaries",
+        "validate_contract",
+        "validate_doctor_contract",
+        "validate_launch_support_manifest",
+        "validate_publishing_workflow",
+    ):
+        monkeypatch.setattr(VALIDATOR, fn_name, lambda *a, **kw: None)
+    monkeypatch.setattr(
+        VALIDATOR,
+        "validate_preview_plugin",
+        lambda _names, errs: VALIDATOR.validate_plugin_skills(errs),
+    )
+
+    pub_a = _write_skill(tmp_path / "skills", "neatlogs-a")
+    _write_skill(tmp_path / "skills", "neatlogs-b")
+    _write_skill(tmp_path / "skills", "setup")
+    _write_skill(plugin_skills, "setup")
+    # Wrong target: neatlogs-b symlink points to neatlogs-a; neatlogs-a symlink is missing; ghost symlink is broken.
+    (plugin_skills / "neatlogs-b").symlink_to(pub_a)
+    (plugin_skills / "neatlogs-ghost").symlink_to(tmp_path / "skills" / "missing")
+
+    direct_errs: list[str] = []
+    VALIDATOR.validate_plugin_skills(direct_errs)
+    assert any("neatlogs-a: link exactly the skills in skills/" in e for e in direct_errs)
+    assert any("neatlogs-ghost: link exactly the skills in skills/" in e for e in direct_errs)
+    assert any("neatlogs-b: must link to skills/neatlogs-b" in e for e in direct_errs)
+    assert any("skills/setup: a preview skill in skills/" in e for e in direct_errs)
+
+    assert VALIDATOR.main() == 1
+    stderr = capsys.readouterr().err
+    for expected_err in direct_errs:
+        assert expected_err in stderr
+
+
+def test_url_encoded_query_fragment_and_directory_markdown_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", tmp_path / "skills")
+    monkeypatch.setattr(
+        VALIDATOR, "PLUGIN_SKILLS_DIR", tmp_path / "plugins" / "neatlogs" / "skills"
+    )
+    skill_dir = _write_skill(
+        tmp_path / "skills",
+        "neatlogs-links",
+        body=(
+            "# Links\n\n"
+            "See [spaced](<references/space%20doc.md?mode=1#intro>), "
+            "[refs-dir](references), [self](.), [anchor](#links), "
+            "[mail](mailto:ops@example.com), and [app](app://trace).\n"
+        ),
+        files={"references/space doc.md": "# Spaced\n"},
+    )
+    errors: list[str] = []
+    assert VALIDATOR.validate_skill(skill_dir, errors) == "neatlogs-links"
+    assert errors == []
+
+
+def test_all_s1_cli_040_parametrized_cases_match_reference() -> None:
+    s1 = _load_module(
+        "test_validate_skills_s1_cases", ROOT / "tests" / "test_validate_skills_s1.py"
+    )
+    disallowed_marks = getattr(
+        s1.test_disallowed_non_040_cli_commands_and_flags_are_rejected,
+        "pytestmark",
+        [],
+    )
+    allowed_marks = getattr(
+        s1.test_shipped_040_cli_commands_and_flags_have_zero_false_positives,
+        "pytestmark",
+        [],
+    )
+    disallowed_cases = [m.args[1] for m in disallowed_marks if m.name == "parametrize"][0]
+    allowed_cases = [m.args[1] for m in allowed_marks if m.name == "parametrize"][0]
+    assert len(disallowed_cases) + len(allowed_cases) == 74
+
+    for snippet in disallowed_cases:
+        actual = VALIDATOR.find_disallowed_cli_040_commands(snippet)
+        expected = _reference_find_disallowed_cli_040(snippet)
+        assert actual == expected and len(actual) >= 1
+    for snippet in allowed_cases:
+        actual = VALIDATOR.find_disallowed_cli_040_commands(snippet)
+        expected = _reference_find_disallowed_cli_040(snippet)
+        assert actual == expected == []
+
+
+def test_links_outside_survives_broken_and_looping_md_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", tmp_path / "skills")
+    (tmp_path / "outside.md").write_text("# Outside\n", encoding="utf-8")
+    skill_dir = _write_skill(
+        tmp_path / "skills",
+        "neatlogs-mdloop",
+        body="# Test\n\nSee [esc](../../outside.md).\n",
+        files={"references/ok.md": "# OK\n"},
+    )
+    (skill_dir / "references" / "broken.md").symlink_to("missing.md")
+    (skill_dir / "references" / "loop.md").symlink_to("loop.md")
+    assert VALIDATOR.links_outside(skill_dir) == {"outside.md"}
+
+
+def test_full_validator_runs_100_percent_offline_with_sockets_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _blocked_socket(*_args, **_kwargs):
+        raise RuntimeError("Network access is forbidden during skill validation")
+
+    monkeypatch.setattr(socket, "socket", _blocked_socket)
+    monkeypatch.setattr(socket, "create_connection", _blocked_socket)
+    assert VALIDATOR.main() == 0

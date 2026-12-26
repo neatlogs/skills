@@ -1404,6 +1404,47 @@ def _strip_shell_env_prefix(segment: str) -> str:
 
 def find_disallowed_cli_040_commands(text: str) -> list[str]:
     """Return all unsupported / non-0.4.0 CLI commands or flags found in text."""
+    if len(text) > _MAX_CACHED_MARKDOWN_CHARS:
+        res = _find_disallowed_cli_040_commands_uncached(text)
+    else:
+        res = _find_disallowed_cli_040_commands_cached(text)
+    return list(res) if res else []
+
+
+def _has_neatlogs_cli_token(text: str) -> bool:
+    idx = text.find("neatlogs")
+    n = len(text)
+    while idx != -1:
+        after = idx + 8
+        if after < n:
+            ch = text[after]
+            if (
+                ch == " "
+                or ch == "\t"
+                or (ch == "-" and text.startswith("-cli", after))
+            ):
+                return True
+        idx = text.find("neatlogs", after)
+    return False
+
+
+@functools.lru_cache(maxsize=512)
+def _find_disallowed_cli_040_commands_cached(text: str) -> tuple[str, ...]:
+    return _find_disallowed_cli_040_commands_uncached(text)
+
+
+def _find_disallowed_cli_040_commands_uncached(text: str) -> tuple[str, ...]:
+    folded_text = (
+        LINE_CONTINUATION_RE.sub(" ", text)
+        if ("\\\n" in text or "\\\r\n" in text)
+        else text
+    )
+    has_base = "BASE" in folded_text
+    has_cli_tok = _has_neatlogs_cli_token(folded_text)
+    has_backtick = "`" in folded_text
+    if not has_base and not has_cli_tok and not (has_backtick and "/" in folded_text):
+        return ()
+
     findings: list[str] = []
     seen: set[str] = set()
 
@@ -1412,18 +1453,17 @@ def find_disallowed_cli_040_commands(text: str) -> list[str]:
             seen.add(detail)
             findings.append(detail)
 
-    folded_text = LINE_CONTINUATION_RE.sub(" ", text) if "\\" in text else text
-
     # 1. Shell-array "${BASE[@]}" / ${BASE[@]} / $BASE invocations against 0.4.0 allowlist.
-    for match in CLI_BASE_INVOKE_RE.finditer(folded_text):
-        kind, toks, post_flags, global_flags, post_positionals = (
-            _extract_cli_command_tokens(match.group(1))
-        )
-        bad = _check_cli_040_tokens(
-            kind, toks, post_flags, global_flags, post_positionals
-        )
-        if bad is not None:
-            _record(f"$BASE {bad}")
+    if has_base:
+        for match in CLI_BASE_INVOKE_RE.finditer(folded_text):
+            kind, toks, post_flags, global_flags, post_positionals = (
+                _extract_cli_command_tokens(match.group(1))
+            )
+            bad = _check_cli_040_tokens(
+                kind, toks, post_flags, global_flags, post_positionals
+            )
+            if bad is not None:
+                _record(f"$BASE {bad}")
 
     def _check_shell_segment(segment: str) -> None:
         stripped_prompt = _strip_shell_prompt(segment)
@@ -1454,83 +1494,90 @@ def find_disallowed_cli_040_commands(text: str) -> list[str]:
         stripped = _strip_shell_prompt(raw_line)
         if not stripped or stripped.startswith("#"):
             return
-        # Every finding below needs CLI_BASE_ASSIGN_RE or CLI_DIRECT_CMD_RE to match a
-        # segment, and both require the literal "neatlogs"; segments are substrings of
-        # ``stripped``, so a line without it can never produce a finding.
-        if "neatlogs" not in stripped:
+        # Both CLI_BASE_ASSIGN_RE and CLI_DIRECT_CMD_RE require "neatlogs" followed
+        # immediately by horizontal whitespace or "-cli".
+        if not _has_neatlogs_cli_token(stripped):
             return
         for segment in _split_shell_segments(stripped):
             _check_shell_segment(segment)
 
     # 2. Direct invocations in shell, console, and text fenced blocks plus standalone lines.
-    fenced_spans: list[tuple[int, int]] = []
-    for block in CLI_SHELL_FENCE_RE.finditer(folded_text):
-        fenced_spans.append((block.start(), block.end()))
-        if block.group(1).lower() in CLI_SHELL_LANGS:
-            for line in block.group(2).splitlines():
-                _check_shell_line(line)
+    if has_cli_tok:
+        fenced_spans: list[tuple[int, int]] = []
+        if "```" in folded_text:
+            for block in CLI_SHELL_FENCE_RE.finditer(folded_text):
+                fenced_spans.append((block.start(), block.end()))
+                if block.group(1).lower() in CLI_SHELL_LANGS:
+                    body = block.group(2)
+                    if _has_neatlogs_cli_token(body):
+                        for line in body.splitlines():
+                            _check_shell_line(line)
 
-    # fenced_spans come from finditer: sorted and non-overlapping, and line_start only
-    # grows, so one forward-moving index replaces a scan of every span per line.
-    pos = 0
-    span_idx = 0
-    n_spans = len(fenced_spans)
-    for line in folded_text.splitlines(keepends=True):
-        line_start = pos
-        pos += len(line)
-        while span_idx < n_spans and fenced_spans[span_idx][1] <= line_start:
-            span_idx += 1
-        if span_idx < n_spans and fenced_spans[span_idx][0] <= line_start:
-            continue
-        stripped = line.strip()
-        if not stripped or stripped.startswith(("#", "-", "*", ">", "|")) or "`" in stripped:
-            continue
-        _check_shell_line(stripped)
+        pos = 0
+        span_idx = 0
+        n_spans = len(fenced_spans)
+        for line in folded_text.splitlines(keepends=True):
+            line_start = pos
+            pos += len(line)
+            while span_idx < n_spans and fenced_spans[span_idx][1] <= line_start:
+                span_idx += 1
+            if span_idx < n_spans and fenced_spans[span_idx][0] <= line_start:
+                continue
+            if "neatlogs" not in line or "`" in line:
+                continue
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("#", "-", "*", ">", "|")):
+                continue
+            _check_shell_line(stripped)
 
     # 3. Inline backticked invocations and slash-expanded group shorthands.
-    for inline in INLINE_CODE_RE.finditer(folded_text):
-        raw_inner = _strip_shell_prompt(inline.group(1))
-        # _split_shell_segments only splits on ;, &&, || and |, so without any of those
-        # characters the result has at most one segment.
-        if (
-            "|" in raw_inner or ";" in raw_inner or "&" in raw_inner
-        ) and len(_split_shell_segments(raw_inner)) > 1:
-            _check_shell_line(raw_inner)
-            continue
-        inner = _strip_shell_env_prefix(raw_inner)
-        dm = CLI_DIRECT_CMD_RE.match(inner) if "neatlogs" in inner else None
-        if dm is not None:
-            kind, toks, post_flags, global_flags, post_positionals = (
-                _extract_cli_command_tokens(dm.group(1))
-            )
-            bad = _check_cli_040_tokens(
-                kind, toks, post_flags, global_flags, post_positionals
-            )
-            if bad is not None:
-                _record(f"neatlogs {bad}")
-            continue
-        if "/" not in inner:
-            continue
-        # Slash-expanded group shorthand (e.g. `projects list/current/context` or `fixes list/get/accept`).
-        shorthand_toks = CLI_SHORTHAND_TOKEN_RE.findall(inner.split(" --", 1)[0])
-        if (
-            len(shorthand_toks) >= 2
-            and shorthand_toks[0] in SHIPPED_CLI_040_GROUPS
-            and any("/" in t for t in shorthand_toks[1:3])
-        ):
-            branches = _expand_cli_token_branches(shorthand_toks[:3])
-            if any(
-                " ".join(branches[0][:k]) in SHIPPED_CLI_040_PREFIXES
-                for k in range(2, len(branches[0]) + 1)
+    if has_backtick and (has_cli_tok or "/" in folded_text):
+        for inline in INLINE_CODE_RE.finditer(folded_text):
+            span = inline.group(1)
+            span_has_cli = has_cli_tok and _has_neatlogs_cli_token(span)
+            if not span_has_cli and "/" not in span:
+                continue
+            raw_inner = _strip_shell_prompt(span)
+            if (
+                "|" in raw_inner or ";" in raw_inner or "&" in raw_inner
+            ) and len(_split_shell_segments(raw_inner)) > 1:
+                if span_has_cli:
+                    _check_shell_line(raw_inner)
+                continue
+            inner = _strip_shell_env_prefix(raw_inner)
+            dm = CLI_DIRECT_CMD_RE.match(inner) if span_has_cli else None
+            if dm is not None:
+                kind, toks, post_flags, global_flags, post_positionals = (
+                    _extract_cli_command_tokens(dm.group(1))
+                )
+                bad = _check_cli_040_tokens(
+                    kind, toks, post_flags, global_flags, post_positionals
+                )
+                if bad is not None:
+                    _record(f"neatlogs {bad}")
+                continue
+            if "/" not in inner:
+                continue
+            # Slash-expanded group shorthand (e.g. `projects list/current/context` or `fixes list/get/accept`).
+            shorthand_toks = CLI_SHORTHAND_TOKEN_RE.findall(inner.split(" --", 1)[0])
+            if (
+                len(shorthand_toks) >= 2
+                and shorthand_toks[0] in SHIPPED_CLI_040_GROUPS
+                and any("/" in t for t in shorthand_toks[1:3])
             ):
-                for branch in branches:
-                    if not any(
-                        " ".join(branch[:k]) in SHIPPED_CLI_040_PREFIXES
-                        for k in range(2, len(branch) + 1)
-                    ):
-                        _record(" ".join(branch[:2]))
+                branches = _expand_cli_token_branches(shorthand_toks[:3])
+                if any(
+                    " ".join(branches[0][:k]) in SHIPPED_CLI_040_PREFIXES
+                    for k in range(2, len(branches[0]) + 1)
+                ):
+                    for branch in branches:
+                        if not any(
+                            " ".join(branch[:k]) in SHIPPED_CLI_040_PREFIXES
+                            for k in range(2, len(branch) + 1)
+                        ):
+                            _record(" ".join(branch[:2]))
 
-    return findings
+    return tuple(findings)
 
 
 def validate_forbidden_markdown_content(
@@ -1551,6 +1598,369 @@ def validate_forbidden_markdown_content(
             )
 
 
+def _direntry_is_file_following(entry: os.DirEntry[str]) -> bool:
+    try:
+        return entry.is_file(follow_symlinks=True)
+    except OSError:
+        return False
+
+
+def _direntry_is_dir_following(entry: os.DirEntry[str]) -> bool:
+    try:
+        return entry.is_dir(follow_symlinks=True)
+    except OSError:
+        return False
+
+
+def _clean_local_link_path(raw_target: str) -> str | None:
+    target = raw_target.strip().strip("<>")
+    if not target or target.startswith(
+        ("#", "http://", "https://", "mailto:", "app://")
+    ):
+        return None
+    if "#" in target:
+        target = target.split("#", 1)[0]
+    if "?" in target:
+        target = target.split("?", 1)[0]
+    if "%" in target:
+        target = unquote(target)
+    return target or None
+
+
+def _has_only_leading_parent_refs(rel_path: str) -> bool:
+    seen_downward = False
+    for part in rel_path.split("/"):
+        if not part or part == ".":
+            continue
+        if part == "..":
+            if seen_downward:
+                return False
+        else:
+            seen_downward = True
+    return True
+
+
+def _find_safety_gate_span(text: str) -> tuple[int, int] | None:
+    n = len(text)
+    pos = 0
+    sg_start = -1
+    after_header_nl = -1
+    while pos < n:
+        idx = text.find("## Safety gate", pos)
+        if idx == -1:
+            return None
+        if idx == 0 or text[idx - 1] == "\n":
+            nl = text.find("\n", idx + 14)
+            if nl == -1:
+                return None
+            tail = text[idx + 14 : nl]
+            if not tail or tail.isspace():
+                sg_start = idx
+                after_header_nl = nl
+                break
+        pos = idx + 14
+    if sg_start == -1:
+        return None
+
+    h = after_header_nl
+    while True:
+        h = text.find("\n#", h)
+        if h == -1:
+            return (sg_start, n)
+        p2 = h + 2
+        if p2 < n:
+            c2 = text[p2]
+            if c2.isspace():
+                return (sg_start, h + 1)
+            if c2 == "#" and p2 + 1 < n and text[p2 + 1].isspace():
+                return (sg_start, h + 1)
+        h += 2
+
+
+class _SkillVFS:
+    """In-memory single-pass snapshot of one skill directory tree."""
+
+    __slots__ = (
+        "skill_root",
+        "manifest_bytes",
+        "manifest_text",
+        "frontmatter_meta",
+        "frontmatter_error",
+        "has_internal_symlinks",
+        "entries",
+        "existing_rel_paths",
+        "dir_rel_paths",
+        "symlink_rel_paths",
+        "file_bytes",
+        "file_sizes",
+    )
+
+    def __init__(self, skill_root: Path | None) -> None:
+        self.skill_root = skill_root
+        self.manifest_bytes: bytes = b""
+        self.manifest_text: str = ""
+        self.frontmatter_meta: dict[str, str] | None = None
+        self.frontmatter_error: str | None = None
+        self.has_internal_symlinks: bool = False
+        self.entries: list[tuple[str, bool, bool]] = []
+        self.existing_rel_paths: set[str] = {"", "."}
+        self.dir_rel_paths: set[str] = {"", "."}
+        self.symlink_rel_paths: set[str] = set()
+        self.file_bytes: dict[str, bytes] = {}
+        self.file_sizes: dict[str, int] = {}
+
+
+def _walk_skill_vfs(scan_dir: Path, skill_root: Path | None = None) -> _SkillVFS | None:
+    try:
+        with os.scandir(scan_dir) as it:
+            top_entries = sorted(it, key=lambda e: e.name)
+    except OSError:
+        return None
+
+    manifest_entry: os.DirEntry[str] | None = None
+    for entry in top_entries:
+        if entry.name == "SKILL.md":
+            manifest_entry = entry
+            break
+    if manifest_entry is None:
+        return None
+    manifest_is_sym = manifest_entry.is_symlink()
+    manifest_is_file = (
+        _direntry_is_file_following(manifest_entry)
+        if manifest_is_sym
+        else manifest_entry.is_file(follow_symlinks=False)
+    )
+    if not manifest_is_file:
+        return None
+
+    vfs = _SkillVFS(skill_root)
+    with open(manifest_entry.path, "rb") as fh:
+        manifest_bytes = fh.read()
+    vfs.manifest_bytes = manifest_bytes
+    vfs.manifest_text = manifest_bytes.decode("utf-8")
+    try:
+        vfs.frontmatter_meta = _parse_frontmatter(vfs.manifest_text)
+    except ValueError as exc:
+        vfs.frontmatter_error = str(exc)
+        return vfs
+
+    if skill_root is None:
+        vfs.skill_root = scan_dir.resolve()
+
+    def _process_entries(dir_entries: list[os.DirEntry[str]], rel_prefix: str) -> None:
+        for entry in dir_entries:
+            rel_posix = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
+            is_sym = entry.is_symlink()
+            if is_sym:
+                vfs.has_internal_symlinks = True
+                vfs.symlink_rel_paths.add(rel_posix)
+                is_f = _direntry_is_file_following(entry)
+                is_d_no_follow = False
+                if is_f or _direntry_is_dir_following(entry):
+                    vfs.existing_rel_paths.add(rel_posix)
+            else:
+                vfs.existing_rel_paths.add(rel_posix)
+                is_d_no_follow = entry.is_dir(follow_symlinks=False)
+                if is_d_no_follow:
+                    is_f = False
+                    vfs.dir_rel_paths.add(rel_posix)
+                else:
+                    is_f = entry.is_file(follow_symlinks=False)
+
+            vfs.entries.append((rel_posix, is_sym, is_f))
+            if is_f:
+                if rel_posix == "SKILL.md":
+                    data = manifest_bytes
+                else:
+                    with open(entry.path, "rb") as fh:
+                        data = fh.read()
+                vfs.file_bytes[rel_posix] = data
+                vfs.file_sizes[rel_posix] = len(data)
+            if is_d_no_follow:
+                with os.scandir(entry.path) as sub_it:
+                    sub_entries = sorted(sub_it, key=lambda e: e.name)
+                _process_entries(sub_entries, rel_posix)
+
+    _process_entries(top_entries, "")
+    return vfs
+
+
+class _ValidationPassContext:
+    """Scoped per-main() VFS index eliminating redundant directory walks and file reads."""
+
+    def __init__(self) -> None:
+        self.repo_root: Path = ROOT.resolve()
+        self.plugin_skills_root: Path | None = None
+        self.skills_root: Path | None = None
+        self.standalone_non_symlink_roots: dict[str, Path] = {}
+        self.standalone_roots_by_name: dict[str, Path] = {}
+        self.standalone_dir_entries: list[tuple[str, Path, Path]] = []
+        self._standalone_names_cache: list[str] | None = None
+
+        self.shared_dir_exists: bool = False
+        self.shared_entries: list[os.DirEntry[str]] = []
+        self.shared_md_names: frozenset[str] = frozenset()
+
+        self.plugin_only_names: set[str] = set()
+        self.plugin_symlink_names: set[str] = set()
+        self.plugin_symlink_targets: dict[str, Path] = {}
+        self.plugin_iter_dirs: list[Path] = []
+        self.plugin_entry_info: dict[str, tuple[Path, Path, bool, bool, str]] = {}
+
+        self.vfs_by_root: dict[Path, _SkillVFS | None] = {}
+        self.outside_md_links_by_root: dict[Path, set[str]] = {}
+
+        self._scan_shared_dir()
+        self._scan_skills_dir()
+        self._scan_plugin_skills_dir()
+
+    def _scan_shared_dir(self) -> None:
+        shared_dir = ROOT / "shared"
+        try:
+            with os.scandir(shared_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            return
+        self.shared_dir_exists = True
+        self.shared_entries = entries
+        md_names: list[str] = []
+        for entry in entries:
+            if entry.name.endswith(".md") and entry.name != ".md":
+                is_f = (
+                    _direntry_is_file_following(entry)
+                    if entry.is_symlink()
+                    else entry.is_file(follow_symlinks=False)
+                )
+                if is_f:
+                    md_names.append(entry.name)
+        self.shared_md_names = frozenset(md_names)
+
+    def _scan_skills_dir(self) -> None:
+        try:
+            with os.scandir(SKILLS_DIR) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            if SKILLS_DIR.exists():
+                self.skills_root = SKILLS_DIR.resolve()
+            return
+        skills_root = SKILLS_DIR.resolve()
+        self.skills_root = skills_root
+        for entry in entries:
+            if not entry.is_symlink():
+                if entry.is_dir(follow_symlinks=False):
+                    resolved = skills_root / entry.name
+                    self.standalone_non_symlink_roots[entry.name] = resolved
+                    self.standalone_roots_by_name[entry.name] = resolved
+                    self.standalone_dir_entries.append(
+                        (entry.name, SKILLS_DIR / entry.name, resolved)
+                    )
+            elif _direntry_is_dir_following(entry):
+                dir_path = SKILLS_DIR / entry.name
+                resolved = dir_path.resolve()
+                self.standalone_roots_by_name[entry.name] = resolved
+                self.standalone_dir_entries.append((entry.name, dir_path, resolved))
+
+    def _scan_plugin_skills_dir(self) -> None:
+        plugin_skills_root = PLUGIN_SKILLS_DIR.resolve()
+        with os.scandir(PLUGIN_SKILLS_DIR) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        self.plugin_skills_root = plugin_skills_root
+        plugin_root_str = str(plugin_skills_root)
+        skills_root_str = str(self.skills_root) if self.skills_root is not None else None
+
+        repo_root_str = str(self.repo_root)
+        for entry in entries:
+            skill_dir = PLUGIN_SKILLS_DIR / entry.name
+            if not entry.is_symlink():
+                if entry.is_dir(follow_symlinks=False):
+                    resolved = plugin_skills_root / entry.name
+                    rel_root = os.path.relpath(resolved, repo_root_str)
+                    in_bundle = rel_root != "." and not rel_root.startswith("..")
+                    self.plugin_only_names.add(entry.name)
+                    self.plugin_iter_dirs.append(skill_dir)
+                    self.plugin_entry_info[entry.name] = (
+                        skill_dir,
+                        resolved,
+                        True,
+                        in_bundle,
+                        rel_root,
+                    )
+                continue
+
+            self.plugin_symlink_names.add(entry.name)
+            resolved_target: Path | None = None
+            is_dir = False
+            if skills_root_str is not None:
+                try:
+                    raw_link = os.readlink(entry.path)
+                except OSError:
+                    raw_link = ""
+                if (
+                    raw_link
+                    and not os.path.isabs(raw_link)
+                    and _has_only_leading_parent_refs(raw_link)
+                ):
+                    candidate = os.path.normpath(
+                        os.path.join(plugin_root_str, raw_link)
+                    )
+                    target_base = os.path.basename(candidate)
+                    if (
+                        os.path.dirname(candidate) == skills_root_str
+                        and target_base in self.standalone_non_symlink_roots
+                    ):
+                        resolved_target = self.standalone_non_symlink_roots[target_base]
+                        is_dir = True
+            if resolved_target is None:
+                resolved_target = skill_dir.resolve()
+                is_dir = _direntry_is_dir_following(entry)
+
+            self.plugin_symlink_targets[entry.name] = resolved_target
+            if is_dir:
+                rel_root = os.path.relpath(resolved_target, repo_root_str)
+                in_bundle = (
+                    rel_root != "."
+                    and not rel_root.startswith("..")
+                    and (
+                        resolved_target.is_relative_to(plugin_skills_root)
+                        or (
+                            self.skills_root is not None
+                            and resolved_target.is_relative_to(self.skills_root)
+                        )
+                    )
+                )
+                self.plugin_iter_dirs.append(skill_dir)
+                self.plugin_entry_info[entry.name] = (
+                    skill_dir,
+                    resolved_target,
+                    False,
+                    in_bundle,
+                    rel_root,
+                )
+
+    def get_or_walk_vfs(self, skill_root: Path) -> _SkillVFS | None:
+        if skill_root in self.vfs_by_root:
+            return self.vfs_by_root[skill_root]
+        vfs = _walk_skill_vfs(skill_root, skill_root)
+        self.vfs_by_root[skill_root] = vfs
+        return vfs
+
+    def get_standalone_skills(self) -> list[str]:
+        if self._standalone_names_cache is not None:
+            return list(self._standalone_names_cache)
+        names: list[str] = []
+        for name, dir_path, resolved_root in self.standalone_dir_entries:
+            if resolved_root in self.vfs_by_root:
+                if self.vfs_by_root[resolved_root] is not None:
+                    names.append(name)
+            elif (dir_path / "SKILL.md").is_file():
+                names.append(name)
+        self._standalone_names_cache = names
+        return list(names)
+
+
+_ACTIVE_VFS_CTX: _ValidationPassContext | None = None
+
+
 def validate_skill_size_budgets(
     name: str,
     skill_dir: Path,
@@ -1560,18 +1970,30 @@ def validate_skill_size_budgets(
     label: str,
     *,
     is_plugin_only: bool = False,
+    _vfs: _SkillVFS | None = None,
+    _manifest_bytes_len: int | None = None,
+    _shared_md_names: frozenset[str] | None = None,
 ) -> None:
     total_lines = len(manifest_text.splitlines())
-    skill_bytes = len(manifest_text.encode("utf-8"))
+    skill_bytes = (
+        _manifest_bytes_len
+        if _manifest_bytes_len is not None
+        else len(manifest_text.encode("utf-8"))
+    )
+    use_fast_vfs = (
+        _vfs is not None
+        and _vfs.skill_root is not None
+        and not _vfs.has_internal_symlinks
+    )
     if doctor_language(name) is not None:
         if total_lines > MAX_DOCTOR_TOTAL_LINES:
             errors.append(
                 f"{label}: {total_lines} lines exceeds Doctor-gated skill cap of {MAX_DOCTOR_TOTAL_LINES}"
             )
-        sg_match = SAFETY_GATE_SECTION.search(manifest_text)
+        sg_span = _find_safety_gate_span(manifest_text)
         non_sg_text = (
-            manifest_text[: sg_match.start()] + manifest_text[sg_match.end() :]
-            if sg_match is not None
+            manifest_text[: sg_span[0]] + manifest_text[sg_span[1] :]
+            if sg_span is not None
             else manifest_text
         )
         non_sg_lines = len(non_sg_text.splitlines())
@@ -1581,26 +2003,57 @@ def validate_skill_size_budgets(
                 f"{label}: {non_sg_lines} non-Safety-gate lines exceeds cap of {MAX_DOCTOR_NON_SAFETY_GATE_LINES}"
             )
         shared_names = set(REQUIRED_SHARED_FILES)
-        shared_dir = ROOT / "shared"
-        if shared_dir.is_dir():
-            shared_names.update(
-                p.name for p in shared_dir.iterdir() if p.is_file() and p.suffix == ".md"
-            )
-        refs_dir = skill_dir / "references"
-        if refs_dir.is_dir() and (
-            name in SHARED_CONSUMING_SKILLS
-            or any((refs_dir / fname).is_file() for fname in shared_names)
-        ):
-            for fname in sorted(shared_names):
-                ref_path = refs_dir / fname
-                if not ref_path.is_file():
-                    continue
-                combined = non_sg_bytes + len(ref_path.read_bytes())
-                if combined > MAX_COMBINED_BYTES:
-                    errors.append(
-                        f"{label}: non-Safety-gate SKILL.md ({non_sg_bytes} B) + references/{fname} "
-                        f"({len(ref_path.read_bytes())} B) = {combined} B exceeds {MAX_COMBINED_BYTES} B"
-                    )
+        if _shared_md_names is not None:
+            shared_names.update(_shared_md_names)
+        else:
+            shared_dir = ROOT / "shared"
+            try:
+                with os.scandir(shared_dir) as it:
+                    for entry in it:
+                        if entry.name.endswith(".md") and entry.name != ".md":
+                            is_f = (
+                                _direntry_is_file_following(entry)
+                                if entry.is_symlink()
+                                else entry.is_file(follow_symlinks=False)
+                            )
+                            if is_f:
+                                shared_names.add(entry.name)
+            except OSError:
+                pass
+        if use_fast_vfs:
+            assert _vfs is not None
+            if "references" in _vfs.dir_rel_paths and (
+                name in SHARED_CONSUMING_SKILLS
+                or any(f"references/{fname}" in _vfs.file_sizes for fname in shared_names)
+            ):
+                for fname in sorted(shared_names):
+                    rel_ref = f"references/{fname}"
+                    ref_bytes = _vfs.file_sizes.get(rel_ref)
+                    if ref_bytes is None:
+                        continue
+                    combined = non_sg_bytes + ref_bytes
+                    if combined > MAX_COMBINED_BYTES:
+                        errors.append(
+                            f"{label}: non-Safety-gate SKILL.md ({non_sg_bytes} B) + references/{fname} "
+                            f"({ref_bytes} B) = {combined} B exceeds {MAX_COMBINED_BYTES} B"
+                        )
+        else:
+            refs_dir = skill_dir / "references"
+            if refs_dir.is_dir() and (
+                name in SHARED_CONSUMING_SKILLS
+                or any((refs_dir / fname).is_file() for fname in shared_names)
+            ):
+                for fname in sorted(shared_names):
+                    ref_path = refs_dir / fname
+                    if not ref_path.is_file():
+                        continue
+                    ref_bytes = len(ref_path.read_bytes())
+                    combined = non_sg_bytes + ref_bytes
+                    if combined > MAX_COMBINED_BYTES:
+                        errors.append(
+                            f"{label}: non-Safety-gate SKILL.md ({non_sg_bytes} B) + references/{fname} "
+                            f"({ref_bytes} B) = {combined} B exceeds {MAX_COMBINED_BYTES} B"
+                        )
         return
 
     max_skill_bytes = LEGACY_NON_DOCTOR_SKILL_BYTE_CAPS.get(
@@ -1623,41 +2076,90 @@ def validate_skill_size_budgets(
         errors.append(
             f"{label}: {skill_bytes} UTF-8 B exceeds skill cap of {max_skill_bytes} B"
         )
+    if not linked_ref_paths:
+        return
+    if use_fast_vfs:
+        assert _vfs is not None and _vfs.skill_root is not None
+        skill_root = _vfs.skill_root
+        refs_root = skill_root / "references"
+        for ref_path in sorted(linked_ref_paths):
+            if not ref_path.is_relative_to(refs_root):
+                continue
+            rel_str = ref_path.relative_to(skill_root).as_posix()
+            ref_bytes = _vfs.file_sizes.get(rel_str)
+            if ref_bytes is None:
+                if rel_str in _vfs.dir_rel_paths or not ref_path.is_file():
+                    continue
+                ref_bytes = len(ref_path.read_bytes())
+            combined = skill_bytes + ref_bytes
+            if combined > max_combined_bytes:
+                errors.append(
+                    f"{label}: SKILL.md ({skill_bytes} B) + {rel_str} "
+                    f"({ref_bytes} B) = {combined} B exceeds {max_combined_bytes} B"
+                )
+        return
+
     refs_root = (skill_dir / "references").resolve()
+    resolved_skill_dir: Path | None = None
     for ref_path in sorted(linked_ref_paths):
         if not ref_path.is_file() or not ref_path.is_relative_to(refs_root):
             continue
         ref_bytes = len(ref_path.read_bytes())
         combined = skill_bytes + ref_bytes
         if combined > max_combined_bytes:
+            if resolved_skill_dir is None:
+                resolved_skill_dir = skill_dir.resolve()
             errors.append(
-                f"{label}: SKILL.md ({skill_bytes} B) + {ref_path.relative_to(skill_dir.resolve())} "
+                f"{label}: SKILL.md ({skill_bytes} B) + {ref_path.relative_to(resolved_skill_dir)} "
                 f"({ref_bytes} B) = {combined} B exceeds {max_combined_bytes} B"
             )
 
 
 def validate_shared_references(errors: list[str]) -> None:
+    ctx = _ACTIVE_VFS_CTX
     shared_dir = ROOT / "shared"
     skills_dir = ROOT / "skills"
-    if not shared_dir.is_dir():
-        errors.append("shared/: canonical shared directory is missing")
-        return
+    if ctx is not None:
+        if not ctx.shared_dir_exists:
+            errors.append("shared/: canonical shared directory is missing")
+            return
+        entries = ctx.shared_entries
+    else:
+        try:
+            with os.scandir(shared_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            errors.append("shared/: canonical shared directory is missing")
+            return
 
-    shared_files = sorted(
-        path for path in shared_dir.iterdir() if path.is_file() and path.suffix == ".md"
-    )
-    found_names = {path.name for path in shared_files}
+    shared_entries: list[tuple[os.DirEntry[str], bool]] = []
+    manifest_entry: os.DirEntry[str] | None = None
+    for entry in entries:
+        if entry.name == "manifest.json":
+            manifest_entry = entry
+        elif entry.name.endswith(".md") and entry.name != ".md":
+            is_sym = entry.is_symlink()
+            is_f = (
+                _direntry_is_file_following(entry)
+                if is_sym
+                else entry.is_file(follow_symlinks=False)
+            )
+            if is_f:
+                shared_entries.append((entry, is_sym))
+
+    found_names = {entry.name for entry, _ in shared_entries}
     for required in REQUIRED_SHARED_FILES:
         if required not in found_names:
             errors.append(f"shared/{required}: canonical shared file is missing")
 
-    shared_root = shared_dir.resolve()
-    for src in shared_files:
-        src_label = str(src.relative_to(ROOT))
-        if src.is_symlink():
+    shared_root: Path | None = None
+    for entry, is_sym in shared_entries:
+        src_label = f"shared/{entry.name}"
+        if is_sym:
             errors.append(f"{src_label}: canonical shared file must not be a symlink")
             continue
-        src_bytes = src.read_bytes()
+        with open(entry.path, "rb") as fh:
+            src_bytes = fh.read()
         if len(src_bytes) > MAX_SHARED_BYTES:
             errors.append(
                 f"{src_label}: {len(src_bytes)} UTF-8 B exceeds shared cap of {MAX_SHARED_BYTES} B"
@@ -1670,10 +2172,15 @@ def validate_shared_references(errors: list[str]) -> None:
                 f"{src_label}: shared commands must not put project credentials in arguments"
             )
         validate_forbidden_markdown_content(src_text, errors, src_label)
+        src_path: Path | None = None
         for target in extract_markdown_links(src_text):
-            resolved = local_link_target(src, target)
+            if src_path is None:
+                src_path = shared_dir / entry.name
+            resolved = local_link_target(src_path, target)
             if resolved is None:
                 continue
+            if shared_root is None:
+                shared_root = shared_dir.resolve()
             if not resolved.is_relative_to(shared_root):
                 errors.append(
                     f"{src_label}: local link {target!r} escapes shared directory"
@@ -1681,51 +2188,86 @@ def validate_shared_references(errors: list[str]) -> None:
             elif not resolved.exists():
                 errors.append(f"{src_label}: local link {target!r} does not exist")
 
+        rel_ref = f"references/{entry.name}"
         for skill_name in SHARED_CONSUMING_SKILLS:
-            dest = skills_dir / skill_name / "references" / src.name
-            dest_label = f"skills/{skill_name}/references/{src.name}"
-            if dest.is_symlink():
-                errors.append(
-                    f"{dest_label}: synced shared reference must be a regular file, not a symlink"
-                )
-            elif not dest.is_file():
-                errors.append(
-                    f"{dest_label}: missing synced copy of {src_label}; run scripts/sync-shared-references.py"
-                )
-            elif dest.read_bytes() != src_bytes:
-                errors.append(
-                    f"{dest_label}: drifted from {src_label}; run scripts/sync-shared-references.py"
-                )
-
-    manifest_path = shared_dir / "manifest.json"
-    if manifest_path.is_symlink():
-        errors.append("shared/manifest.json: sync manifest must not be a symlink")
-    elif manifest_path.is_file():
-        try:
-            manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            errors.append(f"shared/manifest.json: unreadable: {exc}")
-            return
-        synced_files = manifest_data.get("synced_files") if isinstance(manifest_data, dict) else None
-        if not isinstance(synced_files, list) or not all(
-            isinstance(item, str) and Path(item).name == item and item.endswith(".md")
-            for item in synced_files
-        ):
-            errors.append("shared/manifest.json: synced_files must be a list of .md filenames")
-            return
-        current_names = sorted(found_names)
-        stale_names = sorted(set(synced_files) - found_names)
-        for stale_name in stale_names:
-            for skill_name in SHARED_CONSUMING_SKILLS:
-                stale_dest = skills_dir / skill_name / "references" / stale_name
-                if stale_dest.exists() or stale_dest.is_symlink():
+            dest_label = f"skills/{skill_name}/references/{entry.name}"
+            vfs: _SkillVFS | None = None
+            if ctx is not None:
+                non_sym_root = ctx.standalone_non_symlink_roots.get(skill_name)
+                if non_sym_root is not None:
+                    candidate_vfs = ctx.vfs_by_root.get(non_sym_root)
+                    if (
+                        candidate_vfs is not None
+                        and candidate_vfs.frontmatter_error is None
+                        and "references" not in candidate_vfs.symlink_rel_paths
+                    ):
+                        vfs = candidate_vfs
+            if vfs is not None:
+                if rel_ref in vfs.symlink_rel_paths:
                     errors.append(
-                        f"skills/{skill_name}/references/{stale_name}: stale synced file removed from shared/; run scripts/sync-shared-references.py"
+                        f"{dest_label}: synced shared reference must be a regular file, not a symlink"
                     )
-        if sorted(synced_files) != current_names:
-            errors.append(
-                "shared/manifest.json: drifted from shared/*.md; run scripts/sync-shared-references.py"
+                elif rel_ref not in vfs.file_bytes:
+                    errors.append(
+                        f"{dest_label}: missing synced copy of {src_label}; run scripts/sync-shared-references.py"
+                    )
+                elif vfs.file_bytes[rel_ref] != src_bytes:
+                    errors.append(
+                        f"{dest_label}: drifted from {src_label}; run scripts/sync-shared-references.py"
+                    )
+            else:
+                dest = skills_dir / skill_name / "references" / entry.name
+                if dest.is_symlink():
+                    errors.append(
+                        f"{dest_label}: synced shared reference must be a regular file, not a symlink"
+                    )
+                elif not dest.is_file():
+                    errors.append(
+                        f"{dest_label}: missing synced copy of {src_label}; run scripts/sync-shared-references.py"
+                    )
+                elif dest.read_bytes() != src_bytes:
+                    errors.append(
+                        f"{dest_label}: drifted from {src_label}; run scripts/sync-shared-references.py"
+                    )
+
+    if manifest_entry is not None:
+        if manifest_entry.is_symlink():
+            errors.append("shared/manifest.json: sync manifest must not be a symlink")
+        elif manifest_entry.is_file(follow_symlinks=False):
+            try:
+                with open(manifest_entry.path, "r", encoding="utf-8") as fh:
+                    manifest_data = json.load(fh)
+            except (OSError, json.JSONDecodeError) as exc:
+                errors.append(f"shared/manifest.json: unreadable: {exc}")
+                return
+            synced_files = (
+                manifest_data.get("synced_files")
+                if isinstance(manifest_data, dict)
+                else None
             )
+            if not isinstance(synced_files, list) or not all(
+                isinstance(item, str)
+                and Path(item).name == item
+                and item.endswith(".md")
+                for item in synced_files
+            ):
+                errors.append(
+                    "shared/manifest.json: synced_files must be a list of .md filenames"
+                )
+                return
+            current_names = sorted(found_names)
+            stale_names = sorted(set(synced_files) - found_names)
+            for stale_name in stale_names:
+                for skill_name in SHARED_CONSUMING_SKILLS:
+                    stale_dest = skills_dir / skill_name / "references" / stale_name
+                    if stale_dest.exists() or stale_dest.is_symlink():
+                        errors.append(
+                            f"skills/{skill_name}/references/{stale_name}: stale synced file removed from shared/; run scripts/sync-shared-references.py"
+                        )
+            if sorted(synced_files) != current_names:
+                errors.append(
+                    "shared/manifest.json: drifted from shared/*.md; run scripts/sync-shared-references.py"
+                )
 
 
 def doctor_language(name: str) -> str | None:
@@ -1817,14 +2359,8 @@ def validate_doctor_guidance(
 
 
 def local_link_target(markdown: Path, raw_target: str) -> Path | None:
-    target = raw_target.strip().strip("<>")
-    if not target or target.startswith(
-        ("#", "http://", "https://", "mailto:", "app://")
-    ):
-        return None
-    raw_path = target.split("#", 1)[0].split("?", 1)[0]
-    target = unquote(raw_path) if "%" in raw_path else raw_path
-    if not target:
+    target = _clean_local_link_path(raw_target)
+    if target is None:
         return None
     return (markdown.parent / target).resolve()
 
@@ -1836,15 +2372,19 @@ def _link_stays_in_plugin_skills(
     *,
     plugin_skills_root: Path | None = None,
     skills_root: Path | None = None,
+    _resolved_markdown_parent: Path | None = None,
 ) -> bool:
-    target = raw_target.strip().strip("<>")
-    raw_path = target.split("#", 1)[0].split("?", 1)[0]
-    target = unquote(raw_path) if "%" in raw_path else raw_path
-    if not target:
+    target = _clean_local_link_path(raw_target)
+    if target is None:
         return True
     if plugin_skills_root is None:
         plugin_skills_root = PLUGIN_SKILLS_DIR.resolve()
-    normalized = Path(os.path.normpath(str(markdown.parent.resolve() / target)))
+    md_parent = (
+        _resolved_markdown_parent
+        if _resolved_markdown_parent is not None
+        else markdown.parent.resolve()
+    )
+    normalized = Path(os.path.normpath(str(md_parent / target)))
     if not normalized.is_relative_to(plugin_skills_root):
         return False
     if resolved.is_relative_to(plugin_skills_root):
@@ -1854,69 +2394,140 @@ def _link_stays_in_plugin_skills(
     return resolved.is_relative_to(skills_root)
 
 
+def _try_resolve_plugin_peer_link(
+    ctx: _ValidationPassContext,
+    rel_dir: str,
+    clean_target: str,
+) -> tuple[Path, str, str, bool] | None:
+    """Fast-resolve clean ../<peer>/<rel> links inside plugin-only skills with 0 lstat syscalls."""
+    if os.path.isabs(clean_target) or not _has_only_leading_parent_refs(clean_target):
+        return None
+    needed_ups = (rel_dir.count("/") + 2) if rel_dir else 1
+    parts = [p for p in clean_target.split("/") if p and p != "."]
+    ups = 0
+    while ups < len(parts) and parts[ups] == "..":
+        ups += 1
+    if ups != needed_ups or len(parts) <= ups:
+        return None
+    peer_name = parts[ups]
+    peer_info = ctx.plugin_entry_info.get(peer_name)
+    if peer_info is None:
+        return None
+    _, peer_root, _, peer_in_bundle, peer_rel_root = peer_info
+    if not peer_in_bundle:
+        return None
+    if len(parts) == ups + 1:
+        return (peer_root, peer_rel_root, "", True)
+    peer_vfs = (
+        ctx.vfs_by_root[peer_root]
+        if peer_root in ctx.vfs_by_root
+        else ctx.get_or_walk_vfs(peer_root)
+    )
+    if peer_vfs is None or peer_vfs.has_internal_symlinks:
+        return None
+    peer_rel = "/".join(parts[ups + 1 :])
+    exists = (
+        True
+        if peer_rel in peer_vfs.existing_rel_paths
+        else (peer_root / peer_rel).exists()
+    )
+    return (peer_root, peer_rel_root, peer_rel, exists)
+
+
 def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
-    manifest = skill_dir / "SKILL.md"
-    if not manifest.is_file():
+    ctx = _ACTIVE_VFS_CTX
+    use_ctx_entry = (
+        ctx is not None
+        and skill_dir.parent == PLUGIN_SKILLS_DIR
+        and skill_dir.name in ctx.plugin_entry_info
+    )
+    if use_ctx_entry:
+        assert ctx is not None
+        _, skill_root, is_plugin_only, _, _ = ctx.plugin_entry_info[skill_dir.name]
+        plugin_skills_root = ctx.plugin_skills_root
+        skills_root = ctx.skills_root
+        vfs = ctx.get_or_walk_vfs(skill_root)
+    else:
+        vfs = _walk_skill_vfs(skill_dir)
+        if vfs is None:
+            return None
+        if vfs.frontmatter_error is not None:
+            errors.append(f"{(skill_dir / 'SKILL.md').relative_to(ROOT)}: {vfs.frontmatter_error}")
+            return None
+        assert vfs.skill_root is not None
+        skill_root = vfs.skill_root
+        if ctx is not None:
+            plugin_skills_root = ctx.plugin_skills_root
+            skills_root = ctx.skills_root
+        else:
+            plugin_skills_root = (
+                PLUGIN_SKILLS_DIR.resolve() if PLUGIN_SKILLS_DIR.exists() else None
+            )
+            skills_root = SKILLS_DIR.resolve() if SKILLS_DIR.exists() else None
+        is_plugin_only = (
+            not skill_dir.is_symlink()
+            and plugin_skills_root is not None
+            and skill_root.is_relative_to(plugin_skills_root)
+        )
+
+    if vfs is None:
+        return None
+    rel_dir_to_root = skill_dir.relative_to(ROOT)
+    skill_rel_prefix = "" if rel_dir_to_root == Path(".") else str(rel_dir_to_root)
+    label = f"{skill_rel_prefix}/SKILL.md" if skill_rel_prefix else "SKILL.md"
+    if vfs.frontmatter_error is not None:
+        errors.append(f"{label}: {vfs.frontmatter_error}")
         return None
 
-    manifest_text = manifest.read_text(encoding="utf-8")
-    try:
-        metadata = _parse_frontmatter(manifest_text)
-    except ValueError as exc:
-        errors.append(f"{manifest.relative_to(ROOT)}: {exc}")
-        return None
-
-    label = str(manifest.relative_to(ROOT))
+    manifest_text = vfs.manifest_text
+    metadata = vfs.frontmatter_meta
+    assert metadata is not None
     _validate_single_line_description_text(manifest_text, errors, label)
     name = metadata.get("name", "").strip()
     description = metadata.get("description", "").strip()
     if name != skill_dir.name:
         errors.append(
-            f"{manifest.relative_to(ROOT)}: frontmatter name {name!r} must match directory {skill_dir.name!r}"
+            f"{label}: frontmatter name {name!r} must match directory {skill_dir.name!r}"
         )
     if not VALID_NAME.fullmatch(name):
-        errors.append(f"{manifest.relative_to(ROOT)}: invalid skill name {name!r}")
+        errors.append(f"{label}: invalid skill name {name!r}")
     if not description or description in {">", "|"}:
-        errors.append(f"{manifest.relative_to(ROOT)}: description is required")
+        errors.append(f"{label}: description is required")
     elif len(description) > 1024:
-        errors.append(
-            f"{manifest.relative_to(ROOT)}: description exceeds 1024 characters"
-        )
+        errors.append(f"{label}: description exceeds 1024 characters")
 
-    skill_root = skill_dir.resolve()
-    plugin_skills_root = (
-        PLUGIN_SKILLS_DIR.resolve() if PLUGIN_SKILLS_DIR.exists() else None
-    )
-    skills_root = SKILLS_DIR.resolve() if SKILLS_DIR.exists() else None
-    is_plugin_only = (
-        not skill_dir.is_symlink()
-        and plugin_skills_root is not None
-        and skill_root.is_relative_to(plugin_skills_root)
-    )
     validate_doctor_guidance(name, manifest_text, errors, label)
     linked_ref_paths: set[Path] = set()
-    for path in sorted(skill_dir.rglob("*")):
-        if path.is_symlink():
-            resolved = path.resolve()
-            if not resolved.is_relative_to(skill_root):
+    outside_md_links: set[str] = set()
+    no_internal_symlinks = not vfs.has_internal_symlinks
+    existing_rel_paths = vfs.existing_rel_paths
+
+    for rel_posix, is_sym, is_f in vfs.entries:
+        path_label = (
+            f"{skill_rel_prefix}/{rel_posix}" if skill_rel_prefix else rel_posix
+        )
+        if is_sym:
+            resolved_sym = (skill_dir / rel_posix).resolve()
+            if not resolved_sym.is_relative_to(skill_root):
                 errors.append(
-                    f"{path.relative_to(ROOT)}: symlink escapes its published skill directory"
+                    f"{path_label}: symlink escapes its published skill directory"
                 )
-        if not path.is_file():
+        if not is_f:
             continue
-        is_markdown = path.suffix.lower() in {".md", ".markdown"}
-        if path == manifest:
+        lower_name = rel_posix.lower()
+        is_markdown = lower_name.endswith(".md") or lower_name.endswith(".markdown")
+        is_manifest = rel_posix == "SKILL.md"
+        if is_manifest:
             decoded = manifest_text
         else:
-            data = path.read_bytes()
+            data = vfs.file_bytes[rel_posix]
             decoded = (
                 data.decode("utf-8")
                 if is_markdown
                 else data.decode("utf-8", errors="ignore")
             )
-        path_label = str(path.relative_to(ROOT))
         if AWS_ACCESS_KEY.search(decoded):
-            errors.append(f"{path.relative_to(ROOT)}: looks like a live AWS access key")
+            errors.append(f"{path_label}: looks like a live AWS access key")
         if "--api-key" in decoded:
             errors.append(
                 f"{path_label}: skill commands must not put project credentials in arguments"
@@ -1929,23 +2540,82 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
                 )
         if not is_markdown:
             continue
-        text = decoded
-        # Plugin-only preview skills target the unreleased preview CLI (see validate_preview_plugin),
-        # whereas standalone public skills and shared/ stay pinned strictly to neatlogs-cli@0.4.0.
+
         validate_forbidden_markdown_content(
-            text, errors, path_label, check_cli_040=not is_plugin_only
+            decoded, errors, path_label, check_cli_040=not is_plugin_only
         )
-        for target in extract_markdown_links(text):
-            resolved = local_link_target(path, target)
-            if resolved is None:
+        links = extract_markdown_links(decoded)
+        if not links:
+            continue
+        rel_dir = os.path.dirname(rel_posix)
+        is_dot_md = rel_posix.endswith(".md")
+        file_path: Path | None = None
+        resolved_md_parent: Path | None = (
+            (skill_root / rel_dir if rel_dir else skill_root)
+            if no_internal_symlinks
+            else None
+        )
+
+        for target in links:
+            clean_target = _clean_local_link_path(target)
+            if clean_target is None:
                 continue
+
+            if no_internal_symlinks and not os.path.isabs(clean_target):
+                joined = f"{rel_dir}/{clean_target}" if rel_dir else clean_target
+                rel_norm = os.path.normpath(joined)
+                if rel_norm != ".." and not rel_norm.startswith("../"):
+                    if rel_norm in existing_rel_paths:
+                        if is_manifest and rel_norm.startswith("references/"):
+                            linked_ref_paths.add(skill_root / rel_norm)
+                        continue
+                    resolved_intra = (
+                        skill_root if rel_norm == "." else skill_root / rel_norm
+                    )
+                    if not resolved_intra.exists():
+                        errors.append(
+                            f"{path_label}: local link {target!r} does not exist"
+                        )
+                    elif is_manifest and rel_norm.startswith("references/"):
+                        linked_ref_paths.add(resolved_intra)
+                    continue
+
+                if is_plugin_only and use_ctx_entry and ctx is not None:
+                    peer_hit = _try_resolve_plugin_peer_link(ctx, rel_dir, clean_target)
+                    if peer_hit is not None:
+                        peer_root, peer_rel_root, peer_rel, peer_exists = peer_hit
+                        if is_dot_md and peer_root != skill_root:
+                            outside_md_links.add(
+                                f"{peer_rel_root}/{peer_rel}"
+                                if peer_rel
+                                else peer_rel_root
+                            )
+                        if not peer_exists:
+                            errors.append(
+                                f"{path_label}: local link {target!r} does not exist"
+                            )
+                        elif (
+                            is_manifest
+                            and peer_root == skill_root
+                            and peer_rel.startswith("references/")
+                        ):
+                            linked_ref_paths.add(peer_root / peer_rel)
+                        continue
+
+            if file_path is None:
+                file_path = skill_dir / rel_posix
+            resolved = (file_path.parent / clean_target).resolve()
+            if ctx is not None and is_dot_md and not resolved.is_relative_to(skill_root):
+                outside_md_links.add(os.path.relpath(resolved, ctx.repo_root))
+
             if is_plugin_only:
                 if not _link_stays_in_plugin_skills(
-                    path,
+                    file_path,
                     target,
                     resolved,
                     plugin_skills_root=plugin_skills_root,
                     skills_root=skills_root,
+                    _resolved_markdown_parent=resolved_md_parent,
                 ):
                     errors.append(
                         f"{path_label}: local link {target!r} escapes the unified plugin skills directory"
@@ -1954,7 +2624,7 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
                     errors.append(
                         f"{path_label}: local link {target!r} does not exist"
                     )
-                elif path == manifest:
+                elif is_manifest:
                     linked_ref_paths.add(resolved)
             elif not resolved.is_relative_to(skill_root):
                 errors.append(
@@ -1964,8 +2634,11 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
                 errors.append(
                     f"{path_label}: local link {target!r} does not exist"
                 )
-            elif path == manifest:
+            elif is_manifest:
                 linked_ref_paths.add(resolved)
+
+    if ctx is not None:
+        ctx.outside_md_links_by_root[skill_root] = outside_md_links
 
     validate_skill_size_budgets(
         name,
@@ -1975,6 +2648,9 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
         errors,
         label,
         is_plugin_only=is_plugin_only,
+        _vfs=vfs,
+        _manifest_bytes_len=len(vfs.manifest_bytes),
+        _shared_md_names=ctx.shared_md_names if ctx is not None else None,
     )
 
     return name
@@ -3594,28 +4270,121 @@ def plugin_only_skills() -> set[str]:
     They live in the plugin's own folder. Every public marketplace entry loads the whole root
     skills/ folder, so a preview skill placed there would reach existing installs.
     """
-    return {path.name for path in PLUGIN_SKILLS_DIR.iterdir() if path.is_dir() and not path.is_symlink()}
+    ctx = _ACTIVE_VFS_CTX
+    if ctx is not None:
+        return set(ctx.plugin_only_names)
+    with os.scandir(PLUGIN_SKILLS_DIR) as it:
+        return {
+            entry.name
+            for entry in it
+            if not entry.is_symlink() and entry.is_dir(follow_symlinks=False)
+        }
 
 
 def links_outside(skill_dir: Path) -> set[str]:
     """Local Markdown links that leave the skill's own folder."""
+    ctx = _ACTIVE_VFS_CTX
+    if ctx is not None:
+        repo_root = ctx.repo_root
+        if (
+            skill_dir.parent == SKILLS_DIR
+            and skill_dir.name in ctx.standalone_roots_by_name
+        ):
+            skill_root = ctx.standalone_roots_by_name[skill_dir.name]
+        elif (
+            skill_dir.parent == PLUGIN_SKILLS_DIR
+            and skill_dir.name in ctx.plugin_entry_info
+        ):
+            skill_root = ctx.plugin_entry_info[skill_dir.name][1]
+        else:
+            skill_root = skill_dir.resolve()
+        cached = ctx.outside_md_links_by_root.get(skill_root)
+        if cached is not None:
+            return set(cached)
+    else:
+        skill_root = skill_dir.resolve()
+        repo_root = ROOT.resolve()
+
+    md_files: list[tuple[str, str]] = []
+    has_internal_symlinks = False
+
+    def _scan_dir(abs_dir: str, rel_prefix: str) -> None:
+        nonlocal has_internal_symlinks
+        try:
+            with os.scandir(abs_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            return
+        for entry in entries:
+            rel_posix = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
+            is_sym = entry.is_symlink()
+            if is_sym:
+                has_internal_symlinks = True
+                if entry.name.endswith(".md") and _direntry_is_file_following(entry):
+                    md_files.append((rel_posix, entry.path))
+            elif entry.is_dir(follow_symlinks=False):
+                _scan_dir(entry.path, rel_posix)
+            elif entry.name.endswith(".md") and entry.is_file(follow_symlinks=False):
+                md_files.append((rel_posix, entry.path))
+
+    _scan_dir(str(skill_dir), "")
     outside: set[str] = set()
-    skill_root = skill_dir.resolve()
-    repo_root = ROOT.resolve()
-    for path in skill_dir.rglob("*.md"):
-        for target in extract_markdown_links(path.read_text(encoding="utf-8")):
-            resolved = local_link_target(path, target)
-            if resolved is not None and not resolved.is_relative_to(skill_root):
+    for rel_posix, abs_path in md_files:
+        rel_dir = os.path.dirname(rel_posix)
+        with open(abs_path, "r", encoding="utf-8") as fh:
+            text = fh.read()
+        for target in extract_markdown_links(text):
+            clean = _clean_local_link_path(target)
+            if clean is None:
+                continue
+            if not has_internal_symlinks and not os.path.isabs(clean):
+                joined = f"{rel_dir}/{clean}" if rel_dir else clean
+                rel_norm = os.path.normpath(joined)
+                if rel_norm != ".." and not rel_norm.startswith("../"):
+                    continue
+            resolved = (Path(abs_path).parent / clean).resolve()
+            if not resolved.is_relative_to(skill_root):
                 outside.add(os.path.relpath(resolved, repo_root))
     return outside
 
 
 def standalone_skills() -> list[str]:
     """Public skill folders, published as standalone ZIPs and listed in the skill menu."""
-    return sorted(path.name for path in SKILLS_DIR.iterdir() if (path / "SKILL.md").is_file())
+    ctx = _ACTIVE_VFS_CTX
+    if ctx is not None:
+        return ctx.get_standalone_skills()
+    names: list[str] = []
+    with os.scandir(SKILLS_DIR) as it:
+        for entry in it:
+            is_dir = (
+                entry.is_dir(follow_symlinks=False)
+                if not entry.is_symlink()
+                else _direntry_is_dir_following(entry)
+            )
+            if is_dir and (SKILLS_DIR / entry.name / "SKILL.md").is_file():
+                names.append(entry.name)
+    names.sort()
+    return names
 
 
 def validate_standalone_boundaries(errors: list[str]) -> None:
+    ctx = _ACTIVE_VFS_CTX
+    if ctx is not None:
+        for name in ctx.get_standalone_skills():
+            skill_root = ctx.standalone_roots_by_name.get(name)
+            cached = (
+                ctx.outside_md_links_by_root.get(skill_root)
+                if skill_root is not None
+                else None
+            )
+            outside = (
+                cached if cached is not None else links_outside(SKILLS_DIR / name)
+            )
+            if outside:
+                errors.append(
+                    f"skills/{name}: a standalone ZIP would omit {sorted(outside)}; bundle what it needs"
+                )
+        return
     for name in standalone_skills():
         outside = links_outside(SKILLS_DIR / name)
         if outside:
@@ -3624,7 +4393,19 @@ def validate_standalone_boundaries(errors: list[str]) -> None:
 
 def validate_plugin_skills(errors: list[str]) -> None:
     """The plugin holds its own skills plus a link to every public one, and none of its own are public."""
+    ctx = _ACTIVE_VFS_CTX
     public = set(standalone_skills())
+    if ctx is not None:
+        linked = ctx.plugin_symlink_names
+        for name in sorted(public ^ linked):
+            errors.append(f"plugins/neatlogs/skills/{name}: link exactly the skills in skills/")
+        for name in sorted(linked & public):
+            if ctx.plugin_symlink_targets[name] != ctx.standalone_roots_by_name[name]:
+                errors.append(f"plugins/neatlogs/skills/{name}: must link to skills/{name}")
+        for name in sorted(public & ctx.plugin_only_names):
+            errors.append(f"skills/{name}: a preview skill in skills/ would reach every public install")
+        return
+
     linked = {path.name for path in PLUGIN_SKILLS_DIR.iterdir() if path.is_symlink()}
     for name in sorted(public ^ linked):
         errors.append(f"plugins/neatlogs/skills/{name}: link exactly the skills in skills/")
@@ -3686,39 +4467,47 @@ def validate_preview_plugin(skill_names: set[str], errors: list[str]) -> None:
 
 
 def main() -> int:
+    global _ACTIVE_VFS_CTX
     if sys.argv[1:] == ["--list-standalone"]:
         print("\n".join(standalone_skills()))
         return 0
     errors: list[str] = []
     names: list[str] = []
-    for skill_dir in sorted(path for path in PLUGIN_SKILLS_DIR.iterdir() if path.is_dir()):
-        name = validate_skill(skill_dir, errors)
-        if name:
-            names.append(name)
+    ctx = _ValidationPassContext()
+    _ACTIVE_VFS_CTX = ctx
+    try:
+        for skill_dir in ctx.plugin_iter_dirs:
+            name = validate_skill(skill_dir, errors)
+            if name:
+                names.append(name)
 
-    duplicates = sorted(
-        name for name, count in collections.Counter(names).items() if count > 1
-    )
-    for name in duplicates:
-        errors.append(f"duplicate skill frontmatter name: {name}")
+        duplicates = sorted(
+            name for name, count in collections.Counter(names).items() if count > 1
+        )
+        for name in duplicates:
+            errors.append(f"duplicate skill frontmatter name: {name}")
 
-    validate_shared_references(errors)
-    validate_plugin_metadata(set(names), errors)
-    validate_version_groups(errors)
-    validate_standalone_boundaries(errors)
-    validate_preview_plugin(set(names), errors)
-    validate_contract(errors)
-    validate_doctor_contract(errors)
-    validate_launch_support_manifest(errors)
-    validate_publishing_workflow(errors)
+        validate_shared_references(errors)
+        validate_plugin_metadata(set(names), errors)
+        validate_version_groups(errors)
+        validate_standalone_boundaries(errors)
+        validate_preview_plugin(set(names), errors)
+        validate_contract(errors)
+        validate_doctor_contract(errors)
+        validate_launch_support_manifest(errors)
+        validate_publishing_workflow(errors)
 
-    if errors:
-        for error in errors:
-            print(f"ERROR: {error}", file=sys.stderr)
-        return 1
+        if errors:
+            for error in errors:
+                print(f"ERROR: {error}", file=sys.stderr)
+            return 1
+
+        standalone_count = len(standalone_skills())
+    finally:
+        _ACTIVE_VFS_CTX = None
 
     print(
-        f"Validated {len(names)} skills ({len(standalone_skills())} standalone packages), "
+        f"Validated {len(names)} skills ({standalone_count} standalone packages), "
         "version groups, the preview plugin, telemetry v2, and Doctor v2"
     )
     return 0
