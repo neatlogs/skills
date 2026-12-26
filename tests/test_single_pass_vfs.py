@@ -15,7 +15,7 @@ import pytest
 _TESTS_DIR = Path(__file__).resolve().parent
 if str(_TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(_TESTS_DIR))
-from conftest import load_syncer, load_validator  # noqa: E402
+from conftest import get_repo_markdown_corpus, load_syncer, load_validator  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -574,10 +574,9 @@ def test_find_disallowed_cli_040_commands_100_percent_repo_and_adversarial_parit
     VALIDATOR._find_disallowed_cli_040_commands_cached.cache_clear()
 
     # 1. Differential parity across every .md file in the repository.
-    md_paths = sorted(ROOT.rglob("*.md"))
-    assert len(md_paths) >= 250
-    for md_path in md_paths:
-        text = md_path.read_text(encoding="utf-8")
+    corpus = get_repo_markdown_corpus()
+    assert len(corpus) >= 250
+    for md_path, text in corpus:
         expected = _reference_find_disallowed_cli_040(text)
         actual = VALIDATOR.find_disallowed_cli_040_commands(text)
         assert actual == expected, f"Parity mismatch in {md_path.relative_to(ROOT)}"
@@ -856,3 +855,57 @@ def test_cli_040_exponential_slash_pruning_shorthand_and_line_jump_parity() -> N
         assert VALIDATOR.find_disallowed_cli_040_commands(
             snippet
         ) == _reference_find_disallowed_cli_040(snippet), snippet
+
+
+def test_wave4_bf4_tilde_crlf_shell_fences_2mb_line_jump_and_zero_lstat_clean_links_outside(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    # 1. BF-4: Disallowed CLI invocations with inline backticks inside `~~~bash`, 4-backtick,
+    # and CRLF shell fenced blocks must NOT bypass Sec 2a + Sec 2b.
+    for fenced_bypass_attempt in (
+        "~~~bash\nneatlogs bogus `echo 1`\n~~~\n",
+        "~~~sh\r\nneatlogs bogus `echo 1`\r\n~~~\r\n",
+        "```bash\r\nneatlogs bogus `echo 1`\r\n```\r\n",
+        "````zsh\nneatlogs bogus `echo 1`\n````\n",
+        "   ~~~console\n$ neatlogs fixes delete `echo fx_1`\n   ~~~\n",
+    ):
+        assert VALIDATOR.find_disallowed_cli_040_commands(
+            fenced_bypass_attempt
+        ) != [], fenced_bypass_attempt
+
+    # Non-shell tilde/CRLF fenced blocks (e.g. `~~~python`) still ignore code comments/strings.
+    assert (
+        VALIDATOR.find_disallowed_cli_040_commands(
+            "~~~python\n# neatlogs bogus\nx = 1\n~~~\r\n"
+        )
+        == []
+    )
+
+    # 2. 2 MB prose with line-jumping Sec 2b finds disallowed standalone CLI line in < 200.0 ms.
+    cli_2mb = (
+        "Clean operational prose line without backticks or commands.\n" * 34_000
+    ) + "neatlogs fixes delete fx_99\n"
+    t0 = time.perf_counter()
+    assert VALIDATOR._find_disallowed_cli_040_commands_uncached(cli_2mb) == (
+        "neatlogs fixes delete",
+    )
+    assert (time.perf_counter() - t0) * 1000.0 < 200.0
+
+    # 3. Direct `ctx=None` `links_outside` on clean skills makes 0 `_safe_resolve` calls.
+    clean_skill = _write_skill(
+        tmp_path / "skills",
+        "neatlogs-clean-links",
+        body="# Clean\n\nSee [ref](references/guide.md).\n",
+        files={"references/guide.md": "# Guide\n\nNo links here.\n"},
+    )
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", tmp_path / "skills")
+
+    def _forbid_resolve(_p: Path) -> Path:
+        raise AssertionError("_safe_resolve must not run on clean intra-skill links_outside")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(VALIDATOR, "_safe_resolve", _forbid_resolve)
+        assert VALIDATOR.links_outside(clean_skill) == set()

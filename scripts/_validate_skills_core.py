@@ -17,6 +17,7 @@ import math
 import os
 import re
 import sys
+import threading
 import types
 import weakref
 from collections import OrderedDict
@@ -24,6 +25,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS_DIR = ROOT / "skills"
+_INIT_ROOT = ROOT
+_INIT_SKILLS_DIR = SKILLS_DIR
+_INIT_REPO_ROOT_STR = os.path.realpath(os.fspath(ROOT))
+_INIT_REPO_ROOT_PREFIX = _INIT_REPO_ROOT_STR + os.sep
 
 
 _MD_INLINE_SCAN_TOKEN_RE = re.compile(r"\\[\s\S]|`+|\[+|\]|\r?\n[ \t]*\r?\n")
@@ -225,9 +230,51 @@ def _is_image_bracket_opener(text: str, open_b: int) -> bool:
     return (bs & 1) == 0
 
 
+def _has_inline_link_marker(text: str) -> bool:
+    if "]" not in text or "(" not in text:
+        return False
+    if text.isascii():
+        return "](" in text
+    n_m1 = len(text) - 1
+    idx = text.find("]")
+    steps = 0
+    while 0 <= idx < n_m1:
+        if text[idx + 1] == "(":
+            return True
+        steps += 1
+        if steps >= 32:
+            return "](" in text[idx + 1 :]
+        idx = text.find("]", idx + 1)
+    return False
+
+
+def _has_any_link_marker(text: str) -> bool:
+    if "]" not in text:
+        return False
+    if "(" not in text and ":" not in text:
+        return False
+    if text.isascii():
+        return "](" in text or "]:" in text
+    n_m1 = len(text) - 1
+    idx = text.find("]")
+    steps = 0
+    while 0 <= idx < n_m1:
+        nxt = text[idx + 1]
+        if nxt == "(" or nxt == ":":
+            return True
+        steps += 1
+        if steps >= 32:
+            tail = text[idx + 1 :]
+            return "](" in tail or "]:" in tail
+        idx = text.find("]", idx + 1)
+    return False
+
+
 def _scan_inline_markdown_links(
     text: str, *, _fences_stripped: bool = False
 ) -> tuple[str, ...]:
+    if not _has_inline_link_marker(text):
+        return ()
     if not _fences_stripped and ("```" in text or "~~~" in text):
         text = _strip_fenced_code_blocks(text)
     last_anchor = text.rfind("](")
@@ -387,9 +434,66 @@ class _MarkdownInlineLinkScanner:
 
 
 MARKDOWN_LINK = _MarkdownInlineLinkScanner()
-MARKDOWN_REF_LINK = re.compile(
+_RAW_MARKDOWN_REF_LINK_RE = re.compile(
     r"(?m)^[ \t]{0,3}\[(?!\^)[^\[\]\r\n]+\]:[ \t]*<?([^\s>]+)>?"
 )
+_SINGLE_LINE_REF_LINK_RE = re.compile(
+    r"[ \t]{0,3}\[(?!\^)[^\[\]\r\n]+\]:[ \t]*<?([^\s>]+)>?"
+)
+
+
+class _MarkdownRefLinkScanner:
+    """Linear-time O(N) C-fastsearch wrapper for reference-style Markdown link definitions."""
+
+    __slots__ = ("pattern", "flags")
+
+    def __init__(self) -> None:
+        self.pattern = _RAW_MARKDOWN_REF_LINK_RE.pattern
+        self.flags = _RAW_MARKDOWN_REF_LINK_RE.flags
+
+    def finditer(
+        self, text: str, pos: int = 0, endpos: int = sys.maxsize
+    ):
+        n = len(text)
+        cur = 0 if pos < 0 else pos
+        lim = n if endpos > n else endpos
+        if cur >= lim or text.find("]:", cur, lim) == -1:
+            return
+        scan_pos = cur
+        while scan_pos < lim:
+            colon_idx = text.find("]:", scan_pos, lim)
+            if colon_idx == -1:
+                return
+            nl_b = text.rfind("\n", 0, colon_idx)
+            line_start = 0 if nl_b == -1 else nl_b + 1
+            if line_start >= cur:
+                m = _SINGLE_LINE_REF_LINK_RE.match(text, line_start, lim)
+                if m is not None:
+                    yield m
+                    nl_a = text.find("\n", m.end(), lim)
+                    if nl_a == -1:
+                        return
+                    scan_pos = nl_a + 1
+                    continue
+            nl_a = text.find("\n", colon_idx + 2, lim)
+            if nl_a == -1:
+                return
+            scan_pos = nl_a + 1
+
+    def search(
+        self, text: str, pos: int = 0, endpos: int = sys.maxsize
+    ) -> re.Match[str] | None:
+        for m in self.finditer(text, pos, endpos):
+            return m
+        return None
+
+    def findall(
+        self, text: str, pos: int = 0, endpos: int = sys.maxsize
+    ) -> list[str]:
+        return [m.group(1) for m in self.finditer(text, pos, endpos)]
+
+
+MARKDOWN_REF_LINK = _MarkdownRefLinkScanner()
 VALID_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
 AWS_ACCESS_KEY = re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")
@@ -398,6 +502,7 @@ DOCTOR_CONTRACT_DIR = ROOT / "contracts" / "doctor" / "v2"
 SUPPORT_MANIFEST = ROOT / "contracts" / "launch-support-manifest.json"
 PLUGIN_DIR = ROOT / "plugins" / "neatlogs"
 PLUGIN_SKILLS_DIR = PLUGIN_DIR / "skills"
+_INIT_PLUGIN_SKILLS_DIR = PLUGIN_SKILLS_DIR
 PREVIEW_DIR = ROOT / "preview"
 SCHEMA_DIR = ROOT / "contracts" / "schemas"
 
@@ -1617,35 +1722,85 @@ SDK_GENERATED_LOCAL_PASS_CHECKS = (
 )
 
 
-def _parse_frontmatter(text: str) -> dict[str, str]:
+_LINEBREAK_CHARS: frozenset[str] = frozenset(
+    ("\n", "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
+)
+
+
+def _extract_frontmatter_header(text: str) -> tuple[bool, bool, str]:
+    """Locate opening and closing YAML `---` lines in O(header_size) without splitting body."""
     if text.startswith("---\n"):
-        close_idx = text.find("\n---\n", 4)
-        if close_idx != -1 and "---" not in text[4:close_idx]:
-            fields: dict[str, str] = {}
-            current_key: str | None = None
-            for line in text[4:close_idx].splitlines():
-                if line[:1].isspace() and current_key is not None:
-                    fields[current_key] = f"{fields[current_key]} {line.strip()}".strip()
-                    continue
-                match = FRONTMATTER_FIELD_RE.match(line)
-                if match:
-                    current_key, value = match.groups()
-                    fields[current_key] = (
-                        "" if value in {">", "|"} else value.strip("\"' ")
-                    )
-                elif line.strip():
-                    current_key = None
-            return fields
+        after_open = 4
+    elif text.startswith("---\r\n"):
+        after_open = 5
+    else:
+        n = len(text)
+        i = 0
+        while i < n and text[i] not in _LINEBREAK_CHARS and text[i].isspace():
+            i += 1
+        if not text.startswith("---", i):
+            return (False, False, "")
+        i += 3
+        while i < n and text[i] not in _LINEBREAK_CHARS and text[i].isspace():
+            i += 1
+        if i == n:
+            return (True, False, "")
+        ch = text[i]
+        if ch not in _LINEBREAK_CHARS:
+            return (False, False, "")
+        after_open = (
+            i + 2 if (ch == "\r" and i + 1 < n and text[i + 1] == "\n") else i + 1
+        )
 
-    lines = text.splitlines()
-    if not lines or lines[0].strip() != "---":
+    n = len(text)
+    search_pos = after_open
+    while search_pos <= n:
+        cand = text.find("---", search_pos)
+        if cand == -1:
+            return (True, False, text[after_open:])
+        b = cand - 1
+        while b >= after_open and text[b] not in _LINEBREAK_CHARS and text[b].isspace():
+            b -= 1
+        at_line_start = (b < after_open) or (text[b] in _LINEBREAK_CHARS)
+        if at_line_start:
+            f = cand + 3
+            while f < n and text[f] not in _LINEBREAK_CHARS and text[f].isspace():
+                f += 1
+            if f == n or text[f] in _LINEBREAK_CHARS:
+                return (True, True, text[after_open : b + 1])
+        end_dash = cand + 3
+        while end_dash < n and text[end_dash] == "-":
+            end_dash += 1
+        search_pos = end_dash
+    return (True, False, text[after_open:])
+
+
+def _read_frontmatter_prefix_text(path: Path) -> str:
+    """Read an initial 8 KiB binary chunk and read the rest only if frontmatter exceeds 8 KiB."""
+    with open(path, "rb") as fh:
+        chunk = fh.read(8192)
+        if len(chunk) < 8192:
+            return chunk.decode("utf-8")
+        nl = chunk.rfind(b"\n")
+        if nl != -1:
+            prefix_text = chunk[: nl + 1].decode("utf-8")
+            has_open, has_close, _ = _extract_frontmatter_header(prefix_text)
+            if not has_open or has_close:
+                return prefix_text
+        rest = fh.read()
+    return (chunk + rest).decode("utf-8")
+
+
+def _parse_frontmatter(text: str) -> dict[str, str]:
+    has_open, has_close, header_text = _extract_frontmatter_header(text)
+    if not has_open:
         raise ValueError("missing opening YAML frontmatter delimiter")
+    if not has_close:
+        raise ValueError("missing closing YAML frontmatter delimiter")
 
-    fields = {}
-    current_key = None
-    for line in lines[1:]:
-        if line.strip() == "---":
-            return fields
+    fields: dict[str, str] = {}
+    current_key: str | None = None
+    for line in header_text.splitlines():
         if line[:1].isspace() and current_key is not None:
             fields[current_key] = f"{fields[current_key]} {line.strip()}".strip()
             continue
@@ -1655,50 +1810,28 @@ def _parse_frontmatter(text: str) -> dict[str, str]:
             fields[current_key] = "" if value in {">", "|"} else value.strip("\"' ")
         elif line.strip():
             current_key = None
-
-    raise ValueError("missing closing YAML frontmatter delimiter")
+    return fields
 
 
 def frontmatter(path: Path) -> dict[str, str]:
-    return _parse_frontmatter(path.read_text(encoding="utf-8"))
+    return _parse_frontmatter(_read_frontmatter_prefix_text(path))
 
 
 def _validate_single_line_description_text(
     text: str, errors: list[str], label: str
 ) -> None:
-    if text.startswith("---\n"):
-        close_idx = text.find("\n---\n", 4)
-        if close_idx != -1 and "---" not in text[4:close_idx]:
-            header_lines = text[4:close_idx].splitlines()
-            in_description = False
-            for line in header_lines:
-                if in_description:
-                    if not line.strip():
-                        continue
-                    if line[:1].isspace():
-                        errors.append(
-                            f"{label}: frontmatter description must be a single line (no continuation lines)"
-                        )
-                        return
-                    in_description = False
-                match = FRONTMATTER_DESCRIPTION_RE.match(line)
-                if match:
-                    raw_value = match.group(1).strip()
-                    if not raw_value or YAML_BLOCK_SCALAR_HEADER.fullmatch(raw_value):
-                        errors.append(
-                            f"{label}: frontmatter description must be a single line (multiline YAML block scalars are forbidden)"
-                        )
-                        return
-                    in_description = True
-            return
-
-    lines = text.splitlines()
-    if not lines or lines[0].strip() != "---":
+    has_open, has_close, header_text = _extract_frontmatter_header(text)
+    if not has_open:
         return
 
+    if has_close or len(header_text) <= 65_536:
+        line_iter = header_text.splitlines()
+    else:
+        line_iter = (m.group(0) for m in re.finditer(r"[^\r\n]*", header_text))
+
     in_description = False
-    for line in lines[1:]:
-        if line.strip() == "---":
+    for line in line_iter:
+        if not has_close and line.strip() == "---":
             return
         if in_description:
             if not line.strip():
@@ -1722,7 +1855,7 @@ def _validate_single_line_description_text(
 
 def validate_single_line_description(path: Path, errors: list[str], label: str) -> None:
     _validate_single_line_description_text(
-        path.read_text(encoding="utf-8"), errors, label
+        _read_frontmatter_prefix_text(path), errors, label
     )
 
 
@@ -1733,26 +1866,16 @@ _CacheInfo = getattr(functools, "_CacheInfo", None) or collections.namedtuple(
 
 
 def _text_digest_key(text: str) -> tuple[int, bool, bytes]:
-    is_asc = text.isascii()
-    raw = (
-        text.encode("utf-8")
-        if is_asc
-        else text.encode("utf-16-le", "surrogatepass")
-    )
-    return (len(text), is_asc, hashlib.sha256(raw).digest()[:16])
+    n = len(text)
+    raw = text.encode("utf-8", "surrogatepass")
+    return (n, len(raw) == n, hashlib.sha256(raw).digest()[:16])
 
 
 def _bytes_and_text_digest_key(
     data: bytes, text: str
 ) -> tuple[int, bool, bytes]:
     n = len(text)
-    if len(data) == n:
-        return (n, True, hashlib.sha256(data).digest()[:16])
-    return (
-        n,
-        False,
-        hashlib.sha256(text.encode("utf-16-le", "surrogatepass")).digest()[:16],
-    )
+    return (n, len(data) == n, hashlib.sha256(data).digest()[:16])
 
 
 class _DigestLRUCache:
@@ -1801,10 +1924,42 @@ def _fence_close_re(fence_char: str, fence_len: int) -> re.Pattern[str]:
     )
 
 
-def _strip_fenced_code_blocks(text: str) -> str:
-    """Remove lines inside backtick or tilde fenced code blocks."""
-    if "```" not in text and "~~~" not in text:
-        return text
+def _fence_line_start_if_indented_0_to_3(text: str, cand: int) -> int:
+    """Return line start index if `cand` is preceded by 0..3 spaces/tabs since `\\n`/BOF, else -1."""
+    if cand == 0 or text[cand - 1] == "\n":
+        return cand
+    c1 = text[cand - 1]
+    if c1 != " " and c1 != "\t":
+        return -1
+    if cand == 1 or text[cand - 2] == "\n":
+        return cand - 1
+    c2 = text[cand - 2]
+    if c2 != " " and c2 != "\t":
+        return -1
+    if cand == 2 or text[cand - 3] == "\n":
+        return cand - 2
+    c3 = text[cand - 3]
+    if (c3 == " " or c3 == "\t") and (cand == 3 or text[cand - 4] == "\n"):
+        return cand - 3
+    return -1
+
+
+def _has_non_lf_linebreaks(text: str) -> bool:
+    if (
+        "\r" in text
+        or "\x0b" in text
+        or "\x0c" in text
+        or "\x1c" in text
+        or "\x1d" in text
+        or "\x1e" in text
+    ):
+        return True
+    return not text.isascii() and (
+        "\x85" in text or "\u2028" in text or "\u2029" in text
+    )
+
+
+def _strip_fenced_code_blocks_linewise(text: str) -> str:
     out: list[str] = []
     fence_char: str | None = None
     close_re: re.Pattern[str] | None = None
@@ -1817,6 +1972,7 @@ def _strip_fenced_code_blocks(text: str) -> str:
                     if marker[0] == "~" or "`" not in info:
                         fence_char = marker[0]
                         close_re = _fence_close_re(fence_char, len(marker))
+                        out.append("\n")
                         continue
             out.append(line)
         elif close_re is not None and fence_char in line and close_re.match(line):
@@ -1825,16 +1981,135 @@ def _strip_fenced_code_blocks(text: str) -> str:
     return "".join(out)
 
 
+_EXOTIC_FENCE_CHARS: frozenset[str] = frozenset(
+    ("\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
+)
+
+
+def _strip_fenced_code_blocks(text: str) -> str:
+    """Remove lines inside backtick or tilde fenced code blocks, emitting `\\n` per block."""
+    has_bt = "```" in text
+    has_tl = "~~~" in text
+    if not has_bt and not has_tl:
+        return text
+    if (has_bt and has_tl) or "\r" in text:
+        return _strip_fenced_code_blocks_linewise(text)
+
+    fch = "`" if has_bt else "~"
+    delim3 = "```" if has_bt else "~~~"
+    n = len(text)
+    pos = 0
+    copy_start = 0
+    chunks: list[str] | None = None
+    find = text.find
+
+    while pos < n:
+        cand = find(delim3, pos)
+        if cand == -1:
+            break
+        if cand == 0 or text[cand - 1] == "\n":
+            line_start = cand
+        else:
+            prev = text[0 if cand < 4 else cand - 4 : cand]
+            if any(ch in _EXOTIC_FENCE_CHARS for ch in prev):
+                return _strip_fenced_code_blocks_linewise(text)
+            line_start = _fence_line_start_if_indented_0_to_3(text, cand)
+            if line_start == -1:
+                nl = find("\n", cand + 3)
+                if nl == -1:
+                    break
+                pos = nl + 1
+                continue
+
+        mend = cand + 3
+        if mend < n and text[mend] == fch:
+            while mend < n and text[mend] == fch:
+                mend += 1
+        nl = find("\n", mend)
+        info_end = n if nl == -1 else nl
+        if mend < info_end:
+            info = text[mend:info_end]
+            if not info.isalnum():
+                if any(ch in _EXOTIC_FENCE_CHARS for ch in info):
+                    return _strip_fenced_code_blocks_linewise(text)
+                if has_bt and "`" in info:
+                    if nl == -1:
+                        break
+                    pos = nl + 1
+                    continue
+
+        if chunks is None:
+            chunks = []
+        if line_start > copy_start:
+            chunks.append(text[copy_start:line_start])
+        chunks.append("\n")
+        if nl == -1:
+            copy_start = n
+            break
+
+        flen = mend - cand
+        needle = delim3 if flen == 3 else fch * flen
+        close_search = nl + 1
+        closed = False
+        while close_search < n:
+            cc = find(needle, close_search)
+            if cc == -1:
+                break
+            if (
+                flen == 3
+                and text[cc - 1] == "\n"
+                and (cc + 3 == n or text[cc + 3] == "\n")
+            ):
+                copy_start = n if cc + 3 == n else cc + 4
+                pos = copy_start
+                closed = True
+                break
+            prev_c = text[0 if cc < 4 else cc - 4 : cc]
+            if any(ch in _EXOTIC_FENCE_CHARS for ch in prev_c):
+                return _strip_fenced_code_blocks_linewise(text)
+            c_line_start = _fence_line_start_if_indented_0_to_3(text, cc)
+            nl2 = find("\n", cc + flen)
+            if c_line_start != -1:
+                cend = cc + flen
+                while cend < n and text[cend] == fch:
+                    cend += 1
+                line_end2 = n if nl2 == -1 else nl2
+                tail = text[cend:line_end2]
+                if not tail or tail.strip(" \t") == "":
+                    copy_start = n if nl2 == -1 else nl2 + 1
+                    pos = copy_start
+                    closed = True
+                    break
+                if any(ch in _EXOTIC_FENCE_CHARS for ch in tail):
+                    return _strip_fenced_code_blocks_linewise(text)
+            if nl2 == -1:
+                break
+            close_search = nl2 + 1
+        if not closed:
+            copy_start = n
+            break
+
+    if chunks is None:
+        return text
+    if copy_start < n:
+        chunks.append(text[copy_start:])
+    return "".join(chunks)
+
+
 def _extract_markdown_links_uncached(text: str) -> tuple[str, ...]:
+    if not _has_any_link_marker(text):
+        return ()
     outside_fences = (
         _strip_fenced_code_blocks(text)
         if ("```" in text or "~~~" in text)
         else text
     )
-    inline_links = _scan_inline_markdown_links(
-        outside_fences, _fences_stripped=True
+    inline_links = (
+        _scan_inline_markdown_links(outside_fences, _fences_stripped=True)
+        if _has_inline_link_marker(outside_fences)
+        else ()
     )
-    if "]:" not in outside_fences:
+    if ":" not in outside_fences or "]:" not in outside_fences:
         return inline_links
     return (
         *inline_links,
@@ -2207,6 +2482,100 @@ def _has_neatlogs_cli_token(text: str) -> bool:
     return False
 
 
+def _iter_cli_fenced_blocks(text: str):
+    """Yield `(block_start, block_end, info_lang, body)` across backtick & tilde fences (LF & CRLF)."""
+    has_bt = "```" in text
+    has_tl = "~~~" in text
+    if not has_bt and not has_tl:
+        return
+    n = len(text)
+    pos = 0
+    next_bt = -2 if has_bt else -1
+    next_tl = -2 if has_tl else -1
+    while pos < n:
+        if has_bt and not has_tl:
+            cand = text.find("```", pos)
+        elif has_tl and not has_bt:
+            cand = text.find("~~~", pos)
+        else:
+            if next_bt != -1 and next_bt < pos:
+                next_bt = text.find("```", pos)
+            if next_tl != -1 and next_tl < pos:
+                next_tl = text.find("~~~", pos)
+            if next_bt == -1:
+                cand = next_tl
+            elif next_tl == -1:
+                cand = next_bt
+            else:
+                cand = next_bt if next_bt < next_tl else next_tl
+        if cand == -1:
+            return
+
+        line_start = _fence_line_start_if_indented_0_to_3(text, cand)
+        if line_start == -1:
+            nl = text.find("\n", cand + 3)
+            if nl == -1:
+                return
+            pos = nl + 1
+            continue
+
+        fch = text[cand]
+        mend = cand + 3
+        while mend < n and text[mend] == fch:
+            mend += 1
+        nl = text.find("\n", mend)
+        raw_info_end = n if nl == -1 else (nl - 1 if nl > mend and text[nl - 1] == "\r" else nl)
+        if fch == "`" and text.find("`", mend, raw_info_end) != -1:
+            if nl == -1:
+                return
+            pos = nl + 1
+            continue
+
+        info_stripped = text[mend:raw_info_end].strip(" \t")
+        info_lang = info_stripped.split(None, 1)[0] if info_stripped else ""
+        if nl == -1:
+            yield (line_start, n, info_lang, "")
+            return
+
+        body_start = nl + 1
+        flen = mend - cand
+        needle = "```" if (fch == "`" and flen == 3) else ("~~~" if (fch == "~" and flen == 3) else fch * flen)
+        close_search = body_start
+        closed = False
+        while close_search < n:
+            cc = text.find(needle, close_search)
+            if cc == -1:
+                break
+            c_line_start = _fence_line_start_if_indented_0_to_3(text, cc)
+            nl2 = text.find("\n", cc + flen)
+            if c_line_start != -1:
+                cend = cc + flen
+                while cend < n and text[cend] == fch:
+                    cend += 1
+                line_end2 = (
+                    n
+                    if nl2 == -1
+                    else (nl2 - 1 if nl2 > cend and text[nl2 - 1] == "\r" else nl2)
+                )
+                tail_i = cend
+                while tail_i < line_end2 and (
+                    text[tail_i] == " " or text[tail_i] == "\t"
+                ):
+                    tail_i += 1
+                if tail_i == line_end2:
+                    block_end = n if nl2 == -1 else nl2 + 1
+                    yield (line_start, block_end, info_lang, text[body_start:c_line_start])
+                    pos = block_end
+                    closed = True
+                    break
+            if nl2 == -1:
+                break
+            close_search = nl2 + 1
+        if not closed:
+            yield (line_start, n, info_lang, text[body_start:n])
+            return
+
+
 def _find_disallowed_cli_040_commands_uncached(text: str) -> tuple[str, ...]:
     folded_text = (
         LINE_CONTINUATION_RE.sub(" ", text)
@@ -2282,29 +2651,56 @@ def _find_disallowed_cli_040_commands_uncached(text: str) -> tuple[str, ...]:
     # 2. Direct invocations in shell, console, and text fenced blocks plus standalone lines.
     if has_cli_tok:
         fenced_spans: list[tuple[int, int]] = []
-        if "```" in folded_text:
-            for block in CLI_SHELL_FENCE_RE.finditer(folded_text):
-                fenced_spans.append((block.start(), block.end()))
-                if block.group(1).lower() in CLI_SHELL_LANGS:
-                    body = block.group(2)
-                    if _has_neatlogs_cli_token(body):
-                        for line in body.splitlines():
-                            _check_shell_line(line)
+        if "```" in folded_text or "~~~" in folded_text:
+            for b_start, b_end, b_lang, body in _iter_cli_fenced_blocks(folded_text):
+                fenced_spans.append((b_start, b_end))
+                if b_lang.lower() in CLI_SHELL_LANGS and _has_neatlogs_cli_token(body):
+                    for line in body.splitlines():
+                        _check_shell_line(line)
 
-        pos = 0
+        scan_pos = 0
         span_idx = 0
         n_spans = len(fenced_spans)
-        for line in folded_text.splitlines(keepends=True):
-            line_start = pos
-            pos += len(line)
-            while span_idx < n_spans and fenced_spans[span_idx][1] <= line_start:
+        n_folded = len(folded_text)
+        while scan_pos < n_folded:
+            if span_idx < n_spans and fenced_spans[span_idx][0] <= scan_pos:
+                if scan_pos < fenced_spans[span_idx][1]:
+                    scan_pos = fenced_spans[span_idx][1]
                 span_idx += 1
-            if span_idx < n_spans and fenced_spans[span_idx][0] <= line_start:
                 continue
-            if "neatlogs" not in line or "`" in line:
+            hit = folded_text.find("neatlogs", scan_pos)
+            if hit == -1:
+                break
+            while span_idx < n_spans and fenced_spans[span_idx][1] <= hit:
+                span_idx += 1
+            if span_idx < n_spans and fenced_spans[span_idx][0] <= hit:
+                scan_pos = fenced_spans[span_idx][1]
+                span_idx += 1
                 continue
-            stripped = line.strip()
-            if not stripped or stripped.startswith(("#", "-", "*", ">", "|")):
+            nl_b = folded_text.rfind("\n", 0, hit)
+            line_start = 0 if nl_b == -1 else nl_b + 1
+            nl_a = folded_text.find("\n", hit + 8)
+            line_end = n_folded if nl_a == -1 else nl_a
+            scan_pos = n_folded if nl_a == -1 else nl_a + 1
+            if (
+                span_idx < n_spans
+                and fenced_spans[span_idx][0] <= line_start < fenced_spans[span_idx][1]
+            ):
+                continue
+            raw_line = folded_text[line_start:line_end]
+            if "\r" in raw_line and "\r" in raw_line.rstrip("\r"):
+                for sub_ln in raw_line.splitlines():
+                    if "neatlogs" not in sub_ln or "`" in sub_ln:
+                        continue
+                    sub_st = sub_ln.strip()
+                    if not sub_st or sub_st.startswith(("#", "-", "*", ">", "|")):
+                        continue
+                    _check_shell_line(sub_st)
+                continue
+            if "`" in raw_line:
+                continue
+            stripped = raw_line.strip()
+            if not stripped or stripped[0] in ("#", "-", "*", ">", "|"):
                 continue
             _check_shell_line(stripped)
 
@@ -2488,13 +2884,31 @@ def _direntry_is_dir_following(entry: os.DirEntry[str]) -> bool:
 
 def _safe_resolve(path: Path) -> Path:
     """Resolve ``path`` without raising Python 3.12 ``RuntimeError`` on symlink loops."""
+    p_str = os.fspath(path)
+    if (
+        ROOT == _INIT_ROOT
+        and p_str.startswith(_INIT_REPO_ROOT_PREFIX)
+    ):
+        sub = p_str[len(_INIT_REPO_ROOT_PREFIX) :]
+        if sub and ".." not in sub:
+            cur = _INIT_REPO_ROOT_STR
+            clean = True
+            for part in sub.split(os.sep):
+                if not part or part == ".":
+                    continue
+                cur = f"{cur}{os.sep}{part}"
+                try:
+                    if os.path.islink(cur):
+                        clean = False
+                        break
+                except OSError:
+                    pass
+            if clean:
+                return Path(cur)
     try:
-        return path.resolve()
-    except (OSError, RuntimeError):
-        try:
-            return Path(os.path.realpath(path))
-        except OSError:
-            return Path(os.path.abspath(path))
+        return Path(os.path.realpath(p_str))
+    except OSError:
+        return Path(os.path.abspath(p_str))
 
 
 def _clean_local_link_path(raw_target: str) -> str | None:
@@ -2566,7 +2980,8 @@ class _SkillVFS:
     """In-memory single-pass snapshot of one skill directory tree."""
 
     __slots__ = (
-        "skill_root",
+        "_skill_root",
+        "_scan_dir",
         "manifest_bytes",
         "manifest_text",
         "frontmatter_meta",
@@ -2581,7 +2996,8 @@ class _SkillVFS:
     )
 
     def __init__(self, skill_root: Path | None) -> None:
-        self.skill_root = skill_root
+        self._skill_root = skill_root
+        self._scan_dir: Path | None = None
         self.manifest_bytes: bytes = b""
         self.manifest_text: str = ""
         self.frontmatter_meta: dict[str, str] | None = None
@@ -2593,6 +3009,16 @@ class _SkillVFS:
         self.symlink_rel_paths: set[str] = set()
         self.file_bytes: dict[str, bytes] = {}
         self.file_sizes: dict[str, int] = {}
+
+    @property
+    def skill_root(self) -> Path | None:
+        if self._skill_root is None and self._scan_dir is not None:
+            self._skill_root = _safe_resolve(self._scan_dir)
+        return self._skill_root
+
+    @skill_root.setter
+    def skill_root(self, value: Path | None) -> None:
+        self._skill_root = value
 
 
 def _walk_skill_vfs(scan_dir: Path, skill_root: Path | None = None) -> _SkillVFS | None:
@@ -2630,7 +3056,7 @@ def _walk_skill_vfs(scan_dir: Path, skill_root: Path | None = None) -> _SkillVFS
         return vfs
 
     if skill_root is None:
-        vfs.skill_root = _safe_resolve(scan_dir)
+        vfs._scan_dir = scan_dir
 
     def _process_entries(dir_entries: list[os.DirEntry[str]], rel_prefix: str) -> None:
         for entry in dir_entries:
@@ -2914,6 +3340,14 @@ def _ctx_sha256_hex(path: Path) -> str:
     )
 
 
+def _fast_line_count(text: str) -> int:
+    if not text:
+        return 0
+    if not _has_non_lf_linebreaks(text):
+        return text.count("\n") + (0 if text[-1] == "\n" else 1)
+    return len(text.splitlines())
+
+
 def validate_skill_size_budgets(
     name: str,
     skill_dir: Path,
@@ -2928,7 +3362,7 @@ def validate_skill_size_budgets(
     _shared_md_names: frozenset[str] | None = None,
     _linked_ref_rels: set[str] | None = None,
 ) -> None:
-    total_lines = len(manifest_text.splitlines())
+    total_lines = _fast_line_count(manifest_text)
     skill_bytes = (
         _manifest_bytes_len
         if _manifest_bytes_len is not None
@@ -2936,7 +3370,7 @@ def validate_skill_size_budgets(
     )
     use_fast_vfs = (
         _vfs is not None
-        and _vfs.skill_root is not None
+        and (_vfs._skill_root is not None or _vfs._scan_dir is not None)
         and not _vfs.has_internal_symlinks
     )
     if doctor_language(name) is not None:
@@ -2950,7 +3384,7 @@ def validate_skill_size_budgets(
             if sg_span is not None
             else manifest_text
         )
-        non_sg_lines = len(non_sg_text.splitlines())
+        non_sg_lines = _fast_line_count(non_sg_text)
         non_sg_bytes = len(non_sg_text.encode("utf-8"))
         if non_sg_lines > MAX_DOCTOR_NON_SAFETY_GATE_LINES:
             errors.append(
@@ -3033,11 +3467,12 @@ def validate_skill_size_budgets(
     if not linked_ref_paths and not _linked_ref_rels:
         return
     if use_fast_vfs:
-        assert _vfs is not None and _vfs.skill_root is not None
+        assert _vfs is not None
         if _linked_ref_rels is not None and not linked_ref_paths:
             rel_candidates = sorted(_linked_ref_rels, key=lambda s: s.split("/"))
         else:
             skill_root = _vfs.skill_root
+            assert skill_root is not None
             refs_root = skill_root / "references"
             merged_rels = set(_linked_ref_rels) if _linked_ref_rels else set()
             for ref_path in linked_ref_paths:
@@ -3049,7 +3484,9 @@ def validate_skill_size_budgets(
             if ref_bytes is None:
                 if rel_str in _vfs.dir_rel_paths:
                     continue
-                ref_file = _vfs.skill_root / rel_str
+                s_root = _vfs.skill_root
+                assert s_root is not None
+                ref_file = s_root / rel_str
                 if not ref_file.is_file():
                     continue
                 ref_bytes = len(ref_file.read_bytes())
@@ -3251,24 +3688,47 @@ def doctor_language(name: str) -> str | None:
     return None
 
 
-def _append_public_doctor_boundary_errors_lowered(
-    lowered: str, errors: list[str], label: str
-) -> None:
+def _compute_public_doctor_boundary_error_suffixes(text: str) -> tuple[str, ...]:
+    lowered = text.lower()
+    errs: list[str] = []
     if _may_have_stale_doctor_phrase(lowered):
         for phrase, phrase_lower in _STALE_DOCTOR_PHRASES_LOWER:
             if phrase_lower in lowered:
-                errors.append(f"{label}: contains stale Doctor guidance {phrase!r}")
+                errs.append(f"contains stale Doctor guidance {phrase!r}")
     if _may_have_internal_doctor_term(lowered):
         for term, term_lower in _INTERNAL_DOCTOR_TERMS_LOWER:
             if term_lower in lowered:
-                errors.append(f"{label}: exposes internal Doctor term {term!r}")
+                errs.append(f"exposes internal Doctor term {term!r}")
+    return tuple(errs)
 
 
-def validate_public_doctor_boundary(text: str, errors: list[str], label: str) -> None:
-    _append_public_doctor_boundary_errors_lowered(text.lower(), errors, label)
+_public_doctor_boundary_errors_cached = _DigestLRUCache(
+    _compute_public_doctor_boundary_error_suffixes, maxsize=1024
+)
+
+
+def validate_public_doctor_boundary(
+    text: str,
+    errors: list[str],
+    label: str,
+    *,
+    _digest_key: tuple[int, bool, bytes] | None = None,
+) -> None:
+    if len(text) > _MAX_CACHED_MARKDOWN_CHARS:
+        suffixes = _compute_public_doctor_boundary_error_suffixes(text)
+    elif _digest_key is not None:
+        suffixes = _public_doctor_boundary_errors_cached.call_with_key(
+            _digest_key, text
+        )  # type: ignore[assignment]
+    else:
+        suffixes = _public_doctor_boundary_errors_cached(text)  # type: ignore[assignment]
+    for suffix in suffixes:
+        errors.append(f"{label}: {suffix}")
 
 
 def _segment_has_download_doctor_command(seg: str, seg_low: str) -> bool:
+    if len(seg_low) != len(seg):
+        return DOWNLOAD_DOCTOR_COMMAND.search(seg) is not None
     pos = len(seg_low)
     last_doc_start = -1
     while True:
@@ -3465,7 +3925,44 @@ def local_link_target(markdown: Path, raw_target: str) -> Path | None:
     target = _clean_local_link_path(raw_target)
     if target is None:
         return None
-    return _safe_resolve(markdown.parent / target)
+    ctx = _ACTIVE_VFS_CTX
+    if ctx is not None and not os.path.isabs(target):
+        md_parent = markdown.parent
+        if (
+            md_parent.parent == SKILLS_DIR
+            and md_parent.name in ctx.standalone_non_symlink_roots
+        ):
+            s_root = ctx.standalone_non_symlink_roots[md_parent.name]
+            vfs = ctx.vfs_by_root.get(s_root)
+            if vfs is not None and not vfs.has_internal_symlinks:
+                rel_norm = os.path.normpath(target)
+                if rel_norm != ".." and not rel_norm.startswith("../"):
+                    return s_root if rel_norm == "." else s_root / rel_norm
+    joined_str = os.path.join(os.path.dirname(os.fspath(markdown)), target)
+    if (
+        ROOT == _INIT_ROOT
+        and joined_str.startswith(_INIT_REPO_ROOT_PREFIX)
+        and ".." not in target
+    ):
+        sub = joined_str[len(_INIT_REPO_ROOT_PREFIX) :]
+        cur = _INIT_REPO_ROOT_STR
+        clean = True
+        for part in sub.split(os.sep):
+            if not part or part == ".":
+                continue
+            cur = f"{cur}{os.sep}{part}"
+            try:
+                if os.path.islink(cur):
+                    clean = False
+                    break
+            except OSError:
+                pass
+        if clean:
+            return Path(cur)
+    try:
+        return Path(os.path.realpath(joined_str))
+    except OSError:
+        return Path(os.path.abspath(joined_str))
 
 
 def _link_stays_in_plugin_skills(
@@ -3548,6 +4045,7 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
         and skill_dir.parent == PLUGIN_SKILLS_DIR
         and skill_dir.name in ctx.plugin_entry_info
     )
+    skill_root: Path | None = None
     if use_ctx_entry:
         assert ctx is not None
         _, skill_root, is_plugin_only, _, _ = ctx.plugin_entry_info[skill_dir.name]
@@ -3561,21 +4059,42 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
         if vfs.frontmatter_error is not None:
             errors.append(f"{(skill_dir / 'SKILL.md').relative_to(ROOT)}: {vfs.frontmatter_error}")
             return None
-        assert vfs.skill_root is not None
-        skill_root = vfs.skill_root
         if ctx is not None:
+            skill_root = vfs.skill_root
+            assert skill_root is not None
             plugin_skills_root = ctx.plugin_skills_root
             skills_root = ctx.skills_root
-        else:
-            plugin_skills_root = (
-                _safe_resolve(PLUGIN_SKILLS_DIR) if PLUGIN_SKILLS_DIR.exists() else None
+            is_plugin_only = (
+                not skill_dir.is_symlink()
+                and plugin_skills_root is not None
+                and skill_root.is_relative_to(plugin_skills_root)
             )
-            skills_root = _safe_resolve(SKILLS_DIR) if SKILLS_DIR.exists() else None
-        is_plugin_only = (
-            not skill_dir.is_symlink()
-            and plugin_skills_root is not None
-            and skill_root.is_relative_to(plugin_skills_root)
-        )
+        else:
+            plugin_skills_root = None
+            skills_root = None
+            if skill_dir.is_symlink():
+                is_plugin_only = False
+            elif (
+                skill_dir.parent == SKILLS_DIR
+                and ROOT == _INIT_ROOT
+                and SKILLS_DIR == _INIT_SKILLS_DIR
+                and PLUGIN_SKILLS_DIR == _INIT_PLUGIN_SKILLS_DIR
+            ):
+                is_plugin_only = False
+            elif (
+                skill_dir.parent == SKILLS_DIR
+                and SKILLS_DIR != PLUGIN_SKILLS_DIR
+                and not os.path.islink(SKILLS_DIR)
+                and not os.path.exists(PLUGIN_SKILLS_DIR)
+            ):
+                is_plugin_only = False
+            elif os.path.exists(PLUGIN_SKILLS_DIR):
+                plugin_skills_root = _safe_resolve(PLUGIN_SKILLS_DIR)
+                skill_root = vfs.skill_root
+                assert skill_root is not None
+                is_plugin_only = skill_root.is_relative_to(plugin_skills_root)
+            else:
+                is_plugin_only = False
 
     if vfs is None:
         return None
@@ -3585,6 +4104,13 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
     if vfs.frontmatter_error is not None:
         errors.append(f"{label}: {vfs.frontmatter_error}")
         return None
+
+    def _get_skill_root() -> Path:
+        nonlocal skill_root
+        if skill_root is None:
+            skill_root = vfs.skill_root
+            assert skill_root is not None
+        return skill_root
 
     manifest_text = vfs.manifest_text
     metadata = vfs.frontmatter_meta
@@ -3623,7 +4149,7 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
         )
         if is_sym:
             resolved_sym = _safe_resolve(skill_dir / rel_posix)
-            if not resolved_sym.is_relative_to(skill_root):
+            if not resolved_sym.is_relative_to(_get_skill_root()):
                 errors.append(
                     f"{path_label}: symlink escapes its published skill directory"
                 )
@@ -3698,8 +4224,9 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
                         if is_manifest and rel_norm.startswith("references/"):
                             linked_ref_rels.add(rel_norm)
                         continue
+                    s_root = _get_skill_root()
                     resolved_intra = (
-                        skill_root if rel_norm == "." else skill_root / rel_norm
+                        s_root if rel_norm == "." else s_root / rel_norm
                     )
                     if not resolved_intra.exists():
                         errors.append(
@@ -3710,10 +4237,11 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
                     continue
 
                 if is_plugin_only and use_ctx_entry and ctx is not None:
+                    s_root = _get_skill_root()
                     peer_hit = _try_resolve_plugin_peer_link(ctx, rel_dir, clean_target)
                     if peer_hit is not None:
                         peer_root, peer_rel_root, peer_rel, peer_exists = peer_hit
-                        if is_dot_md and peer_root != skill_root:
+                        if is_dot_md and peer_root != s_root:
                             outside_md_links.add(
                                 f"{peer_rel_root}/{peer_rel}"
                                 if peer_rel
@@ -3725,21 +4253,24 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
                             )
                         elif (
                             is_manifest
-                            and peer_root == skill_root
+                            and peer_root == s_root
                             and peer_rel.startswith("references/")
                         ):
                             linked_ref_rels.add(peer_rel)
                         continue
 
+            s_root = _get_skill_root()
             if file_path is None:
                 file_path = skill_dir / rel_posix
             if resolved_md_parent is None and no_internal_symlinks:
-                resolved_md_parent = skill_root / rel_dir if rel_dir else skill_root
+                resolved_md_parent = s_root / rel_dir if rel_dir else s_root
             resolved = _safe_resolve(file_path.parent / clean_target)
-            if ctx is not None and is_dot_md and not resolved.is_relative_to(skill_root):
+            if ctx is not None and is_dot_md and not resolved.is_relative_to(s_root):
                 outside_md_links.add(os.path.relpath(resolved, ctx.repo_root))
 
             if is_plugin_only:
+                if skills_root is None and ctx is None and os.path.exists(SKILLS_DIR):
+                    skills_root = _safe_resolve(SKILLS_DIR)
                 if not _link_stays_in_plugin_skills(
                     file_path,
                     target,
@@ -3757,7 +4288,7 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
                     )
                 elif is_manifest:
                     linked_ref_paths.add(resolved)
-            elif not resolved.is_relative_to(skill_root):
+            elif not resolved.is_relative_to(s_root):
                 errors.append(
                     f"{path_label}: local link {target!r} escapes its published skill directory"
                 )
@@ -3769,7 +4300,7 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
                 linked_ref_paths.add(resolved)
 
     if ctx is not None:
-        ctx.outside_md_links_by_root[skill_root] = outside_md_links
+        ctx.outside_md_links_by_root[_get_skill_root()] = outside_md_links
 
     validate_skill_size_budgets(
         name,
@@ -3931,7 +4462,7 @@ def validate_doctor_result_semantics(
 # solely on raw JSON bytes. Bounded LRU digest sets avoid repeating identical checks
 # in-process while capping memory and never caching failures.
 _MAX_PASSED_SCHEMA_DIGESTS = 64
-_MAX_PASSED_SCHEMA_FIXTURE_DIGESTS = 256
+_MAX_PASSED_SCHEMA_FIXTURE_DIGESTS = 4096
 _MAX_COMPILED_SCHEMA_CLOSURES = 16
 _PASSED_SCHEMA_DIGESTS: OrderedDict[str, None] = OrderedDict()
 _TELEMETRY_SCHEMA_DIGESTS_PASSED = _PASSED_SCHEMA_DIGESTS
@@ -4238,23 +4769,31 @@ def _is_valid_schema_keyword_leaf(k: str, v: object) -> bool | None:
     return None
 
 
-def _prune_valid_subschemas(schema: dict, _depth: int = 0) -> dict:
-    """Prune provably valid sibling Draft 2020-12 keywords/subschemas while preserving SchemaError parity."""
-    if _depth > 128:
-        return schema
-    nd = _depth + 1
+def _prune_bottom_up(node: object, depth: int = 0) -> tuple[bool, object]:
+    """Single-pass bottom-up O(N) Draft 2020-12 meta-schema validator and sibling pruner."""
+    if depth > 128:
+        return (False, node)
+    if isinstance(node, bool):
+        return (True, node)
+    if not isinstance(node, dict):
+        return (False, node)
+    nd = depth + 1
     out: dict[object, object] = {}
-    for k, v in schema.items():
+    all_ok = True
+    for k, v in node.items():
         if not isinstance(k, str) or k in _META_BAILOUT_KEYS:
+            all_ok = False
             out[k] = v
             continue
         leaf_ok = _is_valid_schema_keyword_leaf(k, v)
         if leaf_ok is not None:
             if not leaf_ok:
+                all_ok = False
                 out[k] = v
             continue
         if k == "dependentRequired":
             if not isinstance(v, dict):
+                all_ok = False
                 out[k] = v
             else:
                 bad_dep = {
@@ -4262,56 +4801,56 @@ def _prune_valid_subschemas(schema: dict, _depth: int = 0) -> dict:
                     for dk, dv in v.items()
                     if not (isinstance(dk, str) and _is_unique_str_array(dv))
                 }
-                if len(bad_dep) == 1:
-                    out[k] = bad_dep
-                elif len(bad_dep) >= 2:
-                    out[k] = {
-                        dk: (bad_dep[dk] if dk in bad_dep else []) for dk in v
-                    }
+                if bad_dep:
+                    all_ok = False
+                    if len(bad_dep) == 1:
+                        out[k] = bad_dep
+                    else:
+                        out[k] = {
+                            dk: (bad_dep[dk] if dk in bad_dep else []) for dk in v
+                        }
             continue
         if k in _META_SINGLE_SUBSCHEMA_KEYS:
-            if not _fast_is_valid_draft202012_schema(v, nd):
-                out[k] = _prune_valid_subschemas(v, nd) if isinstance(v, dict) else v
+            sub_ok, sub_pruned = _prune_bottom_up(v, nd)
+            if not sub_ok:
+                all_ok = False
+                out[k] = sub_pruned
             continue
         if k in _META_NONEMPTY_SCHEMA_ARRAY_KEYS:
             if not isinstance(v, list) or not v:
+                all_ok = False
                 out[k] = v
             else:
-                el_valid = [_fast_is_valid_draft202012_schema(el, nd) for el in v]
-                if not all(el_valid):
+                el_results = [_prune_bottom_up(el, nd) for el in v]
+                if not all(ok for ok, _ in el_results):
+                    all_ok = False
                     out[k] = [
-                        True
-                        if ok
-                        else (
-                            _prune_valid_subschemas(el, nd)
-                            if isinstance(el, dict)
-                            else el
-                        )
-                        for el, ok in zip(v, el_valid)
+                        True if ok else pruned for ok, pruned in el_results
                     ]
             continue
         if k in ("properties", "$defs", "definitions", "dependentSchemas"):
             if not isinstance(v, dict):
+                all_ok = False
                 out[k] = v
             else:
                 bad_map: dict[object, object] = {}
                 for pk, pv in v.items():
-                    if isinstance(pk, str) and _fast_is_valid_draft202012_schema(
-                        pv, nd
-                    ):
+                    pv_ok, pv_pruned = _prune_bottom_up(pv, nd)
+                    if isinstance(pk, str) and pv_ok:
                         continue
-                    bad_map[pk] = (
-                        _prune_valid_subschemas(pv, nd) if isinstance(pv, dict) else pv
-                    )
-                if len(bad_map) == 1:
-                    out[k] = bad_map
-                elif len(bad_map) >= 2:
-                    out[k] = {
-                        pk: (bad_map[pk] if pk in bad_map else True) for pk in v
-                    }
+                    bad_map[pk] = pv_pruned
+                if bad_map:
+                    all_ok = False
+                    if len(bad_map) == 1:
+                        out[k] = bad_map
+                    else:
+                        out[k] = {
+                            pk: (bad_map[pk] if pk in bad_map else True) for pk in v
+                        }
             continue
         if k == "patternProperties":
             if not isinstance(v, dict):
+                all_ok = False
                 out[k] = v
             else:
                 bad_pat: dict[object, object] = {}
@@ -4319,27 +4858,32 @@ def _prune_valid_subschemas(schema: dict, _depth: int = 0) -> dict:
                     pk_ok = (
                         isinstance(pk, str) and _compile_cached_regex(pk) is not None
                     )
-                    pv_ok = _fast_is_valid_draft202012_schema(pv, nd)
+                    pv_ok, pv_pruned = _prune_bottom_up(pv, nd)
                     if pk_ok and pv_ok:
                         continue
                     if pv_ok:
                         bad_pat[pk] = True
                     else:
-                        bad_pat[pk] = (
-                            _prune_valid_subschemas(pv, nd)
-                            if isinstance(pv, dict)
-                            else pv
-                        )
-                if len(bad_pat) == 1:
-                    out[k] = bad_pat
-                elif len(bad_pat) >= 2:
-                    out[k] = {
-                        pk: (bad_pat[pk] if pk in bad_pat else True) for pk in v
-                    }
+                        bad_pat[pk] = pv_pruned
+                if bad_pat:
+                    all_ok = False
+                    if len(bad_pat) == 1:
+                        out[k] = bad_pat
+                    else:
+                        out[k] = {
+                            pk: (bad_pat[pk] if pk in bad_pat else True) for pk in v
+                        }
             continue
         if not k.startswith("x-"):
+            all_ok = False
             out[k] = v
-    return out
+    return (all_ok, out)
+
+
+def _prune_valid_subschemas(schema: dict, _depth: int = 0) -> dict:
+    """Prune provably valid sibling Draft 2020-12 keywords/subschemas while preserving SchemaError parity."""
+    _, pruned = _prune_bottom_up(schema, _depth)
+    return pruned  # type: ignore[return-value]
 
 
 def _fast_check_schema(schema: object) -> None:
@@ -4790,6 +5334,33 @@ def _combine_check_list(checks: list):
     return _run_all
 
 
+class _SchemaMemoTLS(threading.local):
+    """Per-thread isolated `$defs` memo state with direct C slot access."""
+
+    __slots__ = ("active", "cells", "pool")
+
+    def __init__(self) -> None:
+        self.active: bool = False
+        self.cells: list[list[object]] | None = None
+        self.pool: list[list[object]] | None = None
+
+
+def _count_schema_def_refs(node: object, counts: dict[str, int]) -> None:
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k == "$ref" and isinstance(v, str) and v.startswith("#/$defs/"):
+                dn = v[8:]
+                counts[dn] = counts.get(dn, 0) + 1
+            elif k not in ("const", "enum", "default", "examples") and isinstance(
+                v, (dict, list)
+            ):
+                _count_schema_def_refs(v, counts)
+    elif isinstance(node, list):
+        for el in node:
+            if isinstance(el, (dict, list)):
+                _count_schema_def_refs(el, counts)
+
+
 def _compile_fast_draft202012(schema: object, *, _prevalidated: bool = False):
     """Compile self-contained Draft 2020-12 ``schema`` into a fast bool closure."""
     if not _prevalidated and not _fast_is_valid_draft202012_schema(schema):
@@ -4806,11 +5377,13 @@ def _compile_fast_draft202012(schema: object, *, _prevalidated: bool = False):
         return None
     raw_defs = schema.get("$defs")
     root_defs: dict[str, object] = raw_defs if isinstance(raw_defs, dict) else {}
+    def_ref_counts: dict[str, int] = {}
+    if root_defs:
+        _count_schema_def_refs(schema, def_ref_counts)
     root_slot: list[object] = [None]
     def_slots: dict[str, list[object]] = {}
-    active_tok: list[int] = [0]
-    seq_counter: list[int] = [0]
-    memo_cells: list[list[object]] = []
+    memo_tls = _SchemaMemoTLS()
+    memo_count: list[int] = [0]
 
     def _compile_ref(ref: str):
         if ref == "#":
@@ -4835,31 +5408,32 @@ def _compile_fast_draft202012(schema: object, *, _prevalidated: bool = False):
         if c_def in (_always_true, _always_false):
             slot[0] = c_def
             return c_def
-        buckets = _inferred_type_buckets(def_node, root_defs)
-        if buckets is None or "object" in buckets or "array" in buckets:
-            cell: list[object] = [0, 0, False]
-            memo_cells.append(cell)
+        if def_ref_counts.get(dn, 0) >= 2:
+            buckets = _inferred_type_buckets(def_node, root_defs)
+            if buckets is None or "object" in buckets or "array" in buckets:
+                cell_idx = memo_count[0]
+                memo_count[0] = cell_idx + 1
 
-            def _memo_def(
-                x: object,
-                _fn=c_def,
-                _c: list[object] = cell,
-                _at: list[int] = active_tok,
-            ) -> bool:
-                tok = _at[0]
-                if tok != 0:
-                    oid = id(x)
-                    if _c[0] == tok and _c[1] == oid:
-                        return _c[2]  # type: ignore[return-value]
-                    res = _fn(x)
-                    _c[0] = tok
-                    _c[1] = oid
-                    _c[2] = res
-                    return res
-                return _fn(x)
+                def _memo_def(
+                    x: object,
+                    _fn=c_def,
+                    _idx: int = cell_idx,
+                    _tls: _SchemaMemoTLS = memo_tls,
+                ) -> bool:
+                    cells = _tls.cells
+                    if cells is not None:
+                        cell = cells[_idx]
+                        oid = id(x)
+                        if cell[0] == oid:
+                            return cell[1]  # type: ignore[return-value]
+                        res = _fn(x)
+                        cell[0] = oid
+                        cell[1] = res
+                        return res
+                    return _fn(x)
 
-            slot[0] = _memo_def
-            return _memo_def
+                slot[0] = _memo_def
+                return _memo_def
         slot[0] = c_def
         return c_def
 
@@ -5088,7 +5662,7 @@ def _compile_fast_draft202012(schema: object, *, _prevalidated: bool = False):
                 checks.append(lambda x, _c=cv: isinstance(x, bool) and x == _c)
             elif isinstance(cv, str):
                 checks.append(lambda x, _c=cv: isinstance(x, str) and x == _c)
-            elif type(cv) in (int, float):
+            elif type(cv) is int or (type(cv) is float and not math.isnan(cv)):
                 checks.append(lambda x, _c=cv: _is_json_num(x) and x == _c)
             else:
                 checks.append(lambda x, _c=cv: _json_equal(x, _c))
@@ -5585,28 +6159,39 @@ def _compile_fast_draft202012(schema: object, *, _prevalidated: bool = False):
     if compiled_root is None:
         return None
     root_slot[0] = compiled_root
-    if not memo_cells:
+    n_memo_cells = memo_count[0]
+    if n_memo_cells == 0:
         return compiled_root
 
     def _entry_with_memo(
         instance: object,
         _root=compiled_root,
-        _at: list[int] = active_tok,
-        _seq: list[int] = seq_counter,
-        _cells: tuple[list[object], ...] = tuple(memo_cells),
+        _tls: _SchemaMemoTLS = memo_tls,
+        _n_cells: int = n_memo_cells,
     ) -> bool:
-        if _at[0] != 0:
-            return _root(instance)
-        nxt = _seq[0] + 1
-        _seq[0] = nxt
-        _at[0] = nxt
+        if _tls.active:
+            prev_cells = _tls.cells
+            reentrant_cells = [[0, False] for _ in range(_n_cells)]
+            _tls.cells = reentrant_cells
+            try:
+                return _root(instance)
+            finally:
+                for cell in reentrant_cells:
+                    cell[0] = 0
+                _tls.cells = prev_cells
+        cur_cells = _tls.pool
+        if cur_cells is None:
+            cur_cells = [[0, False] for _ in range(_n_cells)]
+            _tls.pool = cur_cells
+        _tls.active = True
+        _tls.cells = cur_cells
         try:
             return _root(instance)
         finally:
-            _at[0] = 0
-            for cell in _cells:
+            _tls.active = False
+            for cell in cur_cells:
                 cell[0] = 0
-                cell[1] = 0
+            _tls.cells = None
 
     return _entry_with_memo
 
@@ -5627,6 +6212,7 @@ def _strip_x_metadata(node: object) -> object:
                 "properties",
                 "$defs",
                 "definitions",
+                "dependencies",
                 "patternProperties",
                 "dependentSchemas",
                 "dependentRequired",
@@ -5707,8 +6293,7 @@ class _FastDraft202012Validator:
         fn = self._fast_fn
         if fn is not None:
             try:
-                if fn(instance):
-                    return True
+                return bool(fn(instance))
             except (RecursionError, ArithmeticError, ValueError, TypeError):
                 pass
         return self._get_fallback().is_valid(instance)
@@ -5751,12 +6336,27 @@ def _get_fast_validator(
     return _FastDraft202012Validator(schema, _compiled_fn=cached_fn)
 
 
+_POST_LOOP_DOCTOR_FIXTURES: frozenset[str] = frozenset(
+    ("local-pass.json", "local-warning.json", "probe-pass.json")
+)
+_POST_LOOP_TELEMETRY_FIXTURES: frozenset[str] = frozenset(
+    (
+        "llm-tool-envelope.json",
+        "tool-execution-envelope.json",
+        "unlinked-tool-envelope.json",
+        "recovered-root-envelope.json",
+        "reconciled-recovery-envelope.json",
+    )
+)
+
+
 def validate_doctor_contract(errors: list[str]) -> None:
     schema_path = DOCTOR_CONTRACT_DIR / "neatlogs-doctor.schema.json"
     fixture_dir = DOCTOR_CONTRACT_DIR / "fixtures"
     try:
         schema_bytes = _ctx_read_bytes(schema_path)
-        schema_digest = hashlib.sha256(schema_bytes).hexdigest()
+        schema_raw_hash = hashlib.sha256(schema_bytes).digest()
+        schema_digest = schema_raw_hash.hex()
         if _ACTIVE_VFS_CTX is not None:
             _ACTIVE_VFS_CTX.sha256_by_path[schema_path] = schema_digest
         cached_schema = _lru_get(_PASSED_SCHEMA_JSON, schema_digest)
@@ -5785,6 +6385,7 @@ def validate_doctor_contract(errors: list[str]) -> None:
     val_digest = _validation_schema_digest(schema, raw_digest=schema_digest) or schema_digest
 
     fixture_bytes_by_path: dict[Path, bytes] = {}
+    fixture_hash_by_path: dict[Path, bytes] = {}
     fixture_paths: list[Path] = []
 
     def _walk_doctor_dir(scan_dir: Path) -> None:
@@ -5807,18 +6408,27 @@ def validate_doctor_contract(errors: list[str]) -> None:
                 else (False if is_d else entry.is_file(follow_symlinks=False))
             )
             if is_f:
-                raw_data = (
-                    schema_bytes
-                    if entry_path == schema_path
-                    else entry_path.read_bytes()
-                )
+                if entry_path == schema_path:
+                    raw_data = schema_bytes
+                    raw_hash = schema_raw_hash
+                else:
+                    raw_data = entry_path.read_bytes()
+                    raw_hash = hashlib.sha256(raw_data).digest()
                 if scan_dir == fixture_dir and entry.name.endswith(".json"):
                     fixture_paths.append(entry_path)
                     fixture_bytes_by_path[entry_path] = raw_data
+                    fixture_hash_by_path[entry_path] = raw_hash
+                decoded = raw_data.decode("utf-8")
+                d_key = (
+                    (len(decoded), len(raw_data) == len(decoded), raw_hash[:16])
+                    if len(decoded) <= _MAX_CACHED_MARKDOWN_CHARS
+                    else None
+                )
                 validate_public_doctor_boundary(
-                    raw_data.decode("utf-8"),
+                    decoded,
                     errors,
                     str(entry_path.relative_to(ROOT)),
+                    _digest_key=d_key,
                 )
             if is_d and not is_sym:
                 _walk_doctor_dir(entry_path)
@@ -5835,38 +6445,43 @@ def validate_doctor_contract(errors: list[str]) -> None:
     fixtures: dict[str, dict] = {}
     fixture_digests: dict[str, str] = {}
     for path in fixture_paths:
+        fixture_bytes = fixture_bytes_by_path[path]
+        fixture_digest = fixture_hash_by_path[path].hex()
+        fixture_digests[path.name] = fixture_digest
+        pair_key = (val_digest, fixture_digest)
+        already_passed = _lru_contains(_PASSED_SCHEMA_FIXTURE_DIGESTS, pair_key)
+        if already_passed and path.name not in _POST_LOOP_DOCTOR_FIXTURES:
+            continue
         try:
-            fixture_bytes = fixture_bytes_by_path[path]
             fixture = json.loads(fixture_bytes)
         except (OSError, KeyError, json.JSONDecodeError) as exc:
             errors.append(f"{path.relative_to(ROOT)}: unreadable: {exc}")
             continue
         fixtures[path.name] = fixture
-        fixture_digest = hashlib.sha256(fixture_bytes).hexdigest()
-        fixture_digests[path.name] = fixture_digest
-        pair_key = (val_digest, fixture_digest)
-        if not _lru_contains(_PASSED_SCHEMA_FIXTURE_DIGESTS, pair_key):
+        if not already_passed:
+            errs_before = len(errors)
             if validator is None:
                 validator = _get_fast_validator(schema, raw_digest=schema_digest)
             validation_errors = sorted(
                 validator.iter_errors(fixture), key=lambda item: list(item.path)
             )
-            if validation_errors:
-                for validation_error in validation_errors:
-                    location = (
-                        ".".join(str(item) for item in validation_error.absolute_path)
-                        or "$"
-                    )
-                    errors.append(
-                        f"{path.relative_to(ROOT)}:{location}: {validation_error.message}"
-                    )
-            else:
+            for validation_error in validation_errors:
+                location = (
+                    ".".join(str(item) for item in validation_error.absolute_path)
+                    or "$"
+                )
+                errors.append(
+                    f"{path.relative_to(ROOT)}:{location}: {validation_error.message}"
+                )
+            validate_doctor_result_semantics(
+                fixture, errors, str(path.relative_to(ROOT))
+            )
+            if len(errors) == errs_before:
                 _lru_record(
                     _PASSED_SCHEMA_FIXTURE_DIGESTS,
                     pair_key,
                     _MAX_PASSED_SCHEMA_FIXTURE_DIGESTS,
                 )
-        validate_doctor_result_semantics(fixture, errors, str(path.relative_to(ROOT)))
 
     local_pass = fixtures.get("local-pass.json", {})
     if local_pass.get("mode") != "local" or local_pass.get("status") != "pass":
@@ -5936,9 +6551,18 @@ def validate_doctor_contract(errors: list[str]) -> None:
         if not _lru_contains(_PASSED_SCHEMA_FIXTURE_DIGESTS, fwd_key):
             if validator is None:
                 validator = _get_fast_validator(schema, raw_digest=schema_digest)
-            future = json.loads(json.dumps(local_warning))
-            future["checks"][0]["reason_code"] = "FUTURE_REASON_2027"
-            future["checks"][0]["remediation_code"] = "FUTURE_REMEDIATION_2027"
+            orig_checks = local_warning["checks"]
+            future = {
+                **local_warning,
+                "checks": [
+                    {
+                        **orig_checks[0],
+                        "reason_code": "FUTURE_REASON_2027",
+                        "remediation_code": "FUTURE_REMEDIATION_2027",
+                    },
+                    *orig_checks[1:],
+                ],
+            }
             if not validator.is_valid(future):
                 errors.append(
                     "Doctor v2 schema must accept forward-compatible reason codes"
@@ -6049,50 +6673,76 @@ def validate_contract(errors: list[str]) -> None:
                 f"telemetry v2 neatlogs-direct compatibility must include {required_pattern!r}"
             )
 
-    golden_paths = sorted((CONTRACT_DIR / "golden").glob("*.json"))
-    if not golden_paths:
+    golden_dir = CONTRACT_DIR / "golden"
+    try:
+        with os.scandir(golden_dir) as it:
+            golden_entries = sorted(
+                (e for e in it if e.name.endswith(".json")),
+                key=lambda e: e.name,
+            )
+    except OSError:
+        golden_entries = []
+    if not golden_entries:
         errors.append("canonical telemetry contract has no golden fixtures")
         return
 
     validator: _FastDraft202012Validator | None = None
     fixtures: dict[str, dict] = {}
-    for fixture_path in golden_paths:
+    manifest_sv = manifest.get("schema_version")
+    for entry in golden_entries:
+        fname = entry.name
         try:
-            fixture_bytes = fixture_path.read_bytes()
-            fixture = json.loads(fixture_bytes)
-        except (OSError, json.JSONDecodeError) as exc:
-            errors.append(f"{fixture_path.relative_to(ROOT)}: unreadable: {exc}")
+            with open(entry.path, "rb") as fh:
+                fixture_bytes = fh.read()
+        except OSError as exc:
+            errors.append(f"{(golden_dir / fname).relative_to(ROOT)}: unreadable: {exc}")
             continue
-        fixtures[fixture_path.name] = fixture
         fixture_digest = hashlib.sha256(fixture_bytes).hexdigest()
         pair_key = (val_digest, fixture_digest)
-        if not _lru_contains(_PASSED_SCHEMA_FIXTURE_DIGESTS, pair_key):
+        already_passed = _lru_contains(_PASSED_SCHEMA_FIXTURE_DIGESTS, pair_key)
+        if (
+            already_passed
+            and manifest_sv == 2
+            and fname not in _POST_LOOP_TELEMETRY_FIXTURES
+        ):
+            continue
+        try:
+            fixture = json.loads(fixture_bytes)
+        except json.JSONDecodeError as exc:
+            errors.append(f"{(golden_dir / fname).relative_to(ROOT)}: unreadable: {exc}")
+            continue
+        fixtures[fname] = fixture
+        errs_before = len(errors)
+        if not already_passed:
             if validator is None:
                 validator = _get_fast_validator(schema, raw_digest=actual_digest)
             validation_errors = sorted(
                 validator.iter_errors(fixture), key=lambda item: list(item.path)
             )
-            if validation_errors:
-                for validation_error in validation_errors:
-                    location = (
-                        ".".join(str(item) for item in validation_error.absolute_path)
-                        or "$"
-                    )
-                    errors.append(
-                        f"{fixture_path.relative_to(ROOT)}:{location}: {validation_error.message}"
-                    )
-            else:
-                _lru_record(
-                    _PASSED_SCHEMA_FIXTURE_DIGESTS,
-                    pair_key,
-                    _MAX_PASSED_SCHEMA_FIXTURE_DIGESTS,
+            for validation_error in validation_errors:
+                location = (
+                    ".".join(str(item) for item in validation_error.absolute_path)
+                    or "$"
                 )
-        if fixture.get("schema_version") != manifest.get("schema_version"):
-            errors.append(f"{fixture_path.relative_to(ROOT)}: wrong schema_version")
+                errors.append(
+                    f"{(golden_dir / fname).relative_to(ROOT)}:{location}: {validation_error.message}"
+                )
+        if fixture.get("schema_version") != manifest_sv:
+            errors.append(f"{(golden_dir / fname).relative_to(ROOT)}: wrong schema_version")
         semantic = fixture.get("semantic")
         if isinstance(semantic, dict) and semantic.get("kind") != fixture.get("kind"):
             errors.append(
-                f"{fixture_path.relative_to(ROOT)}: semantic kind differs from envelope kind"
+                f"{(golden_dir / fname).relative_to(ROOT)}: semantic kind differs from envelope kind"
+            )
+        if (
+            not already_passed
+            and len(errors) == errs_before
+            and fixture.get("schema_version") == 2
+        ):
+            _lru_record(
+                _PASSED_SCHEMA_FIXTURE_DIGESTS,
+                pair_key,
+                _MAX_PASSED_SCHEMA_FIXTURE_DIGESTS,
             )
 
     llm = fixtures.get("llm-tool-envelope.json", {})
@@ -6153,8 +6803,13 @@ def validate_contract(errors: list[str]) -> None:
 
 def validate_launch_support_manifest(errors: list[str]) -> None:
     try:
-        support_text = _ctx_read_text(SUPPORT_MANIFEST)
-        support = _ctx_read_json(SUPPORT_MANIFEST)
+        ctx = _ACTIVE_VFS_CTX
+        if ctx is not None:
+            support_text = ctx.read_text(SUPPORT_MANIFEST)
+            support = ctx.read_json(SUPPORT_MANIFEST)
+        else:
+            support_text = SUPPORT_MANIFEST.read_text(encoding="utf-8")
+            support = json.loads(support_text)
         plugin = _ctx_read_json(ROOT / ".claude-plugin" / "plugin.json")
     except (OSError, json.JSONDecodeError) as exc:
         errors.append(f"launch support manifest is unreadable: {exc}")
@@ -6277,6 +6932,8 @@ def plugin_only_skills() -> set[str]:
 def links_outside(skill_dir: Path) -> set[str]:
     """Local Markdown links that leave the skill's own folder."""
     ctx = _ACTIVE_VFS_CTX
+    skill_root: Path | None = None
+    repo_root: Path | None = None
     if ctx is not None:
         repo_root = ctx.repo_root
         if (
@@ -6294,9 +6951,6 @@ def links_outside(skill_dir: Path) -> set[str]:
         cached = ctx.outside_md_links_by_root.get(skill_root)
         if cached is not None:
             return set(cached)
-    else:
-        skill_root = _safe_resolve(skill_dir)
-        repo_root = _safe_resolve(ROOT)
 
     md_files: list[tuple[str, str]] = []
     has_internal_symlinks = False
@@ -6320,13 +6974,25 @@ def links_outside(skill_dir: Path) -> set[str]:
             elif entry.name.endswith(".md") and entry.is_file(follow_symlinks=False):
                 md_files.append((rel_posix, entry.path))
 
-    _scan_dir(str(skill_dir), "")
+    _scan_dir(os.fspath(skill_dir), "")
     outside: set[str] = set()
     for rel_posix, abs_path in md_files:
+        with open(abs_path, "rb") as fh:
+            raw = fh.read()
+        if b"](" not in raw and b"]:" not in raw:
+            continue
+        text = raw.decode("utf-8")
+        dkey = (
+            _bytes_and_text_digest_key(raw, text)
+            if len(text) <= _MAX_CACHED_MARKDOWN_CHARS
+            else None
+        )
+        links = _extract_markdown_links_with_key(text, dkey)
+        if not links:
+            continue
         rel_dir = os.path.dirname(rel_posix)
-        with open(abs_path, "r", encoding="utf-8") as fh:
-            text = fh.read()
-        for target in extract_markdown_links(text):
+        abs_dir_str: str | None = None
+        for target in links:
             clean = _clean_local_link_path(target)
             if clean is None:
                 continue
@@ -6335,7 +7001,13 @@ def links_outside(skill_dir: Path) -> set[str]:
                 rel_norm = os.path.normpath(joined)
                 if rel_norm != ".." and not rel_norm.startswith("../"):
                     continue
-            resolved = _safe_resolve(Path(abs_path).parent / clean)
+            if skill_root is None:
+                skill_root = _safe_resolve(skill_dir)
+            if repo_root is None:
+                repo_root = _safe_resolve(ROOT)
+            if abs_dir_str is None:
+                abs_dir_str = os.path.dirname(abs_path)
+            resolved = _safe_resolve(Path(os.path.join(abs_dir_str, clean)))
             if not resolved.is_relative_to(skill_root):
                 outside.add(os.path.relpath(resolved, repo_root))
     return outside
@@ -6387,8 +7059,8 @@ def validate_standalone_boundaries(errors: list[str]) -> None:
 def validate_plugin_skills(errors: list[str]) -> None:
     """The plugin holds its own skills plus a link to every public one, and none of its own are public."""
     ctx = _ACTIVE_VFS_CTX
-    public = set(standalone_skills())
     if ctx is not None:
+        public = set(ctx.get_standalone_skills())
         linked = ctx.plugin_symlink_names
         for name in sorted(public ^ linked):
             errors.append(f"plugins/neatlogs/skills/{name}: link exactly the skills in skills/")
@@ -6399,13 +7071,64 @@ def validate_plugin_skills(errors: list[str]) -> None:
             errors.append(f"skills/{name}: a preview skill in skills/ would reach every public install")
         return
 
-    linked = {path.name for path in PLUGIN_SKILLS_DIR.iterdir() if path.is_symlink()}
+    skills_dir_str = os.fspath(SKILLS_DIR)
+    public: set[str] = set()
+    non_sym_public: set[str] = set()
+    with os.scandir(skills_dir_str) as it:
+        for entry in it:
+            is_sym = entry.is_symlink()
+            is_dir = (
+                _direntry_is_dir_following(entry)
+                if is_sym
+                else entry.is_dir(follow_symlinks=False)
+            )
+            if is_dir and os.path.isfile(os.path.join(entry.path, "SKILL.md")):
+                public.add(entry.name)
+                if not is_sym:
+                    non_sym_public.add(entry.name)
+
+    plugin_dir_str = os.fspath(PLUGIN_SKILLS_DIR)
+    linked: set[str] = set()
+    plugin_only: set[str] = set()
+    with os.scandir(plugin_dir_str) as it:
+        for entry in it:
+            if entry.is_symlink():
+                linked.add(entry.name)
+            elif entry.is_dir(follow_symlinks=False):
+                plugin_only.add(entry.name)
+
     for name in sorted(public ^ linked):
         errors.append(f"plugins/neatlogs/skills/{name}: link exactly the skills in skills/")
-    for name in sorted(linked & public):
-        if _safe_resolve(PLUGIN_SKILLS_DIR / name) != _safe_resolve(SKILLS_DIR / name):
-            errors.append(f"plugins/neatlogs/skills/{name}: must link to skills/{name}")
-    for name in sorted(public & plugin_only_skills()):
+
+    both = sorted(linked & public)
+    if both:
+        skills_real_str = os.fspath(_safe_resolve(SKILLS_DIR))
+        plugin_real_str = os.fspath(_safe_resolve(PLUGIN_SKILLS_DIR))
+        for name in both:
+            expected_real = (
+                os.path.join(skills_real_str, name)
+                if name in non_sym_public
+                else os.fspath(_safe_resolve(SKILLS_DIR / name))
+            )
+            link_path = os.path.join(plugin_dir_str, name)
+            matched = False
+            if name in non_sym_public:
+                try:
+                    raw_link = os.readlink(link_path)
+                except OSError:
+                    raw_link = ""
+                if (
+                    raw_link
+                    and not os.path.isabs(raw_link)
+                    and _has_only_leading_parent_refs(raw_link)
+                    and os.path.normpath(os.path.join(plugin_real_str, raw_link))
+                    == expected_real
+                ):
+                    matched = True
+            if not matched and os.fspath(_safe_resolve(PLUGIN_SKILLS_DIR / name)) != expected_real:
+                errors.append(f"plugins/neatlogs/skills/{name}: must link to skills/{name}")
+
+    for name in sorted(public & plugin_only):
         errors.append(f"skills/{name}: a preview skill in skills/ would reach every public install")
 
 

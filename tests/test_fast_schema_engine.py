@@ -62,17 +62,15 @@ def test_cold_passing_validator_and_list_standalone_do_not_import_jsonschema() -
         "import runpy, sys\n"
         "from io import StringIO\n"
         "from contextlib import redirect_stdout\n"
-        "sys.argv = sys.argv[1:]\n"
-        "with redirect_stdout(StringIO()):\n"
-        "    try:\n"
-        "        runpy.run_path(sys.argv[0], run_name='__main__')\n"
-        "    except SystemExit as exc:\n"
-        "        assert exc.code in (0, None), exc.code\n"
-        "assert 'jsonschema' not in sys.modules, 'jsonschema imported eagerly'\n"
-    )
-    subprocess.run(
-        [sys.executable, "-c", probe, str(SCRIPT_PATH), "--list-standalone"],
-        check=True,
+        "p = sys.argv[1]\n"
+        "for argv in ([p, '--list-standalone'], [p]):\n"
+        "    sys.argv = argv\n"
+        "    with redirect_stdout(StringIO()):\n"
+        "        try:\n"
+        "            runpy.run_path(p, run_name='__main__')\n"
+        "        except SystemExit as exc:\n"
+        "            assert exc.code in (0, None), exc.code\n"
+        "    assert 'jsonschema' not in sys.modules, 'jsonschema imported eagerly'\n"
     )
     subprocess.run(
         [sys.executable, "-c", probe, str(SCRIPT_PATH)],
@@ -864,10 +862,25 @@ def test_schema_engine_v2_8mb_streaming_llm_and_768k_embedding_perf() -> None:
         "value": "stream_chunk_0123456789abcdef_" * 12,
     }
     llm_8mb = copy.deepcopy(llm_golden)
-    llm_8mb["semantic"]["stream"]["events"] = [
-        {**ev_base, "sequence": idx} for idx in range(18_000)
+    empty_events_doc = copy.deepcopy(llm_golden)
+    empty_events_doc["semantic"]["stream"]["events"] = []
+    sample3_doc = copy.deepcopy(llm_golden)
+    sample3_doc["semantic"]["stream"]["events"] = [
+        {**ev_base, "sequence": idx} for idx in range(3)
     ]
-    assert len(json.dumps(llm_8mb)) >= 8 * 1024 * 1024
+    empty_len = len(json.dumps(empty_events_doc))
+    ev0_len = len(json.dumps(ev_base))
+    assert len(json.dumps(sample3_doc)) == empty_len + 3 * ev0_len + 2 * 2
+
+    n_events = 18_000
+    llm_8mb["semantic"]["stream"]["events"] = [
+        {**ev_base, "sequence": idx} for idx in range(n_events)
+    ]
+    extra_seq_digits = 90 * 1 + 900 * 2 + 9_000 * 3 + (n_events - 10_000) * 4
+    exact_llm_8mb_bytes = (
+        empty_len + n_events * ev0_len + (n_events - 1) * 2 + extra_seq_digits
+    )
+    assert exact_llm_8mb_bytes >= 8 * 1024 * 1024
 
     t0 = time.perf_counter()
     assert fast_v.is_valid(llm_8mb) is True
@@ -875,7 +888,10 @@ def test_schema_engine_v2_8mb_streaming_llm_and_768k_embedding_perf() -> None:
     assert llm_elapsed_ms < 200.0
 
     llm_8mb["semantic"]["stream"]["events"][-1]["sequence"] = True
+    t0_inv = time.perf_counter()
     assert fast_v.is_valid(llm_8mb) is False
+    assert (time.perf_counter() - t0_inv) * 1000.0 < 200.0
+    assert fast_v._fallback_validator is None
 
     emb_env = copy.deepcopy(llm_golden)
     emb_env["kind"] = "EMBEDDING"
@@ -895,9 +911,12 @@ def test_schema_engine_v2_8mb_streaming_llm_and_768k_embedding_perf() -> None:
     assert emb_elapsed_ms < 200.0
 
     emb_env["semantic"]["vectors"][-1][-1] = False
+    t1_inv = time.perf_counter()
     assert fast_v.is_valid(emb_env) is False
+    assert (time.perf_counter() - t1_inv) * 1000.0 < 200.0
+    assert fast_v._fallback_validator is None
 
-    # Non-JSON float("nan") / Decimal edge cases delegate cleanly to Draft202012Validator without unhandled ValueError/TypeError.
+    # Non-JSON float("nan") / Decimal edge cases match Draft202012Validator identically.
     from decimal import Decimal
 
     nan_schema = {"type": "number", "multipleOf": 0.5, "minimum": 0}
@@ -916,3 +935,197 @@ def test_schema_engine_v2_8mb_streaming_llm_and_768k_embedding_perf() -> None:
             assert len(list(nan_fast.iter_errors(val))) == len(
                 list(nan_slow.iter_errors(val))
             )
+
+
+def test_const_nan_identity_direct_false_zero_jsonschema_and_thread_safe_memo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gc
+    import weakref
+    from decimal import Decimal
+
+    # 1. BF-2: `const: float("nan")` identity parity (`nan1 is nan1` True, `nan2` False).
+    nan1 = float("nan")
+    nan2 = float("nan")
+    assert nan1 is not nan2
+    dec_nan = Decimal("NaN")
+    for nan_schema in (
+        {"const": nan1},
+        {"not": {"const": nan1}},
+        {"const": [nan1]},
+        {"not": {"const": [nan1]}},
+        {"enum": [1, nan1]},
+        {"not": {"enum": [1, nan1]}},
+        {"const": dec_nan},
+        {"not": {"const": dec_nan}},
+    ):
+        comp = VALIDATOR._compile_fast_draft202012(nan_schema)
+        assert callable(comp)
+        fv = VALIDATOR._FastDraft202012Validator(nan_schema)
+        sv = Draft202012Validator(nan_schema)
+        for sample in (nan1, nan2, dec_nan, Decimal("NaN"), 1, 1.0, True, "nan", [nan1], [nan2]):
+            exp = sv.is_valid(sample)
+            assert comp(sample) is exp, (nan_schema, sample)
+            assert fv.is_valid(sample) is exp, (nan_schema, sample)
+
+    # 2. Direct `False` return in `is_valid` never invokes `_get_draft202012_validator` / `jsonschema`,
+    # while unsupported keywords (e.g. `unevaluatedProperties`) cleanly bail out to stock fallback.
+    uneval_schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {"a": {"type": "string"}},
+        "unevaluatedProperties": False,
+    }
+    assert VALIDATOR._compile_fast_draft202012(uneval_schema) is None
+    uneval_fast = VALIDATOR._get_fast_validator(uneval_schema)
+    uneval_stock = Draft202012Validator(uneval_schema)
+    for obj in ({"a": "ok"}, {"a": "ok", "extra": 1}, {"a": 123}):
+        assert uneval_fast.is_valid(obj) is uneval_stock.is_valid(obj)
+
+    compiled_schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": ["k", "items", "sub"],
+        "additionalProperties": False,
+        "properties": {
+            "k": {"enum": ["X", "Y"]},
+            "items": {
+                "type": "array",
+                "uniqueItems": True,
+                "contains": {"type": "integer", "minimum": 2},
+                "minContains": 1,
+                "maxContains": 2,
+            },
+            "sub": {"oneOf": [{"$ref": "#/$defs/subX"}, {"$ref": "#/$defs/subY"}]},
+        },
+        "allOf": [
+            {
+                "if": {"properties": {"k": {"const": "X"}}},
+                "then": {"properties": {"sub": {"$ref": "#/$defs/subX"}}},
+                "else": {"properties": {"sub": {"$ref": "#/$defs/subY"}}},
+            }
+        ],
+        "$defs": {
+            "subX": {
+                "type": "object",
+                "required": ["tag", "n"],
+                "additionalProperties": False,
+                "properties": {
+                    "tag": {"const": "x"},
+                    "n": {"type": "integer", "multipleOf": 2},
+                },
+            },
+            "subY": {
+                "type": "object",
+                "required": ["tag", "s"],
+                "additionalProperties": False,
+                "properties": {
+                    "tag": {"const": "y"},
+                    "s": {"type": "string", "minLength": 2},
+                },
+            },
+        },
+    }
+    stock_comp = Draft202012Validator(compiled_schema)
+    fast_comp = VALIDATOR._get_fast_validator(compiled_schema)
+    assert callable(fast_comp._fast_fn)
+
+    fuzz_instances = [
+        {"k": "X", "items": [2, 3], "sub": {"tag": "x", "n": 4}},
+        {"k": "Y", "items": [5, "a"], "sub": {"tag": "y", "s": "ok"}},
+        {"k": "X", "items": [2, 2.0], "sub": {"tag": "x", "n": 4}},  # fails uniqueItems
+        {"k": "X", "items": [1], "sub": {"tag": "x", "n": 4}},  # fails contains>=2
+        {"k": "X", "items": [2, 3, 4], "sub": {"tag": "x", "n": 4}},  # fails maxContains=2
+        {"k": "X", "items": [2], "sub": {"tag": "y", "s": "ok"}},  # fails if/then subX
+        {"k": "Y", "items": [2], "sub": {"tag": "x", "n": 4}},  # fails else subY
+        {"k": "X", "items": [2], "sub": {"tag": "x", "n": True}},  # bool != int
+        {"k": "X", "items": [2], "sub": {"tag": "x", "n": Decimal("4")}},  # Decimal != integer in Draft 2020-12
+        {"k": "Z", "items": [2], "sub": {"tag": "x", "n": 4}},
+        {"k": "X", "items": [2], "sub": {"tag": "x", "n": 4}, "extra": 1},
+        [],
+        None,
+        True,
+    ]
+    expected_results = [stock_comp.is_valid(inst) for inst in fuzz_instances]
+    assert any(expected_results) and not all(expected_results)
+
+    def _forbid_jsonschema_fallback():
+        raise AssertionError("jsonschema fallback must not run during compiled is_valid()")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(VALIDATOR, "_get_draft202012_validator", _forbid_jsonschema_fallback)
+        for inst, exp in zip(fuzz_instances, expected_results):
+            assert fast_comp.is_valid(inst) is exp, inst
+        assert fast_comp._fallback_validator is None
+
+        # 3. Concurrent multi-threaded `fast_v.is_valid` calls isolate per-thread `$defs` memo cells
+        # and retain 0 instance references after returning.
+        class _TrackedSub(dict):
+            pass
+
+        barrier = threading.Barrier(8)
+        thread_errors: list[BaseException] = []
+        weak_refs: list[weakref.ReferenceType] = []
+        refs_lock = threading.Lock()
+
+        def _worker(tid: int) -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                for step in range(80):
+                    valid_mode = ((tid + step) & 1) == 0
+                    sub = _TrackedSub(
+                        {"tag": "x", "n": 4 if valid_mode else 3}
+                    )
+                    payload = {"k": "X", "items": [2, step + 3], "sub": sub}
+                    if step == 0:
+                        with refs_lock:
+                            weak_refs.append(weakref.ref(sub))
+                    got = fast_comp.is_valid(payload)
+                    assert got is valid_mode, (tid, step, got, valid_mode)
+                    # Mutate in-place on the same thread immediately and re-validate
+                    sub["n"] = 3 if valid_mode else 4
+                    assert fast_comp.is_valid(payload) is (not valid_mode)
+            except BaseException as exc:  # pragma: no cover
+                thread_errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+        assert thread_errors == []
+
+    gc.collect()
+    assert len(weak_refs) == 8 and all(r() is None for r in weak_refs)
+
+    # 4. BF-4: `_strip_x_metadata` preserves `x-*` property keys inside `dependencies`.
+    dep_schema_1 = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "dependencies": {
+            "x-api-token": ["x-org-id"],
+            "mode": {"type": "object", "x-internal-note": "a"},
+        },
+    }
+    dep_schema_2 = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "dependencies": {
+            "x-other-token": ["x-org-id"],
+            "mode": {"type": "object", "x-internal-note": "a"},
+        },
+    }
+    dep_schema_1_note = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "dependencies": {
+            "x-api-token": ["x-org-id"],
+            "mode": {"type": "object", "x-internal-note": "b"},
+        },
+    }
+    assert VALIDATOR._validation_schema_digest(
+        dep_schema_1
+    ) != VALIDATOR._validation_schema_digest(dep_schema_2)
+    assert VALIDATOR._validation_schema_digest(
+        dep_schema_1
+    ) == VALIDATOR._validation_schema_digest(dep_schema_1_note)

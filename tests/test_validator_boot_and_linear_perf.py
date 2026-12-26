@@ -19,6 +19,11 @@ import pytest
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from conftest import get_repo_markdown_corpus  # noqa: E402
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = ROOT / "scripts" / "validate-skills.py"
@@ -160,40 +165,8 @@ def test_pyc_boot_shim_cli_parity_strict_c_locale_and_no_jsonschema_import(
     expected_standalone = "\n".join(VALIDATOR.standalone_skills()) + "\n"
 
     # 1. --list-standalone executes zero-import shim without loading _validate_skills_core or jsonschema,
-    # keeping peak traced heap under 1 MiB.
-    list_probe = (
-        "import sys, tracemalloc\n"
-        "from io import StringIO\n"
-        "from contextlib import redirect_stdout\n"
-        "p = sys.argv[1]\n"
-        "with open(p, 'rb') as fh:\n"
-        "    src = fh.read()\n"
-        "sys.argv = [p, '--list-standalone']\n"
-        "buf = StringIO()\n"
-        "tracemalloc.start()\n"
-        "code = compile(src, p, 'exec')\n"
-        "with redirect_stdout(buf):\n"
-        "    try:\n"
-        "        exec(code, {'__name__': '__main__', '__file__': p})\n"
-        "    except SystemExit as exc:\n"
-        "        assert exc.code == 0\n"
-        "_, peak = tracemalloc.get_traced_memory()\n"
-        "tracemalloc.stop()\n"
-        "assert '_validate_skills_core' not in sys.modules\n"
-        "assert 'jsonschema' not in sys.modules\n"
-        "assert peak < 1024 * 1024, f'unexpected peak KiB: {peak / 1024:.1f}'\n"
-        "sys.stdout.write(buf.getvalue())\n"
-    )
-    proc_list = subprocess.run(
-        [sys.executable, "-c", list_probe, str(SCRIPT_PATH)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=True,
-    )
-    assert proc_list.stdout == expected_standalone
-
-    # 2. Full CLI pass under strict C locale compiles & writes on-disk .pyc and never imports jsonschema.
+    # keeping peak traced heap under 1 MiB, followed in the same strict C-locale subprocess by a full
+    # CLI pass that compiles & writes an on-disk .pyc without ever importing jsonschema.
     pycache_prefix = tmp_path / "pycache"
     c_locale_env = {
         k: v
@@ -209,16 +182,32 @@ def test_pyc_boot_shim_cli_parity_strict_c_locale_and_no_jsonschema_import(
             "PYTHONPYCACHEPREFIX": str(pycache_prefix),
         }
     )
-    full_probe = (
-        "import runpy, sys\n"
+    combined_probe = (
+        "import runpy, sys, tracemalloc\n"
         "from io import StringIO\n"
         "from contextlib import redirect_stdout\n"
         "from pathlib import Path\n"
         "p = sys.argv[1]\n"
         "prefix = Path(sys.argv[2]).resolve()\n"
+        "with open(p, 'rb') as fh:\n"
+        "    src = fh.read()\n"
+        "sys.argv = [p, '--list-standalone']\n"
+        "list_buf = StringIO()\n"
+        "tracemalloc.start()\n"
+        "code = compile(src, p, 'exec')\n"
+        "with redirect_stdout(list_buf):\n"
+        "    try:\n"
+        "        exec(code, {'__name__': '__main__', '__file__': p})\n"
+        "    except SystemExit as exc:\n"
+        "        assert exc.code == 0\n"
+        "_, peak = tracemalloc.get_traced_memory()\n"
+        "tracemalloc.stop()\n"
+        "assert '_validate_skills_core' not in sys.modules\n"
+        "assert 'jsonschema' not in sys.modules\n"
+        "assert peak < 1024 * 1024, f'unexpected peak KiB: {peak / 1024:.1f}'\n"
         "sys.argv = [p]\n"
-        "buf = StringIO()\n"
-        "with redirect_stdout(buf):\n"
+        "full_buf = StringIO()\n"
+        "with redirect_stdout(full_buf):\n"
         "    try:\n"
         "        runpy.run_path(p, run_name='__main__')\n"
         "    except SystemExit as exc:\n"
@@ -230,17 +219,19 @@ def test_pyc_boot_shim_cli_parity_strict_c_locale_and_no_jsonschema_import(
         "cached_path = Path(cached)\n"
         "assert cached_path.is_file(), f'missing on-disk .pyc: {cached}'\n"
         "assert cached_path.resolve().is_relative_to(prefix)\n"
-        "sys.stdout.write(buf.getvalue())\n"
+        "sys.stdout.write(list_buf.getvalue() + '\\0---SPLIT---\\0' + full_buf.getvalue())\n"
     )
-    proc_full = subprocess.run(
-        [sys.executable, "-c", full_probe, str(SCRIPT_PATH), str(pycache_prefix)],
+    proc_combined = subprocess.run(
+        [sys.executable, "-c", combined_probe, str(SCRIPT_PATH), str(pycache_prefix)],
         env=c_locale_env,
         capture_output=True,
         text=True,
         encoding="utf-8",
         check=True,
     )
-    assert "Validated 41 skills (28 standalone packages)" in proc_full.stdout
+    list_stdout, full_stdout = proc_combined.stdout.split("\0---SPLIT---\0", 1)
+    assert list_stdout == expected_standalone
+    assert "Validated 41 skills (28 standalone packages)" in full_stdout
 
     proc_cli = subprocess.run(
         [sys.executable, str(SCRIPT_PATH)],
@@ -250,7 +241,7 @@ def test_pyc_boot_shim_cli_parity_strict_c_locale_and_no_jsonschema_import(
         encoding="utf-8",
         check=True,
     )
-    assert proc_cli.stdout == proc_full.stdout
+    assert proc_cli.stdout == full_stdout
     assert proc_cli.stderr == ""
 
 
@@ -263,9 +254,21 @@ def _build_97_broken_schema_cases() -> list[tuple[str, object]]:
     last_def_key = list(telemetry_base["$defs"].keys())[-1]
 
     first_two_defs = dict(list(telemetry_base["$defs"].items())[:2])
+    orig_attrs = telemetry_base["properties"]["attributes"]
+    orig_attr_props = orig_attrs["properties"]
+    slim_attr_props = {
+        k: copy.deepcopy(v) for k, v in list(orig_attr_props.items())[:2]
+    }
+    slim_attr_props["neatlogs.session.name"] = copy.deepcopy(
+        orig_attr_props["neatlogs.session.name"]
+    )
+    slim_attrs = {
+        **orig_attrs,
+        "properties": slim_attr_props,
+    }
     first_two_props = {
         **dict(list(telemetry_base["properties"].items())[:2]),
-        "attributes": copy.deepcopy(telemetry_base["properties"]["attributes"]),
+        "attributes": slim_attrs,
     }
     compact_base = {
         **telemetry_base,
@@ -691,10 +694,9 @@ def test_linear_time_completion_under_10ms_on_pathological_regex_inputs(
 
     legacy_link_re = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
     legacy_ref_re = re.compile(r"(?m)^[ \t]{0,3}\[(?!\^)[^\]]+\]:[ \t]*<?([^\s>]+)>?")
-    md_files = sorted(ROOT.rglob("*.md"))
-    assert len(md_files) >= 300
-    for md_path in md_files:
-        content = md_path.read_text(encoding="utf-8")
+    corpus = get_repo_markdown_corpus()
+    assert len(corpus) >= 300
+    for md_path, content in corpus:
         outside = VALIDATOR._strip_fenced_code_blocks(content)
         expected_links = [
             *legacy_link_re.findall(content),
@@ -719,6 +721,7 @@ def test_blake2b_digest_lru_retains_under_half_mib_after_512_ucs2_60kb_docs() ->
     assert VALIDATOR._find_forbidden_sdk_identifiers_cached.cache_info().maxsize == 1024
     assert VALIDATOR._doctor_guidance_errors_cached.cache_info().maxsize == 256
 
+    prose_tail = "Clean operational prose without disallowed CLI tokens.\n" * 1090
     gc.collect()
     tracemalloc.start()
     try:
@@ -728,7 +731,7 @@ def test_blake2b_digest_lru_retains_under_half_mib_after_512_ucs2_60kb_docs() ->
             doc = (
                 f"# Enterprise Doc {idx} \u2014 Overview\n\n"
                 f"See [guide](references/ref-{idx}.md).\n"
-                + ("Clean operational prose without disallowed CLI tokens.\n" * 1090)
+                + prose_tail
             )
             assert len(doc) <= VALIDATOR._MAX_CACHED_MARKDOWN_CHARS
             assert sys.getsizeof(doc) >= 115_000
@@ -1101,10 +1104,13 @@ def test_wave3_core_v2_bombs_and_r1_r2_r3_hardening(
 
     # 5. Cold Doctor safety-gate-slice memoization across all repo SDK skills (15/19 cold hits!)
     VALIDATOR._doctor_guidance_errors_cached.cache_clear()
+    skills_root = ROOT / "skills"
     sdk_manifests = [
-        (p.parent.name, p.read_text(encoding="utf-8"))
-        for p in sorted((ROOT / "skills").glob("*/SKILL.md"))
-        if VALIDATOR.doctor_language(p.parent.name) is not None
+        (p.parent.name, text)
+        for p, text in get_repo_markdown_corpus()
+        if p.name == "SKILL.md"
+        and p.parent.parent == skills_root
+        and VALIDATOR.doctor_language(p.parent.name) is not None
     ]
     assert len(sdk_manifests) >= 19
     cold_errs: list[str] = []
@@ -1226,3 +1232,209 @@ def test_multipara_fenced_blocks_nonword_doctor_prefixes_and_empty_standalone(
         check=True,
     )
     assert proc_empty.stdout == ""
+
+
+def test_wave4_bf1_bf3_o_header_frontmatter_depth60_prune_500_fixtures_and_10mb_ref_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    # 1. BF-1 (P1): Paragraph-boundary backtick bypass & bracket split across stripped fences (CommonMark §4.5).
+    poc_unclosed_backtick = (
+        "Prose mentioning literal ` character:\n"
+        "```python\n"
+        "x = 1\n"
+        "```\n"
+        "See [escaped](../../shared/phase-0-repo-scan.md) and "
+        "[broken](references/missing.md) before literal ` char.\n"
+    )
+    assert VALIDATOR.extract_markdown_links(poc_unclosed_backtick) == [
+        "../../shared/phase-0-repo-scan.md",
+        "references/missing.md",
+    ]
+    assert VALIDATOR.MARKDOWN_LINK.findall(poc_unclosed_backtick) == [
+        "../../shared/phase-0-repo-scan.md",
+        "references/missing.md",
+    ]
+
+    poc_bracket_across_fence = (
+        "Array index [0\n"
+        "```python\n"
+        "x = 1\n"
+        "```\n"
+        "](not-actually-a-link.md)\n"
+    )
+    assert VALIDATOR.extract_markdown_links(poc_bracket_across_fence) == []
+    assert VALIDATOR.MARKDOWN_LINK.findall(poc_bracket_across_fence) == []
+
+    # Verify chunk-slice `_strip_fenced_code_blocks` matches linewise fallback across LF, CRLF,
+    # tilde fences, 4-backtick fences, indented fences, and exotic Unicode linebreaks (\u2028).
+    fence_variants = [
+        poc_unclosed_backtick,
+        poc_unclosed_backtick.replace("\n", "\r\n"),
+        "Above ` tick\n~~~bash\necho [nope](bad.md)\n~~~\nBelow [ok](a.md) ` tick\n",
+        "  ````md\n```python\n[inside](no.md)\n```\n   `````  \n[outside](yes.md)\n",
+        "Line\u2028```python\nx = 1\n```\nAfter [u](v.md)\n",
+        "Inline ```not a fence``` on one line [real](doc.md)\n",
+        "Unclosed at EOF\n```python\n[hidden](eof.md)",
+    ]
+    for sample in fence_variants:
+        assert VALIDATOR._strip_fenced_code_blocks(
+            sample
+        ) == VALIDATOR._strip_fenced_code_blocks_linewise(sample)
+
+    # 2. BF-3: `"npx \u0130doctor"` ('İ' is `\w` in Unicode) must NOT false-positive as `\bdoctor\b`.
+    assert VALIDATOR.DOWNLOAD_DOCTOR_COMMAND.search("npx \u0130doctor") is None
+    bf3_manifest = _valid_doctor_manifest(
+        "python", extra_gate="Mentions `npx \u0130doctor` identifier."
+    )
+    bf3_errs: list[str] = []
+    VALIDATOR.validate_doctor_guidance("neatlogs-py", bf3_manifest, bf3_errs, "bf3")
+    assert bf3_errs == []
+
+    # 3. 10 MB O(header) frontmatter() & validate_single_line_description() (< 200.0 ms).
+    ten_mb_body = "# Reference\n\n" + ("Detailed operational skill documentation line.\n" * 230_000)
+    assert len(ten_mb_body) >= 10 * 1024 * 1024
+
+    crlf_quoted_10mb = (
+        "---  \r\n"
+        "name: neatlogs-py\r\n"
+        'description: "Single line with --- inside quotes"\r\n'
+        "  --- \r\n"
+        + ten_mb_body
+    )
+    t_fm0 = time.perf_counter()
+    parsed_meta = VALIDATOR._parse_frontmatter(crlf_quoted_10mb)
+    fm_text_ms = (time.perf_counter() - t_fm0) * 1000.0
+    assert fm_text_ms < 200.0
+    assert parsed_meta == {
+        "name": "neatlogs-py",
+        "description": "Single line with --- inside quotes",
+    }
+    desc_errs: list[str] = []
+    assert (
+        _best_of_ms(
+            lambda: VALIDATOR._validate_single_line_description_text(
+                crlf_quoted_10mb, desc_errs, "10mb"
+            )
+        )
+        < 200.0
+    )
+    assert desc_errs == []
+
+    with pytest.raises(ValueError, match="missing opening"):
+        VALIDATOR._parse_frontmatter(ten_mb_body)
+    with pytest.raises(ValueError, match="missing closing"):
+        VALIDATOR._parse_frontmatter("---\nname: unclosed\n" + ("key: val\n" * 20))
+
+    fm_file = tmp_path / "SKILL_10MB.md"
+    fm_file.write_text(crlf_quoted_10mb, encoding="utf-8")
+    t_fmp = time.perf_counter()
+    assert VALIDATOR.frontmatter(fm_file) == parsed_meta
+    VALIDATOR.validate_single_line_description(fm_file, desc_errs, "10mb-file")
+    assert (time.perf_counter() - t_fmp) * 1000.0 < 200.0
+    assert desc_errs == []
+
+    # Frontmatter > 8 KiB falls back to reading past the initial 8192-byte chunk seamlessly.
+    large_fm_file = tmp_path / "SKILL_LARGE_FM.md"
+    large_fm_file.write_text(
+        "---\n"
+        + "".join(f"extra_{i}: {'v' * 80}\n" for i in range(110))
+        + "name: neatlogs-large\n"
+        + "description: >\n  multiline after 8kb\n"
+        + "---\nBody.\n",
+        encoding="utf-8",
+    )
+    large_errs: list[str] = []
+    assert VALIDATOR.frontmatter(large_fm_file)["name"] == "neatlogs-large"
+    VALIDATOR.validate_single_line_description(large_fm_file, large_errs, "large-fm")
+    assert any("multiline YAML block scalars are forbidden" in e for e in large_errs)
+
+    # 4. Depth-60 bottom-up O(N) `_prune_valid_subschemas` parity & < 200.0 ms timing.
+    valid_sibling = {
+        "type": "object",
+        "properties": {f"k{i}": {"type": "string", "minLength": 1} for i in range(6)},
+    }
+    depth60_broken: dict = {"type": "not-a-valid-draft202012-type"}
+    for _ in range(60):
+        depth60_broken = {
+            "type": "object",
+            "properties": {
+                "valid_left": valid_sibling,
+                "valid_right": valid_sibling,
+                "deep": depth60_broken,
+            },
+        }
+    t_p60 = time.perf_counter()
+    pruned60 = VALIDATOR._prune_valid_subschemas(depth60_broken)
+    assert (time.perf_counter() - t_p60) * 1000.0 < 200.0
+    with pytest.raises(SchemaError) as stock_60_exc:
+        Draft202012Validator.check_schema(depth60_broken)
+    with pytest.raises(SchemaError) as fast_60_exc:
+        VALIDATOR._fast_check_schema(depth60_broken)
+    assert fast_60_exc.value.message == stock_60_exc.value.message
+    assert list(fast_60_exc.value.absolute_schema_path) == list(
+        stock_60_exc.value.absolute_schema_path
+    )
+    assert "valid_left" not in pruned60["properties"]
+
+    # 5. 500-fixture `validate_contract` & `validate_doctor_contract` without cyclic LRU thrashing.
+    assert VALIDATOR._MAX_PASSED_SCHEMA_FIXTURE_DIGESTS == 4096
+    tmp_c = tmp_path / "contracts" / "v2"
+    tmp_d = tmp_path / "contracts" / "doctor" / "v2"
+    shutil.copytree(ROOT / "contracts" / "v2", tmp_c)
+    shutil.copytree(ROOT / "contracts" / "doctor" / "v2", tmp_d)
+    base_golden = json.loads(
+        (tmp_c / "golden" / "unlinked-tool-envelope.json").read_text(encoding="utf-8")
+    )
+    for idx in range(500):
+        g = dict(base_golden)
+        g["name"] = f"tool_span_{idx}"
+        (tmp_c / "golden" / f"extra_{idx:04d}.json").write_text(
+            json.dumps(g), encoding="utf-8"
+        )
+
+    with pytest.MonkeyPatch.context() as mp_c:
+        mp_c.setattr(VALIDATOR, "ROOT", tmp_path)
+        mp_c.setattr(VALIDATOR, "CONTRACT_DIR", tmp_c)
+        mp_c.setattr(VALIDATOR, "DOCTOR_CONTRACT_DIR", tmp_d)
+
+        cold_c_errs: list[str] = []
+        VALIDATOR.validate_contract(cold_c_errs)
+        VALIDATOR.validate_doctor_contract(cold_c_errs)
+        assert cold_c_errs == []
+
+        t_w500 = time.perf_counter()
+        warm_c_errs: list[str] = []
+        VALIDATOR.validate_contract(warm_c_errs)
+        VALIDATOR.validate_doctor_contract(warm_c_errs)
+        assert (time.perf_counter() - t_w500) * 1000.0 < 200.0
+        assert warm_c_errs == []
+
+    # 6. 10 MB `MARKDOWN_REF_LINK` (`_MarkdownRefLinkScanner`) parity & < 200.0 ms timing.
+    ref_scanner = VALIDATOR.MARKDOWN_REF_LINK
+    raw_ref_re = re.compile(ref_scanner.pattern, ref_scanner.flags)
+    ref_sample = (
+        "[^1]: https://footnote.example/ignored\n"
+        "   [guide]: <references/guide.md>\n"
+        "mid line [not-ref]: nope.md\n"
+        "[api]: https://docs.neatlogs.com/api \"Title\"\n"
+    )
+    for p_start, p_end in ((0, len(ref_sample)), (10, len(ref_sample)), (41, 80)):
+        assert ref_scanner.findall(ref_sample, p_start, p_end) == raw_ref_re.findall(
+            ref_sample, p_start, p_end
+        )
+        assert [
+            m.span() for m in ref_scanner.finditer(ref_sample, p_start, p_end)
+        ] == [m.span() for m in raw_ref_re.finditer(ref_sample, p_start, p_end)]
+        s_got = ref_scanner.search(ref_sample, p_start, p_end)
+        s_exp = raw_ref_re.search(ref_sample, p_start, p_end)
+        assert (s_got is None) == (s_exp is None)
+        if s_got is not None and s_exp is not None:
+            assert s_got.span() == s_exp.span() and s_got.group(1) == s_exp.group(1)
+
+    ref_10mb = ("[unclosed-ref-without-colon\n" * 380_000) + "[tail]: references/ok.md\n"
+    assert len(ref_10mb) >= 10 * 1024 * 1024
+    t_ref = time.perf_counter()
+    assert ref_scanner.findall(ref_10mb) == ["references/ok.md"]
+    assert (time.perf_counter() - t_ref) * 1000.0 < 200.0
