@@ -26,7 +26,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SKILLS_DIR = ROOT / "skills"
 
 
-_MD_INLINE_SCAN_TOKEN_RE = re.compile(r"\\[\s\S]|\[+|\]|\r?\n[ \t]*\r?\n")
+_MD_INLINE_SCAN_TOKEN_RE = re.compile(r"\\[\s\S]|`+|\[+|\]|\r?\n[ \t]*\r?\n")
+_MD_PARA_BREAK_RE = re.compile(r"\r?\n[ \t]*\r?\n")
 
 
 def _compute_run_paren_matches(
@@ -221,15 +222,102 @@ def _scan_inline_markdown_links(text: str) -> tuple[str, ...]:
     results: list[str] = []
     bracket_stack: list[int] = []
     state: list[object] = [0, {}, {}]
+    dead_ticks: dict[int, int] = {}
+    para_end = -1
+    checked_anchor = -1
     pos = 0
     search_tok = _MD_INLINE_SCAN_TOKEN_RE.search
     while pos <= last_anchor:
+        if not bracket_stack and pos > checked_anchor:
+            anchor = text.find("](", pos)
+            if anchor == -1:
+                break
+            checked_anchor = anchor
+            pb = text.rfind("\n\n", pos, anchor)
+            if pb != -1 and (pb == 0 or text[pb - 1] not in ("\\", "\r")):
+                pos = pb + 2
+            open_b = text.rfind("[", pos, anchor)
+            p_guard = pos - 1 if pos > 0 else 0
+            if open_b == -1:
+                if text.find("`", pos, anchor) == -1 or (
+                    text.find("``", pos, anchor) == -1
+                    and text.find("\\`", p_guard, anchor) == -1
+                    and (text.count("`", pos, anchor) & 1) == 0
+                    and _MD_PARA_BREAK_RE.search(text, pos, anchor) is None
+                ):
+                    pos = anchor + 2
+                    continue
+            elif (
+                (open_b == 0 or (text[open_b - 1] != "!" and text[open_b - 1] != "\\"))
+                and text.find("\n", open_b + 1, anchor) == -1
+                and text.find("\r", open_b + 1, anchor) == -1
+                and (
+                    text.find("`", pos, open_b) == -1
+                    or (
+                        text.find("``", pos, open_b) == -1
+                        and text.find("\\`", p_guard, open_b) == -1
+                        and (text.count("`", pos, open_b) & 1) == 0
+                        and _MD_PARA_BREAK_RE.search(text, pos, open_b) is None
+                    )
+                )
+            ):
+                lbl_ok = (
+                    text.find("`", open_b + 1, anchor) == -1
+                    and text.find("]", open_b + 1, anchor) == -1
+                    and (anchor == open_b + 1 or text[anchor - 1] != "\\")
+                ) or (
+                    anchor - open_b >= 4
+                    and text[open_b + 1] == "`"
+                    and text[anchor - 1] == "`"
+                    and text.find("`", open_b + 2, anchor - 1) == -1
+                )
+                if lbl_ok:
+                    parsed = _parse_inline_link_target(text, anchor + 1, n, state)
+                    if parsed is not None:
+                        results.append(parsed[0])
+                        pos = parsed[1] + 1
+                        continue
+                    if text.find("[", pos, open_b) == -1:
+                        pos = anchor + 2
+                        continue
+
         m = search_tok(text, pos)
         if m is None:
             break
         tok = m.group(0)
         t_start = m.start()
         c0 = tok[0]
+        if c0 == "`":
+            t_end = m.end()
+            t_len = t_end - t_start
+            if t_start >= para_end:
+                pm = _MD_PARA_BREAK_RE.search(text, t_end)
+                para_end = pm.start() if pm is not None else n
+                dead_ticks.clear()
+            if t_end <= dead_ticks.get(t_len, -1):
+                pos = t_end
+                continue
+            scan_b = t_end
+            close_b = -1
+            while scan_b < para_end:
+                cand = text.find(tok, scan_b, para_end)
+                if cand == -1:
+                    break
+                end_cand = cand + t_len
+                if (cand == 0 or text[cand - 1] != "`") and (
+                    end_cand >= n or text[end_cand] != "`"
+                ):
+                    close_b = end_cand
+                    break
+                while end_cand < n and text[end_cand] == "`":
+                    end_cand += 1
+                scan_b = end_cand
+            if close_b != -1:
+                pos = close_b
+            else:
+                dead_ticks[t_len] = para_end
+                pos = t_end
+            continue
         if c0 == "[":
             t_end = m.end()
             if t_end - t_start == 1:
@@ -1109,6 +1197,18 @@ SHIPPED_CLI_040_PREFIXES: frozenset[str] = frozenset(
     for parts in (cmd.split(),)
     for k in range(1, len(parts) + 1)
 )
+_NON_LEAF_CLI_PREFIXES: frozenset[str] = frozenset(
+    " ".join(parts[:k])
+    for cmd in SHIPPED_CLI_040_COMMANDS
+    for parts in (cmd.split(),)
+    for k in range(1, len(parts))
+)
+_MAX_GROUP_DEPTH: dict[str, int] = {}
+for _cli_pref in SHIPPED_CLI_040_PREFIXES:
+    _cli_parts = _cli_pref.split()
+    _cli_g0 = _cli_parts[0]
+    if len(_cli_parts) > _MAX_GROUP_DEPTH.get(_cli_g0, 0):
+        _MAX_GROUP_DEPTH[_cli_g0] = len(_cli_parts)
 # Exact root global options registered on neatlogs-cli@0.4.0 (cli/src/cli.ts).
 CLI_GLOBAL_VALUE_FLAGS: frozenset[str] = frozenset(
     (
@@ -1154,8 +1254,13 @@ CLI_040_NO_DRY_RUN_GROUPS: frozenset[str] = frozenset(
     )
 )
 CLI_040_NO_DRY_RUN_COMMANDS: frozenset[str] = frozenset(("evals run",))
+_CLI_PRE_SHELL_STOPS: frozenset[str] = frozenset(
+    ("|", "||", "&&", ";", ">", "<", "2>&1", "2>/dev/null", "#", ")")
+)
+_CLI_POST_SHELL_STOPS: frozenset[str] = _CLI_PRE_SHELL_STOPS | frozenset(("--",))
+_CLI_POST_VALUE_FLAGS: frozenset[str] = CLI_GLOBAL_VALUE_FLAGS | frozenset(("--dir",))
 CLI_PIPE_RHS_RE = re.compile(
-    r"^(?:npx\b|neatlogs(?:-cli)?\b|env\b|[A-Z_][A-Z0-9_]*=|\$BASE\b|\"?\$\{BASE\[@\]\}\"?)"
+    r"(?:npx\b|neatlogs(?:-cli)?\b|env\b|[A-Z_][A-Z0-9_]*=|\$BASE\b|\"?\$\{BASE\[@\]\}\"?)"
 )
 CLI_SHELL_FENCE_RE = re.compile(r"```([a-zA-Z0-9_-]*)\n(.*?)```", re.S)
 CLI_SHELL_LANGS: frozenset[str] = frozenset(
@@ -1217,7 +1322,7 @@ DOCTOR_PROBE_COMMANDS = {
     language: tuple(command.replace("--local", "--probe") for command in commands)
     for language, commands in DOCTOR_COMMANDS.items()
 }
-DOWNLOAD_DOCTOR_COMMAND = re.compile(
+_RAW_DOWNLOAD_DOCTOR_COMMAND_RE = re.compile(
     r"(?:\bnpx\b|\bpnpm\s+dlx\b|\byarn\s+dlx\b|\bbunx\b|\buvx\b|"
     r"\bpipx\s+run\b|\bgo\s+run\b)[^\n`]*\bdoctor\b",
     re.IGNORECASE,
@@ -1227,6 +1332,125 @@ _DOWNLOAD_DOCTOR_RUNNER_RE = re.compile(
     r"\bpipx\s+run\b|\bgo\s+run\b",
     re.IGNORECASE,
 )
+_DOCTOR_WORD_CI_RE = re.compile(r"\bdoctor\b", re.IGNORECASE)
+
+
+class _DownloadDoctorCommandScanner:
+    """Linear-time O(N) regex-compatible wrapper around `_RAW_DOWNLOAD_DOCTOR_COMMAND_RE`."""
+
+    __slots__ = ("pattern", "flags")
+
+    def __init__(self) -> None:
+        self.pattern = _RAW_DOWNLOAD_DOCTOR_COMMAND_RE.pattern
+        self.flags = _RAW_DOWNLOAD_DOCTOR_COMMAND_RE.flags
+
+    def finditer(
+        self, text: str, pos: int = 0, endpos: int = sys.maxsize
+    ):
+        n = len(text)
+        cur = 0 if pos < 0 else pos
+        lim = n if endpos > n else endpos
+        if cur >= lim or ("d" not in text and "D" not in text):
+            return
+        text_low = text.lower()
+        if len(text_low) == n:
+            if text_low.find("doctor", cur, lim) == -1:
+                return
+            while cur < lim:
+                idx = text_low.find("doctor", cur, lim)
+                if idx == -1:
+                    return
+                if _DOCTOR_WORD_LOWER_RE.match(text_low, idx, lim) is None:
+                    cur = idx + 6
+                    continue
+                doc_start = idx
+                doc_end = idx + 6
+                nl_b = text.rfind("\n", cur, doc_start)
+                bt_b = text.rfind("`", cur, doc_start)
+                sep_b = nl_b if nl_b > bt_b else bt_b
+                seg_start = cur if sep_b == -1 else sep_b + 1
+
+                nl_a = text.find("\n", doc_end, lim)
+                bt_a = text.find("`", doc_end, lim)
+                if nl_a == -1:
+                    seg_end = lim if bt_a == -1 else bt_a
+                else:
+                    seg_end = nl_a if (bt_a == -1 or nl_a < bt_a) else bt_a
+
+                last_doc_start = doc_start
+                scan_d = doc_end
+                while scan_d < seg_end:
+                    nxt = text_low.find("doctor", scan_d, seg_end)
+                    if nxt == -1:
+                        break
+                    if _DOCTOR_WORD_LOWER_RE.match(text_low, nxt, seg_end) is not None:
+                        last_doc_start = nxt
+                    scan_d = nxt + 6
+
+                if last_doc_start > seg_start:
+                    rm = _DOWNLOAD_DOCTOR_RUNNER_RE.search(
+                        text, seg_start, last_doc_start
+                    )
+                    if rm is not None:
+                        m = _RAW_DOWNLOAD_DOCTOR_COMMAND_RE.search(
+                            text, rm.start(), seg_end
+                        )
+                        if m is not None:
+                            yield m
+                cur = seg_end + 1
+            return
+
+        while cur < lim:
+            dm = _DOCTOR_WORD_CI_RE.search(text, cur, lim)
+            if dm is None:
+                return
+            doc_start = dm.start()
+            doc_end = dm.end()
+            nl_b = text.rfind("\n", cur, doc_start)
+            bt_b = text.rfind("`", cur, doc_start)
+            sep_b = nl_b if nl_b > bt_b else bt_b
+            seg_start = cur if sep_b == -1 else sep_b + 1
+
+            nl_a = text.find("\n", doc_end, lim)
+            bt_a = text.find("`", doc_end, lim)
+            if nl_a == -1:
+                seg_end = lim if bt_a == -1 else bt_a
+            else:
+                seg_end = nl_a if (bt_a == -1 or nl_a < bt_a) else bt_a
+
+            last_doc_start = doc_start
+            last_doc_end = doc_end
+            while True:
+                next_dm = _DOCTOR_WORD_CI_RE.search(text, last_doc_end, seg_end)
+                if next_dm is None:
+                    break
+                last_doc_start = next_dm.start()
+                last_doc_end = next_dm.end()
+
+            if last_doc_start > seg_start:
+                rm = _DOWNLOAD_DOCTOR_RUNNER_RE.search(text, seg_start, last_doc_start)
+                if rm is not None:
+                    m = _RAW_DOWNLOAD_DOCTOR_COMMAND_RE.search(
+                        text, rm.start(), seg_end
+                    )
+                    if m is not None:
+                        yield m
+            cur = seg_end + 1
+
+    def search(
+        self, text: str, pos: int = 0, endpos: int = sys.maxsize
+    ) -> re.Match[str] | None:
+        for m in self.finditer(text, pos, endpos):
+            return m
+        return None
+
+    def findall(
+        self, text: str, pos: int = 0, endpos: int = sys.maxsize
+    ) -> list[str]:
+        return [m.group(0) for m in self.finditer(text, pos, endpos)]
+
+
+DOWNLOAD_DOCTOR_COMMAND = _DownloadDoctorCommandScanner()
 STALE_DOCTOR_PHRASES = (
     "doctor_version: 1",
     "neatlogs.doctor/v1",
@@ -1493,10 +1717,26 @@ _CacheInfo = getattr(functools, "_CacheInfo", None) or collections.namedtuple(
 )
 
 
-def _text_digest_key(text: str) -> tuple[int, bytes]:
+def _text_digest_key(text: str) -> tuple[int, bool, bytes]:
+    is_asc = text.isascii()
+    raw = (
+        text.encode("utf-8")
+        if is_asc
+        else text.encode("utf-16-le", "surrogatepass")
+    )
+    return (len(text), is_asc, hashlib.sha256(raw).digest()[:16])
+
+
+def _bytes_and_text_digest_key(
+    data: bytes, text: str
+) -> tuple[int, bool, bytes]:
+    n = len(text)
+    if len(data) == n:
+        return (n, True, hashlib.sha256(data).digest()[:16])
     return (
-        len(text),
-        hashlib.blake2b(text.encode("utf-8"), digest_size=16).digest(),
+        n,
+        False,
+        hashlib.sha256(text.encode("utf-16-le", "surrogatepass")).digest()[:16],
     )
 
 
@@ -1585,7 +1825,7 @@ _markdown_links = _DigestLRUCache(_extract_markdown_links_uncached, maxsize=1024
 
 
 def _extract_markdown_links_with_key(
-    text: str, digest_key: tuple[int, bytes] | None
+    text: str, digest_key: tuple[int, bool, bytes] | None
 ) -> list[str]:
     if len(text) > _MAX_CACHED_MARKDOWN_CHARS:
         return list(_extract_markdown_links_uncached(text))
@@ -1665,7 +1905,7 @@ def _split_shell_segments(line: str) -> list[str]:
                 continue
             prev_ws = i > 0 and line[i - 1].isspace()
             next_ws = i + 1 < n and line[i + 1].isspace()
-            if prev_ws or next_ws or CLI_PIPE_RHS_RE.match(line[i + 1 :]):
+            if prev_ws or next_ws or CLI_PIPE_RHS_RE.match(line, i + 1):
                 seg = "".join(buf).strip()
                 if seg:
                     segments.append(seg)
@@ -1692,7 +1932,7 @@ def _extract_cli_command_tokens(
     i = 0
     while i < len(toks):
         tok = toks[i]
-        if tok in ("|", "||", "&&", ";", ">", "<", "2>&1", "2>/dev/null", "#", ")"):
+        if tok in _CLI_PRE_SHELL_STOPS:
             return ("empty", [], [], global_flags, [])
         if tok == "...":
             i += 1
@@ -1734,19 +1974,17 @@ def _extract_cli_command_tokens(
 
     post_flags: list[str] = []
     post_positionals: list[str] = []
-    value_flags = CLI_GLOBAL_VALUE_FLAGS | {"--dir"}
-    shell_stops = ("|", "||", "&&", ";", ">", "<", "2>&1", "2>/dev/null", "#", ")", "--")
     while i < len(toks):
         tok = toks[i]
-        if tok in shell_stops:
+        if tok in _CLI_POST_SHELL_STOPS:
             break
         if tok.startswith("-"):
             raw = tok.split("=", 1)[0].rstrip(".,;)]}")
             if CLI_FLAG_TOKEN_RE.fullmatch(raw):
                 post_flags.append(raw)
-            if "=" not in tok and raw in value_flags and i + 1 < len(toks):
+            if "=" not in tok and raw in _CLI_POST_VALUE_FLAGS and i + 1 < len(toks):
                 next_tok = toks[i + 1]
-                if not next_tok.startswith("-") and next_tok not in shell_stops:
+                if not next_tok.startswith("-") and next_tok not in _CLI_POST_SHELL_STOPS:
                     i += 2
                     continue
         else:
@@ -1764,6 +2002,48 @@ def _expand_cli_token_branches(toks: list[str]) -> list[list[str]]:
     return branches
 
 
+def _eval_cli_040_cmd_branch(
+    branch: list[str] | tuple[str, ...],
+    second_word_fallback: str | None,
+    has_dry_run: bool,
+    has_allow_file_creds: bool,
+    post_positionals: list[str] | tuple[str, ...],
+) -> str | None:
+    max_k = min(len(branch), _MAX_GROUP_DEPTH.get(branch[0], 0))
+    matched_cmd: str | None = None
+    for k in range(max_k, 0, -1):
+        candidate = branch[0] if k == 1 else " ".join(branch[:k])
+        if candidate in SHIPPED_CLI_040_COMMANDS:
+            matched_cmd = candidate
+            break
+    if matched_cmd is None:
+        if len(branch) >= 2:
+            return f"{branch[0]} {branch[1]}"
+        if second_word_fallback is not None:
+            return f"{branch[0]} {second_word_fallback}"
+        return branch[0]
+    if has_allow_file_creds and (
+        len(branch) < 2 or branch[0] != "auth" or branch[1] != "login"
+    ):
+        return f"{matched_cmd} --allow-file-credentials"
+    if has_dry_run and (
+        branch[0] in CLI_040_NO_DRY_RUN_GROUPS
+        or matched_cmd in CLI_040_NO_DRY_RUN_COMMANDS
+    ):
+        return f"{matched_cmd} --dry-run"
+    if matched_cmd in ("agent guide", "agent install"):
+        target_raw: str | None = None
+        if len(branch) > 2:
+            target_raw = branch[2]
+        elif post_positionals:
+            target_raw = post_positionals[0]
+        if target_raw is not None and not _is_cli_placeholder(target_raw):
+            target = target_raw.strip().strip("\"'")
+            if target not in BUNDLED_AGENT_TARGETS:
+                return f"{matched_cmd} {target}"
+    return None
+
+
 def _check_cli_040_tokens(
     kind: str,
     toks: list[str],
@@ -1777,40 +2057,89 @@ def _check_cli_040_tokens(
         return None
     if toks[0] == "doctor":
         return None
-    all_flags = (*global_flags, *post_flags)
-    has_dry_run = "--dry-run" in all_flags
+    has_dry_run = "--dry-run" in global_flags or "--dry-run" in post_flags
     has_allow_file_creds = "--allow-file-credentials" in post_flags
-    for branch in _expand_cli_token_branches(toks):
+
+    if not any("/" in t or "|" in t for t in toks):
         if kind == "help":
-            prefix = " ".join(branch)
+            prefix = " ".join(toks)
             if prefix not in SHIPPED_CLI_040_PREFIXES:
                 return prefix
-            continue
-        matched_cmd: str | None = None
-        for k in range(len(branch), 0, -1):
-            candidate = " ".join(branch[:k])
-            if candidate in SHIPPED_CLI_040_COMMANDS:
-                matched_cmd = candidate
-                break
-        if matched_cmd is None:
-            return " ".join(branch[:2])
-        if has_allow_file_creds and branch[:2] != ["auth", "login"]:
-            return f"{matched_cmd} --allow-file-credentials"
-        if has_dry_run and (
-            branch[0] in CLI_040_NO_DRY_RUN_GROUPS
-            or matched_cmd in CLI_040_NO_DRY_RUN_COMMANDS
-        ):
-            return f"{matched_cmd} --dry-run"
-        if matched_cmd in ("agent guide", "agent install"):
-            target_raw: str | None = None
-            if len(branch) > 2:
-                target_raw = branch[2]
-            elif post_positionals:
-                target_raw = post_positionals[0]
-            if target_raw is not None and not _is_cli_placeholder(target_raw):
-                target = target_raw.strip().strip("\"'")
-                if target not in BUNDLED_AGENT_TARGETS:
-                    return f"{matched_cmd} {target}"
+        else:
+            bad = _eval_cli_040_cmd_branch(
+                toks, None, has_dry_run, has_allow_file_creds, post_positionals
+            )
+            if bad is not None:
+                return bad
+    else:
+        alts_list = [CLI_TOKEN_ALT_SPLIT_RE.split(t) for t in toks]
+        n_toks = len(alts_list)
+        if kind == "help":
+            chosen_h: list[str] = []
+
+            def _walk_help(depth: int, cur_prefix: str) -> str | None:
+                if cur_prefix not in SHIPPED_CLI_040_PREFIXES:
+                    if depth + 1 >= n_toks:
+                        return cur_prefix
+                    tail = " ".join(alts_list[j][0] for j in range(depth + 1, n_toks))
+                    return f"{cur_prefix} {tail}"
+                if depth + 1 >= n_toks:
+                    return None
+                for alt in alts_list[depth + 1]:
+                    chosen_h.append(alt)
+                    res = _walk_help(depth + 1, f"{cur_prefix} {alt}")
+                    chosen_h.pop()
+                    if res is not None:
+                        return res
+                return None
+
+            for a0 in alts_list[0]:
+                chosen_h.append(a0)
+                bad_h = _walk_help(0, a0)
+                chosen_h.pop()
+                if bad_h is not None:
+                    return bad_h
+        else:
+            first_t1 = alts_list[1][0] if n_toks >= 2 else None
+            chosen_c: list[str] = []
+
+            def _walk_cmd(depth: int, cur_prefix: str, eff_n: int) -> str | None:
+                need_more = depth + 1 < eff_n and (
+                    cur_prefix in _NON_LEAF_CLI_PREFIXES
+                    or (
+                        depth == 1
+                        and cur_prefix in ("agent guide", "agent install")
+                    )
+                )
+                if not need_more:
+                    return _eval_cli_040_cmd_branch(
+                        chosen_c,
+                        first_t1,
+                        has_dry_run,
+                        has_allow_file_creds,
+                        post_positionals,
+                    )
+                for alt in alts_list[depth + 1]:
+                    chosen_c.append(alt)
+                    res = _walk_cmd(depth + 1, f"{cur_prefix} {alt}", eff_n)
+                    chosen_c.pop()
+                    if res is not None:
+                        return res
+                return None
+
+            for a0 in alts_list[0]:
+                if a0 not in _MAX_GROUP_DEPTH:
+                    return f"{a0} {first_t1}" if first_t1 is not None else a0
+                eff_n = min(
+                    n_toks,
+                    max(_MAX_GROUP_DEPTH.get(a0, 1), 3 if a0 == "agent" else 0),
+                )
+                chosen_c.append(a0)
+                bad_c = _walk_cmd(0, a0, eff_n)
+                chosen_c.pop()
+                if bad_c is not None:
+                    return bad_c
+
     for flag in post_flags:
         if flag not in SHIPPED_CLI_040_FLAGS:
             return f"{' '.join(toks[:2])} {flag}"
@@ -1860,13 +2189,17 @@ def _has_neatlogs_cli_token(text: str) -> bool:
 def _find_disallowed_cli_040_commands_uncached(text: str) -> tuple[str, ...]:
     folded_text = (
         LINE_CONTINUATION_RE.sub(" ", text)
-        if ("\\\n" in text or "\\\r\n" in text)
+        if ("\\" in text and ("\\\n" in text or "\\\r\n" in text))
         else text
     )
-    has_base = "BASE" in folded_text
+    has_base = "BASE" in folded_text and "$" in folded_text
     has_cli_tok = _has_neatlogs_cli_token(folded_text)
-    has_backtick = "`" in folded_text
-    if not has_base and not has_cli_tok and not (has_backtick and "/" in folded_text):
+    has_backtick = (
+        "`" in folded_text
+        if (has_cli_tok or "/" in folded_text)
+        else False
+    )
+    if not has_base and not has_cli_tok and not has_backtick:
         return ()
 
     findings: list[str] = []
@@ -1954,52 +2287,98 @@ def _find_disallowed_cli_040_commands_uncached(text: str) -> tuple[str, ...]:
                 continue
             _check_shell_line(stripped)
 
+    def _check_inline_shorthand(inner: str) -> None:
+        # Slash-expanded group shorthand (e.g. `projects list/current/context` or `fixes list/get/accept`).
+        shorthand_toks = CLI_SHORTHAND_TOKEN_RE.findall(inner.split(" --", 1)[0])
+        if (
+            len(shorthand_toks) >= 2
+            and shorthand_toks[0] in SHIPPED_CLI_040_GROUPS
+            and any("/" in t for t in shorthand_toks[1:3])
+        ):
+            g0 = shorthand_toks[0]
+            a1 = (
+                shorthand_toks[1].split("/")
+                if "/" in shorthand_toks[1]
+                else [shorthand_toks[1]]
+            )
+            a2 = (
+                (
+                    shorthand_toks[2].split("/")
+                    if "/" in shorthand_toks[2]
+                    else [shorthand_toks[2]]
+                )
+                if len(shorthand_toks) >= 3
+                else None
+            )
+            first_p2 = f"{g0} {a1[0]}"
+            first_ok = first_p2 in SHIPPED_CLI_040_PREFIXES or (
+                a2 is not None and f"{first_p2} {a2[0]}" in SHIPPED_CLI_040_PREFIXES
+            )
+            if first_ok:
+                for s1 in a1:
+                    p2 = f"{g0} {s1}"
+                    if p2 not in SHIPPED_CLI_040_PREFIXES:
+                        # SHIPPED_CLI_040_PREFIXES is prefix-closed, so no 3-word
+                        # extension of an absent 2-word prefix can be present.
+                        _record(p2)
+
     # 3. Inline backticked invocations and slash-expanded group shorthands.
     if has_backtick and (has_cli_tok or "/" in folded_text):
-        for inline in INLINE_CODE_RE.finditer(folded_text):
-            span = inline.group(1)
-            span_has_cli = has_cli_tok and _has_neatlogs_cli_token(span)
-            if not span_has_cli and "/" not in span:
-                continue
-            raw_inner = _strip_shell_prompt(span)
-            if (
-                "|" in raw_inner or ";" in raw_inner or "&" in raw_inner
-            ) and len(_split_shell_segments(raw_inner)) > 1:
-                if span_has_cli:
-                    _check_shell_line(raw_inner)
-                continue
-            inner = _strip_shell_env_prefix(raw_inner)
-            dm = CLI_DIRECT_CMD_RE.match(inner) if span_has_cli else None
-            if dm is not None:
-                kind, toks, post_flags, global_flags, post_positionals = (
-                    _extract_cli_command_tokens(dm.group(1))
-                )
-                bad = _check_cli_040_tokens(
-                    kind, toks, post_flags, global_flags, post_positionals
-                )
-                if bad is not None:
-                    _record(f"neatlogs {bad}")
-                continue
-            if "/" not in inner:
-                continue
-            # Slash-expanded group shorthand (e.g. `projects list/current/context` or `fixes list/get/accept`).
-            shorthand_toks = CLI_SHORTHAND_TOKEN_RE.findall(inner.split(" --", 1)[0])
-            if (
-                len(shorthand_toks) >= 2
-                and shorthand_toks[0] in SHIPPED_CLI_040_GROUPS
-                and any("/" in t for t in shorthand_toks[1:3])
-            ):
-                branches = _expand_cli_token_branches(shorthand_toks[:3])
-                if any(
-                    " ".join(branches[0][:k]) in SHIPPED_CLI_040_PREFIXES
-                    for k in range(2, len(branches[0]) + 1)
-                ):
-                    for branch in branches:
-                        if not any(
-                            " ".join(branch[:k]) in SHIPPED_CLI_040_PREFIXES
-                            for k in range(2, len(branch) + 1)
-                        ):
-                            _record(" ".join(branch[:2]))
+        if not has_cli_tok:
+            pos_s = 0
+            n_folded = len(folded_text)
+            while pos_s < n_folded:
+                slash_idx = folded_text.find("/", pos_s)
+                if slash_idx == -1:
+                    break
+                nl_b = folded_text.rfind("\n", pos_s, slash_idx)
+                ls = pos_s if nl_b == -1 else nl_b + 1
+                nl_a = folded_text.find("\n", slash_idx + 1)
+                le = n_folded if nl_a == -1 else nl_a
+                pos_s = le + 1
+                bt0 = folded_text.find("`", ls, le)
+                if bt0 == -1 or folded_text.find("`", bt0 + 1, le) == -1:
+                    continue
+                for inline in INLINE_CODE_RE.finditer(folded_text, bt0, le):
+                    span = inline.group(1)
+                    if "/" not in span:
+                        continue
+                    raw_inner = _strip_shell_prompt(span)
+                    if (
+                        "|" in raw_inner or ";" in raw_inner or "&" in raw_inner
+                    ) and len(_split_shell_segments(raw_inner)) > 1:
+                        continue
+                    inner = _strip_shell_env_prefix(raw_inner)
+                    if "/" in inner:
+                        _check_inline_shorthand(inner)
+        else:
+            for inline in INLINE_CODE_RE.finditer(folded_text):
+                span = inline.group(1)
+                span_has_cli = _has_neatlogs_cli_token(span)
+                if not span_has_cli and "/" not in span:
+                    continue
+                raw_inner = _strip_shell_prompt(span)
+                if (
+                    "|" in raw_inner or ";" in raw_inner or "&" in raw_inner
+                ) and len(_split_shell_segments(raw_inner)) > 1:
+                    if span_has_cli:
+                        _check_shell_line(raw_inner)
+                    continue
+                inner = _strip_shell_env_prefix(raw_inner)
+                dm = CLI_DIRECT_CMD_RE.match(inner) if span_has_cli else None
+                if dm is not None:
+                    kind, toks, post_flags, global_flags, post_positionals = (
+                        _extract_cli_command_tokens(dm.group(1))
+                    )
+                    bad = _check_cli_040_tokens(
+                        kind, toks, post_flags, global_flags, post_positionals
+                    )
+                    if bad is not None:
+                        _record(f"neatlogs {bad}")
+                    continue
+                if "/" not in inner:
+                    continue
+                _check_inline_shorthand(inner)
 
     return tuple(findings)
 
@@ -2026,7 +2405,9 @@ _find_stale_doctor_phrases_cached = _DigestLRUCache(
 
 
 def _find_forbidden_sdk_identifiers_uncached(text: str) -> tuple[str, ...]:
-    if "CustomFields" not in text and "session_custom_fields" not in text:
+    if "ession" not in text or (
+        "CustomFields" not in text and "session_custom_fields" not in text
+    ):
         return ()
     return tuple(m.group(0) for m in FORBIDDEN_SDK_IDENTIFIERS.finditer(text))
 
@@ -2042,29 +2423,28 @@ def validate_forbidden_markdown_content(
     label: str,
     *,
     check_cli_040: bool = True,
-    _digest_key: tuple[int, bytes] | None = None,
+    _digest_key: tuple[int, bool, bytes] | None = None,
 ) -> None:
-    if len(text) > _MAX_CACHED_MARKDOWN_CHARS:
+    over_cap = len(text) > _MAX_CACHED_MARKDOWN_CHARS
+    if not over_cap and _digest_key is None:
+        _digest_key = _text_digest_key(text)
+    if over_cap:
         bad_sdk = _find_forbidden_sdk_identifiers_uncached(text)
-    elif _digest_key is not None:
+    else:
         bad_sdk = _find_forbidden_sdk_identifiers_cached.call_with_key(
             _digest_key, text
         )  # type: ignore[assignment]
-    else:
-        bad_sdk = _find_forbidden_sdk_identifiers_cached(text)  # type: ignore[assignment]
     for ident in bad_sdk:
         errors.append(
             f"{label}: contains non-existent SDK identifier {ident!r}"
         )
     if check_cli_040:
-        if len(text) > _MAX_CACHED_MARKDOWN_CHARS:
+        if over_cap:
             bad_cli = _find_disallowed_cli_040_commands_uncached(text)
-        elif _digest_key is not None:
+        else:
             bad_cli = _find_disallowed_cli_040_commands_cached.call_with_key(
                 _digest_key, text
             )  # type: ignore[assignment]
-        else:
-            bad_cli = _find_disallowed_cli_040_commands_cached(text)  # type: ignore[assignment]
         for detail in bad_cli:
             errors.append(
                 f"{label}: references unshipped CLI command or flag {detail!r}"
@@ -2107,9 +2487,7 @@ def _clean_local_link_path(raw_target: str) -> str | None:
     if "?" in target:
         target = target.split("?", 1)[0]
     if "%" in target:
-        from urllib.parse import unquote
-
-        target = unquote(target)
+        target = _CORE_MODULE.unquote(target)
     return target or None
 
 
@@ -2736,8 +3114,8 @@ def validate_shared_references(errors: list[str]) -> None:
             errors.append(
                 f"{src_label}: shared commands must not put project credentials in arguments"
             )
-        src_digest_key: tuple[int, bytes] | None = (
-            (len(src_text), hashlib.blake2b(src_bytes, digest_size=16).digest())
+        src_digest_key: tuple[int, bool, bytes] | None = (
+            _bytes_and_text_digest_key(src_bytes, src_text)
             if len(src_text) <= _MAX_CACHED_MARKDOWN_CHARS
             else None
         )
@@ -2905,65 +3283,80 @@ def _guidance_has_download_doctor_command(guidance: str, guidance_low: str) -> b
     return False
 
 
-def _doctor_guidance_key(language: str, manifest_text: str) -> tuple[str, int, bytes]:
-    return (
-        language,
-        len(manifest_text),
-        hashlib.blake2b(manifest_text.encode("utf-8"), digest_size=16).digest(),
-    )
-
-
-def _compute_doctor_guidance_error_suffixes(
-    language: str, manifest_text: str
-) -> tuple[str, ...]:
-    errs: list[str] = []
+def _extract_fast_safety_gate_slice(manifest_text: str) -> tuple[bool, str] | None:
     n = len(manifest_text)
     sg_idx = manifest_text.find("## Safety gate")
-    use_fast = (
+    if not (
         sg_idx != -1
         and (sg_idx == 0 or manifest_text[sg_idx - 1] == "\n")
         and sg_idx + 14 < n
         and manifest_text[sg_idx + 14] == "\n"
         and manifest_text.find("## Safety gate", sg_idx + 15) == -1
         and "## Doctor gate" not in manifest_text
+    ):
+        return None
+    h1_idx = (
+        0
+        if manifest_text.startswith(("# ", "#\t"))
+        else manifest_text.find("\n# ", 0, sg_idx)
     )
-    if use_fast:
-        h1_idx = (
-            0
-            if manifest_text.startswith(("# ", "#\t"))
-            else manifest_text.find("\n# ", 0, sg_idx)
-        )
-        if h1_idx == -1 and SKILL_H1_RE.search(manifest_text, 0, sg_idx) is None:
-            errs.append("Safety gate must follow the skill H1")
-        body_start = sg_idx + 15
-        body_end = n
-        if body_start < n and manifest_text[body_start] == "#":
-            p1 = body_start + 1
-            if p1 < n and (
-                manifest_text[p1].isspace()
-                or (
-                    manifest_text[p1] == "#"
-                    and p1 + 1 < n
-                    and manifest_text[p1 + 1].isspace()
-                )
-            ):
-                body_end = body_start
-        if body_end == n:
-            pos = body_start
-            while True:
-                h = manifest_text.find("\n#", pos)
-                if h == -1:
+    has_h1 = (
+        h1_idx != -1 or SKILL_H1_RE.search(manifest_text, 0, sg_idx) is not None
+    )
+    body_start = sg_idx + 15
+    body_end = n
+    if body_start < n and manifest_text[body_start] == "#":
+        p1 = body_start + 1
+        if p1 < n and (
+            manifest_text[p1].isspace()
+            or (
+                manifest_text[p1] == "#"
+                and p1 + 1 < n
+                and manifest_text[p1 + 1].isspace()
+            )
+        ):
+            body_end = body_start
+    if body_end == n:
+        pos = body_start
+        while True:
+            h = manifest_text.find("\n#", pos)
+            if h == -1:
+                break
+            p2 = h + 2
+            if p2 < n:
+                c2 = manifest_text[p2]
+                if c2.isspace() or (
+                    c2 == "#" and p2 + 1 < n and manifest_text[p2 + 1].isspace()
+                ):
+                    body_end = h + 1
                     break
-                p2 = h + 2
-                if p2 < n:
-                    c2 = manifest_text[p2]
-                    if c2.isspace() or (
-                        c2 == "#" and p2 + 1 < n and manifest_text[p2 + 1].isspace()
-                    ):
-                        body_end = h + 1
-                        break
-                pos = p2
-        guidance = manifest_text[body_start:body_end]
+            pos = p2
+    return (has_h1, manifest_text[body_start:body_end])
+
+
+def _doctor_guidance_key(language: str, manifest_text: str) -> tuple[object, ...]:
+    fast_slice = _extract_fast_safety_gate_slice(manifest_text)
+    if fast_slice is not None:
+        has_h1, guidance = fast_slice
+        return ("gate", language, has_h1, _text_digest_key(guidance))
+    return ("full", language, _text_digest_key(manifest_text))
+
+
+def _compute_doctor_guidance_error_suffixes(
+    language: str,
+    manifest_text: str,
+    _fast_slice: tuple[bool, str] | None = None,
+) -> tuple[str, ...]:
+    errs: list[str] = []
+    fast_slice = (
+        _fast_slice
+        if _fast_slice is not None
+        else _extract_fast_safety_gate_slice(manifest_text)
+    )
+    if fast_slice is not None:
+        has_h1, guidance = fast_slice
+        if not has_h1:
+            errs.append("Safety gate must follow the skill H1")
     else:
         gates = list(SAFETY_GATE_HEADING_RE.finditer(manifest_text))
         if len(gates) != 1:
@@ -3019,19 +3412,30 @@ def validate_doctor_guidance(
     errors: list[str],
     label: str,
     *,
-    _digest_key: tuple[int, bytes] | None = None,
+    _digest_key: tuple[int, bool, bytes] | None = None,
 ) -> None:
     language = doctor_language(name)
     if language is None:
         return
     if len(manifest_text) > _MAX_CACHED_MARKDOWN_CHARS:
         suffixes = _compute_doctor_guidance_error_suffixes(language, manifest_text)
-    elif _digest_key is not None:
-        suffixes = _doctor_guidance_errors_cached.call_with_key(
-            (language, _digest_key[0], _digest_key[1]), language, manifest_text
-        )  # type: ignore[assignment]
     else:
-        suffixes = _doctor_guidance_errors_cached(language, manifest_text)  # type: ignore[assignment]
+        fast_slice = _extract_fast_safety_gate_slice(manifest_text)
+        if fast_slice is not None:
+            has_h1, guidance = fast_slice
+            key = ("gate", language, has_h1, _text_digest_key(guidance))
+            suffixes = _doctor_guidance_errors_cached.call_with_key(
+                key, language, manifest_text, fast_slice
+            )  # type: ignore[assignment]
+        else:
+            d_key = (
+                _digest_key
+                if _digest_key is not None
+                else _text_digest_key(manifest_text)
+            )
+            suffixes = _doctor_guidance_errors_cached.call_with_key(
+                ("full", language, d_key), language, manifest_text, None
+            )  # type: ignore[assignment]
     for suffix in suffixes:
         errors.append(f"{label}: {suffix}")
 
@@ -3178,11 +3582,8 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
     elif len(description) > 1024:
         errors.append(f"{label}: description exceeds 1024 characters")
 
-    manifest_digest_key: tuple[int, bytes] | None = (
-        (
-            len(manifest_text),
-            hashlib.blake2b(vfs.manifest_bytes, digest_size=16).digest(),
-        )
+    manifest_digest_key: tuple[int, bool, bytes] | None = (
+        _bytes_and_text_digest_key(vfs.manifest_bytes, manifest_text)
         if len(manifest_text) <= _MAX_CACHED_MARKDOWN_CHARS
         else None
     )
@@ -3226,11 +3627,11 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
             errors.append(
                 f"{path_label}: skill commands must not put project credentials in arguments"
             )
-        file_digest_key: tuple[int, bytes] | None = (
+        file_digest_key: tuple[int, bool, bytes] | None = (
             manifest_digest_key
             if is_manifest
             else (
-                (len(decoded), hashlib.blake2b(data, digest_size=16).digest())
+                _bytes_and_text_digest_key(data, decoded)
                 if is_markdown and len(decoded) <= _MAX_CACHED_MARKDOWN_CHARS
                 else None
             )
@@ -3562,8 +3963,22 @@ _SUPPORTED_COMPILE_KEYS = frozenset(
 )
 
 
+_LAZY_MODULE_ATTRS: frozenset[str] = frozenset(("Draft202012Validator", "unquote"))
+_DELETED_LAZY_ATTRS: set[str] = set()
+_ANNOTATION_ONLY_KEYS: frozenset[str] = frozenset(
+    "$comment title description default deprecated readOnly writeOnly examples "
+    "format contentEncoding contentMediaType contentSchema".split()
+)
+_FAST_INT_FLOAT_TYPES: frozenset[type] = frozenset((int, float))
+_FAST_STR_TYPES: frozenset[type] = frozenset((str,))
+_FAST_BOOL_TYPES: frozenset[type] = frozenset((bool,))
+_SCALAR_JSON_TYPES_SET: frozenset[type] = frozenset(_SCALAR_JSON_TYPES)
+
+
 def _get_draft202012_validator():
     global _LAZY_DRAFT202012_VALIDATOR
+    if "Draft202012Validator" in _CORE_MODULE.__dict__:
+        return _CORE_MODULE.__dict__["Draft202012Validator"]
     if _LAZY_DRAFT202012_VALIDATOR is None:
         from jsonschema import Draft202012Validator as _V
 
@@ -3581,6 +3996,8 @@ def _get_offline_registry():
 
 
 def __getattr__(name: str):
+    if name in _DELETED_LAZY_ATTRS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     if name == "Draft202012Validator":
         return _get_draft202012_validator()
     if name == "unquote":
@@ -3930,6 +4347,8 @@ def _fast_json_value(x: object) -> bool:
                 return False
         return True
     if tx is list:
+        if not x or set(map(type, x)) <= _SCALAR_JSON_TYPES_SET:
+            return True
         for el in x:
             if type(el) not in _SCALAR_JSON_TYPES and not _fast_json_value(el):
                 return False
@@ -3937,9 +4356,15 @@ def _fast_json_value(x: object) -> bool:
     if isinstance(x, (str, bool)) or _is_json_num(x):
         return True
     if isinstance(x, dict):
-        return all(_fast_json_value(v) for v in x.values())
+        for v in x.values():
+            if not _fast_json_value(v):
+                return False
+        return True
     if isinstance(x, list):
-        return all(_fast_json_value(el) for el in x)
+        for el in x:
+            if not _fast_json_value(el):
+                return False
+        return True
     return False
 
 
@@ -4022,6 +4447,91 @@ def _json_uniq(seq: list) -> bool:
         return True
 
 
+def _is_int_or_null(x: object) -> bool:
+    if x is None or type(x) is int:
+        return True
+    return _is_json_int(x)
+
+
+def _is_num_or_null(x: object) -> bool:
+    tx = type(x)
+    if x is None or tx is int or tx is float:
+        return True
+    return _is_json_num(x)
+
+
+def _check_num_array(x: object) -> bool:
+    if not isinstance(x, list):
+        return False
+    if not x or set(map(type, x)) <= _FAST_INT_FLOAT_TYPES:
+        return True
+    for el in x:
+        if not _is_json_num(el):
+            return False
+    return True
+
+
+def _check_str_array(x: object) -> bool:
+    if not isinstance(x, list):
+        return False
+    if not x or set(map(type, x)) <= _FAST_STR_TYPES:
+        return True
+    for el in x:
+        if not isinstance(el, str):
+            return False
+    return True
+
+
+def _check_bool_array(x: object) -> bool:
+    if not isinstance(x, list):
+        return False
+    if not x or set(map(type, x)) <= _FAST_BOOL_TYPES:
+        return True
+    for el in x:
+        if not isinstance(el, bool):
+            return False
+    return True
+
+
+def _check_num_items_only(x: object) -> bool:
+    if not isinstance(x, list) or not x or set(map(type, x)) <= _FAST_INT_FLOAT_TYPES:
+        return True
+    for el in x:
+        if not _is_json_num(el):
+            return False
+    return True
+
+
+def _check_str_items_only(x: object) -> bool:
+    if not isinstance(x, list) or not x or set(map(type, x)) <= _FAST_STR_TYPES:
+        return True
+    for el in x:
+        if not isinstance(el, str):
+            return False
+    return True
+
+
+def _check_bool_items_only(x: object) -> bool:
+    if not isinstance(x, list) or not x or set(map(type, x)) <= _FAST_BOOL_TYPES:
+        return True
+    for el in x:
+        if not isinstance(el, bool):
+            return False
+    return True
+
+
+def _pure_simple_type_of_subschema(sub: object) -> str | None:
+    if not isinstance(sub, dict) or "type" not in sub:
+        return None
+    tv = sub["type"]
+    if not isinstance(tv, str):
+        return None
+    for k in sub:
+        if k != "type" and k not in _ANNOTATION_ONLY_KEYS and not k.startswith("x-"):
+            return None
+    return tv
+
+
 def _check_type_predicate(ts: str | list[str]):
     if isinstance(ts, str):
         if ts == "string":
@@ -4035,8 +4545,49 @@ def _check_type_predicate(ts: str | list[str]):
         if ts == "null":
             return lambda x: x is None
         return _is_json_int if ts == "integer" else _is_json_num
+    tset = frozenset(ts)
+    if len(tset) == 2 and "null" in tset:
+        if "string" in tset:
+            return lambda x: x is None or isinstance(x, str)
+        if "integer" in tset:
+            return _is_int_or_null
+        if "number" in tset:
+            return _is_num_or_null
+        if "boolean" in tset:
+            return lambda x: x is None or isinstance(x, bool)
+        if "object" in tset:
+            return lambda x: x is None or isinstance(x, dict)
+        if "array" in tset:
+            return lambda x: x is None or isinstance(x, list)
     preds = tuple(_check_type_predicate(t) for t in ts)
-    return lambda x, _p=preds: any(fn(x) for fn in _p)
+    if len(preds) == 2:
+        p0, p1 = preds
+        return lambda x, _p0=p0, _p1=p1: _p0(x) or _p1(x)
+    if len(preds) == 3:
+        p0, p1, p2 = preds
+        return lambda x, _p0=p0, _p1=p1, _p2=p2: _p0(x) or _p1(x) or _p2(x)
+
+    def _multi_type(x: object, _p=preds) -> bool:
+        for fn in _p:
+            if fn(x):
+                return True
+        return False
+
+    return _multi_type
+
+
+def _scalar_bucket(val: object) -> str | None:
+    for py_t, b in (
+        (type(None), "null"),
+        (bool, "boolean"),
+        ((int, float), "number"),
+        (str, "string"),
+        (list, "array"),
+        (dict, "object"),
+    ):
+        if isinstance(val, py_t):
+            return b
+    return None
 
 
 def _inferred_type_buckets(
@@ -4049,20 +4600,32 @@ def _inferred_type_buckets(
         raw = {tv} if isinstance(tv, str) else set(tv)
         return {"number" if t in ("integer", "number") else t for t in raw}
     if "const" in sub:
-        c = sub["const"]
-        for py_t, b in (
-            (type(None), "null"),
-            (bool, "boolean"),
-            ((int, float), "number"),
-            (str, "string"),
-            (list, "array"),
-            (dict, "object"),
-        ):
-            if isinstance(c, py_t):
-                return {b}
+        b = _scalar_bucket(sub["const"])
+        if b is not None:
+            return {b}
+    if "enum" in sub and isinstance(sub["enum"], list) and sub["enum"]:
+        eb: set[str] = set()
+        for ev in sub["enum"]:
+            b = _scalar_bucket(ev)
+            if b is None:
+                eb.clear()
+                break
+            eb.add(b)
+        if eb:
+            return eb
     ref = sub.get("$ref")
     if isinstance(ref, str) and ref.startswith("#/$defs/") and ref[8:] in root_defs:
         return _inferred_type_buckets(root_defs[ref[8:]], root_defs, depth + 1)
+    for comb_k in ("oneOf", "anyOf"):
+        arms = sub.get(comb_k)
+        if isinstance(arms, list) and arms:
+            ub: set[str] = set()
+            for arm in arms:
+                ab = _inferred_type_buckets(arm, root_defs, depth + 1)
+                if not ab:
+                    return None
+                ub |= ab
+            return ub
     return None
 
 
@@ -4131,6 +4694,81 @@ def _build_discriminator_one_of(
     return None
 
 
+def _extract_allof_if_then_disc_arm(
+    sub: object,
+) -> tuple[str, tuple[str, ...], object] | None:
+    if not isinstance(sub, dict) or "if" not in sub or "then" not in sub or "else" in sub:
+        return None
+    for k in sub:
+        if k not in ("if", "then") and k not in _ANNOTATION_ONLY_KEYS and not k.startswith("x-"):
+            return None
+    if_node = sub["if"]
+    if not isinstance(if_node, dict) or "properties" not in if_node:
+        return None
+    for k in if_node:
+        if (
+            k not in ("type", "properties", "required")
+            and k not in _ANNOTATION_ONLY_KEYS
+            and not k.startswith("x-")
+        ):
+            return None
+    if "type" in if_node and if_node["type"] != "object":
+        return None
+    props = if_node["properties"]
+    if not isinstance(props, dict) or len(props) != 1:
+        return None
+    ((disc_key, prop_schema),) = props.items()
+    if "required" in if_node and if_node["required"] != [disc_key]:
+        return None
+    if not isinstance(prop_schema, dict):
+        return None
+    for k in prop_schema:
+        if (
+            k not in ("type", "const", "enum")
+            and k not in _ANNOTATION_ONLY_KEYS
+            and not k.startswith("x-")
+        ):
+            return None
+    if "type" in prop_schema and prop_schema["type"] != "string":
+        return None
+    if "const" in prop_schema and "enum" not in prop_schema and type(prop_schema["const"]) is str:
+        vals: tuple[str, ...] = (prop_schema["const"],)
+    elif (
+        "enum" in prop_schema
+        and "const" not in prop_schema
+        and isinstance(prop_schema["enum"], list)
+        and prop_schema["enum"]
+        and all(type(v) is str for v in prop_schema["enum"])
+    ):
+        vals = tuple(prop_schema["enum"])
+    else:
+        return None
+    return (disc_key, vals, sub["then"])
+
+
+def _combine_check_list(checks: list):
+    n_c = len(checks)
+    if n_c == 0:
+        return _always_true
+    if n_c == 1:
+        return checks[0]
+    if n_c == 2:
+        c0, c1 = checks
+        return lambda x, _f0=c0, _f1=c1: _f0(x) and _f1(x)
+    if n_c == 3:
+        c0, c1, c2 = checks
+        return lambda x, _f0=c0, _f1=c1, _f2=c2: _f0(x) and _f1(x) and _f2(x)
+    ct = tuple(checks)
+
+    def _run_all(x: object, _cs=ct) -> bool:
+        for fn in _cs:
+            if not fn(x):
+                return False
+        return True
+
+    return _run_all
+
+
 def _compile_fast_draft202012(schema: object, *, _prevalidated: bool = False):
     """Compile self-contained Draft 2020-12 ``schema`` into a fast bool closure."""
     if not _prevalidated and not _fast_is_valid_draft202012_schema(schema):
@@ -4149,6 +4787,9 @@ def _compile_fast_draft202012(schema: object, *, _prevalidated: bool = False):
     root_defs: dict[str, object] = raw_defs if isinstance(raw_defs, dict) else {}
     root_slot: list[object] = [None]
     def_slots: dict[str, list[object]] = {}
+    active_tok: list[int] = [0]
+    seq_counter: list[int] = [0]
+    memo_cells: list[list[object]] = []
 
     def _compile_ref(ref: str):
         if ref == "#":
@@ -4163,14 +4804,162 @@ def _compile_fast_draft202012(schema: object, *, _prevalidated: bool = False):
             return s[0] or (lambda x, _s=s: _s[0](x))
         slot: list[object] = [None]
         def_slots[dn] = slot
-        if _is_recursive_json_value_def(root_defs[dn], dn):
+        def_node = root_defs[dn]
+        if _is_recursive_json_value_def(def_node, dn):
             slot[0] = _fast_json_value
             return _fast_json_value
-        c_def = _compile_node(root_defs[dn], is_root=False)
+        c_def = _compile_node(def_node, is_root=False)
         if c_def is None:
             return None
+        if c_def in (_always_true, _always_false):
+            slot[0] = c_def
+            return c_def
+        buckets = _inferred_type_buckets(def_node, root_defs)
+        if buckets is None or "object" in buckets or "array" in buckets:
+            cell: list[object] = [0, 0, False]
+            memo_cells.append(cell)
+
+            def _memo_def(
+                x: object,
+                _fn=c_def,
+                _c: list[object] = cell,
+                _at: list[int] = active_tok,
+            ) -> bool:
+                tok = _at[0]
+                if tok != 0:
+                    oid = id(x)
+                    if _c[0] == tok and _c[1] == oid:
+                        return _c[2]  # type: ignore[return-value]
+                    res = _fn(x)
+                    _c[0] = tok
+                    _c[1] = oid
+                    _c[2] = res
+                    return res
+                return _fn(x)
+
+            slot[0] = _memo_def
+            return _memo_def
         slot[0] = c_def
         return c_def
+
+    def _compile_fused_leaf(node: dict) -> tuple[bool, object]:
+        vkeys = {
+            k
+            for k in node
+            if k not in _ANNOTATION_ONLY_KEYS and not k.startswith("x-")
+        }
+        if not vkeys:
+            return (True, _always_true)
+        if vkeys == {"type"}:
+            return (True, _check_type_predicate(node["type"]))
+        if vkeys <= {"type", "enum"} and "enum" in vkeys:
+            ev = node["enum"]
+            if (
+                ev
+                and all(type(v) is str for v in ev)
+                and ("type" not in vkeys or node["type"] == "string")
+            ):
+                ss = frozenset(ev)
+                return (True, lambda x, _s=ss: isinstance(x, str) and x in _s)
+        if "type" in vkeys:
+            tv = node["type"]
+            if tv == "string":
+                if vkeys == {"type", "minLength"}:
+                    ml = int(node["minLength"])
+                    if ml <= 0:
+                        return (True, lambda x: isinstance(x, str))
+                    if ml == 1:
+                        return (True, lambda x: isinstance(x, str) and bool(x))
+                    return (True, lambda x, _n=ml: isinstance(x, str) and len(x) >= _n)
+                if vkeys == {"type", "maxLength"}:
+                    hi = int(node["maxLength"])
+                    return (True, lambda x, _hi=hi: isinstance(x, str) and len(x) <= _hi)
+                if vkeys == {"type", "minLength", "maxLength"}:
+                    lo = int(node["minLength"])
+                    hi = int(node["maxLength"])
+                    return (
+                        True,
+                        lambda x, _lo=lo, _hi=hi: isinstance(x, str)
+                        and _lo <= len(x) <= _hi,
+                    )
+                if vkeys == {"type", "pattern"}:
+                    rx = _compile_cached_regex(node["pattern"])
+                    if rx is None:
+                        return (True, None)
+                    return (
+                        True,
+                        lambda x, _m=rx.search: isinstance(x, str) and _m(x) is not None,
+                    )
+            elif tv == "integer" and vkeys == {"type", "minimum"}:
+                mn = node["minimum"]
+
+                def _int_min(x: object, _m=mn) -> bool:
+                    if type(x) is int:
+                        return x >= _m
+                    return _is_json_int(x) and not (x < _m)
+
+                return (True, _int_min)
+            elif tv == "array" and vkeys == {"type", "items"}:
+                isub = node["items"]
+                if isub is True:
+                    return (True, lambda x: isinstance(x, list))
+                if isub is False:
+                    return (True, lambda x: isinstance(x, list) and not x)
+                pure_t = _pure_simple_type_of_subschema(isub)
+                if pure_t == "number":
+                    return (True, _check_num_array)
+                if pure_t == "string":
+                    return (True, _check_str_array)
+                if pure_t == "boolean":
+                    return (True, _check_bool_array)
+                ifn = _compile_node(isub, is_root=False)
+                if ifn is None:
+                    return (True, None)
+                if ifn is _always_true:
+                    return (True, lambda x: isinstance(x, list))
+
+                def _typed_arr(x: object, _fn=ifn) -> bool:
+                    if not isinstance(x, list):
+                        return False
+                    for el in x:
+                        if not _fn(el):
+                            return False
+                    return True
+
+                return (True, _typed_arr)
+            elif isinstance(tv, list) and len(tv) == 2 and "null" in tv:
+                tset = frozenset(tv)
+                if tset == frozenset(("integer", "null")) and vkeys == {"type", "minimum"}:
+                    mn = node["minimum"]
+
+                    def _null_int_min(x: object, _m=mn) -> bool:
+                        if x is None:
+                            return True
+                        if type(x) is int:
+                            return x >= _m
+                        return _is_json_int(x) and not (x < _m)
+
+                    return (True, _null_int_min)
+                if tset == frozenset(("number", "null")) and vkeys == {"type", "minimum"}:
+                    mn = node["minimum"]
+
+                    def _null_num_min(x: object, _m=mn) -> bool:
+                        if x is None:
+                            return True
+                        tx = type(x)
+                        if tx is int or tx is float:
+                            return not (x < _m)
+                        return _is_json_num(x) and not (x < _m)
+
+                    return (True, _null_num_min)
+                if tset == frozenset(("string", "null")) and vkeys == {"type", "maxLength"}:
+                    hi = int(node["maxLength"])
+                    return (
+                        True,
+                        lambda x, _hi=hi: x is None
+                        or (isinstance(x, str) and len(x) <= _hi),
+                    )
+        return (False, None)
 
     def _compile_node(node: object, *, is_root: bool):
         if isinstance(node, bool):
@@ -4181,6 +4970,10 @@ def _compile_fast_draft202012(schema: object, *, _prevalidated: bool = False):
             return None
         if any(k not in _SUPPORTED_COMPILE_KEYS and not k.startswith("x-") for k in node):
             return None
+        if not is_root:
+            matched_leaf, leaf_fn = _compile_fused_leaf(node)
+            if matched_leaf:
+                return leaf_fn
 
         checks = []
         closed_obj = False
@@ -4194,29 +4987,69 @@ def _compile_fast_draft202012(schema: object, *, _prevalidated: bool = False):
             all_s = frozenset(pm.keys())
             if req_s <= all_s:
                 cps = []
+                checked_names: set[str] = set()
                 for pk, pv in pm.items():
                     pf = _compile_node(pv, is_root=False)
                     if pf is None:
                         return None
                     if pf is not _always_true:
                         cps.append((pk, pf))
+                        checked_names.add(pk)
                 closed_obj = True
                 if req_s == all_s:
                     pt = tuple(cps)
-                    checks.append(
-                        lambda x, _ks=all_s, _ps=pt: isinstance(x, dict)
-                        and x.keys() == _ks
-                        and all(fn(x[k]) for k, fn in _ps)
-                    )
+                    uk = tuple(pk for pk in pm if pk not in checked_names)
+                    n_keys = len(all_s)
+
+                    def _closed_req_obj(
+                        x: object,
+                        _n: int = n_keys,
+                        _ks: frozenset = all_s,
+                        _ps: tuple = pt,
+                        _uk: tuple = uk,
+                    ) -> bool:
+                        if type(x) is dict:
+                            if len(x) != _n:
+                                return False
+                            try:
+                                for k in _uk:
+                                    x[k]
+                                for k, fn in _ps:
+                                    if not fn(x[k]):
+                                        return False
+                            except KeyError:
+                                return False
+                            return True
+                        if not isinstance(x, dict) or x.keys() != _ks:
+                            return False
+                        for k, fn in _ps:
+                            if not fn(x[k]):
+                                return False
+                        return True
+
+                    checks.append(_closed_req_obj)
                 else:
                     rp = tuple((pk, fn) for pk, fn in cps if pk in req_s)
                     op = tuple((pk, fn) for pk, fn in cps if pk not in req_s)
-                    checks.append(
-                        lambda x, _rq=req_s, _al=all_s, _rp=rp, _op=op: isinstance(x, dict)
-                        and (_rq <= x.keys() <= _al)
-                        and all(fn(x[k]) for k, fn in _rp)
-                        and all(fn(x[k]) for k, fn in _op if k in x)
-                    )
+
+                    def _closed_opt_obj(
+                        x: object,
+                        _rq: frozenset = req_s,
+                        _al: frozenset = all_s,
+                        _rp: tuple = rp,
+                        _op: tuple = op,
+                    ) -> bool:
+                        if not isinstance(x, dict) or not (_rq <= x.keys() <= _al):
+                            return False
+                        for k, fn in _rp:
+                            if not fn(x[k]):
+                                return False
+                        for k, fn in _op:
+                            if k in x and not fn(x[k]):
+                                return False
+                        return True
+
+                    checks.append(_closed_opt_obj)
 
         if "$ref" in node:
             rf = _compile_ref(node["$ref"])
@@ -4245,7 +5078,14 @@ def _compile_fast_draft202012(schema: object, *, _prevalidated: bool = False):
                 checks.append(lambda x, _s=ss: isinstance(x, str) and x in _s)
             else:
                 vt = tuple(ev)
-                checks.append(lambda x, _vs=vt: any(_json_equal(x, v) for v in _vs))
+
+                def _enum_chk(x: object, _vs=vt) -> bool:
+                    for v in _vs:
+                        if _json_equal(x, v):
+                            return True
+                    return False
+
+                checks.append(_enum_chk)
 
         if "minimum" in node:
             checks.append(lambda x, _m=node["minimum"]: (not _is_json_num(x)) or not (x < _m))
@@ -4285,7 +5125,9 @@ def _compile_fast_draft202012(schema: object, *, _prevalidated: bool = False):
             rx = _compile_cached_regex(node["pattern"])
             if rx is None:
                 return None
-            checks.append(lambda x, _rx=rx: (not isinstance(x, str)) or _rx.search(x) is not None)
+            checks.append(
+                lambda x, _m=rx.search: (not isinstance(x, str)) or _m(x) is not None
+            )
 
         if "minItems" in node and int(node["minItems"]) > 0:
             checks.append(
@@ -4304,27 +5146,57 @@ def _compile_fast_draft202012(schema: object, *, _prevalidated: bool = False):
             if any(f is None for f in pfs):
                 return None
             plen = len(pfs)
-            checks.append(
-                lambda x, _pf=tuple(pfs): (not isinstance(x, list))
-                or all(fn(el) for fn, el in zip(_pf, x))
-            )
+            pft = tuple(pfs)
+
+            def _pref_items(x: object, _pf=pft) -> bool:
+                if not isinstance(x, list):
+                    return True
+                lim = len(_pf) if len(_pf) < len(x) else len(x)
+                for idx in range(lim):
+                    if not _pf[idx](x[idx]):
+                        return False
+                return True
+
+            checks.append(_pref_items)
         if "items" in node:
             isub = node["items"]
             if isub is False:
                 checks.append(lambda x, _p=plen: (not isinstance(x, list)) or len(x) <= _p)
             elif isub is not True:
-                ifn = _compile_node(isub, is_root=False)
-                if ifn is None:
-                    return None
-                if ifn is not _always_true:
-                    checks.append(
-                        (lambda x, _fn=ifn: (not isinstance(x, list)) or all(_fn(el) for el in x))
-                        if plen == 0
-                        else (
-                            lambda x, _fn=ifn, _p=plen: (not isinstance(x, list))
-                            or all(_fn(x[i]) for i in range(_p, len(x)))
-                        )
-                    )
+                pure_it = _pure_simple_type_of_subschema(isub) if plen == 0 else None
+                if pure_it == "number":
+                    checks.append(_check_num_items_only)
+                elif pure_it == "string":
+                    checks.append(_check_str_items_only)
+                elif pure_it == "boolean":
+                    checks.append(_check_bool_items_only)
+                else:
+                    ifn = _compile_node(isub, is_root=False)
+                    if ifn is None:
+                        return None
+                    if ifn is not _always_true:
+                        if plen == 0:
+
+                            def _items_all(x: object, _fn=ifn) -> bool:
+                                if not isinstance(x, list):
+                                    return True
+                                for el in x:
+                                    if not _fn(el):
+                                        return False
+                                return True
+
+                            checks.append(_items_all)
+                        else:
+
+                            def _items_tail(x: object, _fn=ifn, _p: int = plen) -> bool:
+                                if not isinstance(x, list):
+                                    return True
+                                for idx in range(_p, len(x)):
+                                    if not _fn(x[idx]):
+                                        return False
+                                return True
+
+                            checks.append(_items_tail)
         if "contains" in node:
             cfn = _compile_node(node["contains"], is_root=False)
             if cfn is None:
@@ -4356,17 +5228,32 @@ def _compile_fast_draft202012(schema: object, *, _prevalidated: bool = False):
                 lambda x, _n=int(node["maxProperties"]): (not isinstance(x, dict)) or len(x) <= _n
             )
         if not closed_obj and "required" in node and node["required"]:
-            checks.append(
-                lambda x, _r=tuple(node["required"]): (not isinstance(x, dict))
-                or all(k in x for k in _r)
-            )
+            req_t = tuple(node["required"])
+
+            def _req_chk(x: object, _r=req_t) -> bool:
+                if not isinstance(x, dict):
+                    return True
+                for k in _r:
+                    if k not in x:
+                        return False
+                return True
+
+            checks.append(_req_chk)
         if "dependentRequired" in node:
             dr = tuple((dk, tuple(dv)) for dk, dv in node["dependentRequired"].items() if dv)
             if dr:
-                checks.append(
-                    lambda x, _dr=dr: (not isinstance(x, dict))
-                    or all(all(rk in x for rk in deps) for dk, deps in _dr if dk in x)
-                )
+
+                def _dep_req(x: object, _dr=dr) -> bool:
+                    if not isinstance(x, dict):
+                        return True
+                    for dk, deps in _dr:
+                        if dk in x:
+                            for rk in deps:
+                                if rk not in x:
+                                    return False
+                    return True
+
+                checks.append(_dep_req)
         if "dependentSchemas" in node:
             ds = []
             for dk, dv in node["dependentSchemas"].items():
@@ -4376,16 +5263,32 @@ def _compile_fast_draft202012(schema: object, *, _prevalidated: bool = False):
                 if dfn is not _always_true:
                     ds.append((dk, dfn))
             if ds:
-                checks.append(
-                    lambda x, _ds=tuple(ds): (not isinstance(x, dict))
-                    or all(fn(x) for dk, fn in _ds if dk in x)
-                )
+                dst = tuple(ds)
+
+                def _dep_sch(x: object, _ds=dst) -> bool:
+                    if not isinstance(x, dict):
+                        return True
+                    for dk, fn in _ds:
+                        if dk in x and not fn(x):
+                            return False
+                    return True
+
+                checks.append(_dep_sch)
         if "propertyNames" in node:
             pnf = _compile_node(node["propertyNames"], is_root=False)
             if pnf is None:
                 return None
             if pnf is not _always_true:
-                checks.append(lambda x, _fn=pnf: (not isinstance(x, dict)) or all(_fn(k) for k in x))
+
+                def _prop_names(x: object, _fn=pnf) -> bool:
+                    if not isinstance(x, dict):
+                        return True
+                    for k in x:
+                        if not _fn(k):
+                            return False
+                    return True
+
+                checks.append(_prop_names)
 
         if not closed_obj:
             pm = node.get("properties")
@@ -4398,10 +5301,17 @@ def _compile_fast_draft202012(schema: object, *, _prevalidated: bool = False):
                     if pf is not _always_true:
                         pl.append((pk, pf))
                 if pl:
-                    checks.append(
-                        lambda x, _pt=tuple(pl): (not isinstance(x, dict))
-                        or all(fn(x[k]) for k, fn in _pt if k in x)
-                    )
+                    plt = tuple(pl)
+
+                    def _open_props(x: object, _pt=plt) -> bool:
+                        if not isinstance(x, dict):
+                            return True
+                        for k, fn in _pt:
+                            if k in x and not fn(x[k]):
+                                return False
+                        return True
+
+                    checks.append(_open_props)
             patm = node.get("patternProperties")
             prxs: tuple[re.Pattern[str], ...] = ()
             if isinstance(patm, dict) and patm:
@@ -4416,98 +5326,191 @@ def _compile_fast_draft202012(schema: object, *, _prevalidated: bool = False):
                         patl.append((rx, pf))
                 prxs = tuple(rxl)
                 if patl:
-                    checks.append(
-                        lambda x, _pp=tuple(patl): (not isinstance(x, dict))
-                        or all(fn(v) for rx, fn in _pp for k, v in x.items() if rx.search(k))
-                    )
+                    ppt = tuple(patl)
+
+                    def _pat_props(x: object, _pp=ppt) -> bool:
+                        if not isinstance(x, dict):
+                            return True
+                        for rx, fn in _pp:
+                            for k, v in x.items():
+                                if rx.search(k) and not fn(v):
+                                    return False
+                        return True
+
+                    checks.append(_pat_props)
             if "additionalProperties" in node:
                 ap = node["additionalProperties"]
                 kk = frozenset(pm.keys()) if isinstance(pm, dict) else frozenset()
                 if ap is False:
-                    checks.append(
-                        (lambda x, _kk=kk: (not isinstance(x, dict)) or x.keys() <= _kk)
-                        if not prxs
-                        else (
-                            lambda x, _kk=kk, _rxs=prxs: (not isinstance(x, dict))
-                            or all(k in _kk or any(rx.search(k) for rx in _rxs) for k in x)
-                        )
-                    )
+                    if not prxs:
+                        checks.append(lambda x, _kk=kk: (not isinstance(x, dict)) or x.keys() <= _kk)
+                    else:
+
+                        def _ap_false_pat(x: object, _kk=kk, _rxs=prxs) -> bool:
+                            if not isinstance(x, dict):
+                                return True
+                            for k in x:
+                                if k not in _kk and not any(rx.search(k) for rx in _rxs):
+                                    return False
+                            return True
+
+                        checks.append(_ap_false_pat)
                 elif isinstance(ap, dict):
                     apf = _compile_node(ap, is_root=False)
                     if apf is None:
                         return None
                     if apf is not _always_true:
-                        checks.append(
-                            (
-                                lambda x, _kk=kk, _fn=apf: (not isinstance(x, dict))
-                                or all(_fn(v) for k, v in x.items() if k not in _kk)
-                            )
-                            if not prxs
-                            else (
-                                lambda x, _kk=kk, _rxs=prxs, _fn=apf: (not isinstance(x, dict))
-                                or all(
-                                    _fn(v)
-                                    for k, v in x.items()
-                                    if k not in _kk and not any(rx.search(k) for rx in _rxs)
-                                )
-                            )
-                        )
+                        if not prxs:
+
+                            def _ap_schema(x: object, _kk=kk, _fn=apf) -> bool:
+                                if not isinstance(x, dict):
+                                    return True
+                                for k, v in x.items():
+                                    if k not in _kk and not _fn(v):
+                                        return False
+                                return True
+
+                            checks.append(_ap_schema)
+                        else:
+
+                            def _ap_schema_pat(x: object, _kk=kk, _rxs=prxs, _fn=apf) -> bool:
+                                if not isinstance(x, dict):
+                                    return True
+                                for k, v in x.items():
+                                    if (
+                                        k not in _kk
+                                        and not any(rx.search(k) for rx in _rxs)
+                                        and not _fn(v)
+                                    ):
+                                        return False
+                                return True
+
+                            checks.append(_ap_schema_pat)
 
         if "allOf" in node:
-            afns = [_compile_node(s, is_root=False) for s in node["allOf"]]
-            if any(f is None for f in afns):
+            asubs = node["allOf"]
+            afns_raw = [_compile_node(s, is_root=False) for s in asubs]
+            if any(f is None for f in afns_raw):
                 return None
-            afns = [f for f in afns if f is not _always_true]
-            if len(afns) == 1:
-                checks.append(afns[0])
-            elif afns:
-                checks.append(lambda x, _fns=tuple(afns): all(fn(x) for fn in _fns))
+            disc_groups: dict[str, list[tuple[tuple[str, ...], object, object]]] = {}
+            other_afns = []
+            for s, fn in zip(asubs, afns_raw):
+                if fn is _always_true:
+                    continue
+                arm = _extract_allof_if_then_disc_arm(s)
+                if arm is not None:
+                    dk, vals, then_sub = arm
+                    tfn = _compile_node(then_sub, is_root=False)
+                    if tfn is None:
+                        return None
+                    if tfn is not _always_true:
+                        disc_groups.setdefault(dk, []).append((vals, tfn, fn))
+                else:
+                    other_afns.append(fn)
+            final_afns = []
+            for dk, entries in disc_groups.items():
+                if len(entries) >= 2:
+                    by_val: dict[str, list] = {}
+                    for vals, tfn, _orig_fn in entries:
+                        for v in vals:
+                            by_val.setdefault(v, []).append(tfn)
+                    val_table = {
+                        v: _combine_check_list(flist) for v, flist in by_val.items()
+                    }
+                    orig_tuple = tuple(orig_fn for _, _, orig_fn in entries)
+
+                    def _allof_disc(
+                        x: object,
+                        _k: str = dk,
+                        _t: dict = val_table,
+                        _orig: tuple = orig_tuple,
+                    ) -> bool:
+                        if not isinstance(x, dict) or _k not in x:
+                            for fn in _orig:
+                                if not fn(x):
+                                    return False
+                            return True
+                        dv = x[_k]
+                        if not isinstance(dv, str):
+                            return True
+                        tfn_hit = _t.get(dv)
+                        return True if tfn_hit is None else tfn_hit(x)
+
+                    final_afns.append(_allof_disc)
+                else:
+                    final_afns.append(entries[0][2])
+            final_afns.extend(other_afns)
+            if len(final_afns) == 1:
+                checks.append(final_afns[0])
+            elif final_afns:
+                checks.append(_combine_check_list(final_afns))
         if "anyOf" in node:
-            yfns = [_compile_node(s, is_root=False) for s in node["anyOf"]]
+            ysubs = node["anyOf"]
+            yfns = [_compile_node(s, is_root=False) for s in ysubs]
             if any(f is None for f in yfns):
                 return None
-            checks.append(lambda x, _fns=tuple(yfns): any(fn(x) for fn in _fns))
+            nullable_any = False
+            if len(ysubs) == 2:
+                for null_idx in (0, 1):
+                    if _pure_simple_type_of_subschema(ysubs[null_idx]) == "null":
+                        other_idx = 1 - null_idx
+                        ob = _inferred_type_buckets(ysubs[other_idx], root_defs)
+                        if ob and "null" not in ob:
+                            ofn = yfns[other_idx]
+                            checks.append(
+                                lambda x, _f=ofn: True if x is None else _f(x)
+                            )
+                            nullable_any = True
+                            break
+            if not nullable_any:
+                yt = tuple(yfns)
+
+                def _any_of(x: object, _fns=yt) -> bool:
+                    for fn in _fns:
+                        if fn(x):
+                            return True
+                    return False
+
+                checks.append(_any_of)
         if "oneOf" in node:
             osubs = node["oneOf"]
             ofns = [_compile_node(s, is_root=False) for s in osubs]
             if any(f is None for f in ofns):
                 return None
-            seen_b: set[str] = set()
-            tmap: dict[type, object] = {}
-            disjoint = True
-            for sub, fn in zip(osubs, ofns):
-                bs = _inferred_type_buckets(sub, root_defs) if disjoint else None
-                if not bs or (bs & seen_b):
-                    disjoint = False
-                else:
-                    seen_b |= bs
-                    for b in bs:
-                        for py_t in _BUCKET_TO_TYPES[b]:
-                            tmap[py_t] = fn
-            ot = tuple(ofns)
-            if disjoint:
+            nullable_one = False
+            if len(osubs) == 2:
+                for null_idx in (0, 1):
+                    if _pure_simple_type_of_subschema(osubs[null_idx]) == "null":
+                        other_idx = 1 - null_idx
+                        ob = _inferred_type_buckets(osubs[other_idx], root_defs)
+                        if ob and "null" not in ob:
+                            ofn = ofns[other_idx]
+                            checks.append(
+                                lambda x, _f=ofn: True if x is None else _f(x)
+                            )
+                            nullable_one = True
+                            break
+            if not nullable_one:
+                seen_b: set[str] = set()
+                tmap: dict[type, object] = {}
+                disjoint = True
+                for sub, fn in zip(osubs, ofns):
+                    bs = _inferred_type_buckets(sub, root_defs) if disjoint else None
+                    if not bs or (bs & seen_b):
+                        disjoint = False
+                    else:
+                        seen_b |= bs
+                        for b in bs:
+                            for py_t in _BUCKET_TO_TYPES[b]:
+                                tmap[py_t] = fn
+                ot = tuple(ofns)
+                if disjoint:
 
-                def _tmap_one_of(x: object, _tm=tmap, _fns=ot) -> bool:
-                    tx = type(x)
-                    if tx in _CONCRETE_JSON_TYPES:
-                        fn = _tm.get(tx)
-                        return fn is not None and fn(x)  # type: ignore[operator]
-                    m = 0
-                    for fn in _fns:
-                        if fn(x):
-                            m += 1
-                            if m > 1:
-                                return False
-                    return m == 1
-
-                checks.append(_tmap_one_of)
-            else:
-                disc_fn = _build_discriminator_one_of(osubs, ofns, root_defs)
-                if disc_fn is not None:
-                    checks.append(disc_fn)
-                else:
-
-                    def _gen_one_of(x: object, _fns=ot) -> bool:
+                    def _tmap_one_of(x: object, _tm=tmap, _fns=ot) -> bool:
+                        tx = type(x)
+                        if tx in _CONCRETE_JSON_TYPES:
+                            fn = _tm.get(tx)
+                            return fn is not None and fn(x)  # type: ignore[operator]
                         m = 0
                         for fn in _fns:
                             if fn(x):
@@ -4516,34 +5519,75 @@ def _compile_fast_draft202012(schema: object, *, _prevalidated: bool = False):
                                     return False
                         return m == 1
 
-                    checks.append(_gen_one_of)
+                    checks.append(_tmap_one_of)
+                else:
+                    disc_fn = _build_discriminator_one_of(osubs, ofns, root_defs)
+                    if disc_fn is not None:
+                        checks.append(disc_fn)
+                    else:
+
+                        def _gen_one_of(x: object, _fns=ot) -> bool:
+                            m = 0
+                            for fn in _fns:
+                                if fn(x):
+                                    m += 1
+                                    if m > 1:
+                                        return False
+                            return m == 1
+
+                        checks.append(_gen_one_of)
         if "not" in node:
             nfn = _compile_node(node["not"], is_root=False)
             if nfn is None:
                 return None
             checks.append(lambda x, _fn=nfn: not _fn(x))
-        if "if" in node and ("then" in node or "else" in node):
+        if "if" in node:
             ifn = _compile_node(node["if"], is_root=False)
-            tfn = _compile_node(node["then"], is_root=False) if "then" in node else _always_true
-            efn = _compile_node(node["else"], is_root=False) if "else" in node else _always_true
-            if ifn is None or tfn is None or efn is None:
+            if ifn is None:
                 return None
-            if efn is _always_true:
-                checks.append(lambda x, _i=ifn, _t=tfn: (not _i(x)) or _t(x))
-            elif tfn is _always_true:
-                checks.append(lambda x, _i=ifn, _e=efn: _i(x) or _e(x))
-            else:
-                checks.append(lambda x, _i=ifn, _t=tfn, _e=efn: _t(x) if _i(x) else _e(x))
+            if "then" in node or "else" in node:
+                tfn = _compile_node(node["then"], is_root=False) if "then" in node else _always_true
+                efn = _compile_node(node["else"], is_root=False) if "else" in node else _always_true
+                if tfn is None or efn is None:
+                    return None
+                if efn is _always_true:
+                    if tfn is not _always_true:
+                        checks.append(lambda x, _i=ifn, _t=tfn: (not _i(x)) or _t(x))
+                elif tfn is _always_true:
+                    checks.append(lambda x, _i=ifn, _e=efn: _i(x) or _e(x))
+                else:
+                    checks.append(lambda x, _i=ifn, _t=tfn, _e=efn: _t(x) if _i(x) else _e(x))
 
-        if not checks:
-            return _always_true
-        return checks[0] if len(checks) == 1 else (lambda x, _cs=tuple(checks): all(fn(x) for fn in _cs))
+        return _combine_check_list(checks)
 
     compiled_root = _compile_node(schema, is_root=True)
     if compiled_root is None:
         return None
     root_slot[0] = compiled_root
-    return compiled_root
+    if not memo_cells:
+        return compiled_root
+
+    def _entry_with_memo(
+        instance: object,
+        _root=compiled_root,
+        _at: list[int] = active_tok,
+        _seq: list[int] = seq_counter,
+        _cells: tuple[list[object], ...] = tuple(memo_cells),
+    ) -> bool:
+        if _at[0] != 0:
+            return _root(instance)
+        nxt = _seq[0] + 1
+        _seq[0] = nxt
+        _at[0] = nxt
+        try:
+            return _root(instance)
+        finally:
+            _at[0] = 0
+            for cell in _cells:
+                cell[0] = 0
+                cell[1] = 0
+
+    return _entry_with_memo
 
 
 def _strip_x_metadata(node: object) -> object:
@@ -5507,16 +6551,30 @@ class _CoreSyncModule(types.ModuleType):
     """Synchronizes direct attribute mutations on _validate_skills_core to all live proxies."""
 
     def __setattr__(self, name: str, value: object) -> None:
+        _DELETED_LAZY_ATTRS.discard(name)
         super().__setattr__(name, value)
         if name not in _PROXY_OWN_DUNDERS:
             for proxy in list(_LIVE_PROXIES):
                 proxy.__dict__[name] = value
 
     def __delattr__(self, name: str) -> None:
-        super().__delattr__(name)
+        in_dict = name in self.__dict__
+        is_live_lazy = name in _LAZY_MODULE_ATTRS and name not in _DELETED_LAZY_ATTRS
+        if not in_dict and not is_live_lazy:
+            super().__delattr__(name)
+            return
+        if in_dict:
+            super().__delattr__(name)
+        if name in _LAZY_MODULE_ATTRS:
+            _DELETED_LAZY_ATTRS.add(name)
         if name not in _PROXY_OWN_DUNDERS:
             for proxy in list(_LIVE_PROXIES):
                 proxy.__dict__.pop(name, None)
+
+    def __dir__(self) -> list[str]:
+        return sorted(
+            (set(super().__dir__()) | _LAZY_MODULE_ATTRS) - _DELETED_LAZY_ATTRS
+        )
 
 
 _CORE_MODULE.__class__ = _CoreSyncModule
@@ -5541,7 +6599,9 @@ class _CoreProxyModule(types.ModuleType):
         if name in _PROXY_OWN_DUNDERS:
             super().__delattr__(name)
             return
-        if name in _CORE_MODULE.__dict__:
+        if name in _CORE_MODULE.__dict__ or (
+            name in _LAZY_MODULE_ATTRS and name not in _DELETED_LAZY_ATTRS
+        ):
             delattr(_CORE_MODULE, name)
         elif name in self.__dict__:
             del self.__dict__[name]
@@ -5552,7 +6612,9 @@ class _CoreProxyModule(types.ModuleType):
             proxy.__dict__.pop(name, None)
 
     def __dir__(self) -> list[str]:
-        return sorted(set(super().__dir__()) | set(dir(_CORE_MODULE)))
+        return sorted(
+            (set(super().__dir__()) | set(dir(_CORE_MODULE))) - _DELETED_LAZY_ATTRS
+        )
 
 
 def _install_module_proxy(ns: dict[str, object], module_name: str) -> None:

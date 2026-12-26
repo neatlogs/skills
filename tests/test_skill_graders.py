@@ -472,11 +472,12 @@ def grade_output_hygiene(
 
     if "escaping_markdown_link" not in disabled_rules:
         if "../" in text:
-            outside_fences = VALIDATOR._strip_fenced_code_blocks(text)
-            for target in (
-                *ESCAPING_LINK_RE.findall(text),
-                *ESCAPING_REF_LINK_RE.findall(outside_fences),
-            ):
+            ref_targets = (
+                ESCAPING_REF_LINK_RE.findall(VALIDATOR._strip_fenced_code_blocks(text))
+                if "]:" in text
+                else ()
+            )
+            for target in (*ESCAPING_LINK_RE.findall(text), *ref_targets):
                 if not target.strip().startswith(("http://", "https://")):
                     violations.append(("escaping_markdown_link", target))
 
@@ -1318,3 +1319,33 @@ def test_grade_output_hygiene_catches_multiline_and_parenthesized_escaping_links
     assert grade_output_hygiene(dest_paren) == [
         ("escaping_markdown_link", "../outside_(1).md")
     ]
+
+
+def test_grade_output_hygiene_r1_inline_backtick_code_spans_and_no_ref_fence_skip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # R1: `]` inside an inline code span inside a link label does not close `[`,
+    # while `[` and `](` inside separate inline code spans never form a phantom link.
+    assert grade_output_hygiene("See [`arr]`](../outside.md) for details.\n") == [
+        ("escaping_markdown_link", "../outside.md")
+    ]
+    assert grade_output_hygiene("See [``a `] b``](../outside.md) for details.\n") == [
+        ("escaping_markdown_link", "../outside.md")
+    ]
+    assert (
+        grade_output_hygiene("Token `[` then `fn](../not_a_link.md)` in prose.\n")
+        == []
+    )
+
+    # Prose/code mentioning `../` without `]:` skips `_strip_fenced_code_blocks` completely.
+    def _forbid_strip(_text: str) -> str:
+        raise AssertionError("_strip_fenced_code_blocks must not run when ']:' is absent")
+
+    monkeypatch.setattr(VALIDATOR, "_strip_fenced_code_blocks", _forbid_strip)
+    assert (
+        grade_output_hygiene(
+            "```bash\ncd ../service && ls ../shared\n```\n",
+            disabled_rules=ALL_HYGIENE_RULES - {"escaping_markdown_link"},
+        )
+        == []
+    )

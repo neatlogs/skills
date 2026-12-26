@@ -263,7 +263,10 @@ def _build_97_broken_schema_cases() -> list[tuple[str, object]]:
     last_def_key = list(telemetry_base["$defs"].keys())[-1]
 
     first_two_defs = dict(list(telemetry_base["$defs"].items())[:2])
-    first_two_props = dict(list(telemetry_base["properties"].items())[:2])
+    first_two_props = {
+        **dict(list(telemetry_base["properties"].items())[:2]),
+        "attributes": copy.deepcopy(telemetry_base["properties"]["attributes"]),
+    }
     compact_base = {
         **telemetry_base,
         "$defs": first_two_defs,
@@ -281,8 +284,8 @@ def _build_97_broken_schema_cases() -> list[tuple[str, object]]:
         ("root_int_one", 1),
         ("root_str", "object"),
         ("root_list", ["object"]),
-        # Single-error root keyword mutations (full 40 KB schema + compact multi-section schema)
-        ("type_bad_str", {**telemetry_base, "type": "not-a-type"}),
+        # Single-error root keyword mutations (compact multi-section schema; full 40 KB schema kept on localized_defs_last_entry)
+        ("type_bad_str", _with_root(type="not-a-type")),
         ("type_empty_list", _with_root(type=[])),
         ("type_dup_list", _with_root(type=["object", "object"])),
         ("type_int_in_list", _with_root(type=[123])),
@@ -427,7 +430,7 @@ def _build_97_broken_schema_cases() -> list[tuple[str, object]]:
         ),
     ]
 
-    # Localized $defs[-1] broken inside 40 KB telemetry schema
+    # Localized $defs[-1] broken inside full 40 KB telemetry schema
     defs_last_bad = copy.deepcopy(telemetry_base)
     defs_last_bad["$defs"][last_def_key] = {
         "type": "object",
@@ -436,22 +439,23 @@ def _build_97_broken_schema_cases() -> list[tuple[str, object]]:
     }
     cases.append(("localized_defs_last_entry", defs_last_bad))
 
-    # Localized deep property broken inside 40 KB telemetry schema
-    deep_prop_bad = copy.deepcopy(telemetry_base)
+    # Localized deep property broken inside multi-section schema
+    deep_prop_bad = copy.deepcopy(compact_base)
     deep_prop_bad["properties"]["attributes"]["properties"]["neatlogs.session.name"][
         "maxLength"
     ] = -1
     cases.append(("localized_deep_property_maxLength", deep_prop_bad))
 
     # Two invalid entries in $defs (order preservation)
-    two_bad_defs = copy.deepcopy(telemetry_base)
+    two_bad_defs = copy.deepcopy(compact_base)
     two_bad_defs["$defs"]["zz_first_bad"] = {"type": "bad-one"}
     two_bad_defs["$defs"]["aa_second_bad"] = {"minLength": -2}
     cases.append(("two_bad_defs_insertion_order", two_bad_defs))
 
     # Dual-error / multi-error priority parity cases (9)
-    dual_defs_and_root_type = copy.deepcopy(telemetry_base)
-    dual_defs_and_root_type["$defs"][last_def_key] = {"type": "bad-in-defs"}
+    first_compact_def_key = next(iter(compact_base["$defs"]))
+    dual_defs_and_root_type = copy.deepcopy(compact_base)
+    dual_defs_and_root_type["$defs"][first_compact_def_key] = {"type": "bad-in-defs"}
     dual_defs_and_root_type["type"] = "bad-at-root"
     cases.append(("dual_defs_and_root_type", dual_defs_and_root_type))
 
@@ -459,13 +463,13 @@ def _build_97_broken_schema_cases() -> list[tuple[str, object]]:
     dual_dyn_anchor_and_defs["$dynamicAnchor"] = "123-bad-anchor"
     cases.append(("dual_dynamicAnchor_and_defs_and_root_type", dual_dyn_anchor_and_defs))
 
-    dual_props_and_root_type = copy.deepcopy(telemetry_base)
+    dual_props_and_root_type = copy.deepcopy(compact_base)
     dual_props_and_root_type["properties"]["trace_id"] = {"pattern": "[bad-rx"}
     dual_props_and_root_type["type"] = "bad-at-root"
     cases.append(("dual_properties_and_root_type", dual_props_and_root_type))
 
-    dual_allof_and_root_type = copy.deepcopy(telemetry_base)
-    dual_allof_and_root_type["allOf"] = [*telemetry_base["allOf"], {"minimum": "nan"}]
+    dual_allof_and_root_type = copy.deepcopy(compact_base)
+    dual_allof_and_root_type["allOf"] = [*compact_base["allOf"], {"minimum": "nan"}]
     dual_allof_and_root_type["type"] = "bad-at-root"
     cases.append(("dual_allOf_and_root_type", dual_allof_and_root_type))
 
@@ -962,3 +966,146 @@ def test_grader_and_usability_guard_linear_scaling_and_ucs2_memory() -> None:
     finally:
         graders._scenario_file_violations.cache_clear()
         graders._token_stats_for_text.cache_clear()
+
+
+def test_wave3_core_v2_bombs_and_r1_r2_r3_hardening(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. DOWNLOAD_DOCTOR_COMMAND public regex-compatible wrapper (`_DownloadDoctorCommandScanner`)
+    scanner = VALIDATOR.DOWNLOAD_DOCTOR_COMMAND
+    raw_re = re.compile(scanner.pattern, scanner.flags)
+    assert isinstance(scanner.pattern, str) and "doctor" in scanner.pattern
+    assert scanner.flags & re.IGNORECASE
+
+    npx_bomb = "npx foo " * 16_000
+    assert _best_of_ms(lambda: scanner.search(npx_bomb)) < 200.0
+    assert scanner.search(npx_bomb) is None
+    assert scanner.findall(npx_bomb) == []
+
+    mixed_sample = (
+        "prefix `uvx neatlogs DOCTOR --local` mid\n"
+        "İnpx neatlogs doctor --probe and go run example.com/cmd doctor\n"
+        "anpx neatlogs doctor"
+    )
+    for pos, endpos in (
+        (0, len(mixed_sample)),
+        (8, 36),
+        (40, 110),
+        (len(mixed_sample) - 19, len(mixed_sample)),
+    ):
+        m_got = scanner.search(mixed_sample, pos, endpos)
+        m_exp = raw_re.search(mixed_sample, pos, endpos)
+        assert (m_got is None) == (m_exp is None)
+        if m_got is not None and m_exp is not None:
+            assert isinstance(m_got, re.Match)
+            assert m_got.span() == m_exp.span()
+            assert m_got.group(0) == m_exp.group(0)
+        assert scanner.findall(mixed_sample, pos, endpos) == raw_re.findall(
+            mixed_sample, pos, endpos
+        )
+        assert [m.span() for m in scanner.finditer(mixed_sample, pos, endpos)] == [
+            m.span() for m in raw_re.finditer(mixed_sample, pos, endpos)
+        ]
+
+    # 2. R1 CommonMark inline backtick code-span link scanner + O(N) unclosed backticks + CRLF breaks
+    assert VALIDATOR.extract_markdown_links("See [`arr]`](../outside.md)") == [
+        "../outside.md"
+    ]
+    assert VALIDATOR.extract_markdown_links(
+        "Token `[` then `fn](not_a_link.md)`"
+    ) == []
+    assert VALIDATOR.extract_markdown_links(
+        " `unclosed\r\n\r\n`code` [ok](references/real.md)"
+    ) == ["references/real.md"]
+    unclosed_ticks_80kb = ("` " + "`` " + "``` " + "word ") * 4_000 + "[x](y.md)"
+    assert _best_of_ms(lambda: VALIDATOR.MARKDOWN_LINK.findall(unclosed_ticks_80kb)) < 200.0
+    assert VALIDATOR.MARKDOWN_LINK.findall(unclosed_ticks_80kb) == ["y.md"]
+
+    # 3. R2 bare-`if` external `$ref` fail-closed compilation check
+    assert (
+        VALIDATOR._compile_fast_draft202012(
+            {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "if": {"$ref": "external.json"},
+            }
+        )
+        is None
+    )
+
+    # 4. R3 monkeypatch.delattr on unmaterialized and materialized PEP 562 lazy attributes
+    fresh_proxy = _load_shim(
+        register_sys_modules=False, mod_name="_test_r3_lazy_delattr_proxy"
+    )
+    core_mod = sys.modules["_validate_skills_core"]
+    core_mod.__dict__.pop("unquote", None)
+    fresh_proxy.__dict__.pop("unquote", None)
+    core_mod._DELETED_LAZY_ATTRS.discard("unquote")
+
+    assert "unquote" not in core_mod.__dict__
+    assert "unquote" not in fresh_proxy.__dict__
+    with pytest.MonkeyPatch.context() as mp:
+        mp.delattr(fresh_proxy, "unquote")
+        assert not hasattr(fresh_proxy, "unquote")
+        assert not hasattr(core_mod, "unquote")
+        with pytest.raises(AttributeError):
+            delattr(fresh_proxy, "unquote")
+        with pytest.raises(AttributeError):
+            VALIDATOR._clean_local_link_path("references/space%20doc.md")
+    assert hasattr(fresh_proxy, "unquote")
+    assert VALIDATOR._clean_local_link_path("references/space%20doc.md") == (
+        "references/space doc.md"
+    )
+
+    # Also test deleting materialized lazy attribute and Draft202012Validator
+    with pytest.MonkeyPatch.context() as mp2:
+        mp2.delattr(VALIDATOR, "unquote")
+        assert not hasattr(VALIDATOR, "unquote")
+        mp2.delattr(VALIDATOR, "Draft202012Validator")
+        assert not hasattr(VALIDATOR, "Draft202012Validator")
+    assert VALIDATOR.Draft202012Validator is Draft202012Validator
+
+    # 5. Cold Doctor safety-gate-slice memoization across all repo SDK skills (15/19 cold hits!)
+    VALIDATOR._doctor_guidance_errors_cached.cache_clear()
+    sdk_manifests = [
+        (p.parent.name, p.read_text(encoding="utf-8"))
+        for p in sorted((ROOT / "skills").glob("*/SKILL.md"))
+        if VALIDATOR.doctor_language(p.parent.name) is not None
+    ]
+    assert len(sdk_manifests) >= 19
+    cold_errs: list[str] = []
+    for s_name, s_text in sdk_manifests:
+        VALIDATOR.validate_doctor_guidance(s_name, s_text, cold_errs, s_name)
+    assert cold_errs == []
+    doc_info = VALIDATOR._doctor_guidance_errors_cached.cache_info()
+    assert doc_info.hits >= len(sdk_manifests) - 4
+
+    scaled_190 = [
+        (s_name, f"{s_text}\n<!-- scale {idx} -->\n")
+        for idx in range(10)
+        for s_name, s_text in sdk_manifests
+    ]
+
+    def _run_scaled_190() -> None:
+        VALIDATOR._doctor_guidance_errors_cached.cache_clear()
+        e_out: list[str] = []
+        for s_name, s_text in scaled_190:
+            VALIDATOR.validate_doctor_guidance(s_name, s_text, e_out, s_name)
+        assert e_out == []
+
+    assert _best_of_ms(_run_scaled_190) < 200.0
+
+    # 6. CLI 4x32 slash Cartesian bomb (< 200 ms & < 0.25 MiB) + UCS-2 hardware-SHA digest key contract
+    asc_key = VALIDATOR._text_digest_key("ascii sample")
+    ucs2_key = VALIDATOR._text_digest_key("ucs2 \u2014 sample")
+    assert asc_key[0] == 12 and asc_key[1] is True and len(asc_key[2]) == 16
+    assert ucs2_key[0] == 13 and ucs2_key[1] is False and len(ucs2_key[2]) == 16
+
+    tok_a = "/".join(["api", *[f"g{i}" for i in range(31)]])
+    tok_b = "/".join(f"p{i}" for i in range(32))
+    cli_bomb = f"```bash\nneatlogs {tok_a} {tok_b} {tok_b} {tok_b}\n```\n"
+    assert (
+        _best_of_ms(
+            lambda: VALIDATOR._find_disallowed_cli_040_commands_uncached(cli_bomb)
+        )
+        < 200.0
+    )

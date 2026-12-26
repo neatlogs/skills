@@ -791,3 +791,68 @@ def test_peer_skill_with_frontmatter_error_and_escaping_symlink_falls_back_to_re
     assert any(
         "escapes the unified plugin skills directory" in err for err in errors
     ), errors
+
+
+def test_cli_040_exponential_slash_pruning_shorthand_and_line_jump_parity() -> None:
+    import time
+    import tracemalloc
+
+    # 1. Keep _expand_cli_token_branches exported intact for direct callers.
+    assert VALIDATOR._expand_cli_token_branches(["fixes/triage", "list/get"]) == [
+        ["fixes", "list"],
+        ["fixes", "get"],
+        ["triage", "list"],
+        ["triage", "get"],
+    ]
+
+    # 2. 115^3 = 1,520,875 positional REST path branches on `neatlogs api ...` and 32^4 = 1,048,576
+    # slash branches complete in < 200 ms and < 0.25 MiB traced peak memory.
+    p1 = "/".join(f"v1-{i}" for i in range(115))
+    p2 = "/".join(f"org-{i}" for i in range(115))
+    p3 = "/".join(f"item-{i}" for i in range(115))
+    api_rest_doc = f"```bash\nneatlogs api {p1} {p2} {p3} --json\n```\n"
+
+    g0 = "/".join(["api", *[f"badg{i}" for i in range(31)]])
+    a1 = "/".join(f"seg1-{i}" for i in range(32))
+    a2 = "/".join(f"seg2-{i}" for i in range(32))
+    a3 = "/".join(f"seg3-{i}" for i in range(32))
+    four_tok_doc = f"```bash\nneatlogs {g0} {a1} {a2} {a3}\n```\n"
+
+    sh1 = "/".join(["list", *[f"badsub-{i}" for i in range(250)]])
+    sh2 = "/".join(f"leaf-{i}" for i in range(250))
+    shorthand_doc = f"Check `projects {sh1} {sh2}` before continuing.\n"
+
+    tracemalloc.start()
+    try:
+        t0 = time.perf_counter()
+        assert VALIDATOR._find_disallowed_cli_040_commands_uncached(api_rest_doc) == ()
+        assert VALIDATOR._find_disallowed_cli_040_commands_uncached(four_tok_doc) == (
+            "neatlogs badg0 seg1-0",
+        )
+        sh_res = VALIDATOR._find_disallowed_cli_040_commands_uncached(shorthand_doc)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert len(sh_res) == 250 and sh_res[0] == "projects badsub-0"
+    assert elapsed_ms < 200.0
+    assert peak_bytes < 256 * 1024
+
+    # 3. Exact parity across help pruning, agent target slash expansion, multi-word groups,
+    # and non-CLI bracketed-slash line jump with preceding inline backtick pairs on the same line.
+    parity_snippets = [
+        "```bash\nneatlogs fixes delete a/b/c d/e/f --help\n```\n",
+        "```bash\nneatlogs boguscmd x/y/z w/u/v --help\n```\n",
+        "```bash\nneatlogs classifiers library examples list/save/bogus --help\n```\n",
+        "```bash\nneatlogs classifiers library examples list/save/bogus a/b\n```\n",
+        "```bash\nneatlogs agent guide claude-code/cursor/claude\n```\n",
+        "```bash\nneatlogs agent install claude-code/codex/generic --dir .\n```\n",
+        "DATABASE_URL and BASE_URL prose without shell variable dollar sign.\n",
+        "Line 1 clean\nUse `code1` and `/` then `fixes list/get/delete` and `projects list/bogus`.\nLine 3\n",
+        "```bash\n" + ("cat a|neatlogs ping;" * 200) + "cat a|neatlogs fixes delete\n```\n",
+    ]
+    for snippet in parity_snippets:
+        assert VALIDATOR.find_disallowed_cli_040_commands(
+            snippet
+        ) == _reference_find_disallowed_cli_040(snippet), snippet

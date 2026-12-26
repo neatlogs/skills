@@ -660,3 +660,239 @@ def test_strip_x_metadata_preserves_custom_vocabulary_schemas() -> None:
     assert VALIDATOR._validation_schema_digest(
         vocab_schema_a
     ) != VALIDATOR._validation_schema_digest(vocab_schema_b)
+
+
+def test_bare_if_external_ref_fails_closed_offline_r2(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import jsonschema.validators as jsv
+
+    urlopen_calls: list[object] = []
+
+    def _forbidden_urlopen(req_or_url, *args, **kwargs):
+        urlopen_calls.append(req_or_url)
+        raise AssertionError(f"unexpected network call via urlopen: {req_or_url!r}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _forbidden_urlopen)
+    monkeypatch.setattr(jsv, "urlopen", _forbidden_urlopen, raising=False)
+
+    bare_if_external = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://schemas.neatlogs.com/telemetry/v2/bare-if-ext.schema.json",
+        "if": {"$ref": "external.json"},
+    }
+    assert VALIDATOR._compile_fast_draft202012(bare_if_external) is None
+    fast_v = VALIDATOR._get_fast_validator(bare_if_external)
+    with pytest.raises(Exception) as exc_info:
+        fast_v.is_valid({"any": "value"})
+    assert "Unresolvable" in repr(exc_info.value) or "external.json" in str(
+        exc_info.value
+    )
+    assert urlopen_calls == []
+
+    # Self-contained bare `if` still compiles to a pure closure and matches Draft202012Validator.
+    bare_if_local = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "string",
+        "if": {"minLength": 3},
+    }
+    comp_local = VALIDATOR._compile_fast_draft202012(bare_if_local)
+    assert callable(comp_local)
+    stock_local = Draft202012Validator(bare_if_local)
+    for sample in ("a", "abcd", 123):
+        assert comp_local(sample) is stock_local.is_valid(sample)
+
+
+def test_schema_engine_v2_defs_memo_zero_retention_inplace_mutation_and_discriminators() -> None:
+    import gc
+    import weakref
+    from collections import defaultdict
+    from decimal import Decimal
+
+    schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["kind", "semantic", "vectors", "tags", "nullable_node"],
+        "properties": {
+            "kind": {"type": "string", "enum": ["A", "B", "C", "PASS"]},
+            "semantic": {"$ref": "#/$defs/semanticUnion"},
+            "vectors": {
+                "type": "array",
+                "items": {"type": "array", "items": {"type": "number"}},
+            },
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "nullable_node": {
+                "oneOf": [{"$ref": "#/$defs/forwardNode"}, {"type": "null"}]
+            },
+        },
+        "allOf": [
+            {
+                "if": {"properties": {"kind": {"const": "A"}}},
+                "then": {"properties": {"semantic": {"$ref": "#/$defs/semA"}}},
+            },
+            {
+                "if": {"properties": {"kind": {"enum": ["B", "C"]}}},
+                "then": {"properties": {"semantic": {"$ref": "#/$defs/semBC"}}},
+            },
+        ],
+        "$defs": {
+            "semA": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["kind", "label", "count"],
+                "properties": {
+                    "kind": {"const": "A"},
+                    "label": {"type": "string", "minLength": 1, "maxLength": 16},
+                    "count": {"type": ["integer", "null"], "minimum": 0},
+                },
+            },
+            "semBC": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["kind", "score"],
+                "properties": {
+                    "kind": {"enum": ["B", "C"]},
+                    "score": {"type": ["number", "null"], "minimum": 0},
+                },
+            },
+            "semanticUnion": {
+                "oneOf": [
+                    {"$ref": "#/$defs/semA"},
+                    {"$ref": "#/$defs/semBC"},
+                ]
+            },
+            "forwardNode": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["id", "next"],
+                "properties": {
+                    "id": {"type": "string", "pattern": "^[a-z0-9]+$"},
+                    "next": {
+                        "anyOf": [{"type": "null"}, {"$ref": "#/$defs/forwardNode"}]
+                    },
+                },
+            },
+        },
+    }
+
+    compiled = VALIDATOR._compile_fast_draft202012(schema)
+    assert callable(compiled)
+    fast_v = VALIDATOR._get_fast_validator(schema)
+    stock_v = Draft202012Validator(schema)
+
+    # 1. In-place mutation between sequential calls on the exact same dict/list objects.
+    doc = {
+        "kind": "A",
+        "semantic": {"kind": "A", "label": "ok", "count": 3},
+        "vectors": [[1.0, 2, Decimal("3.25")]],
+        "tags": ["alpha", "beta"],
+        "nullable_node": {"id": "n1", "next": {"id": "n2", "next": None}},
+    }
+    assert fast_v.is_valid(doc) is True and stock_v.is_valid(doc) is True
+    doc["semantic"]["label"] = ""  # violates minLength=1 in place
+    assert fast_v.is_valid(doc) is False and stock_v.is_valid(doc) is False
+    doc["semantic"]["label"] = "restored"
+    doc["vectors"][0].append(True)  # bool is not JSON number
+    assert fast_v.is_valid(doc) is False and stock_v.is_valid(doc) is False
+    doc["vectors"][0].pop()
+    assert fast_v.is_valid(doc) is True and stock_v.is_valid(doc) is True
+
+    # 2. Zero retained references to validated instances or sub-dicts after validation returns.
+    class _TrackableDict(dict):
+        pass
+
+    ephemeral = _TrackableDict(copy.deepcopy(doc))
+    ephemeral["semantic"] = _TrackableDict(ephemeral["semantic"])
+    sem_ref = weakref.ref(ephemeral["semantic"])
+    doc_ref = weakref.ref(ephemeral)
+    assert compiled(ephemeral) is True
+    del ephemeral
+    gc.collect()
+    assert doc_ref() is None
+    assert sem_ref() is None
+
+    # 3. Adversarial allOf discriminator & closed-object defaultdict cases.
+    dd_missing = defaultdict(
+        int,
+        {
+            "kind": "A",
+            "semantic": {"kind": "A", "label": "ok", "count": 0},
+            "vectors": [],
+            "tags": [],
+            "extra_key": 1,
+        },
+    )
+    before_keys = set(dd_missing.keys())
+    assert compiled(dd_missing) is False and stock_v.is_valid(dd_missing) is False
+    assert set(dd_missing.keys()) == before_keys
+
+    edge_cases = [
+        {**doc, "kind": "A", "semantic": {"kind": "B", "score": 1.0}},
+        {**doc, "kind": "C", "semantic": {"kind": "C", "score": 0.0}},
+        {**doc, "kind": "PASS", "semantic": {"kind": "B", "score": None}},
+        {**doc, "kind": ["unhashable"]},
+        {**doc, "tags": ["ok", 99]},
+        {**doc, "nullable_node": {"id": "BAD_UPPER", "next": None}},
+        {},
+        "not-an-object",
+    ]
+    for candidate in edge_cases:
+        assert compiled(candidate) is stock_v.is_valid(candidate), candidate
+        assert fast_v.is_valid(candidate) is stock_v.is_valid(candidate), candidate
+
+
+def test_schema_engine_v2_8mb_streaming_llm_and_768k_embedding_perf() -> None:
+    telemetry_schema = json.loads(
+        (ROOT / "contracts" / "v2" / "neatlogs-telemetry.schema.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    fast_v = VALIDATOR._get_fast_validator(telemetry_schema)
+    llm_golden = json.loads(
+        (ROOT / "contracts" / "v2" / "golden" / "llm-tool-envelope.json").read_text(
+            encoding="utf-8"
+        )
+    )
+
+    ev_base = {
+        "sequence": 0,
+        "time_unix_nano": "1710000000000000000",
+        "type": "output_text.delta",
+        "choice_index": 0,
+        "tool_index": None,
+        "value": "stream_chunk_0123456789abcdef_" * 12,
+    }
+    llm_8mb = copy.deepcopy(llm_golden)
+    llm_8mb["semantic"]["stream"]["events"] = [
+        {**ev_base, "sequence": idx} for idx in range(18_000)
+    ]
+    assert len(json.dumps(llm_8mb)) >= 8 * 1024 * 1024
+
+    t0 = time.perf_counter()
+    assert fast_v.is_valid(llm_8mb) is True
+    llm_elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert llm_elapsed_ms < 200.0
+
+    llm_8mb["semantic"]["stream"]["events"][-1]["sequence"] = True
+    assert fast_v.is_valid(llm_8mb) is False
+
+    emb_env = copy.deepcopy(llm_golden)
+    emb_env["kind"] = "EMBEDDING"
+    row_1536 = [float(i) * 0.0005 for i in range(1536)]
+    emb_env["semantic"] = {
+        "kind": "EMBEDDING",
+        "provider": "openai",
+        "model": "text-embedding-3-small",
+        "inputs": [f"chunk-{i}" for i in range(500)],
+        "vectors": [list(row_1536) for _ in range(500)],
+        "dimensions": 1536,
+        "usage": copy.deepcopy(llm_golden["semantic"]["usage"]),
+    }
+    t1 = time.perf_counter()
+    assert fast_v.is_valid(emb_env) is True
+    emb_elapsed_ms = (time.perf_counter() - t1) * 1000.0
+    assert emb_elapsed_ms < 200.0
+
+    emb_env["semantic"]["vectors"][-1][-1] = False
+    assert fast_v.is_valid(emb_env) is False
