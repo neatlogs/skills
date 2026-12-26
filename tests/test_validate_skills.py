@@ -11,7 +11,12 @@ from jsonschema import Draft202012Validator
 _TESTS_DIR = Path(__file__).resolve().parent
 if str(_TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(_TESTS_DIR))
-from conftest import load_validator  # noqa: E402
+from conftest import (  # noqa: E402
+    get_built_preview_marketplace,
+    get_repo_markdown_corpus,
+    load_marketplace_builder,
+    load_validator,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -399,13 +404,10 @@ def test_codex_manifests_match_the_published_agent_plugin_schemas() -> None:
     assert server["type"] == "stdio"
 
 
-def test_preview_marketplace_build_is_self_contained(tmp_path: Path) -> None:
-    out = tmp_path / "preview"
-    subprocess.run(
-        [sys.executable, str(ROOT / "scripts/build-preview-marketplace.py"), "--out", str(out)],
-        check=True,
-        timeout=30,
-    )
+def test_preview_marketplace_build_is_self_contained(
+    built_preview_marketplace: Path,
+) -> None:
+    out = built_preview_marketplace
     plugin = out / "neatlogs"
     assert not [path for path in plugin.rglob("*") if path.is_symlink()]
     assert (plugin / "skills/setup/SKILL.md").is_file() and (plugin / "skills/verify/SKILL.md").is_file()
@@ -413,11 +415,21 @@ def test_preview_marketplace_build_is_self_contained(tmp_path: Path) -> None:
         assert (plugin / name).is_file(), name
     assert json.loads((out / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))["plugins"][0]["source"] == "./neatlogs"
     # Rebuilding replaces only a folder this script created.
-    subprocess.run(
-        [sys.executable, str(ROOT / "scripts/build-preview-marketplace.py"), "--out", str(out)],
-        check=True,
-        timeout=30,
-    )
+    assert load_marketplace_builder().main(["--out", str(out)]) == 0
+
+
+def test_shared_session_fixtures_cache_preview_marketplace_and_markdown_corpus(
+    built_preview_marketplace: Path,
+    repo_markdown_corpus: tuple[tuple[Path, str], ...],
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    assert get_built_preview_marketplace(tmp_path_factory) == built_preview_marketplace
+    assert get_repo_markdown_corpus() is repo_markdown_corpus
+    expected_md_paths = [p for p in sorted(ROOT.rglob("*.md")) if p.is_file()]
+    assert [path for path, _ in repo_markdown_corpus] == expected_md_paths
+    assert len(repo_markdown_corpus) >= 300
+    sample_path, sample_text = repo_markdown_corpus[0]
+    assert sample_text == sample_path.read_text(encoding="utf-8")
 
 
 def test_contract_digest_memoization_never_caches_failures_and_bounds_memory(

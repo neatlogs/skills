@@ -63,7 +63,92 @@ def _write_executable(path: Path, body: str) -> Path:
     return path
 
 
-def _write_non_executable_entry(path: Path, body: str = "# synthetic 0644 cli entry\n") -> Path:
+# Valid 0644 non-executable CLI entry file that dispatches stub modes when
+# invoked via `/usr/bin/perl` symlink (`exec "$n" "$e" <subcmd>`), where `$^X`
+# is the exact `argv[0]` symlink path `$n`, `$0` is `$e`, and `$ARGV[0]` is
+# `<subcmd>`. On Darwin `/usr/bin/perl` is an Apple-signed system binary in the
+# static kernel trust cache (`0.00 ms` `amfid`/`syspolicyd` overhead).
+_DEFAULT_PERL_ENTRY_BODY = (
+    "# synthetic 0644 cli entry\n"
+    'open my $fh, "<:raw", "$^X.cfg" or die "missing cfg $^X.cfg: $!";\n'
+    'my $mode = <$fh>; $mode = defined($mode) ? $mode : ""; $mode =~ s/\\r?\\n\\z//;\n'
+    'my $tag = <$fh>; $tag = defined($tag) ? $tag : ""; $tag =~ s/\\r?\\n\\z//;\n'
+    'my $marker = <$fh>; $marker = defined($marker) ? $marker : ""; $marker =~ s/\\r?\\n\\z//;\n'
+    'my $code = <$fh>; $code = defined($code) ? $code : "0"; $code =~ s/\\r?\\n\\z//;\n'
+    "close $fh;\n"
+    'my $subcmd = defined($ARGV[0]) ? $ARGV[0] : "";\n'
+    'if ($mode eq "pid") {\n'
+    "  my $line = <STDIN>;\n"
+    '  $line = defined($line) ? $line : "";\n'
+    "  $line =~ s/\\A\\s+|\\s+\\z//g;\n"
+    "  local $| = 1;\n"
+    '  print "$$|$subcmd|$line\\n";\n'
+    "  exit(int($code));\n"
+    "}\n"
+    'if ($mode eq "exit") {\n'
+    "  exit(int($code));\n"
+    "}\n"
+    'if ($mode eq "spy") {\n'
+    '  open my $mf, ">:raw", $marker or die "open $marker: $!";\n'
+    '  print $mf "unexpected|$0|$subcmd";\n'
+    "  close $mf;\n"
+    "  exit(int($code));\n"
+    "}\n"
+    'open my $mf, ">:raw", $marker or die "open $marker: $!";\n'
+    'print $mf "$tag|$0|$subcmd";\n'
+    "close $mf;\n"
+    "exit(int($code));\n"
+)
+
+_UNIVERSAL_SH_STUB_BODY = (
+    "#!/bin/sh\n"
+    'cfg="$0.cfg"\n'
+    '{ IFS= read -r mode || :; IFS= read -r tag || :; IFS= read -r marker || :; IFS= read -r code || :; } < "$cfg"\n'
+    'if [ "$mode" = "pid" ]; then\n'
+    "  IFS= read -r payload || :\n"
+    "  cr=$(printf '\\r')\n"
+    '  payload=${payload%"$cr"}\n'
+    '  printf "%s|%s|%s\\n" "$$" "$2" "$payload"\n'
+    '  exit "$code"\n'
+    "fi\n"
+    'if [ "$mode" = "exit" ]; then\n'
+    '  exit "$code"\n'
+    "fi\n"
+    'if [ "$mode" = "spy" ]; then\n'
+    '  printf "unexpected|%s|%s" "$1" "$2" > "$marker"\n'
+    '  exit "$code"\n'
+    "fi\n"
+    'printf "%s|%s|%s" "$tag" "$1" "$2" > "$marker"\n'
+    'exit "$code"\n'
+)
+
+_DARWIN_PERL = Path("/usr/bin/perl")
+_USE_DARWIN_PERL_STUB: bool = (
+    sys.platform == "darwin"
+    and _DARWIN_PERL.is_file()
+    and os.access(_DARWIN_PERL, os.X_OK)
+)
+_SHARED_STUB_DIR: Path | None = None
+_UNIVERSAL_SH_STUB: Path | None = None
+
+
+def _get_universal_sh_stub() -> Path:
+    """Lazily materialize the shared `/bin/sh` hard-link stub for non-Darwin platforms."""
+    global _SHARED_STUB_DIR, _UNIVERSAL_SH_STUB
+    if _UNIVERSAL_SH_STUB is not None and _UNIVERSAL_SH_STUB.is_file():
+        return _UNIVERSAL_SH_STUB
+    stub_dir = Path(tempfile.mkdtemp(prefix="nl_launcher_stub_"))
+    atexit.register(shutil.rmtree, stub_dir, True)
+    stub_path = stub_dir / "universal_stub.sh"
+    _write_executable(stub_path, _UNIVERSAL_SH_STUB_BODY)
+    _SHARED_STUB_DIR = stub_dir
+    _UNIVERSAL_SH_STUB = stub_path
+    return stub_path
+
+
+def _write_non_executable_entry(
+    path: Path, body: str = _DEFAULT_PERL_ENTRY_BODY
+) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(body, encoding="utf-8")
     path.chmod(0o644)
@@ -71,42 +156,41 @@ def _write_non_executable_entry(path: Path, body: str = "# synthetic 0644 cli en
     return path
 
 
-_SHARED_STUB_DIR = Path(tempfile.mkdtemp(prefix="nl_launcher_stub_"))
-atexit.register(shutil.rmtree, _SHARED_STUB_DIR, True)
-_UNIVERSAL_SH_STUB = _SHARED_STUB_DIR / "universal_stub.sh"
-_UNIVERSAL_SH_STUB.write_text(
-    "#!/bin/sh\n"
-    'cfg="$0.cfg"\n'
-    '{ IFS= read -r mode; IFS= read -r tag; IFS= read -r marker; IFS= read -r code; } < "$cfg"\n'
-    'if [ "$mode" = "spy" ]; then\n'
-    '  printf "unexpected|%s|%s" "$1" "$2" > "$marker"\n'
-    '  exit "$code"\n'
-    "fi\n"
-    'printf "%s|%s|%s" "$tag" "$1" "$2" > "$marker"\n'
-    'exit "$code"\n',
-    encoding="utf-8",
-)
-_UNIVERSAL_SH_STUB.chmod(0o755)
+def _write_stub_cfg(
+    path: Path, *, mode: str, tag: str, marker: Path | str, exit_code: int
+) -> None:
+    Path(f"{path}.cfg").write_text(
+        f"{mode}\n{tag}\n{marker}\n{exit_code}\n", encoding="utf-8"
+    )
 
 
 def _link_universal_stub(
-    path: Path, *, mode: str, tag: str, marker: Path, exit_code: int
+    path: Path,
+    *,
+    mode: str,
+    tag: str = "",
+    marker: Path | str = "",
+    exit_code: int = 0,
 ) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists() or path.is_symlink():
         path.unlink()
-    try:
-        os.link(_UNIVERSAL_SH_STUB, path)
-    except OSError:
-        _write_executable(path, _UNIVERSAL_SH_STUB.read_text(encoding="utf-8"))
-    Path(f"{path}.cfg").write_text(
-        f"{mode}\n{tag}\n{marker}\n{exit_code}\n", encoding="utf-8"
+    if _USE_DARWIN_PERL_STUB:
+        os.symlink(_DARWIN_PERL, path)
+    else:
+        sh_stub = _get_universal_sh_stub()
+        try:
+            os.link(sh_stub, path)
+        except OSError:
+            _write_executable(path, _UNIVERSAL_SH_STUB_BODY)
+    _write_stub_cfg(
+        path, mode=mode, tag=tag, marker=marker, exit_code=exit_code
     )
     return path
 
 
 def _make_stub_interpreter(path: Path, marker: Path, *, tag: str = "stub") -> Path:
-    """Create a fast POSIX /bin/sh stub interpreter sharing a single pre-validated vnode."""
+    """Create a Gatekeeper-free stub interpreter recording ``tag|entry|subcmd``."""
     return _link_universal_stub(path, mode="ok", tag=tag, marker=marker, exit_code=0)
 
 
@@ -115,6 +199,16 @@ def _make_spy_fail_interpreter(path: Path, marker: Path, *, exit_code: int = 99)
     return _link_universal_stub(
         path, mode="spy", tag="unexpected", marker=marker, exit_code=exit_code
     )
+
+
+def _make_pid_probe_interpreter(path: Path) -> Path:
+    """Create a Gatekeeper-free stub interpreter echoing ``<pid>|<subcmd>|<stdin>``."""
+    return _link_universal_stub(path, mode="pid", exit_code=0)
+
+
+def _make_exit_interpreter(path: Path, *, exit_code: int) -> Path:
+    """Create a Gatekeeper-free stub interpreter exiting immediately with ``exit_code``."""
+    return _link_universal_stub(path, mode="exit", exit_code=exit_code)
 
 
 def _clean_env(tmp_path: Path, **overrides: str | None) -> dict[str, str]:
@@ -165,19 +259,38 @@ def test_launcher_manifests_schema_parity_and_posix_syntax() -> None:
             assert syntax.stderr == ""
 
 
+def _run_pid_probe(
+    cmd: str, env: dict[str, str], *, shell: str = "/bin/sh"
+) -> tuple[int, int, int, str, str]:
+    proc = subprocess.Popen(
+        [shell, "-c", cmd],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write('{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
+        proc.stdin.flush()
+        line = proc.stdout.readline().strip()
+        proc.stdin.close()
+        proc.stdin = None
+        rc = proc.wait(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+    child_pid_str, actual_subcmd, echoed_payload = line.split("|", 2)
+    return proc.pid, int(child_pid_str), rc, actual_subcmd, echoed_payload
+
+
 @pytest.mark.parametrize("mode", ["codex_env", "mcp_env", "mcp_cli_entry"])
 def test_exec_replaces_shell_in_place_with_single_live_process(
     tmp_path: Path, mode: str
 ) -> None:
-    pid_script = _write_executable(
-        tmp_path / "pid_probe_node",
-        f"#!{sys.executable}\n"
-        "import os, sys\n"
-        "entry, subcmd = sys.argv[1], sys.argv[2]\n"
-        "payload = sys.stdin.readline().strip()\n"
-        'sys.stdout.write(f"{os.getpid()}|{subcmd}|{payload}\\n")\n'
-        "sys.stdout.flush()\n",
-    )
+    pid_script = _make_pid_probe_interpreter(tmp_path / "pid_probe_node")
     entry = _write_non_executable_entry(tmp_path / "cli_entry.js")
 
     if mode == "codex_env":
@@ -205,33 +318,111 @@ def test_exec_replaces_shell_in_place_with_single_live_process(
         cli_entry_file.parent.mkdir(parents=True, exist_ok=True)
         cli_entry_file.write_text(f"{pid_script}\n{entry}\n", encoding="utf-8")
 
+    proc_pid, reported_pid, rc, actual_subcmd, echoed_payload = _run_pid_probe(
+        cmd, env
+    )
+    assert rc == 0
+    # In-place exec means the target interpreter adopts Popen's exact PID (2 -> 1 process).
+    assert reported_pid == proc_pid
+    assert actual_subcmd == expected_subcmd
+    assert echoed_payload == '{"jsonrpc":"2.0","id":1,"method":"ping"}'
+
+
+@pytest.mark.parametrize("shell", POSIX_SHELLS)
+def test_exec_replaces_shell_in_place_negative_control_without_exec(
+    tmp_path: Path, shell: str
+) -> None:
+    pid_script = _make_pid_probe_interpreter(tmp_path / "pid_probe_node")
+    entry = _write_non_executable_entry(tmp_path / "cli_entry.js")
+    env = _clean_env(
+        tmp_path,
+        NEATLOGS_SETUP_CLI_NODE=str(pid_script),
+        NEATLOGS_SETUP_CLI_ENTRY=str(entry),
+    )
+
+    # Negative control: inside a compound list without `exec` (matching the launcher's
+    # `if ...; then ...; fi; ...` structure), the shell forks a child so reported_pid != proc.pid.
+    without_exec_cmd = (
+        'if [ -f "$NEATLOGS_SETUP_CLI_NODE" ] && [ -x "$NEATLOGS_SETUP_CLI_NODE" ] '
+        '&& [ -f "$NEATLOGS_SETUP_CLI_ENTRY" ]; then '
+        '"$NEATLOGS_SETUP_CLI_NODE" "$NEATLOGS_SETUP_CLI_ENTRY" mcp-proxy; '
+        "exit $?; fi; exit 1"
+    )
+    no_exec_proc_pid, no_exec_reported_pid, no_exec_rc, no_exec_subcmd, no_exec_payload = (
+        _run_pid_probe(without_exec_cmd, env, shell=shell)
+    )
+    assert no_exec_rc == 0
+    assert no_exec_reported_pid != no_exec_proc_pid
+    assert no_exec_subcmd == "mcp-proxy"
+    assert no_exec_payload == '{"jsonrpc":"2.0","id":1,"method":"ping"}'
+
+    # Positive control on `.mcp.json`: with `exec`, reported_pid == proc.pid.
+    exec_proc_pid, exec_reported_pid, exec_rc, exec_subcmd, exec_payload = (
+        _run_pid_probe(_mcp_launcher(DOT_MCP_JSON_PATH), env, shell=shell)
+    )
+    assert exec_rc == 0
+    assert exec_reported_pid == exec_proc_pid
+    assert exec_subcmd == "mcp-proxy"
+    assert exec_payload == '{"jsonrpc":"2.0","id":1,"method":"ping"}'
+
+
+@pytest.mark.parametrize("shell", POSIX_SHELLS)
+def test_universal_sh_stub_fallback_dispatches_all_modes(
+    tmp_path: Path, shell: str
+) -> None:
+    sh_stub = _write_non_executable_entry(
+        tmp_path / "universal_stub.sh", _UNIVERSAL_SH_STUB_BODY
+    )
+    entry = _write_non_executable_entry(tmp_path / "entry.js")
+    marker = tmp_path / "sh_marker.txt"
+
+    _write_stub_cfg(sh_stub, mode="ok", tag="linux-sh", marker=marker, exit_code=0)
+    res_ok = subprocess.run(
+        [shell, str(sh_stub), str(entry), "mcp-proxy"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res_ok.returncode == 0
+    assert marker.read_text(encoding="utf-8") == f"linux-sh|{entry}|mcp-proxy"
+
+    _write_stub_cfg(sh_stub, mode="spy", tag="unexpected", marker=marker, exit_code=77)
+    res_spy = subprocess.run(
+        [shell, str(sh_stub), str(entry), "setup-gate"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res_spy.returncode == 77
+    assert marker.read_text(encoding="utf-8") == f"unexpected|{entry}|setup-gate"
+
+    _write_stub_cfg(sh_stub, mode="exit", tag="", marker="", exit_code=23)
+    res_exit = subprocess.run(
+        [shell, str(sh_stub), str(entry), "setup-gate"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res_exit.returncode == 23
+
+    _write_stub_cfg(sh_stub, mode="pid", tag="", marker="", exit_code=0)
     proc = subprocess.Popen(
-        ["/bin/sh", "-c", cmd],
+        [shell, str(sh_stub), str(entry), "mcp-proxy"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        env=env,
     )
-    try:
-        assert proc.stdin is not None and proc.stdout is not None
-        proc.stdin.write('{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
-        proc.stdin.flush()
-        line = proc.stdout.readline().strip()
-        proc.stdin.close()
-        proc.stdin = None
-        rc = proc.wait(timeout=10)
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=5)
-
-    assert rc == 0
-    child_pid_str, actual_subcmd, echoed_payload = line.split("|", 2)
-    # In-place exec means the target interpreter adopts Popen's exact PID (2 -> 1 process).
-    assert int(child_pid_str) == proc.pid
-    assert actual_subcmd == expected_subcmd
-    assert echoed_payload == '{"jsonrpc":"2.0","id":1,"method":"ping"}'
+    assert proc.stdin is not None and proc.stdout is not None
+    proc.stdin.write('{"jsonrpc":"2.0","id":1,"method":"ping"}\r\n')
+    proc.stdin.flush()
+    out_line = proc.stdout.readline().strip()
+    proc.stdin.close()
+    assert proc.wait(timeout=10) == 0
+    reported_pid_str, subcmd, payload = out_line.split("|", 2)
+    assert int(reported_pid_str) == proc.pid
+    assert subcmd == "mcp-proxy"
+    assert payload == '{"jsonrpc":"2.0","id":1,"method":"ping"}'
 
 
 @pytest.mark.parametrize("shell", POSIX_SHELLS)
@@ -283,7 +474,7 @@ def test_codex_hook_noop_outside_setup_session_and_runs_0644_entry_inside(
     assert res_active.stderr == ""
     assert marker.read_text(encoding="utf-8") == f"env-node|{entry}|setup-gate"
 
-    failing_gate_node = _write_executable(tmp_path / "gate_block", "#!/bin/sh\nexit 23\n")
+    failing_gate_node = _make_exit_interpreter(tmp_path / "gate_block", exit_code=23)
     env_block = dict(env_active, NEATLOGS_SETUP_CLI_NODE=str(failing_gate_node))
     res_block = subprocess.run(
         [shell, "-c", cmd], env=env_block, capture_output=True, text=True, timeout=10
