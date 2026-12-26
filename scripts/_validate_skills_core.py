@@ -225,7 +225,11 @@ def _is_image_bracket_opener(text: str, open_b: int) -> bool:
     return (bs & 1) == 0
 
 
-def _scan_inline_markdown_links(text: str) -> tuple[str, ...]:
+def _scan_inline_markdown_links(
+    text: str, *, _fences_stripped: bool = False
+) -> tuple[str, ...]:
+    if not _fences_stripped and ("```" in text or "~~~" in text):
+        text = _strip_fenced_code_blocks(text)
     last_anchor = text.rfind("](")
     if last_anchor == -1:
         return ()
@@ -1364,19 +1368,21 @@ class _DownloadDoctorCommandScanner:
         if len(text_low) == n:
             if text_low.find("doctor", cur, lim) == -1:
                 return
-            while cur < lim:
-                idx = text_low.find("doctor", cur, lim)
+            seg_floor = cur
+            scan_pos = cur
+            while scan_pos < lim:
+                idx = text_low.find("doctor", scan_pos, lim)
                 if idx == -1:
                     return
                 if _DOCTOR_WORD_LOWER_RE.match(text_low, idx, lim) is None:
-                    cur = idx + 6
+                    scan_pos = idx + 6
                     continue
                 doc_start = idx
                 doc_end = idx + 6
-                nl_b = text.rfind("\n", cur, doc_start)
-                bt_b = text.rfind("`", cur, doc_start)
+                nl_b = text.rfind("\n", seg_floor, doc_start)
+                bt_b = text.rfind("`", seg_floor, doc_start)
                 sep_b = nl_b if nl_b > bt_b else bt_b
-                seg_start = cur if sep_b == -1 else sep_b + 1
+                seg_start = seg_floor if sep_b == -1 else sep_b + 1
 
                 nl_a = text.find("\n", doc_end, lim)
                 bt_a = text.find("`", doc_end, lim)
@@ -1405,7 +1411,8 @@ class _DownloadDoctorCommandScanner:
                         )
                         if m is not None:
                             yield m
-                cur = seg_end + 1
+                seg_floor = seg_end + 1
+                scan_pos = seg_floor
             return
 
         while cur < lim:
@@ -1819,10 +1826,16 @@ def _strip_fenced_code_blocks(text: str) -> str:
 
 
 def _extract_markdown_links_uncached(text: str) -> tuple[str, ...]:
-    inline_links = _scan_inline_markdown_links(text)
-    if "]:" not in text:
+    outside_fences = (
+        _strip_fenced_code_blocks(text)
+        if ("```" in text or "~~~" in text)
+        else text
+    )
+    inline_links = _scan_inline_markdown_links(
+        outside_fences, _fences_stripped=True
+    )
+    if "]:" not in outside_fences:
         return inline_links
-    outside_fences = _strip_fenced_code_blocks(text)
     return (
         *inline_links,
         *MARKDOWN_REF_LINK.findall(outside_fences),
@@ -5696,7 +5709,7 @@ class _FastDraft202012Validator:
             try:
                 if fn(instance):
                     return True
-            except (RecursionError, OverflowError):
+            except (RecursionError, ArithmeticError, ValueError, TypeError):
                 pass
         return self._get_fallback().is_valid(instance)
 
@@ -5706,7 +5719,7 @@ class _FastDraft202012Validator:
             try:
                 if fn(instance):
                     return iter(())
-            except (RecursionError, OverflowError):
+            except (RecursionError, ArithmeticError, ValueError, TypeError):
                 pass
         return self._get_fallback().iter_errors(instance)
 
@@ -6493,7 +6506,9 @@ def validate_preview_plugin(skill_names: set[str], errors: list[str]) -> None:
 def main() -> int:
     global _ACTIVE_VFS_CTX
     if sys.argv[1:] == ["--list-standalone"]:
-        print("\n".join(standalone_skills()))
+        standalone = standalone_skills()
+        if standalone:
+            print("\n".join(standalone))
         return 0
     errors: list[str] = []
     names: list[str] = []

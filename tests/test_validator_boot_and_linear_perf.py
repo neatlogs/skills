@@ -1144,3 +1144,85 @@ def test_wave3_core_v2_bombs_and_r1_r2_r3_hardening(
         )
         < 200.0
     )
+
+
+def test_multipara_fenced_blocks_nonword_doctor_prefixes_and_empty_standalone(
+    tmp_path: Path,
+) -> None:
+    # 1. F1 regression: prose links between two fenced blocks when first block contains a blank line
+    multipara_fence_doc = (
+        "```python\n"
+        "import neatlogs\n"
+        "\n"
+        "neatlogs.init()\n"
+        "# [inside_code_p2](../should_not_extract.md)\n"
+        "```\n"
+        "See [broken](references/missing.md) or [escape](../outside.md).\n"
+        "```bash\n"
+        "neatlogs ping\n"
+        "```\n"
+    )
+    assert VALIDATOR.extract_markdown_links(multipara_fence_doc) == [
+        "references/missing.md",
+        "../outside.md",
+    ]
+    assert VALIDATOR.MARKDOWN_LINK.findall(multipara_fence_doc) == [
+        "references/missing.md",
+        "../outside.md",
+    ]
+
+    fence_root = tmp_path / "fence_repo"
+    (fence_root / "skills" / "outside.md").parent.mkdir(parents=True)
+    (fence_root / "skills" / "outside.md").write_text("# Outside\n", encoding="utf-8")
+    f_skill = fence_root / "skills" / "neatlogs-fence"
+    f_skill.mkdir(parents=True)
+    (f_skill / "SKILL.md").write_text(
+        "---\nname: neatlogs-fence\ndescription: Test.\n---\n\n# Fence\n\n"
+        + multipara_fence_doc,
+        encoding="utf-8",
+    )
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(VALIDATOR, "ROOT", fence_root)
+        mp.setattr(VALIDATOR, "SKILLS_DIR", fence_root / "skills")
+        mp.setattr(
+            VALIDATOR,
+            "PLUGIN_SKILLS_DIR",
+            fence_root / "plugins" / "neatlogs" / "skills",
+        )
+        assert VALIDATOR.links_outside(f_skill) == {os.path.join("skills", "outside.md")}
+        f_errs: list[str] = []
+        VALIDATOR.validate_skill(f_skill, f_errs)
+        assert any("references/missing.md" in e for e in f_errs), f_errs
+        assert any(
+            "../outside.md' escapes its published skill directory" in e for e in f_errs
+        ), f_errs
+
+    # 2. F2 regression: non-word "doctor" substring before standalone "doctor" on the same line
+    for cmd_line in (
+        "npx mydoctor doctor",
+        "npx doctors doctor",
+        "uvx neatlogs_doctor doctor --local",
+        "prefix line\nnpx mydoctor doctor --probe",
+    ):
+        raw_m = VALIDATOR._RAW_DOWNLOAD_DOCTOR_COMMAND_RE.search(cmd_line)
+        fast_m = VALIDATOR.DOWNLOAD_DOCTOR_COMMAND.search(cmd_line)
+        assert raw_m is not None and fast_m is not None, cmd_line
+        assert fast_m.span() == raw_m.span() and fast_m.group(0) == raw_m.group(0)
+        assert VALIDATOR.DOWNLOAD_DOCTOR_COMMAND.findall(cmd_line) == (
+            VALIDATOR._RAW_DOWNLOAD_DOCTOR_COMMAND_RE.findall(cmd_line)
+        )
+
+    # 3. Empty skills/ dir prints 0 bytes for `--list-standalone` in both shim and core main()
+    empty_repo = tmp_path / "empty_repo"
+    (empty_repo / "scripts").mkdir(parents=True)
+    (empty_repo / "skills").mkdir(parents=True)
+    empty_shim = empty_repo / "scripts" / "validate-skills.py"
+    empty_shim.write_bytes(SCRIPT_PATH.read_bytes())
+    proc_empty = subprocess.run(
+        [sys.executable, str(empty_shim), "--list-standalone"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    assert proc_empty.stdout == ""

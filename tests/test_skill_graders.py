@@ -1329,6 +1329,22 @@ def test_grade_output_hygiene_catches_multiline_and_parenthesized_escaping_links
         ("escaping_markdown_link", "../outside.png")
     ]
 
+    # F1 regression: multi-paragraph fenced code block before prose links + second fenced block
+    between_fences = (
+        "```python\nimport neatlogs\n\nneatlogs.init()\n```\n"
+        "See [broken](references/missing.md) or [escape](../outside.md).\n"
+        "```bash\nneatlogs ping\n```\n"
+    )
+    assert grade_output_hygiene(between_fences) == [
+        ("escaping_markdown_link", "../outside.md")
+    ]
+
+    # Links inside paragraph 2 of a multi-paragraph fenced code block are code, not prose links.
+    inside_multipara_fence = (
+        "```markdown\nfirst line\n\n[code_example](../not_prose.md)\n```\n"
+    )
+    assert grade_output_hygiene(inside_multipara_fence) == []
+
 
 def test_grade_output_hygiene_r1_inline_backtick_code_spans_and_no_ref_fence_skip(
     monkeypatch: pytest.MonkeyPatch,

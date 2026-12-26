@@ -881,3 +881,47 @@ def test_sync_shared_references_size_drift_zero_read_and_missing_clonefile_parit
     assert drifted_opens == []
     assert drifted_reads == []
     assert elapsed_drift_ms < 200.0
+
+
+def test_empty_existing_out_dir_preserves_inode_and_permissions_and_sync_honors_umask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Existing empty regular --out dir with 0o700 mode inside a 0o555 read-only parent dir
+    # populates in place without os.replace over --out, preserving inode and 0o700 mode!
+    preview, plugin, *_ = _make_synthetic_marketplace_sources(tmp_path)
+    monkeypatch.setattr(BUILDER, "PREVIEW", preview)
+    monkeypatch.setattr(BUILDER, "PLUGIN", plugin)
+
+    ro_parent = tmp_path / "ro_parent"
+    ro_parent.mkdir()
+    existing_empty = ro_parent / "existing_empty_out"
+    existing_empty.mkdir(mode=0o700)
+    os.chmod(existing_empty, 0o700)
+    before_ino = os.lstat(existing_empty).st_ino
+    os.chmod(ro_parent, 0o555)
+    try:
+        BUILDER.build(existing_empty)
+        after_st = os.lstat(existing_empty)
+        assert after_st.st_ino == before_ino
+        assert stat.S_IMODE(after_st.st_mode) == 0o700
+        assert (existing_empty / ".neatlogs-preview").is_file()
+        assert (existing_empty / "neatlogs" / "skills" / "inline-skill" / "SKILL.md").is_file()
+        assert (existing_empty / "neatlogs" / "skills" / "linked-skill" / "SKILL.md").is_file()
+    finally:
+        os.chmod(ro_parent, 0o755)
+
+    # 2. sync-shared-references normalizes cloned missing-file permissions to 0o666 & ~umask.
+    sync_repo = tmp_path / "umask_sync_repo"
+    _make_shared_sync_repo(sync_repo)
+    for src_md in (sync_repo / "shared").glob("*.md"):
+        os.chmod(src_md, 0o644)
+    old_umask = os.umask(0o077)
+    try:
+        cnt, errs = SYNCER.sync_shared_references(sync_repo, check=False)
+    finally:
+        os.umask(old_umask)
+    assert errs == [] and cnt > 0
+    for skill in SYNCER.CONSUMING_SKILLS:
+        for fname in SYNCER.REQUIRED_SHARED_FILES:
+            dest = sync_repo / "skills" / skill / "references" / fname
+            assert stat.S_IMODE(os.lstat(dest).st_mode) == (0o666 & ~0o077)

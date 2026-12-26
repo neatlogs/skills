@@ -896,3 +896,23 @@ def test_schema_engine_v2_8mb_streaming_llm_and_768k_embedding_perf() -> None:
 
     emb_env["semantic"]["vectors"][-1][-1] = False
     assert fast_v.is_valid(emb_env) is False
+
+    # Non-JSON float("nan") / Decimal edge cases delegate cleanly to Draft202012Validator without unhandled ValueError/TypeError.
+    from decimal import Decimal
+
+    nan_schema = {"type": "number", "multipleOf": 0.5, "minimum": 0}
+    nan_fast = VALIDATOR._FastDraft202012Validator(nan_schema)
+    nan_slow = Draft202012Validator(nan_schema)
+    for val in (float("nan"), float("inf"), Decimal("1.5"), Decimal("NaN")):
+        try:
+            expected = nan_slow.is_valid(val)
+        except Exception as exc:
+            with pytest.raises(type(exc)):
+                nan_fast.is_valid(val)
+            with pytest.raises(type(exc)):
+                list(nan_fast.iter_errors(val))
+        else:
+            assert nan_fast.is_valid(val) is expected
+            assert len(list(nan_fast.iter_errors(val))) == len(
+                list(nan_slow.iter_errors(val))
+            )

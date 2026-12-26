@@ -870,3 +870,29 @@ def test_nested_tags_gpgsig_mode_diff_deep_bfs_fallback_and_publish_workflow_cac
         assert not weekly._can_fast_diff_release_paths(weekly.RELEASE_PATHS)
         assert weekly.plan(False)["action"] == "publish"
     assert len(git_calls) == 1 and git_calls[0][:3] == ("diff-tree", "-r", "--quiet")
+
+    # 4. Missing .pack file alongside .idx returns False cleanly instead of trusting commit_type_guaranteed.
+    orphan_idx_dir = tmp_path / "orphan_git"
+    (orphan_idx_dir / "objects" / "pack").mkdir(parents=True)
+    fake_oid_raw = bytes.fromhex("11" * 20)
+    fanout = b"".join(
+        (1 if b >= 0x11 else 0).to_bytes(4, "big") for b in range(256)
+    )
+    idx_payload = (
+        b"\xfftOc\x00\x00\x00\x02"
+        + fanout
+        + fake_oid_raw
+        + (0).to_bytes(4, "big")
+        + (12).to_bytes(4, "big")
+        + (b"\x00" * 40)
+    )
+    (orphan_idx_dir / "objects" / "pack" / "pack-orphan.idx").write_bytes(idx_payload)
+    assert (
+        weekly._verify_packed_commit_oid(
+            str(orphan_idx_dir),
+            "11" * 20,
+            commit_type_guaranteed=True,
+            idx_cache=[None],
+        )
+        is False
+    )

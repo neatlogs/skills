@@ -967,11 +967,15 @@ def build(out: Path) -> Path:
     initial_ancestors = frozenset({(plugin_st.st_dev, plugin_st.st_ino)})
 
     if not warm_rebuild:
-        abs_out = os.path.abspath(out_str)
-        parent_dir = os.path.dirname(abs_out)
-        out_name = os.path.basename(abs_out) or "preview"
-        os.makedirs(parent_dir, exist_ok=True)
-        stage_dir = _mkdir_exclusive_tmp(parent_dir, ".neatlogs-tmp-stage-", out_name)
+        populate_in_place = out_lst is not None
+        if populate_in_place:
+            stage_dir = out_str
+        else:
+            abs_out = os.path.abspath(out_str)
+            parent_dir = os.path.dirname(abs_out)
+            out_name = os.path.basename(abs_out) or "preview"
+            os.makedirs(parent_dir, exist_ok=True)
+            stage_dir = _mkdir_exclusive_tmp(parent_dir, ".neatlogs-tmp-stage-", out_name)
         try:
             fd_marker = os.open(
                 os.path.join(stage_dir, _MARKER_NAME),
@@ -1003,9 +1007,22 @@ def build(out: Path) -> Path:
                 unmasked,
             )
             _copy_plugin_dir_cold(plugin_str, plugin_dst_dir, unmasked, initial_ancestors)
-            os.replace(stage_dir, abs_out)
+            if not populate_in_place:
+                os.replace(stage_dir, abs_out)
         except BaseException:
-            _rmtree(stage_dir)
+            if populate_in_place:
+                try:
+                    with os.scandir(stage_dir) as cleanup_it:
+                        cleanup_entries = list(cleanup_it)
+                except OSError:
+                    cleanup_entries = []
+                for entry in cleanup_entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        _rmtree(entry.path)
+                    else:
+                        _unlink_force(entry.path, stage_dir)
+            else:
+                _rmtree(stage_dir)
             raise
         return out
 

@@ -471,7 +471,7 @@ def _encode_pkzip_archive(
                 return _encode_pkzip_zip64_fallback(raw_entries, zip_dt)
             method = _PKZIP_METHOD_DEFLATED
             crc = zlib_crc32(data) & 0xFFFFFFFF
-            comp_data = zlib_compress(data, 6, -15)
+            comp_data = zlib_compress(data, 6, wbits=-15)
             comp_size = len(comp_data)
             if comp_size >= _ZIP64_SIZE_LIMIT:
                 return _encode_pkzip_zip64_fallback(raw_entries, zip_dt)
@@ -669,12 +669,13 @@ def _pread_all_fd(fd: int, expected_len: int) -> bytes:
     return b"".join(chunks)
 
 
-def _verify_zip_bytes_fallback(
+def _verify_persisted_zip_bytes(
     disk_bytes: bytes,
+    zip_bytes: bytes,
     tmp_path: str,
     expected_entries: list[str],
 ) -> None:
-    """Inspect mismatched persisted bytes with stdlib ZipFile to surface exact corruption error."""
+    """Independently parse, entry-check, and decompress/CRC-verify persisted archive bytes."""
     try:
         with zipfile.ZipFile(io.BytesIO(disk_bytes), mode="r") as verify_zf:
             actual_entries = [zi.filename for zi in verify_zf.infolist()]
@@ -694,9 +695,10 @@ def _verify_zip_bytes_fallback(
         raise PackagingError(
             f"archive verification failed for {tmp_path}: {exc}"
         ) from exc
-    raise PackagingError(
-        f"archive verification failed for {tmp_path}: persisted disk bytes differ from encoded archive"
-    )
+    if disk_bytes != zip_bytes:
+        raise PackagingError(
+            f"archive verification failed for {tmp_path}: persisted disk bytes differ from encoded archive"
+        )
 
 
 def _stage_and_verify_zip_single_fd(
@@ -735,8 +737,7 @@ def _stage_and_verify_zip_single_fd(
         disk_bytes = _pread_all_fd(fd, len(zip_bytes))
         os.close(fd)
         fd_open = False
-        if disk_bytes != zip_bytes:
-            _verify_zip_bytes_fallback(disk_bytes, tmp_path, expected_entries)
+        _verify_persisted_zip_bytes(disk_bytes, zip_bytes, tmp_path, expected_entries)
     except BaseException as exc:
         if fd_open:
             try:

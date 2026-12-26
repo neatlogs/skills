@@ -14,7 +14,7 @@ if __name__ == "__main__" and sys.argv[1:] == ["--list-standalone"]:
         _names = sorted(
             _e.name for _e in _entries if os.path.isfile(f"{_e.path}/SKILL.md")
         )
-    sys.stdout.write("\n".join(_names) + "\n")
+    sys.stdout.write("\n".join(_names) + ("\n" if _names else ""))
     raise SystemExit(0)
 
 _SCRIPTS_DIR = os.path.dirname(os.path.realpath(__file__))

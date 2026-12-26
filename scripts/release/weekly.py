@@ -462,16 +462,43 @@ def _verify_packed_commit_oid(
             try:
                 pack_fd = os.open(pack_path, os.O_RDONLY)
             except FileNotFoundError:
-                return commit_type_guaranteed
-            pack_hdr = os.pread(pack_fd, 8, 0)
-            obj_hdr = os.pread(pack_fd, 1, pack_off)
-            if pack_hdr != _PACK_V2_MAGIC or len(obj_hdr) != 1:
                 return False
-            obj_type = (obj_hdr[0] >> 4) & 7
-            if obj_type == 1:  # OBJ_COMMIT
-                return True
-            if obj_type in (6, 7) and commit_type_guaranteed:
-                return True
+            if os.pread(pack_fd, 8, 0) != _PACK_V2_MAGIC:
+                return False
+            cur_off = pack_off
+            for _ in range(16):
+                hdr = os.pread(pack_fd, 32, cur_off)
+                if not hdr:
+                    return False
+                b = hdr[0]
+                obj_type = (b >> 4) & 7
+                pos = 1
+                while b & 0x80:
+                    if pos >= len(hdr):
+                        return False
+                    b = hdr[pos]
+                    pos += 1
+                if obj_type == 1:  # OBJ_COMMIT
+                    return True
+                if obj_type == 6:  # OBJ_OFS_DELTA -> follow base offset inside same pack
+                    if pos >= len(hdr):
+                        return False
+                    c = hdr[pos]
+                    pos += 1
+                    base_ofs = c & 0x7F
+                    while c & 0x80:
+                        if pos >= len(hdr):
+                            return False
+                        c = hdr[pos]
+                        pos += 1
+                        base_ofs = ((base_ofs + 1) << 7) | (c & 0x7F)
+                    if base_ofs <= 0 or cur_off - base_ofs < 12:
+                        return False
+                    cur_off -= base_ofs
+                    continue
+                if obj_type == 7:  # OBJ_REF_DELTA
+                    return commit_type_guaranteed
+                return False
             return False
         except OSError:
             return False
@@ -796,7 +823,6 @@ def _resolve_release_tag_state(
         if head_peeled is not None:
             tag_peeled = None
             if best_is_packed:
-                fully_peeled = _packed_refs_is_fully_peeled(packed)
                 peel_ok, packed_peeled_oid = _extract_packed_peeled_at(
                     packed, best_packed_next_pos
                 )
@@ -805,7 +831,7 @@ def _resolve_release_tag_state(
                         tag_peeled = _peel_oid_to_commit(
                             common_dir,
                             packed_peeled_oid,
-                            commit_type_guaranteed=True,
+                            commit_type_guaranteed=False,
                             idx_cache=idx_cache,
                             known_commit=head_peeled,
                         )
@@ -813,7 +839,7 @@ def _resolve_release_tag_state(
                         tag_peeled = _peel_oid_to_commit(
                             common_dir,
                             best_packed_oid,
-                            commit_type_guaranteed=fully_peeled,
+                            commit_type_guaranteed=False,
                             idx_cache=idx_cache,
                             known_commit=head_peeled,
                         )
@@ -936,7 +962,7 @@ def plan(apply: bool) -> dict:
         if changed is None:
             diff_cmd = (
                 ("diff-tree", "--quiet")
-                if all(not any(ch in path for ch in "/?*[]") for path in RELEASE_PATHS)
+                if _can_fast_diff_release_paths(RELEASE_PATHS)
                 else ("diff-tree", "-r", "--quiet")
             )
             diff = git(*diff_cmd, f"refs/tags/{tag}", "HEAD", "--", *RELEASE_PATHS, check=False)

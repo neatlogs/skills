@@ -68,7 +68,9 @@ def _bind_darwin_clonefile():
 _DARWIN_CLONEFILE = _bind_darwin_clonefile()
 
 
-def _try_clonefile_missing(src_path: str, dest_path: str) -> bool:
+def _try_clonefile_missing(
+    src_path: str, dest_path: str, src_imode: int, target_imode: int
+) -> bool:
     if (
         _DARWIN_CLONEFILE is None
         or os.write is not _ORIG_OS_WRITE
@@ -78,7 +80,18 @@ def _try_clonefile_missing(src_path: str, dest_path: str) -> bool:
     rc = _DARWIN_CLONEFILE(
         os.fsencode(src_path), os.fsencode(dest_path), CLONE_NOFOLLOW
     )
-    return rc == 0
+    if rc != 0:
+        return False
+    if src_imode != target_imode:
+        try:
+            os.chmod(dest_path, target_imode)
+        except OSError:
+            try:
+                os.unlink(dest_path)
+            except OSError:
+                pass
+            return False
+    return True
 
 
 def _entry_is_file_safe(entry: os.DirEntry[str]) -> bool:
@@ -350,6 +363,11 @@ def sync_shared_references(root: Path = ROOT, *, check: bool = False) -> tuple[i
             )
         )
     ensured_refs_dirs: set[str] = set()
+    target_imode = 0o644
+    if not check:
+        cur_umask = os.umask(0)
+        os.umask(cur_umask)
+        target_imode = 0o666 & ~cur_umask
 
     count = 0
     for src in shared_files:
@@ -368,7 +386,7 @@ def sync_shared_references(root: Path = ROOT, *, check: bool = False) -> tuple[i
             errors.append(
                 f"shared/{src_name}: size {len(src_bytes)} B exceeds limit {MAX_SHARED_BYTES} B"
             )
-        src_can_clone = stat.S_IMODE(src_lst.st_mode) == 0o644
+        src_imode = stat.S_IMODE(src_lst.st_mode)
         for skill, refs_dir_str, skill_exists in skill_targets:
             if not skill_exists:
                 errors.append(f"skills/{skill}: consuming skill directory is missing")
@@ -397,8 +415,9 @@ def sync_shared_references(root: Path = ROOT, *, check: bool = False) -> tuple[i
                     ensured_refs_dirs.add(refs_dir_str)
                 if not (
                     state == _STATE_MISSING
-                    and src_can_clone
-                    and _try_clonefile_missing(src_str, dest_str)
+                    and _try_clonefile_missing(
+                        src_str, dest_str, src_imode, target_imode
+                    )
                 ):
                     _atomic_write_bytes(refs_dir_str, src_name, dest_str, src_bytes)
                 count += 1

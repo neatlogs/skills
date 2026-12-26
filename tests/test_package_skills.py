@@ -832,3 +832,40 @@ def test_native_pkzip_encoder_bit_identical_to_stdlib_zipfile_on_real_and_utf8_t
         )
         assert hashlib.sha256(real_native).hexdigest() == hashlib.sha256(real_stdlib).hexdigest(), sid
         assert real_native == real_stdlib, sid
+
+
+def test_normal_path_testzip_catches_encoder_crc_or_header_corruption_when_disk_equals_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skills_root = tmp_path / "skills"
+    _write_skill(skills_root, "corrupt-enc-skill", "Encoder self-test.")
+    orig_encode = PACKAGER._encode_pkzip_archive
+
+    # 1. Flip a CRC-32 byte inside _encode_pkzip_archive output (so disk_bytes == zip_bytes holds!).
+    def crc_corrupting_encode(raw_entries, zip_dt):
+        buf = bytearray(orig_encode(raw_entries, zip_dt))
+        sig_idx = buf.rfind(b"PK\x03\x04")
+        assert sig_idx != -1
+        buf[sig_idx + 14] ^= 0xFF  # local header CRC-32 byte
+        cd_idx = buf.rfind(b"PK\x01\x02")
+        assert cd_idx != -1
+        buf[cd_idx + 16] ^= 0xFF  # central directory CRC-32 byte
+        return bytes(buf)
+
+    monkeypatch.setattr(PACKAGER, "_encode_pkzip_archive", crc_corrupting_encode)
+    out_crc = tmp_path / "out_crc"
+    with pytest.raises(PACKAGER.PackagingError, match="CRC-32 verification failed"):
+        PACKAGER.package_skills(skills_dir=skills_root, out_dir=out_crc, jobs=1)
+    assert not out_crc.exists() or list(out_crc.iterdir()) == []
+
+    # 2. Corrupt EOCD signature in _encode_pkzip_archive output (disk_bytes == zip_bytes).
+    def header_corrupting_encode(raw_entries, zip_dt):
+        buf = bytearray(orig_encode(raw_entries, zip_dt))
+        buf[-22:-18] = b"BAD!"
+        return bytes(buf)
+
+    monkeypatch.setattr(PACKAGER, "_encode_pkzip_archive", header_corrupting_encode)
+    out_hdr = tmp_path / "out_hdr"
+    with pytest.raises(PACKAGER.PackagingError, match="archive verification failed"):
+        PACKAGER.package_skills(skills_dir=skills_root, out_dir=out_hdr, jobs=1)
+    assert not out_hdr.exists() or list(out_hdr.iterdir()) == []
