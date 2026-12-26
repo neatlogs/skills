@@ -310,23 +310,18 @@ def _try_surgical_splice(
         and b"\r" not in raw
         and b"\t" not in raw
         and b"\\" not in raw
-    ):
-        return None
-
-    probe = raw if len(raw) <= 65536 else raw[:4096]
-    if not (
-        b" \n" not in probe
-        and b" ,\n" not in probe
-        and b":\n" not in probe
-        and b":  " not in probe
-        and b'":"' not in probe
-        and b'":[' not in probe
-        and b'":{' not in probe
-        and b'\n "' not in probe
-        and b'\n   "' not in probe
-        and b'\n     "' not in probe
-        and b'["' not in probe
-        and b'{"' not in probe
+        and b" \n" not in raw
+        and b" ,\n" not in raw
+        and b":\n" not in raw
+        and b":  " not in raw
+        and b'":"' not in raw
+        and b'":[' not in raw
+        and b'":{' not in raw
+        and b'\n "' not in raw
+        and b'\n   "' not in raw
+        and b'\n     "' not in raw
+        and b'["' not in raw
+        and b'{"' not in raw
     ):
         return None
 
@@ -349,14 +344,9 @@ def _try_surgical_splice(
         if first_hdr < 0 or raw.find(hdr, first_hdr + 1) >= 0:
             return None
         sec_start = first_hdr + len(hdr) - 1
-        if close_seq == b"\n  ]" and raw.endswith(b"\n  ]\n}\n"):
-            sec_end = len(raw) - 7
-        elif close_seq == b"\n  }" and raw.endswith(b"\n  }\n}\n"):
-            sec_end = len(raw) - 7
-        else:
-            sec_end = raw.find(close_seq, sec_start + 1)
-            if sec_end < 0:
-                return None
+        sec_end = raw.find(close_seq, sec_start + 1)
+        if sec_end < 0:
+            return None
     else:
         return None
 
@@ -406,95 +396,6 @@ def _try_surgical_splice(
                 if stripped not in outside:
                     return None
     return spliced
-
-
-def _try_fast_large_array_disk_op(
-    raw: bytes,
-    keys: tuple[str, ...],
-    version: str,
-) -> tuple[bool, bytes | None]:
-    """Fast C-`bytes` no-op/splice for large (`> 16 KiB`) canonical `(<top>, '*', <leaf>)` JSON."""
-    if (
-        len(keys) != 3
-        or keys[1] != "*"
-        or keys[0] == "*"
-        or keys[2] == "*"
-        or not _is_plain_json_str(version)
-        or not _is_plain_json_str(keys[0])
-        or not _is_plain_json_str(keys[2])
-        or not raw.startswith(b'{\n  "')
-        or not raw.endswith(b"\n}\n")
-        or b"\r" in raw
-        or b"\t" in raw
-        or b"\\" in raw
-    ):
-        return False, None
-
-    probe = raw[:4096]
-    if b":  " in probe or b" \n" in probe or b'":"' in probe:
-        return False, None
-
-    hdr = b'\n  "' + keys[0].encode("utf-8") + b'": [\n'
-    first_hdr = raw.find(hdr)
-    if first_hdr < 0 or raw.find(hdr, first_hdr + 1) >= 0:
-        return False, None
-    sec_start = first_hdr + len(hdr) - 1
-    if raw.endswith(b"\n  ]\n}\n"):
-        sec_end = len(raw) - 7
-    else:
-        sec_end = raw.find(b"\n  ]", sec_start + 1)
-        if sec_end < 0:
-            return False, None
-
-    scan_end = sec_end + 1
-    obj_opens = raw.count(b"\n    {\n", sec_start, sec_end)
-    if obj_opens < 1:
-        return False, None
-
-    field_prefix = b'\n      "' + keys[2].encode("utf-8") + b'": '
-    new_ver_b = version.encode("utf-8")
-    new_tok = field_prefix + b'"' + new_ver_b + b'"'
-    new_matches = raw.count(new_tok + b",\n", sec_start, scan_end)
-    if new_matches != obj_opens:
-        new_matches += raw.count(new_tok + b"\n", sec_start, scan_end)
-    if new_matches == obj_opens:
-        if raw.count(field_prefix, sec_start, scan_end) == obj_opens:
-            return True, None
-        return False, None
-
-    if raw.count(field_prefix, sec_start, scan_end) != obj_opens:
-        return False, None
-
-    val_prefix = field_prefix + b'"'
-    first_val = raw.find(val_prefix, sec_start, scan_end)
-    if first_val < 0:
-        return False, None
-    v_start = first_val + len(val_prefix)
-    v_end = raw.find(b'"', v_start, min(scan_end, v_start + 256))
-    if v_end < 0:
-        return False, None
-    old_ver_b = raw[v_start:v_end]
-    if b"\n" in old_ver_b:
-        return False, None
-
-    old_tok = val_prefix + old_ver_b + b'"'
-    old_matches = raw.count(old_tok + b",\n", sec_start, scan_end)
-    if old_matches != obj_opens:
-        old_matches += raw.count(old_tok + b"\n", sec_start, scan_end)
-        if old_matches != obj_opens:
-            return False, None
-
-    if (
-        raw.count(old_tok, 0, sec_start) == 0
-        and raw.count(old_tok, scan_end) == 0
-    ):
-        return True, raw.replace(old_tok, new_tok)
-    return (
-        True,
-        raw[:sec_start]
-        + raw[sec_start:scan_end].replace(old_tok, new_tok)
-        + raw[scan_end:],
-    )
 
 
 def _write_all_bytes(fd: int, payload: bytes) -> None:
@@ -560,15 +461,6 @@ def set_group_version(
             pending_writes.append((dst_path, out_bytes, existing_mode))
         else:
             raw_disk, disk_mode = _read_bytes_and_mode(dst_path)
-            if payloads is None and len(raw_disk) > 16384:
-                handled, fast_out = _try_fast_large_array_disk_op(
-                    raw_disk, keys, version
-                )
-                if handled:
-                    if fast_out is not None and fast_out != raw_disk:
-                        pending_writes.append((dst_path, fast_out, disk_mode))
-                    continue
-
             data = json.loads(raw_disk)
             if payloads is not None:
                 payloads[relative] = data

@@ -15,6 +15,7 @@ import hashlib
 import json
 import math
 import os
+import posixpath
 import re
 import sys
 import threading
@@ -270,16 +271,88 @@ def _has_any_link_marker(text: str) -> bool:
     return False
 
 
+_CLEAN_SIMPLE_LINK_DEST_RE = re.compile(r"[^\x00- \x7f<>()\\]+\)")
+
+
+def _try_fast_split_inline_links(out: str) -> tuple[str, ...] | None:
+    """Fast C `split('](')` inline link extractor for oversized clean LF prose (`> 131,072` chars)."""
+    if "\\" in out or "``" in out or _has_non_lf_linebreaks(out):
+        return None
+    segs = out.split("](")
+    n_segs = len(segs)
+    if n_segs == 1:
+        return ()
+
+    def _valid_left_tail(seg_str: str, start_idx: int) -> bool:
+        lb = seg_str.rfind("[", start_idx)
+        if lb == -1:
+            return False
+        p_nl = seg_str.rfind("\n\n", start_idx, lb)
+        p_start = p_nl + 2 if p_nl != -1 else start_idx
+        if seg_str.find("[", p_start, lb) != -1:
+            return False
+        lbl_start = lb + 1
+        if "\n" in seg_str[lbl_start:] or "]" in seg_str[lbl_start:]:
+            return False
+        if "`" in seg_str[p_start:]:
+            if seg_str.count("`", p_start, lb) & 1:
+                return False
+            lbl = seg_str[lbl_start:]
+            if "`" in lbl and not (
+                len(lbl) >= 3
+                and lbl[0] == "`"
+                and lbl[-1] == "`"
+                and "`" not in lbl[1:-1]
+            ):
+                return False
+        return True
+
+    if not _valid_left_tail(segs[0], 0):
+        return None
+    match_dest = _CLEAN_SIMPLE_LINK_DEST_RE.match
+    mid_slice = segs[1 : n_segs - 1]
+    unique_mids = set(mid_slice)
+    mid_map: dict[str, str] = {}
+    for seg in unique_mids:
+        m = match_dest(seg)
+        if m is None or not _valid_left_tail(seg, m.end()):
+            return None
+        mid_map[seg] = seg[: m.end() - 1]
+
+    m_last = match_dest(segs[-1])
+    if m_last is None:
+        return None
+    last_dest = segs[-1][: m_last.end() - 1]
+    if len(mid_map) == 1 and mid_slice:
+        only_dest = next(iter(mid_map.values()))
+        res = [only_dest] * len(mid_slice)
+        res.append(last_dest)
+        return tuple(res)
+    res = [mid_map[s] for s in mid_slice]
+    res.append(last_dest)
+    return tuple(res)
+
+
 def _scan_inline_markdown_links(
     text: str, *, _fences_stripped: bool = False
 ) -> tuple[str, ...]:
     if not _has_inline_link_marker(text):
         return ()
     if not _fences_stripped and ("```" in text or "~~~" in text):
+        if len(text) > 131_072:
+            fast_parts = _try_fast_lf_fence_parts(text)
+            if fast_parts is not None:
+                return _extract_links_from_fast_fence_parts(
+                    fast_parts, include_ref_links=False
+                )
         text = _strip_fenced_code_blocks(text)
     last_anchor = text.rfind("](")
     if last_anchor == -1:
         return ()
+    if last_anchor > 131_072:
+        fast_res = _try_fast_split_inline_links(text)
+        if fast_res is not None:
+            return fast_res
     n = len(text)
     results: list[str] = []
     bracket_stack: list[int] = []
@@ -497,6 +570,8 @@ MARKDOWN_REF_LINK = _MarkdownRefLinkScanner()
 VALID_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
 AWS_ACCESS_KEY = re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")
+_DEFAULT_AWS_KEY_RE = AWS_ACCESS_KEY
+_AWS_BYTES_PRE_RE = re.compile(rb"A[KS]IA[A-Z0-9]{16}")
 CONTRACT_DIR = ROOT / "contracts" / "v2"
 DOCTOR_CONTRACT_DIR = ROOT / "contracts" / "doctor" / "v2"
 SUPPORT_MANIFEST = ROOT / "contracts" / "launch-support-manifest.json"
@@ -549,6 +624,7 @@ MAX_DOCTOR_NON_SAFETY_GATE_LINES = 160
 FORBIDDEN_SDK_IDENTIFIERS = re.compile(
     r"session_custom_fields|sessionCustomFields|SessionCustomFields"
 )
+_DEFAULT_FORBIDDEN_SDK_IDENTIFIERS = FORBIDDEN_SDK_IDENTIFIERS
 # Exact 497 canonical commands shipped in neatlogs-cli@0.4.0
 # (extracted from neatlogs-app@6f95bd771f4:cli/docs/command-reference.md)
 # plus the 11 `triage` aliases of `fixes` (cli/src/commands/fixes.ts) = 508.
@@ -1305,27 +1381,42 @@ SHIPPED_CLI_040_SUBCOMMAND_FLAGS: frozenset[str] = frozenset(
 SHIPPED_CLI_040_COMMANDS: frozenset[str] = (
     SHIPPED_CLI_040_CANONICAL_COMMANDS | SHIPPED_CLI_040_ALIASES
 )
-SHIPPED_CLI_040_GROUPS: frozenset[str] = frozenset(
-    cmd.split()[0] for cmd in SHIPPED_CLI_040_COMMANDS
-)
-SHIPPED_CLI_040_PREFIXES: frozenset[str] = frozenset(
-    " ".join(parts[:k])
-    for cmd in SHIPPED_CLI_040_COMMANDS
-    for parts in (cmd.split(),)
-    for k in range(1, len(parts) + 1)
-)
-_NON_LEAF_CLI_PREFIXES: frozenset[str] = frozenset(
-    " ".join(parts[:k])
-    for cmd in SHIPPED_CLI_040_COMMANDS
-    for parts in (cmd.split(),)
-    for k in range(1, len(parts))
-)
-_MAX_GROUP_DEPTH: dict[str, int] = {}
-for _cli_pref in SHIPPED_CLI_040_PREFIXES:
-    _cli_parts = _cli_pref.split()
-    _cli_g0 = _cli_parts[0]
-    if len(_cli_parts) > _MAX_GROUP_DEPTH.get(_cli_g0, 0):
-        _MAX_GROUP_DEPTH[_cli_g0] = len(_cli_parts)
+def _build_cli_040_indices(
+    commands: frozenset[str],
+) -> tuple[frozenset[str], frozenset[str], frozenset[str], dict[str, int]]:
+    groups_set: set[str] = set()
+    prefixes_set: set[str] = set()
+    non_leaf_set: set[str] = set()
+    max_depth: dict[str, int] = {}
+    for cmd in commands:
+        parts = cmd.split()
+        if not parts:
+            continue
+        g0 = parts[0]
+        groups_set.add(g0)
+        n = len(parts)
+        if n > max_depth.get(g0, 0):
+            max_depth[g0] = n
+        acc = g0
+        for k in range(1, n):
+            prefixes_set.add(acc)
+            non_leaf_set.add(acc)
+            acc = f"{acc} {parts[k]}"
+        prefixes_set.add(acc)
+    return (
+        frozenset(groups_set),
+        frozenset(prefixes_set),
+        frozenset(non_leaf_set),
+        max_depth,
+    )
+
+
+(
+    SHIPPED_CLI_040_GROUPS,
+    SHIPPED_CLI_040_PREFIXES,
+    _NON_LEAF_CLI_PREFIXES,
+    _MAX_GROUP_DEPTH,
+) = _build_cli_040_indices(SHIPPED_CLI_040_COMMANDS)
 # Exact root global options registered on neatlogs-cli@0.4.0 (cli/src/cli.ts).
 CLI_GLOBAL_VALUE_FLAGS: frozenset[str] = frozenset(
     (
@@ -1605,6 +1696,14 @@ _STALE_DOCTOR_PHRASES_LOWER: tuple[tuple[str, str], ...] = tuple(
 _INTERNAL_DOCTOR_TERMS_LOWER: tuple[tuple[str, str], ...] = tuple(
     (term, term.lower()) for term in INTERNAL_DOCTOR_TERMS
 )
+_STALE_DOCTOR_PHRASES_LOWER_BYTES: tuple[tuple[str, bytes], ...] = tuple(
+    (phrase, phrase_lower.encode("ascii"))
+    for phrase, phrase_lower in _STALE_DOCTOR_PHRASES_LOWER
+)
+_INTERNAL_DOCTOR_TERMS_LOWER_BYTES: tuple[tuple[str, bytes], ...] = tuple(
+    (term, term_lower.encode("ascii"))
+    for term, term_lower in _INTERNAL_DOCTOR_TERMS_LOWER
+)
 _DOCTOR_WORD_LOWER_RE = re.compile(r"\bdoctor\b")
 _REQUIRED_DOCTOR_GUIDANCE: tuple[str, ...] = (
     "package manager",
@@ -1669,6 +1768,74 @@ def _may_have_internal_doctor_term(lowered: str) -> bool:
         or "redis" in lowered
         or "trace finalizer" in lowered
         or "storage_consumer" in lowered
+    )
+
+
+def _may_have_stale_doctor_phrase_bytes(lowered_bytes: bytes) -> bool:
+    return (
+        (
+            b"_" in lowered_bytes
+            and (
+                b"trace_context" in lowered_bytes
+                or b"doctor_version: 1" in lowered_bytes
+                or b"wizard_sdk_fixture" in lowered_bytes
+                or b"candidate_offset" in lowered_bytes
+            )
+        )
+        or (
+            b"/" in lowered_bytes
+            and (
+                b"@neatlogs/wizard@latest doctor" in lowered_bytes
+                or b"neatlogs.doctor/v1" in lowered_bytes
+                or b"/api/diagnostics/" in lowered_bytes
+            )
+        )
+        or b"neatlogs.verification.marker" in lowered_bytes
+        or b"neatlogs-verification:" in lowered_bytes
+    )
+
+
+def _may_have_internal_doctor_term_bytes(lowered_bytes: bytes) -> bool:
+    return (
+        b"diagnostic-" in lowered_bytes
+        or (
+            b"_" in lowered_bytes
+            and (
+                b"raw_" in lowered_bytes
+                or b"doctor_probe_stage_receipts" in lowered_bytes
+                or b"storage_consumer" in lowered_bytes
+            )
+        )
+        or b"ingestiondiagnostics" in lowered_bytes
+        or b"kafka topic" in lowered_bytes
+        or b"clickhouse" in lowered_bytes
+        or b"postgresql" in lowered_bytes
+        or b"object key" in lowered_bytes
+        or b"consumer offset" in lowered_bytes
+        or b"redis" in lowered_bytes
+        or b"trace finalizer" in lowered_bytes
+    )
+
+
+def _find_stale_doctor_phrases_from_bytes(
+    data: bytes, decoded_opt: str | None = None
+) -> tuple[str, ...]:
+    # U+212A KELVIN SIGN (\xe2\x84\xaa) is the only non-ASCII Unicode codepoint
+    # whose .lower() maps to an ASCII character ('k') inside STALE_DOCTOR_PHRASES.
+    if b"\xaa" in data and b"\xe2\x84\xaa" in data:
+        text = (
+            decoded_opt
+            if decoded_opt is not None
+            else data.decode("utf-8", errors="ignore")
+        )
+        return _find_stale_doctor_phrases_uncached(text)
+    low_b = data.lower()
+    if not _may_have_stale_doctor_phrase_bytes(low_b):
+        return ()
+    return tuple(
+        phrase
+        for phrase, phrase_b in _STALE_DOCTOR_PHRASES_LOWER_BYTES
+        if phrase_b in low_b
     )
 EXPECTED_DOCTOR_FIXTURES = {
     "local-pass.json",
@@ -1879,9 +2046,18 @@ def _bytes_and_text_digest_key(
 
 
 class _DigestLRUCache:
-    """Bounded OrderedDict LRU keyed by 16-byte blake2b digests instead of raw strings."""
+    """Bounded OrderedDict LRU keyed by 16-byte SHA-256 digests instead of raw strings."""
 
-    __slots__ = ("_fn", "_maxsize", "_key_fn", "_data", "_hits", "_misses", "__wrapped__")
+    __slots__ = (
+        "_fn",
+        "_maxsize",
+        "_key_fn",
+        "_data",
+        "_hits",
+        "_misses",
+        "_lock",
+        "__wrapped__",
+    )
 
     def __init__(self, fn, maxsize: int = 1024, key_fn=_text_digest_key) -> None:
         self._fn = fn
@@ -1890,6 +2066,7 @@ class _DigestLRUCache:
         self._data: OrderedDict[object, object] = OrderedDict()
         self._hits = 0
         self._misses = 0
+        self._lock = threading.RLock()
         self.__wrapped__ = fn
 
     def __call__(self, *args: object) -> object:
@@ -1897,24 +2074,29 @@ class _DigestLRUCache:
 
     def call_with_key(self, key: object, *args: object) -> object:
         data = self._data
-        if key in data:
-            self._hits += 1
-            data.move_to_end(key)
-            return data[key]
-        self._misses += 1
+        with self._lock:
+            if key in data:
+                self._hits += 1
+                data.move_to_end(key)
+                return data[key]
+            self._misses += 1
         val = self._fn(*args)
-        data[key] = val
-        if len(data) > self._maxsize:
-            data.popitem(last=False)
+        with self._lock:
+            data[key] = val
+            data.move_to_end(key)
+            while len(data) > self._maxsize:
+                data.popitem(last=False)
         return val
 
     def cache_info(self):
-        return _CacheInfo(self._hits, self._misses, self._maxsize, len(self._data))
+        with self._lock:
+            return _CacheInfo(self._hits, self._misses, self._maxsize, len(self._data))
 
     def cache_clear(self) -> None:
-        self._data.clear()
-        self._hits = 0
-        self._misses = 0
+        with self._lock:
+            self._data.clear()
+            self._hits = 0
+            self._misses = 0
 
 
 @functools.lru_cache(maxsize=64)
@@ -1986,6 +2168,110 @@ _EXOTIC_FENCE_CHARS: frozenset[str] = frozenset(
 )
 
 
+def _try_fast_lf_fence_parts(text: str) -> list[str] | None:
+    """Split oversized (`> 131,072` chars) single-fence-type LF Markdown on column-0 3-char fences."""
+    has_bt = "```" in text
+    has_tl = "~~~" in text
+    if has_bt == has_tl or _has_non_lf_linebreaks(text):
+        return None
+    delim = "```" if has_bt else "~~~"
+    delim4 = "````" if has_bt else "~~~~"
+    if delim4 in text:
+        return None
+    parts = text.split(delim)
+    n_p = len(parts)
+    p0 = parts[0]
+    if p0 and p0[-1] != "\n":
+        return None
+    for od in set(parts[1 : n_p - 1 : 2]):
+        if not od or od[-1] != "\n":
+            return None
+        if has_bt and "`" in od and "`" in od[: od.find("\n")]:
+            return None
+    if (n_p & 1) == 0:
+        last_od = parts[-1]
+        if has_bt and "`" in last_od:
+            nl = last_od.find("\n")
+            if nl == -1 or "`" in last_od[:nl]:
+                return None
+    for ev in set(parts[2 : n_p - 1 : 2]):
+        if not ev or ev[0] != "\n" or ev[-1] != "\n":
+            return None
+    if n_p & 1:
+        last_ev = parts[-1]
+        if last_ev and last_ev[0] != "\n":
+            return None
+    return parts
+
+
+def _strip_from_fast_fence_parts(parts: list[str]) -> str:
+    if len(parts) & 1:
+        return "".join(parts[::2]) + ("\n" if not parts[-1] else "")
+    return "".join(parts[::2]) + "\n"
+
+
+def _extract_links_from_fast_fence_parts(
+    parts: list[str], *, include_ref_links: bool
+) -> tuple[str, ...]:
+    evens = parts[::2]
+    n_evens = len(evens)
+    mid_evens = evens[1 : n_evens - 1] if n_evens > 2 else []
+    unique_mids = set(mid_evens)
+    unique_chunks = set(unique_mids)
+    unique_chunks.add(evens[0])
+    if n_evens > 1:
+        unique_chunks.add(evens[-1])
+
+    inline_map: dict[str, tuple[str, ...]] = {}
+    ref_map: dict[str, tuple[str, ...]] = {}
+    any_inline = False
+    any_ref = False
+    for chunk in unique_chunks:
+        inl = (
+            _scan_inline_markdown_links(chunk, _fences_stripped=True)
+            if _has_inline_link_marker(chunk)
+            else ()
+        )
+        inline_map[chunk] = inl
+        if inl:
+            any_inline = True
+        if include_ref_links and ":" in chunk and "]:" in chunk:
+            refs = tuple(MARKDOWN_REF_LINK.findall(chunk))
+            ref_map[chunk] = refs
+            if refs:
+                any_ref = True
+        elif include_ref_links:
+            ref_map[chunk] = ()
+
+    if not any_inline and not any_ref:
+        return ()
+
+    inline_out: list[str] = []
+    if any_inline:
+        inline_out.extend(inline_map[evens[0]])
+        if mid_evens:
+            if len(unique_mids) == 1:
+                mid_inl = inline_map[mid_evens[0]]
+                if mid_inl:
+                    inline_out.extend(mid_inl * len(mid_evens))
+            else:
+                for ev in mid_evens:
+                    t_inl = inline_map[ev]
+                    if t_inl:
+                        inline_out.extend(t_inl)
+        if n_evens > 1:
+            inline_out.extend(inline_map[evens[-1]])
+
+    if not any_ref:
+        return tuple(inline_out)
+
+    for ev in evens:
+        t_ref = ref_map[ev]
+        if t_ref:
+            inline_out.extend(t_ref)
+    return tuple(inline_out)
+
+
 def _strip_fenced_code_blocks(text: str) -> str:
     """Remove lines inside backtick or tilde fenced code blocks, emitting `\\n` per block."""
     has_bt = "```" in text
@@ -1994,6 +2280,10 @@ def _strip_fenced_code_blocks(text: str) -> str:
         return text
     if (has_bt and has_tl) or _has_non_lf_linebreaks(text):
         return _strip_fenced_code_blocks_linewise(text)
+    if len(text) > 131_072:
+        fast_parts = _try_fast_lf_fence_parts(text)
+        if fast_parts is not None:
+            return _strip_from_fast_fence_parts(fast_parts)
 
     fch = "`" if has_bt else "~"
     delim3 = "```" if has_bt else "~~~"
@@ -2096,14 +2386,24 @@ def _strip_fenced_code_blocks(text: str) -> str:
     return "".join(chunks)
 
 
+_DEFAULT_STRIP_FENCED_CODE_BLOCKS = _strip_fenced_code_blocks
+
+
 def _extract_markdown_links_uncached(text: str) -> tuple[str, ...]:
     if not _has_any_link_marker(text):
         return ()
-    outside_fences = (
-        _strip_fenced_code_blocks(text)
-        if ("```" in text or "~~~" in text)
-        else text
-    )
+    has_fences = "```" in text or "~~~" in text
+    if (
+        has_fences
+        and len(text) > 131_072
+        and _strip_fenced_code_blocks is _DEFAULT_STRIP_FENCED_CODE_BLOCKS
+    ):
+        fast_parts = _try_fast_lf_fence_parts(text)
+        if fast_parts is not None:
+            return _extract_links_from_fast_fence_parts(
+                fast_parts, include_ref_links=True
+            )
+    outside_fences = _strip_fenced_code_blocks(text) if has_fences else text
     inline_links = (
         _scan_inline_markdown_links(outside_fences, _fences_stripped=True)
         if _has_inline_link_marker(outside_fences)
@@ -2135,6 +2435,9 @@ def extract_markdown_links(text: str) -> list[str]:
     if len(text) > _MAX_CACHED_MARKDOWN_CHARS:
         return list(_extract_markdown_links_uncached(text))
     return list(_markdown_links(text))  # type: ignore[arg-type]
+
+
+_DEFAULT_EXTRACT_MARKDOWN_LINKS = extract_markdown_links
 
 
 def _is_cli_placeholder(token: str) -> bool:
@@ -2465,9 +2768,15 @@ def find_disallowed_cli_040_commands(text: str) -> list[str]:
     return list(res) if res else []
 
 
+_DEFAULT_FIND_DISALLOWED_CLI_040_COMMANDS = find_disallowed_cli_040_commands
+
+
 def _has_neatlogs_cli_token(text: str) -> bool:
     idx = text.find("neatlogs")
+    if idx == -1:
+        return False
     n = len(text)
+    steps = 0
     while idx != -1:
         after = idx + 8
         if after < n:
@@ -2478,15 +2787,59 @@ def _has_neatlogs_cli_token(text: str) -> bool:
                 or (ch == "-" and text.startswith("-cli", after))
             ):
                 return True
+        steps += 1
+        if steps >= 4 and n - after > 512:
+            tail = text[idx:]
+            return (
+                "neatlogs " in tail
+                or "neatlogs\t" in tail
+                or "neatlogs-cli" in tail
+            )
         idx = text.find("neatlogs", after)
     return False
 
 
 def _iter_cli_fenced_blocks(text: str):
-    """Yield `(block_start, block_end, info_lang, body)` across backtick & tilde fences (LF & CRLF)."""
+    """Yield `(block_start, block_end, info_lang, body)` across backtick & tilde fences (all linebreaks)."""
     has_bt = "```" in text
     has_tl = "~~~" in text
     if not has_bt and not has_tl:
+        return
+    if _has_non_lf_linebreaks(text):
+        pos_l = 0
+        in_fence = False
+        b_start = 0
+        b_lang = ""
+        body_start_l = 0
+        close_re: re.Pattern[str] | None = None
+        fch_cur = ""
+        for line in text.splitlines(keepends=True):
+            line_end_pos = pos_l + len(line)
+            stripped_eol = line.rstrip("\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
+            if not in_fence:
+                if "```" in stripped_eol or "~~~" in stripped_eol:
+                    m = FENCE_OPEN_RE.match(stripped_eol)
+                    if m is not None:
+                        marker, info = m.groups()
+                        if marker[0] == "~" or "`" not in info:
+                            in_fence = True
+                            b_start = pos_l
+                            info_st = info.strip(" \t")
+                            b_lang = info_st.split(None, 1)[0] if info_st else ""
+                            body_start_l = line_end_pos
+                            fch_cur = marker[0]
+                            close_re = _fence_close_re(fch_cur, len(marker))
+            elif (
+                close_re is not None
+                and fch_cur in stripped_eol
+                and close_re.match(stripped_eol)
+            ):
+                yield (b_start, line_end_pos, b_lang, text[body_start_l:pos_l])
+                in_fence = False
+                close_re = None
+            pos_l = line_end_pos
+        if in_fence:
+            yield (b_start, len(text), b_lang, text[body_start_l:len(text)])
         return
     n = len(text)
     pos = 0
@@ -2576,10 +2929,219 @@ def _iter_cli_fenced_blocks(text: str):
             return
 
 
+_CLI_MEMO_LOCK = threading.RLock()
+_CLI_MEMO_MAX_CHARS = 256
+_CLI_MEMO_MAX_ENTRIES = 4096
+_CLI_LINE_MEMO: dict[str, tuple[str, ...]] = {}
+_CLI_BODY_MEMO: dict[str, tuple[str, ...]] = {}
+_CLI_SPAN_MEMO: dict[str, tuple[str, ...]] = {}
+
+
+def _eval_cli_shell_segment(segment: str) -> str | None:
+    stripped_prompt = _strip_shell_prompt(segment)
+    if not stripped_prompt:
+        return None
+    bm = CLI_BASE_ASSIGN_RE.match(stripped_prompt)
+    if bm is not None:
+        kind, toks, _, _, _ = _extract_cli_command_tokens(bm.group(1))
+        if kind == "bad_flag" and toks:
+            return f"neatlogs {toks[0]}"
+        return None
+    cleaned = _strip_shell_env_prefix(stripped_prompt)
+    if not cleaned or cleaned.startswith("BASE="):
+        return None
+    dm = CLI_DIRECT_CMD_RE.match(cleaned)
+    if dm is None:
+        return None
+    kind, toks, post_flags, global_flags, post_positionals = (
+        _extract_cli_command_tokens(dm.group(1))
+    )
+    bad = _check_cli_040_tokens(
+        kind, toks, post_flags, global_flags, post_positionals
+    )
+    return f"neatlogs {bad}" if bad is not None else None
+
+
+def _eval_cli_shell_line(raw_line: str) -> tuple[str, ...]:
+    cacheable = len(raw_line) <= _CLI_MEMO_MAX_CHARS
+    if cacheable:
+        with _CLI_MEMO_LOCK:
+            cached = _CLI_LINE_MEMO.get(raw_line)
+            if cached is not None:
+                return cached
+    stripped = _strip_shell_prompt(raw_line)
+    if not stripped or stripped.startswith("#") or not _has_neatlogs_cli_token(stripped):
+        res: tuple[str, ...] = ()
+    else:
+        acc: list[str] = []
+        for segment in _split_shell_segments(stripped):
+            bad = _eval_cli_shell_segment(segment)
+            if bad is not None and bad not in acc:
+                acc.append(bad)
+        res = tuple(acc)
+    if cacheable:
+        with _CLI_MEMO_LOCK:
+            if len(_CLI_LINE_MEMO) >= _CLI_MEMO_MAX_ENTRIES:
+                _CLI_LINE_MEMO.clear()
+            _CLI_LINE_MEMO[raw_line] = res
+    return res
+
+
+def _eval_cli_shell_body(body: str) -> tuple[str, ...]:
+    cacheable = len(body) <= _CLI_MEMO_MAX_CHARS
+    if cacheable:
+        with _CLI_MEMO_LOCK:
+            cached = _CLI_BODY_MEMO.get(body)
+            if cached is not None:
+                return cached
+    if not _has_neatlogs_cli_token(body):
+        res: tuple[str, ...] = ()
+    else:
+        acc: list[str] = []
+        for line in body.splitlines():
+            for item in _eval_cli_shell_line(line):
+                if item not in acc:
+                    acc.append(item)
+        res = tuple(acc)
+    if cacheable:
+        with _CLI_MEMO_LOCK:
+            if len(_CLI_BODY_MEMO) >= _CLI_MEMO_MAX_ENTRIES:
+                _CLI_BODY_MEMO.clear()
+            _CLI_BODY_MEMO[body] = res
+    return res
+
+
+def _eval_cli_inline_shorthand(inner: str) -> tuple[str, ...]:
+    shorthand_toks = CLI_SHORTHAND_TOKEN_RE.findall(inner.split(" --", 1)[0])
+    if (
+        len(shorthand_toks) >= 2
+        and shorthand_toks[0] in SHIPPED_CLI_040_GROUPS
+        and any("/" in t for t in shorthand_toks[1:3])
+    ):
+        g0 = shorthand_toks[0]
+        a1 = (
+            shorthand_toks[1].split("/")
+            if "/" in shorthand_toks[1]
+            else [shorthand_toks[1]]
+        )
+        a2 = (
+            (
+                shorthand_toks[2].split("/")
+                if "/" in shorthand_toks[2]
+                else [shorthand_toks[2]]
+            )
+            if len(shorthand_toks) >= 3
+            else None
+        )
+        first_p2 = f"{g0} {a1[0]}"
+        first_ok = first_p2 in SHIPPED_CLI_040_PREFIXES or (
+            a2 is not None and f"{first_p2} {a2[0]}" in SHIPPED_CLI_040_PREFIXES
+        )
+        if first_ok:
+            acc: list[str] = []
+            for s1 in a1:
+                p2 = f"{g0} {s1}"
+                if p2 not in SHIPPED_CLI_040_PREFIXES and p2 not in acc:
+                    acc.append(p2)
+            return tuple(acc)
+    return ()
+
+
+def _eval_cli_inline_span(span: str) -> tuple[str, ...]:
+    cacheable = len(span) <= _CLI_MEMO_MAX_CHARS
+    if cacheable:
+        with _CLI_MEMO_LOCK:
+            cached = _CLI_SPAN_MEMO.get(span)
+            if cached is not None:
+                return cached
+    span_has_cli = _has_neatlogs_cli_token(span)
+    if not span_has_cli and "/" not in span:
+        res: tuple[str, ...] = ()
+    else:
+        raw_inner = _strip_shell_prompt(span)
+        if (
+            "|" in raw_inner or ";" in raw_inner or "&" in raw_inner
+        ) and len(_split_shell_segments(raw_inner)) > 1:
+            res = _eval_cli_shell_line(raw_inner) if span_has_cli else ()
+        else:
+            inner = _strip_shell_env_prefix(raw_inner)
+            dm = CLI_DIRECT_CMD_RE.match(inner) if span_has_cli else None
+            if dm is not None:
+                kind, toks, post_flags, global_flags, post_positionals = (
+                    _extract_cli_command_tokens(dm.group(1))
+                )
+                bad = _check_cli_040_tokens(
+                    kind, toks, post_flags, global_flags, post_positionals
+                )
+                res = (f"neatlogs {bad}",) if bad is not None else ()
+            elif "/" in inner:
+                res = _eval_cli_inline_shorthand(inner)
+            else:
+                res = ()
+    if cacheable:
+        with _CLI_MEMO_LOCK:
+            if len(_CLI_SPAN_MEMO) >= _CLI_MEMO_MAX_ENTRIES:
+                _CLI_SPAN_MEMO.clear()
+            _CLI_SPAN_MEMO[span] = res
+    return res
+
+
+def _scan_standalone_cli_lines_in_prose(
+    prose: str, record_fn, fenced_spans: list[tuple[int, int]] | None = None
+) -> None:
+    scan_pos = 0
+    span_idx = 0
+    n_spans = len(fenced_spans) if fenced_spans is not None else 0
+    n_prose = len(prose)
+    while scan_pos < n_prose:
+        if (
+            fenced_spans is not None
+            and span_idx < n_spans
+            and fenced_spans[span_idx][0] <= scan_pos
+        ):
+            if scan_pos < fenced_spans[span_idx][1]:
+                scan_pos = fenced_spans[span_idx][1]
+            span_idx += 1
+            continue
+        hit = prose.find("neatlogs", scan_pos)
+        if hit == -1:
+            break
+        if fenced_spans is not None:
+            while span_idx < n_spans and fenced_spans[span_idx][1] <= hit:
+                span_idx += 1
+            if span_idx < n_spans and fenced_spans[span_idx][0] <= hit:
+                scan_pos = fenced_spans[span_idx][1]
+                span_idx += 1
+                continue
+        nl_b = prose.rfind("\n", 0, hit)
+        line_start = 0 if nl_b == -1 else nl_b + 1
+        nl_a = prose.find("\n", hit + 8)
+        line_end = n_prose if nl_a == -1 else nl_a
+        scan_pos = n_prose if nl_a == -1 else nl_a + 1
+        if (
+            fenced_spans is not None
+            and span_idx < n_spans
+            and fenced_spans[span_idx][0] <= line_start < fenced_spans[span_idx][1]
+        ):
+            continue
+        raw_line = prose[line_start:line_end]
+        if "`" in raw_line:
+            continue
+        stripped = raw_line.strip()
+        if not stripped or stripped[0] in ("#", "-", "*", ">", "|"):
+            continue
+        for item in _eval_cli_shell_line(stripped):
+            record_fn(item)
+
+
 def _find_disallowed_cli_040_commands_uncached(text: str) -> tuple[str, ...]:
+    if _has_non_lf_linebreaks(text):
+        text = "\n".join(text.splitlines()) + (
+            "\n" if text and text[-1] in _LINEBREAK_CHARS else ""
+        )
     folded_text = (
         LINE_CONTINUATION_RE.sub(" ", text)
-        if ("\\" in text and ("\\\n" in text or "\\\r\n" in text))
+        if ("\\" in text and "\\\n" in text)
         else text
     )
     has_base = "BASE" in folded_text and "$" in folded_text
@@ -2602,9 +3164,9 @@ def _find_disallowed_cli_040_commands_uncached(text: str) -> tuple[str, ...]:
 
     # 1. Shell-array "${BASE[@]}" / ${BASE[@]} / $BASE invocations against 0.4.0 allowlist.
     if has_base:
-        for match in CLI_BASE_INVOKE_RE.finditer(folded_text):
+        for base_arg in dict.fromkeys(CLI_BASE_INVOKE_RE.findall(folded_text)):
             kind, toks, post_flags, global_flags, post_positionals = (
-                _extract_cli_command_tokens(match.group(1))
+                _extract_cli_command_tokens(base_arg)
             )
             bad = _check_cli_040_tokens(
                 kind, toks, post_flags, global_flags, post_positionals
@@ -2612,136 +3174,48 @@ def _find_disallowed_cli_040_commands_uncached(text: str) -> tuple[str, ...]:
             if bad is not None:
                 _record(f"$BASE {bad}")
 
-    def _check_shell_segment(segment: str) -> None:
-        stripped_prompt = _strip_shell_prompt(segment)
-        if not stripped_prompt:
-            return
-        bm = CLI_BASE_ASSIGN_RE.match(stripped_prompt)
-        if bm is not None:
-            kind, toks, _, _, _ = _extract_cli_command_tokens(bm.group(1))
-            if kind == "bad_flag" and toks:
-                _record(f"neatlogs {toks[0]}")
-            return
-        cleaned = _strip_shell_env_prefix(stripped_prompt)
-        if not cleaned or cleaned.startswith("BASE="):
-            return
-        dm = CLI_DIRECT_CMD_RE.match(cleaned)
-        if dm is None:
-            return
-        kind, toks, post_flags, global_flags, post_positionals = (
-            _extract_cli_command_tokens(dm.group(1))
-        )
-        bad = _check_cli_040_tokens(
-            kind, toks, post_flags, global_flags, post_positionals
-        )
-        if bad is not None:
-            _record(f"neatlogs {bad}")
-
-    def _check_shell_line(raw_line: str) -> None:
-        stripped = _strip_shell_prompt(raw_line)
-        if not stripped or stripped.startswith("#"):
-            return
-        # Both CLI_BASE_ASSIGN_RE and CLI_DIRECT_CMD_RE require "neatlogs" followed
-        # immediately by horizontal whitespace or "-cli".
-        if not _has_neatlogs_cli_token(stripped):
-            return
-        for segment in _split_shell_segments(stripped):
-            _check_shell_segment(segment)
+    fast_fence_parts: list[str] | None = None
+    if len(folded_text) > 131_072 and ("```" in folded_text or "~~~" in folded_text):
+        fast_fence_parts = _try_fast_lf_fence_parts(folded_text)
 
     # 2. Direct invocations in shell, console, and text fenced blocks plus standalone lines.
     if has_cli_tok:
-        fenced_spans: list[tuple[int, int]] = []
-        if "```" in folded_text or "~~~" in folded_text:
-            for b_start, b_end, b_lang, body in _iter_cli_fenced_blocks(folded_text):
-                fenced_spans.append((b_start, b_end))
-                if b_lang.lower() in CLI_SHELL_LANGS and _has_neatlogs_cli_token(body):
-                    for line in body.splitlines():
-                        _check_shell_line(line)
-
-        scan_pos = 0
-        span_idx = 0
-        n_spans = len(fenced_spans)
-        n_folded = len(folded_text)
-        while scan_pos < n_folded:
-            if span_idx < n_spans and fenced_spans[span_idx][0] <= scan_pos:
-                if scan_pos < fenced_spans[span_idx][1]:
-                    scan_pos = fenced_spans[span_idx][1]
-                span_idx += 1
-                continue
-            hit = folded_text.find("neatlogs", scan_pos)
-            if hit == -1:
-                break
-            while span_idx < n_spans and fenced_spans[span_idx][1] <= hit:
-                span_idx += 1
-            if span_idx < n_spans and fenced_spans[span_idx][0] <= hit:
-                scan_pos = fenced_spans[span_idx][1]
-                span_idx += 1
-                continue
-            nl_b = folded_text.rfind("\n", 0, hit)
-            line_start = 0 if nl_b == -1 else nl_b + 1
-            nl_a = folded_text.find("\n", hit + 8)
-            line_end = n_folded if nl_a == -1 else nl_a
-            scan_pos = n_folded if nl_a == -1 else nl_a + 1
-            if (
-                span_idx < n_spans
-                and fenced_spans[span_idx][0] <= line_start < fenced_spans[span_idx][1]
-            ):
-                continue
-            raw_line = folded_text[line_start:line_end]
-            if "\r" in raw_line and "\r" in raw_line.rstrip("\r"):
-                for sub_ln in raw_line.splitlines():
-                    if "neatlogs" not in sub_ln or "`" in sub_ln:
-                        continue
-                    sub_st = sub_ln.strip()
-                    if not sub_st or sub_st.startswith(("#", "-", "*", ">", "|")):
-                        continue
-                    _check_shell_line(sub_st)
-                continue
-            if "`" in raw_line:
-                continue
-            stripped = raw_line.strip()
-            if not stripped or stripped[0] in ("#", "-", "*", ">", "|"):
-                continue
-            _check_shell_line(stripped)
-
-    def _check_inline_shorthand(inner: str) -> None:
-        # Slash-expanded group shorthand (e.g. `projects list/current/context` or `fixes list/get/accept`).
-        shorthand_toks = CLI_SHORTHAND_TOKEN_RE.findall(inner.split(" --", 1)[0])
-        if (
-            len(shorthand_toks) >= 2
-            and shorthand_toks[0] in SHIPPED_CLI_040_GROUPS
-            and any("/" in t for t in shorthand_toks[1:3])
-        ):
-            g0 = shorthand_toks[0]
-            a1 = (
-                shorthand_toks[1].split("/")
-                if "/" in shorthand_toks[1]
-                else [shorthand_toks[1]]
-            )
-            a2 = (
-                (
-                    shorthand_toks[2].split("/")
-                    if "/" in shorthand_toks[2]
-                    else [shorthand_toks[2]]
-                )
-                if len(shorthand_toks) >= 3
-                else None
-            )
-            first_p2 = f"{g0} {a1[0]}"
-            first_ok = first_p2 in SHIPPED_CLI_040_PREFIXES or (
-                a2 is not None and f"{first_p2} {a2[0]}" in SHIPPED_CLI_040_PREFIXES
-            )
-            if first_ok:
-                for s1 in a1:
-                    p2 = f"{g0} {s1}"
-                    if p2 not in SHIPPED_CLI_040_PREFIXES:
-                        # SHIPPED_CLI_040_PREFIXES is prefix-closed, so no 3-word
-                        # extension of an absent 2-word prefix can be present.
-                        _record(p2)
+        if fast_fence_parts is not None:
+            for od in dict.fromkeys(fast_fence_parts[1::2]):
+                nl = od.find("\n")
+                info_st = (od if nl == -1 else od[:nl]).strip(" \t")
+                b_lang = info_st.split(None, 1)[0] if info_st else ""
+                if b_lang.lower() in CLI_SHELL_LANGS and nl != -1:
+                    for item in _eval_cli_shell_body(od[nl + 1 :]):
+                        _record(item)
+            for ev in dict.fromkeys(fast_fence_parts[::2]):
+                if "neatlogs" in ev:
+                    _scan_standalone_cli_lines_in_prose(ev, _record, None)
+        else:
+            fenced_spans: list[tuple[int, int]] = []
+            if "```" in folded_text or "~~~" in folded_text:
+                for b_start, b_end, b_lang, body in _iter_cli_fenced_blocks(
+                    folded_text
+                ):
+                    fenced_spans.append((b_start, b_end))
+                    if b_lang.lower() in CLI_SHELL_LANGS:
+                        for item in _eval_cli_shell_body(body):
+                            _record(item)
+            _scan_standalone_cli_lines_in_prose(folded_text, _record, fenced_spans)
 
     # 3. Inline backticked invocations and slash-expanded group shorthands.
     if has_backtick and (has_cli_tok or "/" in folded_text):
-        if not has_cli_tok:
+        if fast_fence_parts is not None:
+            seen_spans: set[str] = set()
+            for part_chunk in dict.fromkeys(fast_fence_parts):
+                if "`" not in part_chunk:
+                    continue
+                for span in INLINE_CODE_RE.findall(part_chunk):
+                    if span not in seen_spans:
+                        seen_spans.add(span)
+                        for item in _eval_cli_inline_span(span):
+                            _record(item)
+        elif not has_cli_tok:
             pos_s = 0
             n_folded = len(folded_text)
             while pos_s < n_folded:
@@ -2758,44 +3232,13 @@ def _find_disallowed_cli_040_commands_uncached(text: str) -> tuple[str, ...]:
                     continue
                 for inline in INLINE_CODE_RE.finditer(folded_text, bt0, le):
                     span = inline.group(1)
-                    if "/" not in span:
-                        continue
-                    raw_inner = _strip_shell_prompt(span)
-                    if (
-                        "|" in raw_inner or ";" in raw_inner or "&" in raw_inner
-                    ) and len(_split_shell_segments(raw_inner)) > 1:
-                        continue
-                    inner = _strip_shell_env_prefix(raw_inner)
-                    if "/" in inner:
-                        _check_inline_shorthand(inner)
+                    if "/" in span:
+                        for item in _eval_cli_inline_span(span):
+                            _record(item)
         else:
-            for inline in INLINE_CODE_RE.finditer(folded_text):
-                span = inline.group(1)
-                span_has_cli = _has_neatlogs_cli_token(span)
-                if not span_has_cli and "/" not in span:
-                    continue
-                raw_inner = _strip_shell_prompt(span)
-                if (
-                    "|" in raw_inner or ";" in raw_inner or "&" in raw_inner
-                ) and len(_split_shell_segments(raw_inner)) > 1:
-                    if span_has_cli:
-                        _check_shell_line(raw_inner)
-                    continue
-                inner = _strip_shell_env_prefix(raw_inner)
-                dm = CLI_DIRECT_CMD_RE.match(inner) if span_has_cli else None
-                if dm is not None:
-                    kind, toks, post_flags, global_flags, post_positionals = (
-                        _extract_cli_command_tokens(dm.group(1))
-                    )
-                    bad = _check_cli_040_tokens(
-                        kind, toks, post_flags, global_flags, post_positionals
-                    )
-                    if bad is not None:
-                        _record(f"neatlogs {bad}")
-                    continue
-                if "/" not in inner:
-                    continue
-                _check_inline_shorthand(inner)
+            for span in dict.fromkeys(INLINE_CODE_RE.findall(folded_text)):
+                for item in _eval_cli_inline_span(span):
+                    _record(item)
 
     return tuple(findings)
 
@@ -2806,6 +3249,10 @@ _find_disallowed_cli_040_commands_cached = _DigestLRUCache(
 
 
 def _find_stale_doctor_phrases_uncached(text: str) -> tuple[str, ...]:
+    if len(text) > 4096 and "\u212a" not in text:
+        return _find_stale_doctor_phrases_from_bytes(
+            text.encode("utf-8", "surrogatepass"), text
+        )
     lowered = text.lower()
     if not _may_have_stale_doctor_phrase(lowered):
         return ()
@@ -2822,8 +3269,9 @@ _find_stale_doctor_phrases_cached = _DigestLRUCache(
 
 
 def _find_forbidden_sdk_identifiers_uncached(text: str) -> tuple[str, ...]:
-    if "ession" not in text or (
-        "CustomFields" not in text and "session_custom_fields" not in text
+    if FORBIDDEN_SDK_IDENTIFIERS is _DEFAULT_FORBIDDEN_SDK_IDENTIFIERS and (
+        "ields" not in text
+        or ("CustomFields" not in text and "session_custom_fields" not in text)
     ):
         return ()
     return tuple(m.group(0) for m in FORBIDDEN_SDK_IDENTIFIERS.finditer(text))
@@ -2866,6 +3314,9 @@ def validate_forbidden_markdown_content(
             errors.append(
                 f"{label}: references unshipped CLI command or flag {detail!r}"
             )
+
+
+_DEFAULT_VALIDATE_FORBIDDEN_MARKDOWN_CONTENT = validate_forbidden_markdown_content
 
 
 def _direntry_is_file_following(entry: os.DirEntry[str]) -> bool:
@@ -2911,6 +3362,19 @@ def _safe_resolve(path: Path) -> Path:
         return Path(os.path.abspath(p_str))
 
 
+def _is_abs_link_target(target: str) -> bool:
+    return (
+        target.startswith("/")
+        or os.path.isabs(target)
+        or (
+            len(target) >= 3
+            and target[1] == ":"
+            and target[0].isalpha()
+            and target[2] in ("/", "\\")
+        )
+    )
+
+
 def _clean_local_link_path(raw_target: str) -> str | None:
     target = raw_target.strip().strip("<>")
     if not target or target.startswith(
@@ -2923,12 +3387,15 @@ def _clean_local_link_path(raw_target: str) -> str | None:
         target = target.split("?", 1)[0]
     if "%" in target:
         target = _CORE_MODULE.unquote(target)
+    if "\\" in target:
+        target = target.replace("\\", "/")
     return target or None
 
 
 def _has_only_leading_parent_refs(rel_path: str) -> bool:
     seen_downward = False
-    for part in rel_path.split("/"):
+    norm_rel = rel_path.replace("\\", "/") if "\\" in rel_path else rel_path
+    for part in norm_rel.split("/"):
         if not part or part == ".":
             continue
         if part == "..":
@@ -2976,6 +3443,54 @@ def _find_safety_gate_span(text: str) -> tuple[int, int] | None:
         h += 2
 
 
+_O_RDONLY_BIN: int = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+_VFS_CACHE_LOCK = threading.RLock()
+_MAX_MANIFEST_PARSE_CACHE = 4096
+_MAX_VFS_FILE_SCAN_CACHE = 16384
+_MAX_VFS_SKILL_TREE_CACHE = 4096
+_MANIFEST_PARSE_CACHE: OrderedDict[
+    tuple[int, bytes],
+    tuple[
+        tuple[tuple[str, str], ...],
+        str | None,
+        str | None,
+        tuple[int, int, int] | None,
+    ],
+] = OrderedDict()
+_VFS_FILE_SCAN_CACHE: OrderedDict[
+    tuple[int, bytes, int],
+    tuple[bool, tuple[str, ...], tuple[str, ...]],
+] = OrderedDict()
+_VFS_SKILL_TREE_CACHE: OrderedDict[
+    tuple[object, ...],
+    tuple[str, tuple[tuple[str, str], ...], tuple[tuple[str, bool, str], ...]],
+] = OrderedDict()
+
+
+def _read_raw_file_bytes(path_str: str, size_hint: int = 0) -> bytes:
+    fd = os.open(path_str, _O_RDONLY_BIN)
+    try:
+        step = size_hint + 1 if size_hint >= 131_072 else 131_072
+        first = os.read(fd, step)
+        if len(first) < step:
+            return first
+        st_size = os.fstat(fd).st_size
+        rem = st_size - len(first)
+        chunks = [first]
+        read_step = rem + 1 if rem >= 131_072 else 131_072
+        while True:
+            more = os.read(fd, read_step)
+            if not more:
+                break
+            chunks.append(more)
+            if len(more) < read_step:
+                break
+            read_step = 131_072
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 class _SkillVFS:
     """In-memory single-pass snapshot of one skill directory tree."""
 
@@ -2983,7 +3498,10 @@ class _SkillVFS:
         "_skill_root",
         "_scan_dir",
         "manifest_bytes",
-        "manifest_text",
+        "_manifest_text",
+        "manifest_sha16",
+        "manifest_desc_err",
+        "manifest_line_counts",
         "frontmatter_meta",
         "frontmatter_error",
         "has_internal_symlinks",
@@ -2993,13 +3511,17 @@ class _SkillVFS:
         "symlink_rel_paths",
         "file_bytes",
         "file_sizes",
+        "_tree_digest",
     )
 
     def __init__(self, skill_root: Path | None) -> None:
         self._skill_root = skill_root
         self._scan_dir: Path | None = None
         self.manifest_bytes: bytes = b""
-        self.manifest_text: str = ""
+        self._manifest_text: str | None = None
+        self.manifest_sha16: bytes = b""
+        self.manifest_desc_err: str | None = None
+        self.manifest_line_counts: tuple[int, int, int] | None = None
         self.frontmatter_meta: dict[str, str] | None = None
         self.frontmatter_error: str | None = None
         self.has_internal_symlinks: bool = False
@@ -3009,6 +3531,19 @@ class _SkillVFS:
         self.symlink_rel_paths: set[str] = set()
         self.file_bytes: dict[str, bytes] = {}
         self.file_sizes: dict[str, int] = {}
+        self._tree_digest: bytes | None = None
+
+    @property
+    def manifest_text(self) -> str:
+        txt = self._manifest_text
+        if txt is None:
+            txt = self.manifest_bytes.decode("utf-8")
+            self._manifest_text = txt
+        return txt
+
+    @manifest_text.setter
+    def manifest_text(self, value: str) -> None:
+        self._manifest_text = value
 
     @property
     def skill_root(self) -> Path | None:
@@ -3019,6 +3554,25 @@ class _SkillVFS:
     @skill_root.setter
     def skill_root(self, value: Path | None) -> None:
         self._skill_root = value
+
+    def get_tree_digest(self) -> bytes:
+        td = self._tree_digest
+        if td is not None:
+            return td
+        h = hashlib.sha256()
+        fb = self.file_bytes
+        for rel_posix, _is_sym, is_f in self.entries:
+            if is_f:
+                data = fb[rel_posix]
+                h.update(
+                    f"F:{len(rel_posix)}:{rel_posix}:{len(data)}:".encode("utf-8")
+                )
+                h.update(data)
+            else:
+                h.update(f"D:{len(rel_posix)}:{rel_posix}\n".encode("utf-8"))
+        td = h.digest()
+        self._tree_digest = td
+        return td
 
 
 def _walk_skill_vfs(scan_dir: Path, skill_root: Path | None = None) -> _SkillVFS | None:
@@ -3045,15 +3599,63 @@ def _walk_skill_vfs(scan_dir: Path, skill_root: Path | None = None) -> _SkillVFS
         return None
 
     vfs = _SkillVFS(skill_root)
-    with open(manifest_entry.path, "rb") as fh:
-        manifest_bytes = fh.read()
+    manifest_bytes = _read_raw_file_bytes(manifest_entry.path)
     vfs.manifest_bytes = manifest_bytes
-    vfs.manifest_text = manifest_bytes.decode("utf-8")
-    try:
-        vfs.frontmatter_meta = _parse_frontmatter(vfs.manifest_text)
-    except ValueError as exc:
-        vfs.frontmatter_error = str(exc)
-        return vfs
+    manifest_sha16 = hashlib.sha256(manifest_bytes).digest()[:16]
+    vfs.manifest_sha16 = manifest_sha16
+    m_key = (len(manifest_bytes), manifest_sha16)
+    cached_m = None
+    with _VFS_CACHE_LOCK:
+        if m_key in _MANIFEST_PARSE_CACHE:
+            _MANIFEST_PARSE_CACHE.move_to_end(m_key)
+            cached_m = _MANIFEST_PARSE_CACHE[m_key]
+
+    if cached_m is not None:
+        meta_items, fm_err, desc_err, line_counts = cached_m
+        vfs.manifest_desc_err = desc_err
+        vfs.manifest_line_counts = line_counts
+        if fm_err is not None:
+            vfs.frontmatter_error = fm_err
+            return vfs
+        vfs.frontmatter_meta = dict(meta_items)
+    else:
+        manifest_text = manifest_bytes.decode("utf-8")
+        vfs._manifest_text = manifest_text
+        try:
+            meta = _parse_frontmatter(manifest_text)
+        except ValueError as exc:
+            fm_err_str = str(exc)
+            vfs.frontmatter_error = fm_err_str
+            with _VFS_CACHE_LOCK:
+                _MANIFEST_PARSE_CACHE[m_key] = ((), fm_err_str, None, None)
+                if len(_MANIFEST_PARSE_CACHE) > _MAX_MANIFEST_PARSE_CACHE:
+                    _MANIFEST_PARSE_CACHE.popitem(last=False)
+            return vfs
+        vfs.frontmatter_meta = meta
+        desc_tmp: list[str] = []
+        _validate_single_line_description_text(manifest_text, desc_tmp, "L")
+        desc_err_val = desc_tmp[0][3:] if desc_tmp else None
+        tot_lines = _fast_line_count(manifest_text)
+        sg_span = _find_safety_gate_span(manifest_text)
+        if sg_span is not None:
+            non_sg_txt = manifest_text[: sg_span[0]] + manifest_text[sg_span[1] :]
+            non_sg_l = _fast_line_count(non_sg_txt)
+            non_sg_b = len(non_sg_txt.encode("utf-8"))
+        else:
+            non_sg_l = tot_lines
+            non_sg_b = len(manifest_bytes)
+        lc_tuple = (tot_lines, non_sg_l, non_sg_b)
+        vfs.manifest_desc_err = desc_err_val
+        vfs.manifest_line_counts = lc_tuple
+        with _VFS_CACHE_LOCK:
+            _MANIFEST_PARSE_CACHE[m_key] = (
+                tuple(meta.items()),
+                None,
+                desc_err_val,
+                lc_tuple,
+            )
+            if len(_MANIFEST_PARSE_CACHE) > _MAX_MANIFEST_PARSE_CACHE:
+                _MANIFEST_PARSE_CACHE.popitem(last=False)
 
     if skill_root is None:
         vfs._scan_dir = scan_dir
@@ -3083,8 +3685,7 @@ def _walk_skill_vfs(scan_dir: Path, skill_root: Path | None = None) -> _SkillVFS
                 if rel_posix == "SKILL.md":
                     data = manifest_bytes
                 else:
-                    with open(entry.path, "rb") as fh:
-                        data = fh.read()
+                    data = _read_raw_file_bytes(entry.path)
                 vfs.file_bytes[rel_posix] = data
                 vfs.file_sizes[rel_posix] = len(data)
             if is_d_no_follow:
@@ -3225,7 +3826,9 @@ class _ValidationPassContext:
             if not entry.is_symlink():
                 if entry.is_dir(follow_symlinks=False):
                     resolved = plugin_skills_root / entry.name
-                    rel_root = os.path.relpath(resolved, repo_root_str)
+                    rel_root = os.path.relpath(resolved, repo_root_str).replace(
+                        os.sep, "/"
+                    )
                     in_bundle = rel_root != "." and not rel_root.startswith("..")
                     self.plugin_only_names.add(entry.name)
                     self.plugin_iter_dirs.append(skill_dir)
@@ -3267,7 +3870,9 @@ class _ValidationPassContext:
 
             self.plugin_symlink_targets[entry.name] = resolved_target
             if is_dir:
-                rel_root = os.path.relpath(resolved_target, repo_root_str)
+                rel_root = os.path.relpath(resolved_target, repo_root_str).replace(
+                    os.sep, "/"
+                )
                 in_bundle = (
                     rel_root != "."
                     and not rel_root.startswith("..")
@@ -3309,21 +3914,31 @@ class _ValidationPassContext:
         return list(names)
 
 
+_VFS_CTX_TLS = threading.local()
 _ACTIVE_VFS_CTX: _ValidationPassContext | None = None
 
 
+def _get_active_vfs_ctx() -> _ValidationPassContext | None:
+    ctx = getattr(_VFS_CTX_TLS, "ctx", None)
+    return ctx if ctx is not None else _ACTIVE_VFS_CTX
+
+
+def _set_active_vfs_ctx(ctx: _ValidationPassContext | None) -> None:
+    _VFS_CTX_TLS.ctx = ctx
+
+
 def _ctx_read_bytes(path: Path) -> bytes:
-    ctx = _ACTIVE_VFS_CTX
+    ctx = _get_active_vfs_ctx()
     return ctx.read_bytes(path) if ctx is not None else path.read_bytes()
 
 
 def _ctx_read_text(path: Path) -> str:
-    ctx = _ACTIVE_VFS_CTX
+    ctx = _get_active_vfs_ctx()
     return ctx.read_text(path) if ctx is not None else path.read_text(encoding="utf-8")
 
 
 def _ctx_read_json(path: Path) -> object:
-    ctx = _ACTIVE_VFS_CTX
+    ctx = _get_active_vfs_ctx()
     return (
         ctx.read_json(path)
         if ctx is not None
@@ -3332,7 +3947,7 @@ def _ctx_read_json(path: Path) -> object:
 
 
 def _ctx_sha256_hex(path: Path) -> str:
-    ctx = _ACTIVE_VFS_CTX
+    ctx = _get_active_vfs_ctx()
     return (
         ctx.sha256_hex(path)
         if ctx is not None
@@ -3351,7 +3966,7 @@ def _fast_line_count(text: str) -> int:
 def validate_skill_size_budgets(
     name: str,
     skill_dir: Path,
-    manifest_text: str,
+    manifest_text: str | None,
     linked_ref_paths: set[Path],
     errors: list[str],
     label: str,
@@ -3361,12 +3976,19 @@ def validate_skill_size_budgets(
     _manifest_bytes_len: int | None = None,
     _shared_md_names: frozenset[str] | None = None,
     _linked_ref_rels: set[str] | None = None,
+    _line_counts: tuple[int, int, int] | None = None,
 ) -> None:
-    total_lines = _fast_line_count(manifest_text)
+    if _line_counts is not None:
+        total_lines, pre_non_sg_lines, pre_non_sg_bytes = _line_counts
+    else:
+        assert manifest_text is not None
+        total_lines = _fast_line_count(manifest_text)
+        pre_non_sg_lines = -1
+        pre_non_sg_bytes = -1
     skill_bytes = (
         _manifest_bytes_len
         if _manifest_bytes_len is not None
-        else len(manifest_text.encode("utf-8"))
+        else len((manifest_text or "").encode("utf-8"))
     )
     use_fast_vfs = (
         _vfs is not None
@@ -3378,14 +4000,19 @@ def validate_skill_size_budgets(
             errors.append(
                 f"{label}: {total_lines} lines exceeds Doctor-gated skill cap of {MAX_DOCTOR_TOTAL_LINES}"
             )
-        sg_span = _find_safety_gate_span(manifest_text)
-        non_sg_text = (
-            manifest_text[: sg_span[0]] + manifest_text[sg_span[1] :]
-            if sg_span is not None
-            else manifest_text
-        )
-        non_sg_lines = _fast_line_count(non_sg_text)
-        non_sg_bytes = len(non_sg_text.encode("utf-8"))
+        if _line_counts is not None:
+            non_sg_lines = pre_non_sg_lines
+            non_sg_bytes = pre_non_sg_bytes
+        else:
+            assert manifest_text is not None
+            sg_span = _find_safety_gate_span(manifest_text)
+            non_sg_text = (
+                manifest_text[: sg_span[0]] + manifest_text[sg_span[1] :]
+                if sg_span is not None
+                else manifest_text
+            )
+            non_sg_lines = _fast_line_count(non_sg_text)
+            non_sg_bytes = len(non_sg_text.encode("utf-8"))
         if non_sg_lines > MAX_DOCTOR_NON_SAFETY_GATE_LINES:
             errors.append(
                 f"{label}: {non_sg_lines} non-Safety-gate lines exceeds cap of {MAX_DOCTOR_NON_SAFETY_GATE_LINES}"
@@ -3509,13 +4136,36 @@ def validate_skill_size_budgets(
             if resolved_skill_dir is None:
                 resolved_skill_dir = _safe_resolve(skill_dir)
             errors.append(
-                f"{label}: SKILL.md ({skill_bytes} B) + {ref_path.relative_to(resolved_skill_dir)} "
+                f"{label}: SKILL.md ({skill_bytes} B) + {ref_path.relative_to(resolved_skill_dir).as_posix()} "
                 f"({ref_bytes} B) = {combined} B exceeds {max_combined_bytes} B"
             )
 
 
+_DEFAULT_VALIDATE_SKILL_SIZE_BUDGETS = validate_skill_size_budgets
+
+
+def _read_shared_md_names() -> frozenset[str]:
+    shared_dir = ROOT / "shared"
+    try:
+        with os.scandir(shared_dir) as it:
+            names = [
+                entry.name
+                for entry in it
+                if entry.name.endswith(".md")
+                and entry.name != ".md"
+                and (
+                    _direntry_is_file_following(entry)
+                    if entry.is_symlink()
+                    else entry.is_file(follow_symlinks=False)
+                )
+            ]
+        return frozenset(names)
+    except OSError:
+        return frozenset()
+
+
 def validate_shared_references(errors: list[str]) -> None:
-    ctx = _ACTIVE_VFS_CTX
+    ctx = _get_active_vfs_ctx()
     shared_dir = ROOT / "shared"
     skills_dir = ROOT / "skills"
     if ctx is not None:
@@ -3557,31 +4207,48 @@ def validate_shared_references(errors: list[str]) -> None:
         if is_sym:
             errors.append(f"{src_label}: canonical shared file must not be a symlink")
             continue
-        with open(entry.path, "rb") as fh:
-            src_bytes = fh.read()
+        src_bytes = _read_raw_file_bytes(entry.path)
         if len(src_bytes) > MAX_SHARED_BYTES:
             errors.append(
                 f"{src_label}: {len(src_bytes)} UTF-8 B exceeds shared cap of {MAX_SHARED_BYTES} B"
             )
-        src_text = src_bytes.decode("utf-8")
-        if ("AKIA" in src_text or "ASIA" in src_text) and AWS_ACCESS_KEY.search(
-            src_text
+        src_sha16 = hashlib.sha256(src_bytes).digest()[:16]
+        shared_scan_hit = None
+        if (
+            validate_forbidden_markdown_content
+            is _DEFAULT_VALIDATE_FORBIDDEN_MARKDOWN_CONTENT
+            and _strip_fenced_code_blocks is _DEFAULT_STRIP_FENCED_CODE_BLOCKS
         ):
-            errors.append(f"{src_label}: looks like a live AWS access key")
-        if "--api-key" in src_text:
-            errors.append(
-                f"{src_label}: shared commands must not put project credentials in arguments"
+            with _VFS_CACHE_LOCK:
+                cand_hit = _VFS_FILE_SCAN_CACHE.get((len(src_bytes), src_sha16, 2))
+                if cand_hit is not None and cand_hit[0] and not cand_hit[1]:
+                    _VFS_FILE_SCAN_CACHE.move_to_end((len(src_bytes), src_sha16, 2))
+                    shared_scan_hit = cand_hit[2]
+
+        if shared_scan_hit is not None:
+            shared_links: list[str] | tuple[str, ...] = shared_scan_hit
+        else:
+            src_text = src_bytes.decode("utf-8")
+            if _AWS_BYTES_PRE_RE.search(src_bytes) is not None and AWS_ACCESS_KEY.search(
+                src_text
+            ):
+                errors.append(f"{src_label}: looks like a live AWS access key")
+            if b"--api-key" in src_bytes:
+                errors.append(
+                    f"{src_label}: shared commands must not put project credentials in arguments"
+                )
+            src_digest_key: tuple[int, bool, bytes] | None = (
+                (len(src_text), len(src_bytes) == len(src_text), src_sha16)
+                if len(src_text) <= _MAX_CACHED_MARKDOWN_CHARS
+                else None
             )
-        src_digest_key: tuple[int, bool, bytes] | None = (
-            _bytes_and_text_digest_key(src_bytes, src_text)
-            if len(src_text) <= _MAX_CACHED_MARKDOWN_CHARS
-            else None
-        )
-        validate_forbidden_markdown_content(
-            src_text, errors, src_label, _digest_key=src_digest_key
-        )
+            validate_forbidden_markdown_content(
+                src_text, errors, src_label, _digest_key=src_digest_key
+            )
+            shared_links = _extract_markdown_links_with_key(src_text, src_digest_key)
+
         src_path: Path | None = None
-        for target in _extract_markdown_links_with_key(src_text, src_digest_key):
+        for target in shared_links:
             if src_path is None:
                 src_path = shared_dir / entry.name
             resolved = local_link_target(src_path, target)
@@ -3688,7 +4355,47 @@ def doctor_language(name: str) -> str | None:
     return None
 
 
+_DEFAULT_DOCTOR_LANGUAGE = doctor_language
+
+
+def _compute_public_doctor_boundary_from_bytes(
+    data: bytes, decoded_opt: str | None = None
+) -> tuple[str, ...]:
+    if b"\xaa" in data and b"\xe2\x84\xaa" in data:
+        txt = (
+            decoded_opt
+            if decoded_opt is not None
+            else data.decode("utf-8", errors="ignore")
+        )
+        low_s = txt.lower()
+        errs_s: list[str] = []
+        if _may_have_stale_doctor_phrase(low_s):
+            for phrase, phrase_lower in _STALE_DOCTOR_PHRASES_LOWER:
+                if phrase_lower in low_s:
+                    errs_s.append(f"contains stale Doctor guidance {phrase!r}")
+        if _may_have_internal_doctor_term(low_s):
+            for term, term_lower in _INTERNAL_DOCTOR_TERMS_LOWER:
+                if term_lower in low_s:
+                    errs_s.append(f"exposes internal Doctor term {term!r}")
+        return tuple(errs_s)
+    low_b = data.lower()
+    errs: list[str] = []
+    if _may_have_stale_doctor_phrase_bytes(low_b):
+        for phrase, phrase_b in _STALE_DOCTOR_PHRASES_LOWER_BYTES:
+            if phrase_b in low_b:
+                errs.append(f"contains stale Doctor guidance {phrase!r}")
+    if _may_have_internal_doctor_term_bytes(low_b):
+        for term, term_b in _INTERNAL_DOCTOR_TERMS_LOWER_BYTES:
+            if term_b in low_b:
+                errs.append(f"exposes internal Doctor term {term!r}")
+    return tuple(errs)
+
+
 def _compute_public_doctor_boundary_error_suffixes(text: str) -> tuple[str, ...]:
+    if len(text) > 4096 and "\u212a" not in text:
+        return _compute_public_doctor_boundary_from_bytes(
+            text.encode("utf-8", "surrogatepass"), text
+        )
     lowered = text.lower()
     errs: list[str] = []
     if _may_have_stale_doctor_phrase(lowered):
@@ -3921,12 +4628,15 @@ def validate_doctor_guidance(
         errors.append(f"{label}: {suffix}")
 
 
+_DEFAULT_VALIDATE_DOCTOR_GUIDANCE = validate_doctor_guidance
+
+
 def local_link_target(markdown: Path, raw_target: str) -> Path | None:
     target = _clean_local_link_path(raw_target)
     if target is None:
         return None
-    ctx = _ACTIVE_VFS_CTX
-    if ctx is not None and not os.path.isabs(target):
+    ctx = _get_active_vfs_ctx()
+    if ctx is not None and not _is_abs_link_target(target):
         md_parent = markdown.parent
         if (
             md_parent.parent == SKILLS_DIR
@@ -3935,7 +4645,7 @@ def local_link_target(markdown: Path, raw_target: str) -> Path | None:
             s_root = ctx.standalone_non_symlink_roots[md_parent.name]
             vfs = ctx.vfs_by_root.get(s_root)
             if vfs is not None and not vfs.has_internal_symlinks:
-                rel_norm = os.path.normpath(target)
+                rel_norm = posixpath.normpath(target.replace("\\", "/"))
                 if rel_norm != ".." and not rel_norm.startswith("../"):
                     return s_root if rel_norm == "." else s_root / rel_norm
     joined_str = os.path.join(os.path.dirname(os.fspath(markdown)), target)
@@ -3964,6 +4674,9 @@ def local_link_target(markdown: Path, raw_target: str) -> Path | None:
         return Path(os.path.realpath(joined_str))
     except OSError:
         return Path(os.path.abspath(joined_str))
+
+
+_DEFAULT_LOCAL_LINK_TARGET = local_link_target
 
 
 def _link_stays_in_plugin_skills(
@@ -4001,10 +4714,11 @@ def _try_resolve_plugin_peer_link(
     clean_target: str,
 ) -> tuple[Path, str, str, bool] | None:
     """Fast-resolve clean ../<peer>/<rel> links inside plugin-only skills with 0 lstat syscalls."""
-    if os.path.isabs(clean_target) or not _has_only_leading_parent_refs(clean_target):
+    clean_posix = clean_target.replace("\\", "/") if "\\" in clean_target else clean_target
+    if _is_abs_link_target(clean_target) or not _has_only_leading_parent_refs(clean_posix):
         return None
     needed_ups = (rel_dir.count("/") + 2) if rel_dir else 1
-    parts = [p for p in clean_target.split("/") if p and p != "."]
+    parts = [p for p in clean_posix.split("/") if p and p != "."]
     ups = 0
     while ups < len(parts) and parts[ups] == "..":
         ups += 1
@@ -4039,8 +4753,106 @@ def _try_resolve_plugin_peer_link(
     return (peer_root, peer_rel_root, peer_rel, exists)
 
 
+def _scan_vfs_file_cached(
+    data: bytes,
+    *,
+    is_markdown: bool,
+    check_cli_040: bool,
+    predecoded: str | None = None,
+    pre_sha16: bytes | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Scan raw file bytes once and memoize `(is_valid_utf8, error_suffixes, links_tuple)`."""
+    scan_mode = 0 if not is_markdown else (2 if check_cli_040 else 1)
+    sha16 = pre_sha16 if pre_sha16 is not None else hashlib.sha256(data).digest()[:16]
+    cache_key = (len(data), sha16, scan_mode)
+    with _VFS_CACHE_LOCK:
+        cached = _VFS_FILE_SCAN_CACHE.get(cache_key)
+        if cached is not None:
+            _VFS_FILE_SCAN_CACHE.move_to_end(cache_key)
+            is_valid_utf8, err_suffixes, links_tup = cached
+            if is_markdown and not is_valid_utf8:
+                data.decode("utf-8")
+            return (err_suffixes, links_tup)
+
+    decoded: str | None = predecoded
+    if is_markdown and decoded is None:
+        try:
+            decoded = data.decode("utf-8")
+        except UnicodeDecodeError:
+            with _VFS_CACHE_LOCK:
+                _VFS_FILE_SCAN_CACHE[cache_key] = (False, (), ())
+                if len(_VFS_FILE_SCAN_CACHE) > _MAX_VFS_FILE_SCAN_CACHE:
+                    _VFS_FILE_SCAN_CACHE.popitem(last=False)
+            raise
+
+    suffixes: list[str] = []
+    if (
+        AWS_ACCESS_KEY is not _DEFAULT_AWS_KEY_RE
+        or _AWS_BYTES_PRE_RE.search(data) is not None
+    ):
+        if decoded is None:
+            decoded = data.decode("utf-8", errors="ignore")
+        if AWS_ACCESS_KEY.search(decoded):
+            suffixes.append("looks like a live AWS access key")
+
+    if is_markdown or data.isascii():
+        has_api_key = b"--api-key" in data
+    else:
+        if decoded is None:
+            decoded = data.decode("utf-8", errors="ignore")
+        has_api_key = "--api-key" in decoded
+    if has_api_key:
+        suffixes.append(
+            "skill commands must not put project credentials in arguments"
+        )
+
+    if (
+        (is_markdown or data.isascii())
+        and len(_STALE_DOCTOR_PHRASES_LOWER_BYTES) == len(STALE_DOCTOR_PHRASES)
+        and all(
+            phrase == orig
+            for phrase, (orig, _) in zip(
+                STALE_DOCTOR_PHRASES, _STALE_DOCTOR_PHRASES_LOWER
+            )
+        )
+    ):
+        stale_phrases = _find_stale_doctor_phrases_from_bytes(data, decoded)
+    else:
+        if decoded is None:
+            decoded = data.decode("utf-8", errors="ignore")
+        stale_phrases = _find_stale_doctor_phrases_uncached(decoded)
+    for phrase in stale_phrases:
+        suffixes.append(f"contains stale Doctor guidance {phrase!r}")
+
+    links_out: tuple[str, ...] = ()
+    if is_markdown:
+        assert decoded is not None
+        if (
+            FORBIDDEN_SDK_IDENTIFIERS is not _DEFAULT_FORBIDDEN_SDK_IDENTIFIERS
+            or b"ields" in data
+        ):
+            for ident in _find_forbidden_sdk_identifiers_uncached(decoded):
+                suffixes.append(f"contains non-existent SDK identifier {ident!r}")
+        if check_cli_040 and (
+            b"neatlogs" in data or b"`" in data or (b"BASE" in data and b"$" in data)
+        ):
+            for detail in _find_disallowed_cli_040_commands_uncached(decoded):
+                suffixes.append(
+                    f"references unshipped CLI command or flag {detail!r}"
+                )
+        if b"](" in data or b"]:" in data:
+            links_out = _extract_markdown_links_uncached(decoded)
+
+    err_tup = tuple(suffixes)
+    with _VFS_CACHE_LOCK:
+        _VFS_FILE_SCAN_CACHE[cache_key] = (True, err_tup, links_out)
+        if len(_VFS_FILE_SCAN_CACHE) > _MAX_VFS_FILE_SCAN_CACHE:
+            _VFS_FILE_SCAN_CACHE.popitem(last=False)
+    return (err_tup, links_out)
+
+
 def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
-    ctx = _ACTIVE_VFS_CTX
+    ctx = _get_active_vfs_ctx()
     use_ctx_entry = (
         ctx is not None
         and skill_dir.parent == PLUGIN_SKILLS_DIR
@@ -4058,7 +4870,8 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
         if vfs is None:
             return None
         if vfs.frontmatter_error is not None:
-            errors.append(f"{(skill_dir / 'SKILL.md').relative_to(ROOT)}: {vfs.frontmatter_error}")
+            rel_err_lbl = (skill_dir / "SKILL.md").relative_to(ROOT).as_posix()
+            errors.append(f"{rel_err_lbl}: {vfs.frontmatter_error}")
             return None
         if ctx is not None:
             skill_root = vfs.skill_root
@@ -4076,12 +4889,12 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
             if skill_dir.is_symlink():
                 is_plugin_only = False
             elif (
-                skill_dir.parent == SKILLS_DIR
-                and ROOT == _INIT_ROOT
+                ROOT == _INIT_ROOT
                 and SKILLS_DIR == _INIT_SKILLS_DIR
                 and PLUGIN_SKILLS_DIR == _INIT_PLUGIN_SKILLS_DIR
+                and skill_dir.parent in (SKILLS_DIR, PLUGIN_SKILLS_DIR)
             ):
-                is_plugin_only = False
+                is_plugin_only = skill_dir.parent == PLUGIN_SKILLS_DIR
             elif (
                 skill_dir.parent == SKILLS_DIR
                 and SKILLS_DIR != PLUGIN_SKILLS_DIR
@@ -4100,7 +4913,9 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
     if vfs is None:
         return None
     rel_dir_to_root = skill_dir.relative_to(ROOT)
-    skill_rel_prefix = "" if rel_dir_to_root == Path(".") else str(rel_dir_to_root)
+    skill_rel_prefix = (
+        "" if rel_dir_to_root == Path(".") else rel_dir_to_root.as_posix()
+    )
     label = f"{skill_rel_prefix}/SKILL.md" if skill_rel_prefix else "SKILL.md"
     if vfs.frontmatter_error is not None:
         errors.append(f"{label}: {vfs.frontmatter_error}")
@@ -4113,11 +4928,102 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
             assert skill_root is not None
         return skill_root
 
-    manifest_text = vfs.manifest_text
     metadata = vfs.frontmatter_meta
     assert metadata is not None
-    _validate_single_line_description_text(manifest_text, errors, label)
     name = metadata.get("name", "").strip()
+    is_doc_skill = doctor_language(name) is not None
+    no_internal_symlinks = not vfs.has_internal_symlinks
+
+    can_use_vfs_caches = (
+        "unquote" not in _DELETED_LAZY_ATTRS
+        and validate_skill_size_budgets is _DEFAULT_VALIDATE_SKILL_SIZE_BUDGETS
+        and validate_doctor_guidance is _DEFAULT_VALIDATE_DOCTOR_GUIDANCE
+        and validate_forbidden_markdown_content
+        is _DEFAULT_VALIDATE_FORBIDDEN_MARKDOWN_CONTENT
+        and _strip_fenced_code_blocks is _DEFAULT_STRIP_FENCED_CODE_BLOCKS
+        and doctor_language is _DEFAULT_DOCTOR_LANGUAGE
+        and extract_markdown_links is _DEFAULT_EXTRACT_MARKDOWN_LINKS
+        and find_disallowed_cli_040_commands
+        is _DEFAULT_FIND_DISALLOWED_CLI_040_COMMANDS
+        and local_link_target is _DEFAULT_LOCAL_LINK_TARGET
+    )
+    effective_shared_md_names: frozenset[str] = (
+        ctx.shared_md_names
+        if ctx is not None
+        else (_read_shared_md_names() if is_doc_skill else frozenset())
+    )
+
+    tree_key: tuple[object, ...] | None = None
+    if can_use_vfs_caches and no_internal_symlinks:
+        tree_key = (
+            skill_dir.name,
+            is_plugin_only,
+            effective_shared_md_names,
+            vfs.get_tree_digest(),
+            MAX_COMBINED_BYTES,
+            MAX_NON_DOCTOR_SKILL_BYTES,
+            MAX_NON_DOCTOR_LINES,
+            MAX_DOCTOR_TOTAL_LINES,
+            MAX_DOCTOR_NON_SAFETY_GATE_LINES,
+            REQUIRED_SHARED_FILES,
+            SHARED_CONSUMING_SKILLS,
+            LEGACY_NON_DOCTOR_SKILL_BYTE_CAPS.get(name),
+            LEGACY_NON_DOCTOR_COMBINED_BYTE_CAPS.get(name),
+            PREVIEW_NON_DOCTOR_SKILL_BYTE_CAPS.get(name),
+            PREVIEW_NON_DOCTOR_COMBINED_BYTE_CAPS.get(name),
+        )
+        cached_tree = None
+        with _VFS_CACHE_LOCK:
+            if tree_key in _VFS_SKILL_TREE_CACHE:
+                _VFS_SKILL_TREE_CACHE.move_to_end(tree_key)
+                cached_tree = _VFS_SKILL_TREE_CACHE[tree_key]
+        if cached_tree is not None:
+            ret_name, rel_errors, peer_checks = cached_tree
+            hit_valid = True
+            hit_outside: set[str] = set()
+            if peer_checks:
+                if not (is_plugin_only and use_ctx_entry and ctx is not None):
+                    hit_valid = False
+                else:
+                    s_root_hit = _get_skill_root()
+                    for p_rel_dir, p_is_dot_md, p_clean in peer_checks:
+                        peer_hit = _try_resolve_plugin_peer_link(
+                            ctx, p_rel_dir, p_clean
+                        )
+                        if peer_hit is None:
+                            hit_valid = False
+                            break
+                        p_root, p_rel_root, p_rel, p_exists = peer_hit
+                        if not p_exists:
+                            hit_valid = False
+                            break
+                        if p_is_dot_md and p_root != s_root_hit:
+                            p_out = f"{p_rel_root}/{p_rel}" if p_rel else p_rel_root
+                            hit_outside.add(
+                                p_out.replace("/", os.sep) if os.sep != "/" else p_out
+                            )
+            if hit_valid:
+                if ctx is not None:
+                    ctx.outside_md_links_by_root[_get_skill_root()] = hit_outside
+                for err_rel, err_suf in rel_errors:
+                    p_lbl = (
+                        f"{skill_rel_prefix}/{err_rel}"
+                        if skill_rel_prefix
+                        else err_rel
+                    )
+                    errors.append(f"{p_lbl}: {err_suf}")
+                return ret_name
+
+    base_err_idx = len(errors)
+    tree_cacheable = tree_key is not None
+    recorded_peer_checks: list[tuple[str, bool, str]] = []
+
+    if vfs.manifest_line_counts is not None:
+        if vfs.manifest_desc_err is not None:
+            errors.append(f"{label}: {vfs.manifest_desc_err}")
+    else:
+        _validate_single_line_description_text(vfs.manifest_text, errors, label)
+
     description = metadata.get("description", "").strip()
     if name != skill_dir.name:
         errors.append(
@@ -4130,18 +5036,22 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
     elif len(description) > 1024:
         errors.append(f"{label}: description exceeds 1024 characters")
 
-    manifest_digest_key: tuple[int, bool, bytes] | None = (
-        _bytes_and_text_digest_key(vfs.manifest_bytes, manifest_text)
-        if len(manifest_text) <= _MAX_CACHED_MARKDOWN_CHARS
-        else None
-    )
-    validate_doctor_guidance(
-        name, manifest_text, errors, label, _digest_key=manifest_digest_key
-    )
+    manifest_digest_key: tuple[int, bool, bytes] | None = None
+    if is_doc_skill or not can_use_vfs_caches:
+        m_txt = vfs.manifest_text
+        manifest_digest_key = (
+            (len(m_txt), len(vfs.manifest_bytes) == len(m_txt), vfs.manifest_sha16)
+            if len(m_txt) <= _MAX_CACHED_MARKDOWN_CHARS
+            else None
+        )
+        if is_doc_skill:
+            validate_doctor_guidance(
+                name, m_txt, errors, label, _digest_key=manifest_digest_key
+            )
+
     linked_ref_paths: set[Path] = set()
     linked_ref_rels: set[str] = set()
     outside_md_links: set[str] = set()
-    no_internal_symlinks = not vfs.has_internal_symlinks
     existing_rel_paths = vfs.existing_rel_paths
 
     for rel_posix, is_sym, is_f in vfs.entries:
@@ -4149,6 +5059,7 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
             f"{skill_rel_prefix}/{rel_posix}" if skill_rel_prefix else rel_posix
         )
         if is_sym:
+            tree_cacheable = False
             resolved_sym = _safe_resolve(skill_dir / rel_posix)
             if not resolved_sym.is_relative_to(_get_skill_root()):
                 errors.append(
@@ -4159,55 +5070,72 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
         lower_name = rel_posix.lower()
         is_markdown = lower_name.endswith(".md") or lower_name.endswith(".markdown")
         is_manifest = rel_posix == "SKILL.md"
-        if is_manifest:
-            data = vfs.manifest_bytes
-            decoded = manifest_text
-        else:
-            data = vfs.file_bytes[rel_posix]
-            decoded = (
-                data.decode("utf-8")
-                if is_markdown
-                else data.decode("utf-8", errors="ignore")
-            )
-        if ("AKIA" in decoded or "ASIA" in decoded) and AWS_ACCESS_KEY.search(decoded):
-            errors.append(f"{path_label}: looks like a live AWS access key")
-        if "--api-key" in decoded:
-            errors.append(
-                f"{path_label}: skill commands must not put project credentials in arguments"
-            )
-        file_digest_key: tuple[int, bool, bytes] | None = (
-            manifest_digest_key
-            if is_manifest
-            else (
-                _bytes_and_text_digest_key(data, decoded)
-                if is_markdown and len(decoded) <= _MAX_CACHED_MARKDOWN_CHARS
-                else None
-            )
-        )
-        if file_digest_key is not None:
-            stale_phrases = _find_stale_doctor_phrases_cached.call_with_key(
-                file_digest_key, decoded
-            )  # type: ignore[assignment]
-        else:
-            stale_phrases = _find_stale_doctor_phrases_uncached(decoded)
-        for phrase in stale_phrases:
-            errors.append(
-                f"{path_label}: contains stale Doctor guidance {phrase!r}"
-            )
-        if not is_markdown:
-            continue
+        data = vfs.manifest_bytes if is_manifest else vfs.file_bytes[rel_posix]
 
-        validate_forbidden_markdown_content(
-            decoded,
-            errors,
-            path_label,
-            check_cli_040=not is_plugin_only,
-            _digest_key=file_digest_key,
-        )
-        links = _extract_markdown_links_with_key(decoded, file_digest_key)
-        if not links:
-            continue
-        rel_dir = os.path.dirname(rel_posix)
+        if can_use_vfs_caches:
+            err_suffixes, links_tup = _scan_vfs_file_cached(
+                data,
+                is_markdown=is_markdown,
+                check_cli_040=not is_plugin_only,
+                predecoded=vfs._manifest_text if is_manifest else None,
+                pre_sha16=vfs.manifest_sha16 if is_manifest else None,
+            )
+            for suf in err_suffixes:
+                errors.append(f"{path_label}: {suf}")
+            if not is_markdown or not links_tup:
+                continue
+            links: list[str] | tuple[str, ...] = links_tup
+        else:
+            decoded = (
+                vfs.manifest_text
+                if is_manifest
+                else (
+                    data.decode("utf-8")
+                    if is_markdown
+                    else data.decode("utf-8", errors="ignore")
+                )
+            )
+            if _AWS_BYTES_PRE_RE.search(data) is not None and AWS_ACCESS_KEY.search(
+                decoded
+            ):
+                errors.append(f"{path_label}: looks like a live AWS access key")
+            if "--api-key" in decoded:
+                errors.append(
+                    f"{path_label}: skill commands must not put project credentials in arguments"
+                )
+            file_digest_key: tuple[int, bool, bytes] | None = (
+                manifest_digest_key
+                if is_manifest
+                else (
+                    _bytes_and_text_digest_key(data, decoded)
+                    if is_markdown and len(decoded) <= _MAX_CACHED_MARKDOWN_CHARS
+                    else None
+                )
+            )
+            if file_digest_key is not None:
+                stale_phrases = _find_stale_doctor_phrases_cached.call_with_key(
+                    file_digest_key, decoded
+                )  # type: ignore[assignment]
+            else:
+                stale_phrases = _find_stale_doctor_phrases_uncached(decoded)
+            for phrase in stale_phrases:
+                errors.append(
+                    f"{path_label}: contains stale Doctor guidance {phrase!r}"
+                )
+            if not is_markdown:
+                continue
+            validate_forbidden_markdown_content(
+                decoded,
+                errors,
+                path_label,
+                check_cli_040=not is_plugin_only,
+                _digest_key=file_digest_key,
+            )
+            links = _extract_markdown_links_with_key(decoded, file_digest_key)
+            if not links:
+                continue
+
+        rel_dir = posixpath.dirname(rel_posix)
         is_dot_md = rel_posix.endswith(".md")
         file_path: Path | None = None
         resolved_md_parent: Path | None = None
@@ -4217,14 +5145,15 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
             if clean_target is None:
                 continue
 
-            if no_internal_symlinks and not os.path.isabs(clean_target):
+            if no_internal_symlinks and not _is_abs_link_target(clean_target):
                 joined = f"{rel_dir}/{clean_target}" if rel_dir else clean_target
-                rel_norm = os.path.normpath(joined)
+                rel_norm = posixpath.normpath(joined.replace("\\", "/"))
                 if rel_norm != ".." and not rel_norm.startswith("../"):
                     if rel_norm in existing_rel_paths:
                         if is_manifest and rel_norm.startswith("references/"):
                             linked_ref_rels.add(rel_norm)
                         continue
+                    tree_cacheable = False
                     s_root = _get_skill_root()
                     resolved_intra = (
                         s_root if rel_norm == "." else s_root / rel_norm
@@ -4243,23 +5172,34 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
                     if peer_hit is not None:
                         peer_root, peer_rel_root, peer_rel, peer_exists = peer_hit
                         if is_dot_md and peer_root != s_root:
-                            outside_md_links.add(
+                            p_out = (
                                 f"{peer_rel_root}/{peer_rel}"
                                 if peer_rel
                                 else peer_rel_root
                             )
+                            outside_md_links.add(
+                                p_out.replace("/", os.sep) if os.sep != "/" else p_out
+                            )
                         if not peer_exists:
+                            tree_cacheable = False
                             errors.append(
                                 f"{path_label}: local link {target!r} does not exist"
                             )
-                        elif (
-                            is_manifest
-                            and peer_root == s_root
-                            and peer_rel.startswith("references/")
-                        ):
-                            linked_ref_rels.add(peer_rel)
+                        else:
+                            if (
+                                is_manifest
+                                and peer_root == s_root
+                                and peer_rel.startswith("references/")
+                            ):
+                                tree_cacheable = False
+                                linked_ref_rels.add(peer_rel)
+                            else:
+                                recorded_peer_checks.append(
+                                    (rel_dir, is_dot_md, clean_target)
+                                )
                         continue
 
+            tree_cacheable = False
             s_root = _get_skill_root()
             if file_path is None:
                 file_path = skill_dir / rel_posix
@@ -4303,19 +5243,62 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
     if ctx is not None:
         ctx.outside_md_links_by_root[_get_skill_root()] = outside_md_links
 
-    validate_skill_size_budgets(
-        name,
-        skill_dir,
-        manifest_text,
-        linked_ref_paths,
-        errors,
-        label,
-        is_plugin_only=is_plugin_only,
-        _vfs=vfs,
-        _manifest_bytes_len=len(vfs.manifest_bytes),
-        _shared_md_names=ctx.shared_md_names if ctx is not None else None,
-        _linked_ref_rels=linked_ref_rels,
-    )
+    if can_use_vfs_caches and vfs.manifest_line_counts is not None:
+        validate_skill_size_budgets(
+            name,
+            skill_dir,
+            vfs._manifest_text,
+            linked_ref_paths,
+            errors,
+            label,
+            is_plugin_only=is_plugin_only,
+            _vfs=vfs,
+            _manifest_bytes_len=len(vfs.manifest_bytes),
+            _shared_md_names=effective_shared_md_names,
+            _linked_ref_rels=linked_ref_rels,
+            _line_counts=vfs.manifest_line_counts,
+        )
+    else:
+        validate_skill_size_budgets(
+            name,
+            skill_dir,
+            vfs.manifest_text,
+            linked_ref_paths,
+            errors,
+            label,
+            is_plugin_only=is_plugin_only,
+            _vfs=vfs,
+            _manifest_bytes_len=len(vfs.manifest_bytes),
+            _shared_md_names=ctx.shared_md_names if ctx is not None else None,
+            _linked_ref_rels=linked_ref_rels,
+        )
+
+    if tree_cacheable and tree_key is not None:
+        prefix_strip = f"{skill_rel_prefix}/" if skill_rel_prefix else ""
+        parsed_rel_errs: list[tuple[str, str]] = []
+        parse_ok = True
+        for emitted in errors[base_err_idx:]:
+            if prefix_strip:
+                if not emitted.startswith(prefix_strip):
+                    parse_ok = False
+                    break
+                rem_e = emitted[len(prefix_strip) :]
+            else:
+                rem_e = emitted
+            rel_p, sep_c, err_s = rem_e.partition(": ")
+            if not sep_c or (rel_p != "SKILL.md" and rel_p not in existing_rel_paths):
+                parse_ok = False
+                break
+            parsed_rel_errs.append((rel_p, err_s))
+        if parse_ok:
+            with _VFS_CACHE_LOCK:
+                _VFS_SKILL_TREE_CACHE[tree_key] = (
+                    name,
+                    tuple(parsed_rel_errs),
+                    tuple(recorded_peer_checks),
+                )
+                if len(_VFS_SKILL_TREE_CACHE) > _MAX_VFS_SKILL_TREE_CACHE:
+                    _VFS_SKILL_TREE_CACHE.popitem(last=False)
 
     return name
 
@@ -4560,32 +5543,39 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+_LRU_HELPER_LOCK = threading.RLock()
+
+
 def _lru_contains(cache: OrderedDict, key: object) -> bool:
-    if key not in cache:
-        return False
-    cache.move_to_end(key)
-    return True
+    with _LRU_HELPER_LOCK:
+        if key not in cache:
+            return False
+        cache.move_to_end(key)
+        return True
 
 
 def _lru_record(cache: OrderedDict, key: object, maxsize: int) -> None:
-    cache[key] = None
-    cache.move_to_end(key)
-    while len(cache) > maxsize:
-        cache.popitem(last=False)
+    with _LRU_HELPER_LOCK:
+        cache[key] = None
+        cache.move_to_end(key)
+        while len(cache) > maxsize:
+            cache.popitem(last=False)
 
 
 def _lru_get(cache: OrderedDict, key: object, default: object = _UNCOMPILED) -> object:
-    if key not in cache:
-        return default
-    cache.move_to_end(key)
-    return cache[key]
+    with _LRU_HELPER_LOCK:
+        if key not in cache:
+            return default
+        cache.move_to_end(key)
+        return cache[key]
 
 
 def _lru_put(cache: OrderedDict, key: object, value: object, maxsize: int) -> None:
-    cache[key] = value
-    cache.move_to_end(key)
-    while len(cache) > maxsize:
-        cache.popitem(last=False)
+    with _LRU_HELPER_LOCK:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > maxsize:
+            cache.popitem(last=False)
 
 
 @functools.lru_cache(maxsize=512)
@@ -6317,18 +7307,15 @@ def _compile_fast_draft202012(
 
                     checks.append(_open_props)
             patm = node.get("patternProperties")
-            prxs: tuple[re.Pattern[str], ...] = ()
             if isinstance(patm, dict) and patm:
-                patl, rxl = [], []
+                patl = []
                 for pk, pv in patm.items():
                     rx = _compile_cached_regex(pk)
                     pf = _compile_node(pv, is_root=False)
                     if rx is None or pf is None:
                         return None
-                    rxl.append(rx)
                     if pf is not _always_true:
                         patl.append((rx, pf))
-                prxs = tuple(rxl) if "|".join(patm) else ()
                 if patl:
                     ppt = tuple(patl)
 
@@ -6345,16 +7332,23 @@ def _compile_fast_draft202012(
             if "additionalProperties" in node:
                 ap = node["additionalProperties"]
                 kk = frozenset(pm.keys()) if isinstance(pm, dict) else frozenset()
+                comb_rx: re.Pattern[str] | None = None
+                if isinstance(patm, dict) and patm:
+                    joined_pat = "|".join(patm)
+                    if joined_pat:
+                        comb_rx = _compile_cached_regex(joined_pat)
+                        if comb_rx is None:
+                            return None
                 if ap is False:
-                    if not prxs:
+                    if comb_rx is None:
                         checks.append(lambda x, _kk=kk: (not isinstance(x, dict)) or x.keys() <= _kk)
                     else:
 
-                        def _ap_false_pat(x: object, _kk=kk, _rxs=prxs) -> bool:
+                        def _ap_false_pat(x: object, _kk=kk, _crx=comb_rx) -> bool:
                             if not isinstance(x, dict):
                                 return True
                             for k in x:
-                                if k not in _kk and not any(rx.search(k) for rx in _rxs):
+                                if k not in _kk and not _crx.search(k):
                                     return False
                             return True
 
@@ -6364,7 +7358,7 @@ def _compile_fast_draft202012(
                     if apf is None:
                         return None
                     if apf is not _always_true:
-                        if not prxs:
+                        if comb_rx is None:
 
                             def _ap_schema(x: object, _kk=kk, _fn=apf) -> bool:
                                 if not isinstance(x, dict):
@@ -6377,13 +7371,13 @@ def _compile_fast_draft202012(
                             checks.append(_ap_schema)
                         else:
 
-                            def _ap_schema_pat(x: object, _kk=kk, _rxs=prxs, _fn=apf) -> bool:
+                            def _ap_schema_pat(x: object, _kk=kk, _crx=comb_rx, _fn=apf) -> bool:
                                 if not isinstance(x, dict):
                                     return True
                                 for k, v in x.items():
                                     if (
                                         k not in _kk
-                                        and not any(rx.search(k) for rx in _rxs)
+                                        and not _crx.search(k)
                                         and not _fn(v)
                                     ):
                                         return False
@@ -7432,6 +8426,27 @@ def _strip_x_metadata(node: object) -> object:
     return _strip_x_metadata_inner(node)
 
 
+def _has_multi_pattern_properties(node: object) -> bool:
+    if isinstance(node, dict):
+        patm = node.get("patternProperties")
+        if isinstance(patm, dict) and len(patm) >= 2:
+            return True
+        for k, v in node.items():
+            if k in ("properties", "$defs", "dependentSchemas", "patternProperties") and isinstance(
+                v, dict
+            ):
+                for sv in v.values():
+                    if _has_multi_pattern_properties(sv):
+                        return True
+            elif isinstance(v, (dict, list)) and _has_multi_pattern_properties(v):
+                return True
+    elif isinstance(node, list):
+        for el in node:
+            if _has_multi_pattern_properties(el):
+                return True
+    return False
+
+
 def _validation_schema_digest(
     schema: object, raw_digest: str | None = None
 ) -> str | None:
@@ -7440,9 +8455,10 @@ def _validation_schema_digest(
         if cached is not _UNCOMPILED:
             return cached  # type: ignore[return-value]
     try:
+        stripped = _strip_x_metadata(schema)
         canonical = json.dumps(
-            _strip_x_metadata(schema),
-            sort_keys=True,
+            stripped,
+            sort_keys=not _has_multi_pattern_properties(stripped),
             separators=(",", ":"),
             allow_nan=False,
         ).encode("utf-8")
@@ -8128,7 +9144,7 @@ def plugin_only_skills() -> set[str]:
 
 def links_outside(skill_dir: Path) -> set[str]:
     """Local Markdown links that leave the skill's own folder."""
-    ctx = _ACTIVE_VFS_CTX
+    ctx = _get_active_vfs_ctx()
     skill_root: Path | None = None
     repo_root: Path | None = None
     if ctx is not None:
@@ -8174,8 +9190,7 @@ def links_outside(skill_dir: Path) -> set[str]:
     _scan_dir(os.fspath(skill_dir), "")
     outside: set[str] = set()
     for rel_posix, abs_path in md_files:
-        with open(abs_path, "rb") as fh:
-            raw = fh.read()
+        raw = _read_raw_file_bytes(abs_path)
         if b"](" not in raw and b"]:" not in raw:
             continue
         text = raw.decode("utf-8")
@@ -8187,15 +9202,15 @@ def links_outside(skill_dir: Path) -> set[str]:
         links = _extract_markdown_links_with_key(text, dkey)
         if not links:
             continue
-        rel_dir = os.path.dirname(rel_posix)
+        rel_dir = posixpath.dirname(rel_posix)
         abs_dir_str: str | None = None
         for target in links:
             clean = _clean_local_link_path(target)
             if clean is None:
                 continue
-            if not has_internal_symlinks and not os.path.isabs(clean):
+            if not has_internal_symlinks and not _is_abs_link_target(clean):
                 joined = f"{rel_dir}/{clean}" if rel_dir else clean
-                rel_norm = os.path.normpath(joined)
+                rel_norm = posixpath.normpath(joined.replace("\\", "/"))
                 if rel_norm != ".." and not rel_norm.startswith("../"):
                     continue
             if skill_root is None:
@@ -8212,7 +9227,7 @@ def links_outside(skill_dir: Path) -> set[str]:
 
 def standalone_skills() -> list[str]:
     """Public skill folders, published as standalone ZIPs and listed in the skill menu."""
-    ctx = _ACTIVE_VFS_CTX
+    ctx = _get_active_vfs_ctx()
     if ctx is not None:
         return ctx.get_standalone_skills()
     names: list[str] = []
@@ -8230,7 +9245,7 @@ def standalone_skills() -> list[str]:
 
 
 def validate_standalone_boundaries(errors: list[str]) -> None:
-    ctx = _ACTIVE_VFS_CTX
+    ctx = _get_active_vfs_ctx()
     if ctx is not None:
         for name in ctx.get_standalone_skills():
             skill_root = ctx.standalone_roots_by_name.get(name)
@@ -8255,7 +9270,7 @@ def validate_standalone_boundaries(errors: list[str]) -> None:
 
 def validate_plugin_skills(errors: list[str]) -> None:
     """The plugin holds its own skills plus a link to every public one, and none of its own are public."""
-    ctx = _ACTIVE_VFS_CTX
+    ctx = _get_active_vfs_ctx()
     if ctx is not None:
         public = set(ctx.get_standalone_skills())
         linked = ctx.plugin_symlink_names
@@ -8330,7 +9345,7 @@ def validate_plugin_skills(errors: list[str]) -> None:
 
 
 def validate_version_groups(errors: list[str]) -> None:
-    ctx = _ACTIVE_VFS_CTX
+    ctx = _get_active_vfs_ctx()
     use_ctx_fast = ctx is not None and group_versions is _DEFAULT_GROUP_VERSIONS
     for group in VERSION_GROUPS:
         try:
@@ -8424,7 +9439,6 @@ def validate_preview_plugin(skill_names: set[str], errors: list[str]) -> None:
 
 
 def main() -> int:
-    global _ACTIVE_VFS_CTX
     if sys.argv[1:] == ["--list-standalone"]:
         standalone = standalone_skills()
         if standalone:
@@ -8433,7 +9447,7 @@ def main() -> int:
     errors: list[str] = []
     names: list[str] = []
     ctx = _ValidationPassContext()
-    _ACTIVE_VFS_CTX = ctx
+    _set_active_vfs_ctx(ctx)
     try:
         for skill_dir in ctx.plugin_iter_dirs:
             name = validate_skill(skill_dir, errors)
@@ -8463,7 +9477,7 @@ def main() -> int:
 
         standalone_count = len(standalone_skills())
     finally:
-        _ACTIVE_VFS_CTX = None
+        _set_active_vfs_ctx(None)
 
     print(
         f"Validated {len(names)} skills ({standalone_count} standalone packages), "
@@ -8490,6 +9504,90 @@ _CORE_MODULE = sys.modules[__name__]
 _LIVE_PROXIES: weakref.WeakSet[types.ModuleType] = weakref.WeakSet()
 
 
+_CLI_INDEX_DERIVED_ATTRS: frozenset[str] = frozenset(
+    {
+        "SHIPPED_CLI_040_GROUPS",
+        "SHIPPED_CLI_040_PREFIXES",
+        "_NON_LEAF_CLI_PREFIXES",
+        "_MAX_GROUP_DEPTH",
+    }
+)
+_DOCTOR_DERIVED_ATTRS: frozenset[str] = frozenset(
+    {
+        "_STALE_DOCTOR_PHRASES_LOWER",
+        "_INTERNAL_DOCTOR_TERMS_LOWER",
+        "_STALE_DOCTOR_PHRASES_LOWER_BYTES",
+        "_INTERNAL_DOCTOR_TERMS_LOWER_BYTES",
+    }
+)
+
+
+def _sync_derived_policy_tables_and_caches(name: str) -> None:
+    if (
+        name in _PROXY_OWN_DUNDERS
+        or name in _CLI_INDEX_DERIVED_ATTRS
+        or name in _DOCTOR_DERIVED_ATTRS
+        or name == "_ACTIVE_VFS_CTX"
+    ):
+        return
+    if name == "SHIPPED_CLI_040_COMMANDS":
+        groups, prefixes, non_leaf, max_depth = _build_cli_040_indices(
+            frozenset(SHIPPED_CLI_040_COMMANDS)
+        )
+        for d_name, d_val in (
+            ("SHIPPED_CLI_040_GROUPS", groups),
+            ("SHIPPED_CLI_040_PREFIXES", prefixes),
+            ("_NON_LEAF_CLI_PREFIXES", non_leaf),
+            ("_MAX_GROUP_DEPTH", max_depth),
+        ):
+            object.__setattr__(_CORE_MODULE, d_name, d_val)
+            for proxy in list(_LIVE_PROXIES):
+                proxy.__dict__[d_name] = d_val
+    elif name == "STALE_DOCTOR_PHRASES":
+        stale_low = tuple((p, p.lower()) for p in STALE_DOCTOR_PHRASES)
+        stale_bytes: tuple[tuple[str, bytes], ...] = (
+            tuple((p, pl.encode("ascii")) for p, pl in stale_low)
+            if all(pl.isascii() for _, pl in stale_low)
+            else ()
+        )
+        for d_name, d_val in (
+            ("_STALE_DOCTOR_PHRASES_LOWER", stale_low),
+            ("_STALE_DOCTOR_PHRASES_LOWER_BYTES", stale_bytes),
+        ):
+            object.__setattr__(_CORE_MODULE, d_name, d_val)
+            for proxy in list(_LIVE_PROXIES):
+                proxy.__dict__[d_name] = d_val
+    elif name == "INTERNAL_DOCTOR_TERMS":
+        terms_low = tuple((t, t.lower()) for t in INTERNAL_DOCTOR_TERMS)
+        terms_bytes: tuple[tuple[str, bytes], ...] = (
+            tuple((t, tl.encode("ascii")) for t, tl in terms_low)
+            if all(tl.isascii() for _, tl in terms_low)
+            else ()
+        )
+        for d_name, d_val in (
+            ("_INTERNAL_DOCTOR_TERMS_LOWER", terms_low),
+            ("_INTERNAL_DOCTOR_TERMS_LOWER_BYTES", terms_bytes),
+        ):
+            object.__setattr__(_CORE_MODULE, d_name, d_val)
+            for proxy in list(_LIVE_PROXIES):
+                proxy.__dict__[d_name] = d_val
+
+    with _VFS_CACHE_LOCK:
+        _VFS_SKILL_TREE_CACHE.clear()
+        _VFS_FILE_SCAN_CACHE.clear()
+        _MANIFEST_PARSE_CACHE.clear()
+    with _CLI_MEMO_LOCK:
+        _CLI_LINE_MEMO.clear()
+        _CLI_BODY_MEMO.clear()
+        _CLI_SPAN_MEMO.clear()
+    _markdown_links.cache_clear()
+    _find_disallowed_cli_040_commands_cached.cache_clear()
+    _find_stale_doctor_phrases_cached.cache_clear()
+    _find_forbidden_sdk_identifiers_cached.cache_clear()
+    _public_doctor_boundary_errors_cached.cache_clear()
+    _doctor_guidance_errors_cached.cache_clear()
+
+
 class _CoreSyncModule(types.ModuleType):
     """Synchronizes direct attribute mutations on _validate_skills_core to all live proxies."""
 
@@ -8499,6 +9597,7 @@ class _CoreSyncModule(types.ModuleType):
         if name not in _PROXY_OWN_DUNDERS:
             for proxy in list(_LIVE_PROXIES):
                 proxy.__dict__[name] = value
+        _sync_derived_policy_tables_and_caches(name)
 
     def __delattr__(self, name: str) -> None:
         in_dict = name in self.__dict__
@@ -8513,6 +9612,7 @@ class _CoreSyncModule(types.ModuleType):
         if name not in _PROXY_OWN_DUNDERS:
             for proxy in list(_LIVE_PROXIES):
                 proxy.__dict__.pop(name, None)
+        _sync_derived_policy_tables_and_caches(name)
 
     def __dir__(self) -> list[str]:
         return sorted(

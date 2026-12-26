@@ -1837,3 +1837,103 @@ def test_versions_noop_zero_write_surgical_parity_and_enospc_two_phase_rollback(
         assert versions.main(["--check"]) == 0
         assert versions.main(["--group", "skills", "--check"]) == 0
 
+    # 6. Adversarial multi-section, >64 KiB inline-tail, `{}` empty-dict, non-dict, and corrupt JSON guards:
+    # trailing top-level sections (`categories`, `metadata`) must NEVER be mutated by `plugins/*/version`
+    # splicing, `{}` items must receive `"version"`, non-dict items must raise `TypeError`, and corrupt JSON
+    # past 16 KiB must raise `json.JSONDecodeError`.
+    adv_dir = tmp_path / "adv_versions"
+    adv_dir.mkdir(parents=True)
+    multi_sec_doc = {
+        "plugins": [
+            {"name": f"p{i}", "pad": "x" * 200, "version": "1.0.0"}
+            for i in range(90)
+        ],
+        "categories": [{"name": "c1", "version": "1.0.0"}],
+    }
+    multi_sec_path = adv_dir / "multi.json"
+    multi_sec_path.write_text(
+        json.dumps(multi_sec_doc, indent=2) + "\n", encoding="utf-8"
+    )
+
+    empty_item_doc = {
+        "plugins": [
+            {"name": f"p{i}", "pad": "x" * 200, "version": "1.0.0"}
+            for i in range(90)
+        ]
+        + [{}]
+    }
+    empty_item_path = adv_dir / "empty_item.json"
+    empty_item_path.write_text(
+        json.dumps(empty_item_doc, indent=2) + "\n", encoding="utf-8"
+    )
+
+    inline_tail_bytes = (
+        '{\n  "plugins": [\n    {\n      "name": "p1",\n      "pad": "'
+        + ("a" * 70_000)
+        + '",\n      "version": "1.0.0"\n    },\n    {"name": "p2", "version": "1.0.0"}\n  ],\n'
+        '  "metadata": {\n    "schema": {\n      "version": "1.0.0"\n    }\n  }\n}\n'
+    ).encode("utf-8")
+    inline_tail_path = adv_dir / "inline_tail.json"
+    inline_tail_path.write_bytes(inline_tail_bytes)
+
+    with pytest.MonkeyPatch.context() as mp_adv:
+        mp_adv.setitem(
+            versions.VERSION_GROUPS,
+            "adv_multi",
+            {
+                "multi.json": ("plugins", "*", "version"),
+                "empty_item.json": ("plugins", "*", "version"),
+                "inline_tail.json": ("plugins", "*", "version"),
+            },
+        )
+        versions.set_group_version(adv_dir, "adv_multi", "2.0.0")
+
+        parsed_multi = json.loads(multi_sec_path.read_text(encoding="utf-8"))
+        assert all(p["version"] == "2.0.0" for p in parsed_multi["plugins"])
+        assert parsed_multi["categories"][0]["version"] == "1.0.0"
+
+        parsed_empty = json.loads(empty_item_path.read_text(encoding="utf-8"))
+        assert all(p["version"] == "2.0.0" for p in parsed_empty["plugins"])
+
+        parsed_inline = json.loads(inline_tail_path.read_text(encoding="utf-8"))
+        assert [p["version"] for p in parsed_inline["plugins"]] == ["2.0.0", "2.0.0"]
+        assert parsed_inline["metadata"]["schema"]["version"] == "1.0.0"
+
+        # Non-dict item raises TypeError even >16 KiB
+        bad_item_path = adv_dir / "bad_item.json"
+        bad_item_path.write_text(
+            json.dumps(
+                {
+                    "plugins": [
+                        {"name": f"p{i}", "pad": "x" * 200, "version": "1.0.0"}
+                        for i in range(90)
+                    ]
+                    + [123]
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        mp_adv.setitem(
+            versions.VERSION_GROUPS,
+            "adv_bad_item",
+            {"bad_item.json": ("plugins", "*", "version")},
+        )
+        with pytest.raises(TypeError):
+            versions.set_group_version(adv_dir, "adv_bad_item", "2.0.0")
+
+        # Corrupt trailing JSON >16 KiB raises JSONDecodeError
+        corrupt_path = adv_dir / "corrupt.json"
+        corrupt_path.write_bytes(
+            multi_sec_path.read_bytes()[:-10] + b"CORRUPT\n}\n"
+        )
+        mp_adv.setitem(
+            versions.VERSION_GROUPS,
+            "adv_corrupt",
+            {"corrupt.json": ("plugins", "*", "version")},
+        )
+        with pytest.raises(json.JSONDecodeError):
+            versions.set_group_version(adv_dir, "adv_corrupt", "3.0.0")
+
+

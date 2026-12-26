@@ -1963,3 +1963,55 @@ def test_localizer_multithreaded_stress_zero_retention_and_mid_iteration_mutatio
     assert thread_failures == []
     gc.collect()
     assert len(tracked_refs) == 32 and all(r() is None for r in tracked_refs)
+
+
+def test_multi_pattern_properties_combined_additional_properties_parity() -> None:
+    import re
+
+    # 1. Inline flag bleed `(?i)` across joined `patternProperties` in `find_additional_properties`.
+    s_flag = {
+        "type": "object",
+        "patternProperties": {
+            "(?i)^foo": {"type": "string"},
+            "^bar": {"type": "string"},
+        },
+        "additionalProperties": False,
+    }
+    fv_flag = VALIDATOR._get_fast_validator(s_flag)
+    sv_flag = Draft202012Validator(s_flag)
+    for sample in ({"BAR": 123}, {"BAR": "ok"}, {"FOO": "ok"}, {"FOO": 99}, {"baz": "no"}):
+        _assert_full_validator_parity(fv_flag, sv_flag, sample)
+
+    # 2. Group backreference shift `\1` across joined `patternProperties`.
+    s_backref = {
+        "type": "object",
+        "patternProperties": {
+            r"^(a)\1$": {"type": "string"},
+            r"^(b)\1$": {"type": "string"},
+        },
+        "additionalProperties": False,
+    }
+    fv_br = VALIDATOR._get_fast_validator(s_backref)
+    sv_br = Draft202012Validator(s_backref)
+    for sample in ({"aa": "ok"}, {"bb": "ok"}, {"aa": 1}, {"cc": "no"}):
+        _assert_full_validator_parity(fv_br, sv_br, sample)
+
+    # 3. Mid-expression global flag `{"^bar": ..., "(?i)^foo": ...}` raises `re.error` identically to stock.
+    s_mid_flag = {
+        "type": "object",
+        "patternProperties": {
+            "^bar": {"type": "string"},
+            "(?i)^foo": {"type": "string"},
+        },
+        "additionalProperties": False,
+    }
+    fv_mid = VALIDATOR._get_fast_validator(s_mid_flag)
+    sv_mid = Draft202012Validator(s_mid_flag)
+    for sample in ({"bar": "ok"}, {"other": 1}):
+        with pytest.raises(re.error):
+            sv_mid.is_valid(sample)
+        with pytest.raises(re.error):
+            fv_mid.is_valid(sample)
+        with pytest.raises(re.error):
+            list(fv_mid.iter_errors(sample))
+

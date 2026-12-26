@@ -17,7 +17,7 @@ import pytest
 _TESTS_DIR = Path(__file__).resolve().parent
 if str(_TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(_TESTS_DIR))
-from conftest import load_validator  # noqa: E402
+from conftest import get_repo_markdown_corpus, load_validator  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1629,10 +1629,9 @@ def test_grade_output_hygiene_r1_inline_backtick_code_spans_and_no_ref_fence_ski
 
 
 def test_utf8_simd_word_punct_counter_exact_parity_across_all_repo_md_and_edge_cases() -> None:
-    md_files = sorted(ROOT.rglob("*.md"))
-    assert len(md_files) >= 305
-    for md_path in md_files:
-        text = md_path.read_text(encoding="utf-8")
+    corpus = get_repo_markdown_corpus()
+    assert len(corpus) >= 305
+    for md_path, text in corpus:
         utf8 = text.encode("utf-8")
         expected_tokens = WORD_PUNCT_RE.subn("", text)[1]
         assert _count_word_punct_from_utf8(utf8, text.isascii()) == expected_tokens, md_path
