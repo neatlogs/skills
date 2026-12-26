@@ -1,28 +1,22 @@
 from __future__ import annotations
 
 import ast
-import importlib.util
 import json
 import re
+import sys
 from pathlib import Path
+
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from conftest import load_validator  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS_DIR = ROOT / "skills"
 PLUGIN_SKILLS_DIR = ROOT / "plugins" / "neatlogs" / "skills"
 
-
-def _load_validator():
-    spec = importlib.util.spec_from_file_location(
-        "validate_skills_usability_guards", ROOT / "scripts" / "validate-skills.py"
-    )
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-VALIDATOR = _load_validator()
+VALIDATOR = load_validator()
 ALLOWED_PLUGIN_CLI_FLAGS: set[str] = set(VALIDATOR.SHIPPED_CLI_040_FLAGS)
 RECONCILED_PLUGIN_SKILLS: tuple[str, ...] = (
     "alerts",

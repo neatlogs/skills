@@ -2,14 +2,22 @@ from __future__ import annotations
 
 import functools
 import hashlib
-import importlib.util
 import json
 import math
+import os
 import re
+import stat
+import sys
 from collections import Counter
 from pathlib import Path
+from urllib.parse import unquote
 
 import pytest
+
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from conftest import load_validator  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,13 +38,8 @@ EXPECTED_MANIFEST_V2_SCENARIO_SET_SHA256 = (
     "0185ffcfe865bd09b575f9dc0bb4e8306f8c11fcec79ab6b3da89ab1052bd867"
 )
 
-# Load canonical validator patterns so graders stay synchronized with PR gates.
-_VALIDATOR_SPEC = importlib.util.spec_from_file_location(
-    "validate_skills_for_graders", ROOT / "scripts" / "validate-skills.py"
-)
-assert _VALIDATOR_SPEC and _VALIDATOR_SPEC.loader
-VALIDATOR = importlib.util.module_from_spec(_VALIDATOR_SPEC)
-_VALIDATOR_SPEC.loader.exec_module(VALIDATOR)
+# Share canonical validator patterns via sys.modules["validate_skills"].
+VALIDATOR = load_validator()
 
 # Offline deterministic token-budget limits.
 MAX_SHARED_TOKENS = 1200
@@ -57,10 +60,26 @@ RAW_PROMPT_SESSION_NAME_RE = re.compile(
     r""")""",
     re.IGNORECASE,
 )
+# Assignment-only branch of RAW_PROMPT_SESSION_NAME_RE, run on candidate lines
+# once the literal pre-guard proves the prompt.slice/substring/substr branch cannot match.
+_RAW_PROMPT_SESSION_ASSIGN_RE = re.compile(
+    r"""(?:["']neatlogs\.session\.name["']\s*[,:=]\s*|session_name\s*=\s*|sessionName\s*[:=]\s*)"""
+    r"""(?:"""
+    r"""(?:(?:req|request|event|msg|message|input|turn|payload)\.)?"""
+    r"""(?:raw_?)?(?:user_?)?(?:prompt|message|query|input)\b"""
+    r"""|f["'][^"'\n]*\{[^}\n]*(?:prompt|user_?message|raw_?input|user_?query)[^}\n]*\}"""
+    r""")""",
+    re.IGNORECASE,
+)
+_SESSION_ASSIGN_NEEDLES = ("on.name", "on_name", "onname")
 NLI_KEY_IN_CLI_RE = re.compile(
     r"""(?:(?:export[ \t]+)?["']?NEATLOGS_TOKEN["']?\s*[:=]\s*["']?nli_[A-Za-z0-9_-]+|"""
     r"""(?:\bneatlogs(?:-cli)?\b|"\$\{BASE\[@\]\}"|\$\{BASE\[@\]\}|\$BASE)[^\n]*\bnli_[A-Za-z0-9_-]+)""",
 )
+_NLI_TOKEN_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+)
+_FOLDED_BACKSLASH_NEWLINE_RE = re.compile(r"\\\r?\n[ \t]*")
 ROOT_TRACE_WORKFLOW_PAIR_RE = re.compile(
     r"""(?:neatlogs\.trace|trace\s*\(\s*\{?\s*(?:name\s*:\s*)?|StartSpan\s*\(\s*[^,\n]+,\s*)"""
     r"""(["'])([^"'\n]{2,80})\1[\s\S]{0,240}?"""
@@ -76,6 +95,7 @@ ESCAPING_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]*\.\./[^)]*)\)")
 ESCAPING_REF_LINK_RE = re.compile(
     r"(?m)^[ \t]{0,3}\[(?!\^)[^\]]+\]:[ \t]*<?([^\s>]*\.\./[^\s>]*)>?"
 )
+_INLINE_BACKTICK_REF_RE = re.compile(r"`(references/[A-Za-z0-9._/-]+\.md)`")
 
 ALL_HYGIENE_RULES = frozenset(
     {
@@ -118,6 +138,25 @@ def estimate_tokens(text: str) -> int:
     return max(by_bytes, by_word_punct)
 
 
+@functools.lru_cache(maxsize=512)
+def _token_stats_for_text(text: str) -> tuple[int, int]:
+    return len(text.encode("utf-8")), len(WORD_PUNCT_RE.findall(text))
+
+
+def _tokens_from_stats(stats: tuple[int, int]) -> int:
+    return max(math.ceil(stats[0] / 3.8), stats[1])
+
+
+def _combined_tokens_with_newline(
+    stats_a: tuple[int, int], stats_b: tuple[int, int]
+) -> int:
+    """Exact token estimate for `a + "\\n" + b` without allocating or re-scanning."""
+    return max(
+        math.ceil((stats_a[0] + 1 + stats_b[0]) / 3.8),
+        stats_a[1] + stats_b[1],
+    )
+
+
 def _has_multiline_yaml_description(text: str) -> bool:
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
@@ -141,6 +180,86 @@ def _has_multiline_yaml_description(text: str) -> bool:
     return False
 
 
+def _search_raw_prompt_session_name(text: str) -> re.Match[str] | None:
+    """Exact literal pre-guard in front of RAW_PROMPT_SESSION_NAME_RE.
+
+    Substrings avoid 'i' so lower/casefold matches Python re.IGNORECASE across
+    all 1,114,112 Unicode codepoints (including U+017F long-s via casefold).
+    """
+    cf = text.lower() if "\u017f" not in text else text.casefold()
+    if ("prompt." in cf or "prompt?." in cf) and (
+        "prompt.sl" in cf
+        or "prompt.substr" in cf
+        or "prompt?.sl" in cf
+        or "prompt?.substr" in cf
+    ):
+        return RAW_PROMPT_SESSION_NAME_RE.search(text)
+    if "sess" not in cf:
+        return None
+
+    n = len(text)
+    best_match: re.Match[str] | None = None
+    for needle in _SESSION_ASSIGN_NEEDLES:
+        start = 0
+        nlen = len(needle)
+        while True:
+            pos = cf.find(needle, start)
+            if pos == -1:
+                break
+            start = pos + nlen
+            idx = start
+            if idx < n and text[idx] in ('"', "'"):
+                idx += 1
+            while idx < n and text[idx].isspace():
+                idx += 1
+            if idx >= n or text[idx] not in (",", ":", "="):
+                continue
+            idx += 1
+            while idx < n and text[idx].isspace():
+                idx += 1
+            if idx >= n:
+                continue
+            nl = cf.find("\n", idx)
+            end = n if nl == -1 else nl
+            rhs = cf[idx:end]
+            if (
+                "prompt" in rhs
+                or "message" in rhs
+                or "query" in rhs
+                or "input" in rhs
+            ):
+                m = _RAW_PROMPT_SESSION_ASSIGN_RE.search(
+                    text, max(0, pos - 16), min(n, end + 1)
+                )
+                if m is not None and (
+                    best_match is None or m.start() < best_match.start()
+                ):
+                    best_match = m
+                    break
+    return best_match
+
+
+def _search_nli_key_in_cli(text: str) -> re.Match[str] | None:
+    """Exact literal pre-guard in front of NLI_KEY_IN_CLI_RE.
+
+    Prose mentions like `` `nli_` `` or `nli_*` lack a token character after
+    `nli_`; folding `\\<newline><indent>` -> `" "` never joins characters into
+    `nli_<token>`, so scanning for `nli_[A-Za-z0-9_-]` is 100% exact.
+    """
+    start = 0
+    n = len(text)
+    while True:
+        pos = text.find("nli_", start)
+        if pos == -1:
+            return None
+        after = pos + 4
+        if after < n and text[after] in _NLI_TOKEN_CHARS:
+            break
+        start = after
+    folded = _FOLDED_BACKSLASH_NEWLINE_RE.sub(" ", text) if "\\" in text else text
+    return NLI_KEY_IN_CLI_RE.search(folded)
+
+
 def grade_output_hygiene(
     text: str,
     *,
@@ -149,10 +268,9 @@ def grade_output_hygiene(
 ) -> list[tuple[str, str]]:
     """Return list of (rule_id, detail) violations found in text."""
     violations: list[tuple[str, str]] = []
-    folded = re.sub(r"\\\r?\n[ \t]*", " ", text)
 
     if "raw_prompt_session_title" not in disabled_rules:
-        m = RAW_PROMPT_SESSION_NAME_RE.search(text)
+        m = _search_raw_prompt_session_name(text)
         if m:
             violations.append(("raw_prompt_session_title", m.group(0)))
 
@@ -166,14 +284,15 @@ def grade_output_hygiene(
             violations.append(("cli_api_key_flag", "--api-key"))
 
     if "nli_ingest_key_in_cli" not in disabled_rules:
-        m = NLI_KEY_IN_CLI_RE.search(folded)
+        m = _search_nli_key_in_cli(text)
         if m:
             violations.append(("nli_ingest_key_in_cli", m.group(0)))
 
     if "root_equals_workflow" not in disabled_rules:
-        m = ROOT_TRACE_WORKFLOW_PAIR_RE.search(text)
-        if m:
-            violations.append(("root_equals_workflow", m.group(2)))
+        if "neatlogs.workflow.name" in text:
+            m = ROOT_TRACE_WORKFLOW_PAIR_RE.search(text)
+            if m:
+                violations.append(("root_equals_workflow", m.group(2)))
 
     if "fixed_generic_root_title" not in disabled_rules:
         m = FIXED_GENERIC_ROOT_RE.search(text)
@@ -181,13 +300,14 @@ def grade_output_hygiene(
             violations.append(("fixed_generic_root_title", m.group(0)))
 
     if "escaping_markdown_link" not in disabled_rules:
-        outside_fences = VALIDATOR._strip_fenced_code_blocks(text)
-        for target in (
-            *ESCAPING_LINK_RE.findall(text),
-            *ESCAPING_REF_LINK_RE.findall(outside_fences),
-        ):
-            if not target.strip().startswith(("http://", "https://")):
-                violations.append(("escaping_markdown_link", target))
+        if "../" in text:
+            outside_fences = VALIDATOR._strip_fenced_code_blocks(text)
+            for target in (
+                *ESCAPING_LINK_RE.findall(text),
+                *ESCAPING_REF_LINK_RE.findall(outside_fences),
+            ):
+                if not target.strip().startswith(("http://", "https://")):
+                    violations.append(("escaping_markdown_link", target))
 
     if is_skill_manifest and "multiline_yaml_description" not in disabled_rules:
         if _has_multiline_yaml_description(text):
@@ -211,45 +331,241 @@ def _scenario_file_violations(
     return tuple(grade_output_hygiene(text, is_skill_manifest=is_skill_manifest))
 
 
-def grade_skill_for_scenario(skills_dir: Path, scenario: dict) -> list[str]:
-    """Uniform, split-agnostic programmatic grader for any dev or test scenario."""
-    errors: list[str] = []
-    skill_name = scenario["target_skill"]
-    skill_dir = skills_dir / skill_name
-    manifest_path = skill_dir / "SKILL.md"
-    if not manifest_path.is_file():
-        return [f"{scenario['id']}: missing target skill {skill_name}"]
+@functools.lru_cache(maxsize=512)
+def _resolve_dir_cached(dir_path: str, mtime_ns: int, ino: int) -> str:
+    return os.path.realpath(dir_path)
 
-    manifest_text = manifest_path.read_text(encoding="utf-8")
-    for rule, detail in _scenario_file_violations(manifest_text, True):
-        errors.append(f"{scenario['id']}: {skill_name}/SKILL.md failed {rule}: {detail}")
 
-    linked_rel_paths = set()
-    skill_root = skill_dir.resolve()
+@functools.lru_cache(maxsize=512)
+def _read_text_cached(resolved_path: str, mtime_ns: int, size: int) -> str:
+    with open(resolved_path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+@functools.lru_cache(maxsize=512)
+def _casefold_file_cached(resolved_path: str, mtime_ns: int, size: int) -> str:
+    return _read_text_cached(resolved_path, mtime_ns, size).casefold()
+
+
+@functools.lru_cache(maxsize=512)
+def _violations_for_file_cached(
+    resolved_path: str, mtime_ns: int, size: int, is_skill_manifest: bool
+) -> tuple[tuple[str, str], ...]:
+    return _scenario_file_violations(
+        _read_text_cached(resolved_path, mtime_ns, size), is_skill_manifest
+    )
+
+
+def _scan_regular_non_symlink_files(directory: str, prefix: str = "") -> set[str]:
+    found: set[str] = set()
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.is_file(follow_symlinks=False):
+                    found.add(f"{prefix}{entry.name}" if prefix else entry.name)
+    except OSError:
+        pass
+    return found
+
+
+def _compute_manifest_links(
+    skill_root_str: str, manifest_text: str
+) -> tuple[tuple[str, ...], frozenset[str], bool]:
+    """Compute (escaping_raw_targets, linked_rel_paths, cacheable_in_top_two_dirs)."""
+    skill_root = Path(skill_root_str)
+    manifest_path = skill_root / "SKILL.md"
+    regular_files = _scan_regular_non_symlink_files(skill_root_str)
+    regular_files |= _scan_regular_non_symlink_files(
+        os.path.join(skill_root_str, "references"), "references/"
+    )
+
+    escaping: list[str] = []
+    linked: set[str] = set()
+    cacheable = True
+
     for raw_target in VALIDATOR.extract_markdown_links(manifest_text):
+        stripped = raw_target.strip().strip("<>")
+        if not stripped or stripped.startswith(
+            ("#", "http://", "https://", "mailto:", "app://")
+        ):
+            continue
+        raw_path = stripped.split("#", 1)[0].split("?", 1)[0]
+        clean = unquote(raw_path) if "%" in raw_path else raw_path
+        if not clean:
+            continue
+        rel_candidate = clean[2:] if clean.startswith("./") else clean
+        if rel_candidate in regular_files:
+            linked.add(rel_candidate)
+            continue
+
         resolved = VALIDATOR.local_link_target(manifest_path, raw_target)
         if resolved is None:
             continue
         if not resolved.is_relative_to(skill_root):
-            errors.append(
-                f"{scenario['id']}: {skill_name}/SKILL.md has escaping link {raw_target!r}"
-            )
+            escaping.append(raw_target)
+            cacheable = False
             continue
+        rel_posix = resolved.relative_to(skill_root).as_posix()
+        if "/" in rel_posix and not rel_posix.startswith("references/"):
+            cacheable = False
+        elif rel_posix.count("/") > 1:
+            cacheable = False
         if resolved.is_file():
-            linked_rel_paths.add(resolved.relative_to(skill_root).as_posix())
-    # Pre-existing SDK skills also cite local references via backticked relative paths.
-    for inline_ref in re.findall(r"`(references/[A-Za-z0-9._/-]+\.md)`", manifest_text):
-        candidate = (skill_dir / inline_ref).resolve()
-        if candidate.is_relative_to(skill_root) and candidate.is_file():
-            linked_rel_paths.add(candidate.relative_to(skill_root).as_posix())
+            linked.add(rel_posix)
 
-    corpus_parts = [manifest_text]
+    # Pre-existing SDK skills also cite local references via backticked relative paths.
+    for inline_ref in _INLINE_BACKTICK_REF_RE.findall(manifest_text):
+        if inline_ref in regular_files:
+            linked.add(inline_ref)
+            continue
+        if inline_ref.count("/") > 1:
+            cacheable = False
+        candidate = (skill_root / inline_ref).resolve()
+        if candidate.is_relative_to(skill_root) and candidate.is_file():
+            linked.add(candidate.relative_to(skill_root).as_posix())
+        else:
+            cacheable = False
+
+    return tuple(escaping), frozenset(linked), cacheable
+
+
+@functools.lru_cache(maxsize=512)
+def _manifest_links_cached(
+    skill_root_str: str,
+    manifest_mtime_ns: int,
+    manifest_size: int,
+    skill_dir_mtime_ns: int,
+    refs_dir_mtime_ns: int,
+) -> tuple[tuple[str, ...], frozenset[str], bool]:
+    manifest_text = _read_text_cached(
+        os.path.join(skill_root_str, "SKILL.md"), manifest_mtime_ns, manifest_size
+    )
+    return _compute_manifest_links(skill_root_str, manifest_text)
+
+
+@functools.lru_cache(maxsize=512)
+def _list_refs_md_cached(
+    refs_dir_str: str, refs_mtime_ns: int, refs_ino: int
+) -> tuple[str, ...]:
+    names: list[str] = []
+    try:
+        with os.scandir(refs_dir_str) as entries:
+            for entry in entries:
+                if entry.name.endswith(".md") and (
+                    entry.is_file(follow_symlinks=False)
+                    or (entry.is_symlink() and entry.is_file())
+                ):
+                    names.append(entry.name)
+    except OSError:
+        return ()
+    names.sort()
+    return tuple(names)
+
+
+@functools.lru_cache(maxsize=512)
+def _build_casefolded_corpus_cached(
+    manifest_key: tuple[str, int, int],
+    ref_keys: tuple[tuple[str, int, int], ...],
+) -> str:
+    manifest_cf = _casefold_file_cached(*manifest_key)
+    if not ref_keys:
+        return manifest_cf
+    parts = [manifest_cf]
+    for rk in ref_keys:
+        parts.append(_casefold_file_cached(*rk))
+    return "\n\n".join(parts)
+
+
+@functools.lru_cache(maxsize=512)
+def _casefold_term(term: str) -> str:
+    return term.casefold()
+
+
+def grade_skill_for_scenario(skills_dir: Path, scenario: dict) -> list[str]:
+    """Uniform, split-agnostic programmatic grader for any dev or test scenario."""
+    errors: list[str] = []
+    skill_name = scenario["target_skill"]
+    skills_dir_str = os.fspath(skills_dir)
+    skill_dir_str = os.path.join(skills_dir_str, skill_name)
+    manifest_input_str = os.path.join(skill_dir_str, "SKILL.md")
+    try:
+        manifest_st = os.stat(manifest_input_str)
+    except OSError:
+        return [f"{scenario['id']}: missing target skill {skill_name}"]
+    if not stat.S_ISREG(manifest_st.st_mode):
+        return [f"{scenario['id']}: missing target skill {skill_name}"]
+
+    skills_st = os.stat(skills_dir_str)
+    skills_root_str = _resolve_dir_cached(
+        skills_dir_str, skills_st.st_mtime_ns, skills_st.st_ino
+    )
+    skill_dir_lst = os.lstat(skill_dir_str)
+    if stat.S_ISLNK(skill_dir_lst.st_mode):
+        skill_root_str = os.path.realpath(skill_dir_str)
+        skill_dir_st = os.stat(skill_root_str)
+    else:
+        skill_root_str = os.path.join(skills_root_str, skill_name)
+        skill_dir_st = skill_dir_lst
+
+    manifest_resolved_str = os.path.join(skill_root_str, "SKILL.md")
+    manifest_key = (
+        manifest_resolved_str,
+        manifest_st.st_mtime_ns,
+        manifest_st.st_size,
+    )
+    for rule, detail in _violations_for_file_cached(*manifest_key, True):
+        errors.append(f"{scenario['id']}: {skill_name}/SKILL.md failed {rule}: {detail}")
+
+    refs_dir_str = os.path.join(skill_root_str, "references")
+    try:
+        refs_lst = os.lstat(refs_dir_str)
+    except OSError:
+        refs_lst = None
+
+    if refs_lst is not None and stat.S_ISLNK(refs_lst.st_mode):
+        manifest_text = _read_text_cached(*manifest_key)
+        escaping_targets, linked_rel_paths, _ = _compute_manifest_links(
+            skill_root_str, manifest_text
+        )
+    else:
+        refs_mtime_ns = (
+            refs_lst.st_mtime_ns
+            if refs_lst is not None and stat.S_ISDIR(refs_lst.st_mode)
+            else -1
+        )
+        escaping_targets, linked_rel_paths, cacheable = _manifest_links_cached(
+            skill_root_str,
+            manifest_st.st_mtime_ns,
+            manifest_st.st_size,
+            skill_dir_st.st_mtime_ns,
+            refs_mtime_ns,
+        )
+        if not cacheable:
+            manifest_text = _read_text_cached(*manifest_key)
+            escaping_targets, linked_rel_paths, _ = _compute_manifest_links(
+                skill_root_str, manifest_text
+            )
+
+    for raw_target in escaping_targets:
+        errors.append(
+            f"{scenario['id']}: {skill_name}/SKILL.md has escaping link {raw_target!r}"
+        )
+
+    ref_keys: list[tuple[str, int, int]] = []
     required_refs = scenario.get("required_references", [])
-    refs_dir = skill_dir / "references"
     if required_refs:
+        refs_is_regular_dir = refs_lst is not None and stat.S_ISDIR(refs_lst.st_mode)
+        input_refs_dir_str = os.path.join(skill_dir_str, "references")
         for ref_name in required_refs:
-            ref_path = refs_dir / ref_name
-            if ref_path.is_symlink() or not ref_path.is_file():
+            ref_input_str = os.path.join(input_refs_dir_str, ref_name)
+            try:
+                ref_lst = os.lstat(ref_input_str)
+            except OSError:
+                errors.append(
+                    f"{scenario['id']}: missing regular reference {skill_name}/references/{ref_name}"
+                )
+                continue
+            if stat.S_ISLNK(ref_lst.st_mode) or not stat.S_ISREG(ref_lst.st_mode):
                 errors.append(
                     f"{scenario['id']}: missing regular reference {skill_name}/references/{ref_name}"
                 )
@@ -259,26 +575,49 @@ def grade_skill_for_scenario(skills_dir: Path, scenario: dict) -> list[str]:
                 errors.append(
                     f"{scenario['id']}: {skill_name}/SKILL.md does not link {expected_rel}"
                 )
-            ref_text = ref_path.read_text(encoding="utf-8")
-            for rule, detail in _scenario_file_violations(ref_text, False):
+            resolved_ref_str = (
+                os.path.join(refs_dir_str, ref_name)
+                if refs_is_regular_dir and "/" not in ref_name
+                else os.path.realpath(ref_input_str)
+            )
+            rk = (resolved_ref_str, ref_lst.st_mtime_ns, ref_lst.st_size)
+            for rule, detail in _violations_for_file_cached(*rk, False):
                 errors.append(
                     f"{scenario['id']}: {skill_name}/{expected_rel} failed {rule}: {detail}"
                 )
-            corpus_parts.append(ref_text)
-    elif refs_dir.is_dir():
-        for ref_path in sorted(refs_dir.glob("*.md")):
-            corpus_parts.append(ref_path.read_text(encoding="utf-8"))
+            ref_keys.append(rk)
+    elif refs_lst is not None:
+        if stat.S_ISDIR(refs_lst.st_mode):
+            md_names = _list_refs_md_cached(
+                refs_dir_str, refs_lst.st_mtime_ns, refs_lst.st_ino
+            )
+            for md_name in md_names:
+                rp_str = os.path.join(refs_dir_str, md_name)
+                try:
+                    rp_st = os.stat(rp_str)
+                except OSError:
+                    continue
+                if stat.S_ISREG(rp_st.st_mode):
+                    ref_keys.append((rp_str, rp_st.st_mtime_ns, rp_st.st_size))
+        else:
+            refs_target_dir = Path(skill_dir_str) / "references"
+            if refs_target_dir.is_dir():
+                for ref_path in sorted(refs_target_dir.glob("*.md")):
+                    rp_resolved = os.path.realpath(ref_path)
+                    rp_st = os.stat(rp_resolved)
+                    ref_keys.append(
+                        (rp_resolved, rp_st.st_mtime_ns, rp_st.st_size)
+                    )
 
-    corpus = "\n\n".join(corpus_parts)
-    corpus_lower = corpus.casefold()
+    corpus_lower = _build_casefolded_corpus_cached(manifest_key, tuple(ref_keys))
     for concept in scenario["required_concepts"]:
-        if concept.casefold() not in corpus_lower:
+        if _casefold_term(concept) not in corpus_lower:
             errors.append(
                 f"{scenario['id']}: {skill_name} missing required domain concept {concept!r}"
             )
 
     for forbidden in scenario.get("forbidden_patterns", []):
-        if forbidden.casefold() in corpus_lower:
+        if _casefold_term(forbidden) in corpus_lower:
             errors.append(
                 f"{scenario['id']}: {skill_name} contains forbidden pattern {forbidden!r}"
             )
@@ -364,22 +703,41 @@ def test_frozen_eval_manifest_structure_stratification_and_sha256() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _read_resolved_file_text(resolved_path_str: str) -> str:
+    st = os.stat(resolved_path_str)
+    return _read_text_cached(resolved_path_str, st.st_mtime_ns, st.st_size)
+
+
 def test_offline_token_budgets_across_shared_and_modular_skills() -> None:
-    for shared_file in sorted(SHARED_DIR.glob("*.md")):
-        tokens = estimate_tokens(shared_file.read_text(encoding="utf-8"))
+    shared_root_str = os.path.realpath(SHARED_DIR)
+    with os.scandir(shared_root_str) as shared_it:
+        shared_names = sorted(
+            e.name for e in shared_it if e.name.endswith(".md") and e.is_file()
+        )
+    for shared_name in shared_names:
+        shared_text = _read_resolved_file_text(
+            os.path.join(shared_root_str, shared_name)
+        )
+        tokens = _tokens_from_stats(_token_stats_for_text(shared_text))
         assert tokens <= MAX_SHARED_TOKENS, (
-            f"shared/{shared_file.name}: {tokens} est. tokens exceeds {MAX_SHARED_TOKENS}"
+            f"shared/{shared_name}: {tokens} est. tokens exceeds {MAX_SHARED_TOKENS}"
         )
 
-    skill_dirs = sorted(
-        p for p in SKILLS_DIR.iterdir() if p.is_dir() and (p / "SKILL.md").is_file()
-    )
-    assert len(skill_dirs) == 28
+    skills_root_str = os.path.realpath(SKILLS_DIR)
+    skill_names: list[str] = []
+    with os.scandir(skills_root_str) as skills_it:
+        for entry in skills_it:
+            if entry.is_dir() and os.path.isfile(
+                os.path.join(entry.path, "SKILL.md")
+            ):
+                skill_names.append(entry.name)
+    skill_names.sort()
+    assert len(skill_names) == 28
 
-    for skill_dir in skill_dirs:
-        name = skill_dir.name
-        manifest_path = skill_dir / "SKILL.md"
-        manifest_text = manifest_path.read_text(encoding="utf-8")
+    for name in skill_names:
+        skill_dir_str = os.path.join(skills_root_str, name)
+        manifest_path_str = os.path.join(skill_dir_str, "SKILL.md")
+        manifest_text = _read_resolved_file_text(manifest_path_str)
 
         if VALIDATOR.doctor_language(name) is not None:
             # Doctor-gated skills: check non-Safety-gate SKILL.md + each synced shared ref <= 3,500 tokens.
@@ -389,12 +747,16 @@ def test_offline_token_budgets_across_shared_and_modular_skills() -> None:
                 if sg_match is not None
                 else manifest_text
             )
-            refs_dir = skill_dir / "references"
+            non_sg_stats = _token_stats_for_text(non_sg)
+            refs_dir_str = os.path.join(skill_dir_str, "references")
             for shared_name in VALIDATOR.REQUIRED_SHARED_FILES:
-                ref_path = refs_dir / shared_name
-                if ref_path.is_file():
-                    combined_tokens = estimate_tokens(
-                        non_sg + "\n" + ref_path.read_text(encoding="utf-8")
+                ref_path_str = os.path.join(refs_dir_str, shared_name)
+                if os.path.isfile(ref_path_str):
+                    ref_stats = _token_stats_for_text(
+                        _read_resolved_file_text(ref_path_str)
+                    )
+                    combined_tokens = _combined_tokens_with_newline(
+                        non_sg_stats, ref_stats
                     )
                     assert combined_tokens <= MAX_COMBINED_SKILL_REF_TOKENS, (
                         f"{name} non-SG + {shared_name}: {combined_tokens} est. tokens "
@@ -410,28 +772,70 @@ def test_offline_token_budgets_across_shared_and_modular_skills() -> None:
             )
             continue
 
-        skill_tokens = estimate_tokens(manifest_text)
+        manifest_stats = _token_stats_for_text(manifest_text)
+        skill_tokens = _tokens_from_stats(manifest_stats)
         assert skill_tokens <= MAX_MODULAR_SKILL_TOKENS, (
             f"{name}/SKILL.md: {skill_tokens} est. tokens exceeds {MAX_MODULAR_SKILL_TOKENS}"
         )
 
-        skill_root = skill_dir.resolve()
-        refs_root = (skill_dir / "references").resolve()
+        refs_root_str = os.path.join(skill_dir_str, "references")
+        regular_refs = _scan_regular_non_symlink_files(refs_root_str, "references/")
+        manifest_path_obj: Path | None = None
+        refs_root_obj: Path | None = None
         for raw_target in VALIDATOR.extract_markdown_links(manifest_text):
-            resolved = VALIDATOR.local_link_target(manifest_path, raw_target)
-            if (
-                resolved is None
-                or not resolved.is_file()
-                or not resolved.is_relative_to(refs_root)
+            stripped = raw_target.strip().strip("<>")
+            if not stripped or stripped.startswith(
+                ("#", "http://", "https://", "mailto:", "app://")
             ):
                 continue
-            combined_tokens = estimate_tokens(
-                manifest_text + "\n" + resolved.read_text(encoding="utf-8")
-            )
+            raw_path = stripped.split("#", 1)[0].split("?", 1)[0]
+            clean = unquote(raw_path) if "%" in raw_path else raw_path
+            if not clean:
+                continue
+            rel_candidate = clean[2:] if clean.startswith("./") else clean
+            if rel_candidate in regular_refs:
+                resolved_str = os.path.join(skill_dir_str, rel_candidate)
+                rel_display = rel_candidate
+            else:
+                if manifest_path_obj is None:
+                    manifest_path_obj = Path(manifest_path_str)
+                    refs_root_obj = Path(refs_root_str)
+                assert refs_root_obj is not None
+                resolved = VALIDATOR.local_link_target(manifest_path_obj, raw_target)
+                if (
+                    resolved is None
+                    or not resolved.is_file()
+                    or not resolved.is_relative_to(refs_root_obj)
+                ):
+                    continue
+                resolved_str = str(resolved)
+                rel_display = os.path.relpath(resolved_str, skill_dir_str)
+            ref_stats = _token_stats_for_text(_read_resolved_file_text(resolved_str))
+            combined_tokens = _combined_tokens_with_newline(manifest_stats, ref_stats)
             assert combined_tokens <= MAX_COMBINED_SKILL_REF_TOKENS, (
-                f"{name}: SKILL.md + {resolved.relative_to(skill_root)} = "
+                f"{name}: SKILL.md + {rel_display} = "
                 f"{combined_tokens} est. tokens exceeds {MAX_COMBINED_SKILL_REF_TOKENS}"
             )
+
+
+def test_combined_token_stats_identity_matches_estimate_tokens_exactly() -> None:
+    samples = [
+        ("# Skill — header\n`--json`", "## Ref → table\n| a | b |\n|---|---|\n"),
+        ("trailing_word", "leading_word"),
+        ("---", "---"),
+        ("", "non-empty — UTF-8 🚀"),
+    ]
+    for skill_dir in sorted(SKILLS_DIR.resolve().glob("neatlogs-*"))[:6]:
+        skill_md = skill_dir / "SKILL.md"
+        if skill_md.is_file():
+            a = _read_resolved_file_text(str(skill_md))
+            for ref in sorted((skill_dir / "references").glob("*.md"))[:2]:
+                b = _read_resolved_file_text(str(ref))
+                samples.append((a, b))
+    for a, b in samples:
+        assert _combined_tokens_with_newline(
+            _token_stats_for_text(a), _token_stats_for_text(b)
+        ) == estimate_tokens(a + "\n" + b)
 
 
 # ---------------------------------------------------------------------------
@@ -514,6 +918,33 @@ def test_able_to_fail_mutation_on_real_skill_triggers_scenario_and_token_failure
     errors = grade_skill_for_scenario(mutated_skills, sample_scenario)
     assert any("forbidden_sdk_identifier" in err for err in errors)
     assert any("missing required domain concept" in err for err in errors)
+
+    # Mutating the same SKILL.md and references in-place after caching must re-evaluate immediately.
+    refs_dir = target_dir / "references"
+    refs_dir.mkdir()
+    (refs_dir / "guide.md").write_text("# Clean guide\nAll concepts present.\n", encoding="utf-8")
+    custom_scenario = {
+        "id": "SYNTH-01",
+        "target_skill": skill_name,
+        "required_references": ["guide.md"],
+        "required_concepts": ["All concepts present"],
+        "forbidden_patterns": [],
+    }
+    (target_dir / "SKILL.md").write_text(
+        "---\nname: neatlogs-py\ndescription: Clean skill.\n---\n\n"
+        "# Clean\n\nSee [guide](references/guide.md).\n",
+        encoding="utf-8",
+    )
+    assert grade_skill_for_scenario(mutated_skills, custom_scenario) == []
+
+    # In-place reference mutation must invalidate stat-keyed cache and trigger failure.
+    (refs_dir / "guide.md").write_text(
+        "# Mutated guide\nNEATLOGS_TOKEN=nli_synthetic_leak_01\n",
+        encoding="utf-8",
+    )
+    mutated_errors = grade_skill_for_scenario(mutated_skills, custom_scenario)
+    assert any("nli_ingest_key_in_cli" in err for err in mutated_errors)
+    assert any("missing required domain concept" in err for err in mutated_errors)
 
     # Token estimator must reject an over-budget modular skill.
     oversized = "word " * 1900
@@ -627,3 +1058,6 @@ def test_scenario_file_violations_cache_is_bounded() -> None:
     for idx in range(600):
         assert _scenario_file_violations(f"# Synthetic clean doc {idx}\n", False) == ()
     assert _scenario_file_violations.cache_info().currsize <= 512
+    assert _read_text_cached.cache_info().maxsize == 512
+    assert _manifest_links_cached.cache_info().maxsize == 512
+    assert _build_casefolded_corpus_cached.cache_info().maxsize == 512
