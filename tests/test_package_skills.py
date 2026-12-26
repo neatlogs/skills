@@ -6,6 +6,7 @@ import errno
 import fnmatch
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -120,59 +121,72 @@ def test_real_repo_28_skills_archive_parity_unzip_and_menu_parity(
 
     unzip_bin = shutil.which("unzip")
     zip_bin = shutil.which("zip")
-    infozip_dir = tmp_path / "infozip"
+    if unzip_bin:
+        proc = subprocess.run(
+            [unzip_bin, "-tq", "*.zip"],
+            cwd=str(out_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"unzip -tq failed: {proc.stderr}\n{proc.stdout}"
+        assert (
+            f"{len(standalone_ids)} archives were successfully processed"
+            in proc.stdout
+        ), proc.stdout
+
+    ref_zip_zf: zipfile.ZipFile | None = None
+    ref_names_by_skill: dict[str, set[str]] = {sid: set() for sid in standalone_ids}
     if zip_bin:
-        infozip_dir.mkdir()
+        zip_proc = subprocess.run(
+            [zip_bin, "-0", "-qr", "-", *(f"{sid}/" for sid in standalone_ids)],
+            cwd=str(SKILLS_DIR),
+            capture_output=True,
+            check=True,
+            timeout=30,
+        )
+        ref_zip_zf = zipfile.ZipFile(io.BytesIO(zip_proc.stdout), "r")
+        for name in ref_zip_zf.namelist():
+            if name.endswith("/.DS_Store"):
+                continue
+            top_sid = name.split("/", 1)[0]
+            if top_sid in ref_names_by_skill:
+                ref_names_by_skill[top_sid].add(name)
 
-    for sid in standalone_ids:
-        zpath = out_dir / f"{sid}.zip"
-        assert zpath.is_file()
+    try:
+        for sid in standalone_ids:
+            zpath = out_dir / f"{sid}.zip"
+            assert zpath.is_file()
 
-        if unzip_bin:
-            proc = subprocess.run(
-                [unzip_bin, "-tq", str(zpath)],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30,
-            )
-            assert proc.returncode == 0, f"unzip -tq failed for {sid}: {proc.stderr}"
+            expected_tree = _collect_expected_skill_tree(SKILLS_DIR / sid, sid)
+            with zipfile.ZipFile(zpath, "r") as zf:
+                assert zf.testzip() is None
+                infos = zf.infolist()
+                assert [zi.filename for zi in infos] == list(expected_tree.keys())
+                for zi in infos:
+                    assert zi.date_time == PACKAGER.DEFAULT_ZIP_DATETIME
+                    assert zi.create_system == 3
+                    expected_payload = expected_tree[zi.filename]
+                    if expected_payload is None:
+                        assert zi.filename.endswith("/")
+                        assert (zi.external_attr >> 16) == 0o40755
+                        assert zf.read(zi.filename) == b""
+                    else:
+                        src_mode = os.stat(SKILLS_DIR / zi.filename).st_mode
+                        expected_mode = 0o100755 if (src_mode & 0o111) else 0o100644
+                        assert (zi.external_attr >> 16) == expected_mode
+                        assert zi.compress_type == zipfile.ZIP_DEFLATED
+                        assert zf.read(zi.filename) == expected_payload
 
-        expected_tree = _collect_expected_skill_tree(SKILLS_DIR / sid, sid)
-        with zipfile.ZipFile(zpath, "r") as zf:
-            assert zf.testzip() is None
-            infos = zf.infolist()
-            assert [zi.filename for zi in infos] == list(expected_tree.keys())
-            for zi in infos:
-                assert zi.date_time == PACKAGER.DEFAULT_ZIP_DATETIME
-                assert zi.create_system == 3
-                expected_payload = expected_tree[zi.filename]
-                if expected_payload is None:
-                    assert zi.filename.endswith("/")
-                    assert (zi.external_attr >> 16) == 0o40755
-                    assert zf.read(zi.filename) == b""
-                else:
-                    src_mode = os.stat(SKILLS_DIR / zi.filename).st_mode
-                    expected_mode = 0o100755 if (src_mode & 0o111) else 0o100644
-                    assert (zi.external_attr >> 16) == expected_mode
-                    assert zi.compress_type == zipfile.ZIP_DEFLATED
-                    assert zf.read(zi.filename) == expected_payload
-
-        if zip_bin:
-            ref_zip = infozip_dir / f"{sid}.zip"
-            subprocess.run(
-                [zip_bin, "-qr", str(ref_zip), f"{sid}/"],
-                cwd=str(SKILLS_DIR),
-                check=True,
-                timeout=30,
-            )
-            with zipfile.ZipFile(zpath, "r") as z_new, zipfile.ZipFile(ref_zip, "r") as z_ref:
-                ref_names = {
-                    name for name in z_ref.namelist() if not name.endswith("/.DS_Store")
-                }
-                assert set(z_new.namelist()) == ref_names
-                for member in sorted(ref_names):
-                    assert z_new.read(member) == z_ref.read(member)
+                if ref_zip_zf is not None:
+                    ref_names = ref_names_by_skill[sid]
+                    assert set(zf.namelist()) == ref_names
+                    for member in sorted(ref_names):
+                        assert zf.read(member) == ref_zip_zf.read(member)
+    finally:
+        if ref_zip_zf is not None:
+            ref_zip_zf.close()
 
     # Byte-for-byte skill-menu.json parity against the reference publish-skills contract.
     expected_entries = []
@@ -741,3 +755,65 @@ def test_extract_skill_description_yaml_single_quote_unquoting() -> None:
     # Unquoted scalar beginning and ending with separate single-quoted words keeps both quotes.
     multi_word_md = b"---\nname: s\ndescription: 'foo' and 'bar'\n---\n"
     assert PACKAGER.extract_skill_description(multi_word_md, "s") == "'foo' and 'bar'"
+
+
+def test_native_pkzip_encoder_bit_identical_to_stdlib_zipfile_on_real_and_utf8_trees(
+    tmp_path: Path,
+) -> None:
+    # 1. Synthetic archive with directories, ASCII, empty file, executable 0o755, and UTF-8 non-ASCII filenames.
+    skills_root = tmp_path / "skills"
+    sdir = _write_skill(
+        skills_root,
+        "pkzip-parity",
+        "Native PKZIP parity check.",
+        extra_files={
+            "references/empty.md": b"",
+            "references/ascii-guide.md": b"# ASCII Guide\n" + (b"line\n" * 300),
+            "references/caf\u00e9-\u00fcber-\u65e5\u672c\u8a9e.md": "UTF-8 body \u2014 ok\n".encode(
+                "utf-8"
+            ),
+            "scripts/tool.sh": b"#!/bin/sh\necho parity\n",
+        },
+    )
+    os.chmod(sdir / "scripts" / "tool.sh", 0o755)
+    os.chmod(sdir / "references" / "ascii-guide.md", 0o644)
+
+    custom_dt = (2023, 11, 14, 22, 13, 20)
+    native_bytes, entries, _ = PACKAGER._build_skill_zip_bytes(
+        str(sdir), "pkzip-parity", custom_dt
+    )
+    # Build exact reference bytes via stdlib zipfile.ZipFile
+    raw_entries: list[tuple[str, bytes | None, int]] = []
+    with zipfile.ZipFile(io.BytesIO(native_bytes), "r") as zf:
+        utf8_info = zf.getinfo(
+            "pkzip-parity/references/caf\u00e9-\u00fcber-\u65e5\u672c\u8a9e.md"
+        )
+        assert utf8_info.flag_bits & 0x800
+        ascii_info = zf.getinfo("pkzip-parity/SKILL.md")
+        assert (ascii_info.flag_bits & 0x800) == 0
+        exec_info = zf.getinfo("pkzip-parity/scripts/tool.sh")
+        assert (exec_info.external_attr >> 16) == 0o100755
+        for zi in zf.infolist():
+            payload = None if zi.filename.endswith("/") else zf.read(zi.filename)
+            raw_entries.append((zi.filename, payload, zi.external_attr))
+
+    stdlib_bytes = PACKAGER._encode_pkzip_zip64_fallback(raw_entries, custom_dt)
+    assert hashlib.sha256(native_bytes).hexdigest() == hashlib.sha256(stdlib_bytes).hexdigest()
+    assert native_bytes == stdlib_bytes
+    assert [r[0] for r in raw_entries] == entries
+
+    # 2. Verify all 28 real repo skills produce 100% identical SHA-256 bytes to stdlib zipfile.ZipFile.
+    for sid in VALIDATOR.standalone_skills():
+        real_native, _, _ = PACKAGER._build_skill_zip_bytes(
+            str(SKILLS_DIR / sid), sid, PACKAGER.DEFAULT_ZIP_DATETIME
+        )
+        real_raw: list[tuple[str, bytes | None, int]] = []
+        with zipfile.ZipFile(io.BytesIO(real_native), "r") as zf:
+            for zi in zf.infolist():
+                payload = None if zi.filename.endswith("/") else zf.read(zi.filename)
+                real_raw.append((zi.filename, payload, zi.external_attr))
+        real_stdlib = PACKAGER._encode_pkzip_zip64_fallback(
+            real_raw, PACKAGER.DEFAULT_ZIP_DATETIME
+        )
+        assert hashlib.sha256(real_native).hexdigest() == hashlib.sha256(real_stdlib).hexdigest(), sid
+        assert real_native == real_stdlib, sid

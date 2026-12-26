@@ -504,9 +504,17 @@ def test_sync_shared_references_zero_mtime_churn_and_readonly_directory_behavior
 
 
 def test_cli_fast_paths_skip_argparse_and_preserve_help_and_error_parity(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # 1. build-preview-marketplace CLI parity & lazy argparse/shutil avoidance
+    cli_preview_src, cli_plugin_src, _ = _make_synthetic_marketplace_sources(
+        tmp_path / "cli_src"
+    )
+    monkeypatch.setattr(BUILDER, "PREVIEW", cli_preview_src)
+    monkeypatch.setattr(BUILDER, "PLUGIN", cli_plugin_src)
+
     out_dir = tmp_path / "cli_preview"
     assert BUILDER.main(["--out", str(out_dir)]) == 0
     printed = capsys.readouterr().out.strip()
@@ -531,9 +539,10 @@ def test_cli_fast_paths_skip_argparse_and_preserve_help_and_error_parity(
             sys.executable,
             "-c",
             (
-                "import importlib.util, sys; "
+                "import importlib.util, sys; from pathlib import Path; "
                 f"s = importlib.util.spec_from_file_location('m', {str(ROOT / 'scripts/build-preview-marketplace.py')!r}); "
                 "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+                f"m.PREVIEW = Path({str(cli_preview_src)!r}); m.PLUGIN = Path({str(cli_plugin_src)!r}); "
                 f"m.main(['--out', {str(out_dir)!r}]); "
                 "assert 'argparse' not in sys.modules and 'shutil' not in sys.modules"
             ),
@@ -664,3 +673,211 @@ def test_warm_preview_rebuild_detects_same_size_same_mtime_edits_on_coarse_or_re
     os.utime(skill_md, ns=(recent_ns, recent_ns))
     BUILDER.build(out_dir)
     assert dst_md.read_text(encoding="utf-8") == "# Version C\n"
+
+
+def test_cold_clonefile_bulk_donor_permissions_evals_cycles_and_exdev_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    preview = tmp_path / "preview"
+    for rel in (".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"):
+        p = preview / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('{"plugins":[{"source":"./neatlogs"}]}\n', encoding="utf-8")
+
+    donor_skills = tmp_path / "donor_skills"
+    donor_skills.mkdir()
+    # Extra siblings inside donor_parent that must NOT appear in staged output.
+    (donor_skills / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1")
+    unlinked_dir = donor_skills / "unlinked-extra-skill"
+    unlinked_dir.mkdir()
+    (unlinked_dir / "SKILL.md").write_text("# Unlinked\n", encoding="utf-8")
+
+    plugin = tmp_path / "plugins" / "neatlogs"
+    (plugin / "skills").mkdir(parents=True)
+    (plugin / "plugin.json").write_text('{"name":"neatlogs"}\n', encoding="utf-8")
+
+    # 10 pure symlinked donor skills (>= 8 triggers 1-syscall bulk donor-parent clonefile)
+    # with diverse file modes: 0o755, 0o640, 0o664, 0o644.
+    modes = (0o755, 0o640, 0o664, 0o644)
+    for idx in range(10):
+        sname = f"donor-skill-{idx:02d}"
+        sdir = donor_skills / sname
+        (sdir / "references").mkdir(parents=True)
+        md = sdir / "SKILL.md"
+        md.write_text(f"# {sname}\n", encoding="utf-8")
+        os.chmod(md, 0o644)
+        payload_file = sdir / "references" / "asset.sh"
+        payload_file.write_text(f"#!/bin/sh\necho {idx}\n", encoding="utf-8")
+        os.chmod(payload_file, modes[idx % len(modes)])
+        os.symlink(sdir, plugin / "skills" / sname)
+
+    # Inline pure skill + inline impure skill (contains evals + interior file symlink).
+    inline_pure = plugin / "skills" / "setup"
+    inline_pure.mkdir()
+    (inline_pure / "SKILL.md").write_text("# Setup\n", encoding="utf-8")
+
+    ext_target = tmp_path / "shared-note.md"
+    ext_target.write_text("Shared note\n", encoding="utf-8")
+    os.chmod(ext_target, 0o640)
+
+    inline_impure = plugin / "skills" / "verify"
+    (inline_impure / "evals").mkdir(parents=True)
+    (inline_impure / "evals" / "case.md").write_text("exclude me\n", encoding="utf-8")
+    (inline_impure / "SKILL.md").write_text("# Verify\n", encoding="utf-8")
+    os.symlink(ext_target, inline_impure / "note.md")
+
+    monkeypatch.setattr(BUILDER, "PREVIEW", preview)
+    monkeypatch.setattr(BUILDER, "PLUGIN", plugin)
+
+    # 1. Cold build using native clonefile (on darwin) vs pure stream fallback.
+    clone_calls: list[tuple[str, str]] = []
+    real_clone_syscall = BUILDER._clonefile_syscall
+
+    def recording_clone(src: str, dst: str, flags: int = BUILDER.CLONE_NOFOLLOW) -> None:
+        clone_calls.append((src, dst))
+        real_clone_syscall(src, dst, flags)
+
+    monkeypatch.setattr(BUILDER, "_clonefile_syscall", recording_clone)
+    out_cloned = tmp_path / "out_cloned"
+    BUILDER.build(out_cloned)
+
+    if BUILDER._DARWIN_CLONEFILE is not None:
+        # Donor parent cloned in 1 single bulk call rather than 10 per-skill calls.
+        assert any(
+            os.path.realpath(src) == os.path.realpath(donor_skills)
+            for src, _ in clone_calls
+        ), clone_calls
+
+    monkeypatch.setattr(BUILDER, "_DARWIN_CLONEFILE", None)
+    out_stream = tmp_path / "out_stream"
+    BUILDER.build(out_stream)
+    monkeypatch.undo()
+
+    monkeypatch.setattr(BUILDER, "PREVIEW", preview)
+    monkeypatch.setattr(BUILDER, "PLUGIN", plugin)
+
+    assert _snapshot_tree(out_cloned) == _snapshot_tree(out_stream)
+    assert not (out_cloned / "neatlogs" / "skills" / ".DS_Store").exists()
+    assert not (out_cloned / "neatlogs" / "skills" / "unlinked-extra-skill").exists()
+    assert not (out_cloned / "neatlogs" / "skills" / "verify" / "evals").exists()
+    for idx in range(10):
+        asset = (
+            out_cloned
+            / "neatlogs"
+            / "skills"
+            / f"donor-skill-{idx:02d}"
+            / "references"
+            / "asset.sh"
+        )
+        assert stat.S_IMODE(os.lstat(asset).st_mode) == modes[idx % len(modes)]
+
+    # 2. Direct _is_pure_cloneable_subtree validator checks: evals, symlink, cycle, FIFO.
+    pure_dir = donor_skills / "donor-skill-00"
+    pst = os.lstat(pure_dir)
+    assert (
+        BUILDER._is_pure_cloneable_subtree(
+            str(pure_dir), frozenset({(pst.st_dev, pst.st_ino)}), 0o755
+        )
+        is True
+    )
+    assert (
+        BUILDER._is_pure_cloneable_subtree(str(inline_impure), frozenset(), 0o755)
+        is False
+    )
+    sub_st = os.lstat(pure_dir / "references")
+    with pytest.raises(SystemExit, match="symlink cycle in preview source"):
+        BUILDER._is_pure_cloneable_subtree(
+            str(pure_dir), frozenset({(sub_st.st_dev, sub_st.st_ino)}), 0o755
+        )
+    if hasattr(os, "mkfifo"):
+        fifo_dir = tmp_path / "fifo_pure_check"
+        fifo_dir.mkdir()
+        os.mkfifo(fifo_dir / "bad.fifo")
+        with pytest.raises(
+            SystemExit, match="unsupported non-regular entry in preview source"
+        ):
+            BUILDER._is_pure_cloneable_subtree(str(fifo_dir), frozenset(), 0o755)
+
+    # 3. EXDEV cross-device fallback (including partial destination cleanup) matches byte-for-byte.
+    def simulated_exdev_clone(
+        src: str, dst: str, flags: int = BUILDER.CLONE_NOFOLLOW
+    ) -> None:
+        if os.path.isdir(src):
+            os.mkdir(dst, 0o755)
+            (Path(dst) / "partial.tmp").write_text("partial", encoding="utf-8")
+        else:
+            Path(dst).write_text("partial", encoding="utf-8")
+        raise OSError(errno.EXDEV, "Cross-device link", src, None, dst)
+
+    monkeypatch.setattr(BUILDER, "_clonefile_syscall", simulated_exdev_clone)
+    out_exdev = tmp_path / "out_exdev"
+    BUILDER.build(out_exdev)
+    assert _snapshot_tree(out_exdev) == _snapshot_tree(out_stream)
+
+
+def test_sync_shared_references_size_drift_zero_read_and_missing_clonefile_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    _make_shared_sync_repo(tmp_path)
+    # Sync missing copies from scratch (exercises APFS clonefile fast path on darwin).
+    t0 = time.perf_counter()
+    count, errors = SYNCER.sync_shared_references(tmp_path, check=False)
+    elapsed_create_ms = (time.perf_counter() - t0) * 1000.0
+    assert errors == []
+    assert count == len(SYNCER.REQUIRED_SHARED_FILES) * len(SYNCER.CONSUMING_SKILLS)
+    assert elapsed_create_ms < 200.0
+
+    for skill in SYNCER.CONSUMING_SKILLS:
+        for fname in SYNCER.REQUIRED_SHARED_FILES:
+            dest = tmp_path / "skills" / skill / "references" / fname
+            src = tmp_path / "shared" / fname
+            assert dest.read_bytes() == src.read_bytes()
+            assert stat.S_IMODE(os.lstat(dest).st_mode) == 0o644
+
+    # Introduce size drift on all copies and verify --check rejects via size check with 0 os.open / 0 os.read calls on drifted copies.
+    drifted_paths: set[str] = set()
+    for skill in SYNCER.CONSUMING_SKILLS:
+        for fname in SYNCER.REQUIRED_SHARED_FILES:
+            dest = tmp_path / "skills" / skill / "references" / fname
+            dest.write_bytes(dest.read_bytes() + b"\nextra line\n")
+            drifted_paths.add(os.fspath(dest))
+
+    drifted_fds: set[int] = set()
+    drifted_opens: list[str] = []
+    drifted_reads: list[int] = []
+    real_open = os.open
+    real_read = os.read
+    real_close = os.close
+
+    def tracking_open(path, flags, mode=0o777):
+        fd = real_open(path, flags, mode)
+        p_str = os.fspath(path)
+        if p_str in drifted_paths:
+            drifted_opens.append(p_str)
+            drifted_fds.add(fd)
+        else:
+            drifted_fds.discard(fd)
+        return fd
+
+    def tracking_read(fd: int, n: int) -> bytes:
+        if fd in drifted_fds:
+            drifted_reads.append(fd)
+        return real_read(fd, n)
+
+    def tracking_close(fd: int) -> None:
+        drifted_fds.discard(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(os, "open", tracking_open)
+    monkeypatch.setattr(os, "read", tracking_read)
+    monkeypatch.setattr(os, "close", tracking_close)
+
+    t1 = time.perf_counter()
+    _, drift_errors = SYNCER.sync_shared_references(tmp_path, check=True)
+    elapsed_drift_ms = (time.perf_counter() - t1) * 1000.0
+    assert len(drift_errors) == len(drifted_paths)
+    assert drifted_opens == []
+    assert drifted_reads == []
+    assert elapsed_drift_ms < 200.0

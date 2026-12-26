@@ -12,6 +12,7 @@ Usage:
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import json
 import os
@@ -36,6 +37,9 @@ CONSUMING_SKILLS = (
 )
 MAX_SHARED_BYTES = 4500
 
+_ORIG_OS_WRITE = os.write
+_ORIG_OS_OPEN = os.open
+CLONE_NOFOLLOW = 0x0001
 _HAS_O_NOFOLLOW = hasattr(os, "O_NOFOLLOW")
 _OPEN_REGULAR_READ_FLAGS = (
     os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -46,11 +50,50 @@ _STATE_SYMLINK = 2
 _STATE_DRIFTED = 3
 
 
+def _bind_darwin_clonefile():
+    if sys.platform != "darwin":
+        return None
+    for lib_name in ("libSystem.dylib", "/usr/lib/libSystem.B.dylib"):
+        try:
+            lib = ctypes.CDLL(lib_name, use_errno=True)
+            fn = lib.clonefile
+            fn.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32)
+            fn.restype = ctypes.c_int
+            return fn
+        except Exception:
+            continue
+    return None
+
+
+_DARWIN_CLONEFILE = _bind_darwin_clonefile()
+
+
+def _try_clonefile_missing(src_path: str, dest_path: str) -> bool:
+    if (
+        _DARWIN_CLONEFILE is None
+        or os.write is not _ORIG_OS_WRITE
+        or os.open is not _ORIG_OS_OPEN
+    ):
+        return False
+    rc = _DARWIN_CLONEFILE(
+        os.fsencode(src_path), os.fsencode(dest_path), CLONE_NOFOLLOW
+    )
+    return rc == 0
+
+
 def _entry_is_file_safe(entry: os.DirEntry[str]) -> bool:
     try:
         return entry.is_file()
     except OSError:
         return False
+
+
+def _is_valid_md_filename(name: str) -> bool:
+    if not name.endswith(".md") or len(name) <= 3:
+        return False
+    if name[0] != ".":
+        return True
+    return os.path.splitext(name)[1] == ".md"
 
 
 def discover_shared_files(shared_dir: Path) -> list[Path]:
@@ -62,9 +105,7 @@ def discover_shared_files(shared_dir: Path) -> list[Path]:
         names = sorted(
             entry.name
             for entry in it
-            if entry.name.endswith(".md")
-            and _entry_is_file_safe(entry)
-            and Path(entry.name).suffix == ".md"
+            if _is_valid_md_filename(entry.name) and _entry_is_file_safe(entry)
         )
     return [shared_dir / name for name in names]
 
@@ -134,50 +175,53 @@ _SYMLINK_NOFOLLOW_ERRNOS = frozenset(
 
 def _classify_dest_file(dest_path: str, src_bytes: bytes) -> int:
     src_len = len(src_bytes)
+    try:
+        lst = os.lstat(dest_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return _STATE_MISSING
+    lmode = lst.st_mode
+    if stat.S_ISLNK(lmode):
+        return _STATE_SYMLINK
+    if not stat.S_ISREG(lmode):
+        return _STATE_MISSING
+    if lst.st_size != src_len:
+        return _STATE_DRIFTED
+
     if _HAS_O_NOFOLLOW:
         try:
             fd = os.open(dest_path, _OPEN_REGULAR_READ_FLAGS)
-        except (FileNotFoundError, NotADirectoryError):
-            return _STATE_MISSING
-        except IsADirectoryError:
+        except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
             return _STATE_MISSING
         except OSError as exc:
-            if exc.errno not in _SYMLINK_NOFOLLOW_ERRNOS:
-                raise
-        else:
-            try:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    return _STATE_MISSING
-                buf = os.read(fd, src_len + 1)
-                if len(buf) == src_len and buf == src_bytes:
-                    return _STATE_MATCH
-                if 0 < len(buf) < src_len and src_bytes.startswith(buf):
-                    chunks = [buf]
-                    total = len(buf)
-                    while total <= src_len:
-                        chunk = os.read(fd, (src_len + 1) - total)
-                        if not chunk:
-                            break
-                        chunks.append(chunk)
-                        total += len(chunk)
-                    if total == src_len and b"".join(chunks) == src_bytes:
-                        return _STATE_MATCH
-                return _STATE_DRIFTED
-            except IsADirectoryError:
+            if exc.errno in _SYMLINK_NOFOLLOW_ERRNOS:
+                return _STATE_SYMLINK
+            raise
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
                 return _STATE_MISSING
-            finally:
-                os.close(fd)
+            if fst.st_size != src_len:
+                return _STATE_DRIFTED
+            buf = os.read(fd, src_len + 1)
+            if len(buf) == src_len and buf == src_bytes:
+                return _STATE_MATCH
+            if 0 < len(buf) < src_len and src_bytes.startswith(buf):
+                chunks = [buf]
+                total = len(buf)
+                while total <= src_len:
+                    chunk = os.read(fd, (src_len + 1) - total)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                if total == src_len and b"".join(chunks) == src_bytes:
+                    return _STATE_MATCH
+            return _STATE_DRIFTED
+        except IsADirectoryError:
+            return _STATE_MISSING
+        finally:
+            os.close(fd)
 
-    try:
-        st = os.lstat(dest_path)
-    except (FileNotFoundError, NotADirectoryError):
-        return _STATE_MISSING
-    if stat.S_ISLNK(st.st_mode):
-        return _STATE_SYMLINK
-    if not stat.S_ISREG(st.st_mode):
-        return _STATE_MISSING
-    if st.st_size != src_len:
-        return _STATE_DRIFTED
     fd = os.open(dest_path, os.O_RDONLY)
     try:
         data = _read_all_fd(fd, src_len)
@@ -187,7 +231,11 @@ def _classify_dest_file(dest_path: str, src_bytes: bytes) -> int:
 
 
 def _read_sync_manifest_with_raw(
-    manifest_path: Path, errors: list[str]
+    manifest_path: Path,
+    errors: list[str],
+    *,
+    expected_raw_bytes: bytes | None = None,
+    expected_names: list[str] | None = None,
 ) -> tuple[list[str] | None, str | None]:
     manifest_str = os.fspath(manifest_path)
     try:
@@ -210,6 +258,12 @@ def _read_sync_manifest_with_raw(
             raw_bytes = _read_all_fd(fd, st.st_size)
         finally:
             os.close(fd)
+        if (
+            expected_raw_bytes is not None
+            and expected_names is not None
+            and raw_bytes == expected_raw_bytes
+        ):
+            return expected_names, expected_raw_bytes.decode("utf-8")
         raw_text = raw_bytes.decode("utf-8")
         data = json.loads(raw_text)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -217,7 +271,7 @@ def _read_sync_manifest_with_raw(
         return None, None
     synced = data.get("synced_files") if isinstance(data, dict) else None
     if not isinstance(synced, list) or not all(
-        isinstance(item, str) and Path(item).name == item and item.endswith(".md")
+        isinstance(item, str) and "/" not in item and "\\" not in item and item not in (".", "..") and item.endswith(".md")
         for item in synced
     ):
         errors.append(
@@ -254,11 +308,20 @@ def sync_shared_references(root: Path = ROOT, *, check: bool = False) -> tuple[i
     skills_dir_str = os.fspath(skills_dir)
     manifest_path = shared_dir / SYNC_MANIFEST_NAME
     manifest_str = os.fspath(manifest_path)
-    previous_synced, raw_manifest_text = _read_sync_manifest_with_raw(
-        manifest_path, errors
-    )
     current_names = sorted(found_names)
-    stale_names = sorted(set(previous_synced or ()) - found_names)
+    expected_manifest = json.dumps({"synced_files": current_names}, indent=2) + "\n"
+    expected_manifest_bytes = expected_manifest.encode("utf-8")
+    previous_synced, raw_manifest_text = _read_sync_manifest_with_raw(
+        manifest_path,
+        errors,
+        expected_raw_bytes=expected_manifest_bytes,
+        expected_names=current_names,
+    )
+    stale_names = (
+        ()
+        if previous_synced is current_names
+        else sorted(set(previous_synced or ()) - found_names)
+    )
 
     for stale_name in stale_names:
         for skill in CONSUMING_SKILLS:
@@ -305,6 +368,7 @@ def sync_shared_references(root: Path = ROOT, *, check: bool = False) -> tuple[i
             errors.append(
                 f"shared/{src_name}: size {len(src_bytes)} B exceeds limit {MAX_SHARED_BYTES} B"
             )
+        src_can_clone = stat.S_IMODE(src_lst.st_mode) == 0o644
         for skill, refs_dir_str, skill_exists in skill_targets:
             if not skill_exists:
                 errors.append(f"skills/{skill}: consuming skill directory is missing")
@@ -331,10 +395,14 @@ def sync_shared_references(root: Path = ROOT, *, check: bool = False) -> tuple[i
                 if refs_dir_str not in ensured_refs_dirs:
                     os.makedirs(refs_dir_str, exist_ok=True)
                     ensured_refs_dirs.add(refs_dir_str)
-                _atomic_write_bytes(refs_dir_str, src_name, dest_str, src_bytes)
+                if not (
+                    state == _STATE_MISSING
+                    and src_can_clone
+                    and _try_clonefile_missing(src_str, dest_str)
+                ):
+                    _atomic_write_bytes(refs_dir_str, src_name, dest_str, src_bytes)
                 count += 1
 
-    expected_manifest = json.dumps({"synced_files": current_names}, indent=2) + "\n"
     if check:
         if (
             previous_synced is None
@@ -345,7 +413,11 @@ def sync_shared_references(root: Path = ROOT, *, check: bool = False) -> tuple[i
                 f"shared/{SYNC_MANIFEST_NAME}: missing sync manifest; "
                 "run `python3 -B scripts/sync-shared-references.py`"
             )
-        elif previous_synced is not None and sorted(previous_synced) != current_names:
+        elif (
+            previous_synced is not None
+            and previous_synced is not current_names
+            and sorted(previous_synced) != current_names
+        ):
             errors.append(
                 f"shared/{SYNC_MANIFEST_NAME}: drifted from shared/*.md; "
                 "run `python3 -B scripts/sync-shared-references.py`"
@@ -356,7 +428,7 @@ def sync_shared_references(root: Path = ROOT, *, check: bool = False) -> tuple[i
                 shared_dir_str,
                 SYNC_MANIFEST_NAME,
                 manifest_str,
-                expected_manifest.encode("utf-8"),
+                expected_manifest_bytes,
             )
 
     return count, errors

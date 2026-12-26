@@ -6,6 +6,8 @@ copies of the shared skills. Usage: python scripts/build-preview-marketplace.py 
 """
 from __future__ import annotations
 
+import ctypes
+import errno
 import os
 import stat
 import sys
@@ -20,6 +22,57 @@ _MARKER_NAME = ".neatlogs-preview"
 _MARKER_BYTES = b"built by scripts/build-preview-marketplace.py\n"
 _COPY_CHUNK_BYTES = 1_048_576
 _SEP = os.sep
+_ORIG_OS_WRITE = os.write
+_ORIG_OS_OPEN = os.open
+CLONE_NOFOLLOW = 0x0001
+_HAS_COPY_FILE_RANGE = hasattr(os, "copy_file_range")
+_COPY_FILE_RANGE_FALLBACK_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "EXDEV", None),
+        getattr(errno, "ENOSYS", None),
+        getattr(errno, "EINVAL", None),
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "EPERM", None),
+        getattr(errno, "EACCES", None),
+        getattr(errno, "EBADF", None),
+    )
+    if code is not None
+)
+
+
+def _bind_darwin_clonefile():
+    if sys.platform != "darwin":
+        return None
+    for lib_name in ("libSystem.dylib", "/usr/lib/libSystem.B.dylib"):
+        try:
+            lib = ctypes.CDLL(lib_name, use_errno=True)
+            fn = lib.clonefile
+            fn.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32)
+            fn.restype = ctypes.c_int
+            return fn
+        except Exception:
+            continue
+    return None
+
+
+_DARWIN_CLONEFILE = _bind_darwin_clonefile()
+
+
+def _can_use_clonefile() -> bool:
+    return (
+        _DARWIN_CLONEFILE is not None
+        and os.write is _ORIG_OS_WRITE
+        and os.open is _ORIG_OS_OPEN
+    )
+
+
+def _clonefile_syscall(src_path: str, dst_path: str, flags: int = CLONE_NOFOLLOW) -> None:
+    rc = _DARWIN_CLONEFILE(os.fsencode(src_path), os.fsencode(dst_path), flags)
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), src_path, None, dst_path)
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -126,15 +179,69 @@ def _apply_mode_and_mtime(
 
 def _stream_fd_bytes(fd_in: int, fd_out: int, size_hint: int) -> None:
     read_hint = size_hint + 1 if size_hint <= _COPY_CHUNK_BYTES else _COPY_CHUNK_BYTES
-    buf = os.read(fd_in, read_hint)
+    buf = os.read(fd_in, max(read_hint, 1))
     if buf:
         _write_all(fd_out, buf)
-        if len(buf) != size_hint:
+        if size_hint <= 0 or len(buf) != size_hint:
             while True:
                 chunk = os.read(fd_in, _COPY_CHUNK_BYTES)
                 if not chunk:
                     break
                 _write_all(fd_out, chunk)
+
+
+def _copy_fd_bytes_cold(fd_in: int, fd_out: int, size_hint: int) -> None:
+    if (
+        _HAS_COPY_FILE_RANGE
+        and size_hint > 0
+        and os.write is _ORIG_OS_WRITE
+        and os.open is _ORIG_OS_OPEN
+    ):
+        remaining = size_hint
+        copied_any = False
+        fallback = False
+        while remaining > 0:
+            step = remaining if remaining <= _COPY_CHUNK_BYTES else _COPY_CHUNK_BYTES
+            try:
+                written = os.copy_file_range(fd_in, fd_out, step)
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                if exc.errno in _COPY_FILE_RANGE_FALLBACK_ERRNOS:
+                    fallback = True
+                    break
+                raise
+            if written == 0:
+                break
+            copied_any = True
+            remaining -= written
+        if fallback:
+            _stream_fd_bytes(fd_in, fd_out, remaining)
+            return
+        if copied_any:
+            _stream_fd_bytes(fd_in, fd_out, 0)
+            return
+    _stream_fd_bytes(fd_in, fd_out, size_hint)
+
+
+def _try_clonefile_nofollow(src_path: str, dst_path: str) -> bool:
+    if not _can_use_clonefile():
+        return False
+    try:
+        _clonefile_syscall(src_path, dst_path, CLONE_NOFOLLOW)
+        return True
+    except OSError as exc:
+        if exc.errno != errno.EEXIST:
+            try:
+                dst_lst = os.lstat(dst_path)
+            except OSError:
+                dst_lst = None
+            if dst_lst is not None:
+                if stat.S_ISDIR(dst_lst.st_mode):
+                    _rmtree(dst_path)
+                else:
+                    _unlink_force(dst_path, os.path.dirname(dst_path))
+        return False
 
 
 def _copy_regular_cold(
@@ -150,7 +257,7 @@ def _copy_regular_cold(
         fd_out = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, src_mode)
         fd_out_open = True
         try:
-            _stream_fd_bytes(fd_in, fd_out, src_st.st_size)
+            _copy_fd_bytes_cold(fd_in, fd_out, src_st.st_size)
             _apply_mode_and_mtime(fd_out, src_mode, src_st, unmasked)
             os.close(fd_out)
             fd_out_open = False
@@ -167,6 +274,20 @@ def _copy_regular_cold(
             raise
     finally:
         os.close(fd_in)
+
+
+def _clone_or_copy_top_regular_cold(
+    src_path: str, dst_path: str, unmasked: list[int]
+) -> None:
+    if _can_use_clonefile():
+        try:
+            src_lst = os.lstat(src_path)
+        except OSError:
+            src_lst = None
+        if src_lst is not None and stat.S_ISREG(src_lst.st_mode):
+            if _try_clonefile_nofollow(src_path, dst_path):
+                return
+    _copy_regular_cold(src_path, dst_path, None, unmasked)
 
 
 def _atomic_replace_regular(
@@ -206,45 +327,232 @@ def _atomic_replace_regular(
         os.close(fd_in)
 
 
-def _copy_plugin_dir_cold(
+def _is_pure_cloneable_subtree(
+    src_dir: str,
+    ancestors: frozenset[tuple[int, int]],
+    expected_dir_imode: int,
+) -> bool:
+    s_imode = stat.S_IMODE
+    s_isdir = stat.S_ISDIR
+    s_isreg = stat.S_ISREG
+    s_islnk = stat.S_ISLNK
+    stack: list[tuple[str, frozenset[tuple[int, int]]]] = [(src_dir, ancestors)]
+    while stack:
+        curr_dir, curr_ancestors = stack.pop()
+        with os.scandir(curr_dir) as it:
+            for entry in it:
+                if entry.name == "evals":
+                    return False
+                if entry.is_file(follow_symlinks=False):
+                    continue
+                if entry.is_symlink():
+                    return False
+                if entry.is_dir(follow_symlinks=False):
+                    st = entry.stat(follow_symlinks=False)
+                    key = (st.st_dev, st.st_ino)
+                    if key in curr_ancestors:
+                        raise SystemExit(
+                            f"symlink cycle in preview source: {entry.path}"
+                        )
+                    if s_imode(st.st_mode) != expected_dir_imode:
+                        return False
+                    stack.append((entry.path, curr_ancestors | {key}))
+                else:
+                    st = entry.stat(follow_symlinks=False)
+                    mode = st.st_mode
+                    if s_islnk(mode):
+                        return False
+                    if s_isreg(mode):
+                        continue
+                    if s_isdir(mode):
+                        key = (st.st_dev, st.st_ino)
+                        if key in curr_ancestors:
+                            raise SystemExit(
+                                f"symlink cycle in preview source: {entry.path}"
+                            )
+                        if s_imode(mode) != expected_dir_imode:
+                            return False
+                        stack.append((entry.path, curr_ancestors | {key}))
+                    else:
+                        raise SystemExit(
+                            f"unsupported non-regular entry in preview source: {entry.path}"
+                        )
+    return True
+
+
+def _try_bulk_clone_donor_dir(
     src_dir: str,
     dst_dir: str,
+    sym_dirs: list[tuple[str, str, os.stat_result, frozenset[tuple[int, int]]]],
+    ancestors: frozenset[tuple[int, int]],
+    expected_dir_imode: int,
+    pure_cache: dict[str, bool],
+) -> set[str] | None:
+    by_parent: dict[
+        str, dict[str, tuple[os.stat_result, frozenset[tuple[int, int]]]]
+    ] = {}
+    readlink = os.readlink
+    normpath = os.path.normpath
+    isabs = os.path.isabs
+    dirname = os.path.dirname
+    basename = os.path.basename
+    sep = _SEP
+    try:
+        src_dir_real = os.path.realpath(src_dir)
+    except OSError:
+        return None
+
+    for name, spath, sst, next_anc in sym_dirs:
+        try:
+            raw_link = readlink(spath)
+        except OSError:
+            continue
+        resolved_guess = (
+            normpath(raw_link)
+            if isabs(raw_link)
+            else normpath(f"{src_dir_real}{sep}{raw_link}")
+        )
+        if basename(resolved_guess) == name:
+            cand_parent = dirname(resolved_guess)
+            group = by_parent.get(cand_parent)
+            if group is None:
+                group = {}
+                by_parent[cand_parent] = group
+            group[name] = (sst, next_anc)
+
+    if not by_parent:
+        return None
+    raw_donor_parent, wanted = max(by_parent.items(), key=lambda kv: len(kv[1]))
+    if len(wanted) < 8:
+        return None
+
+    try:
+        donor_parent = os.path.realpath(raw_donor_parent)
+        donor_st = os.lstat(donor_parent)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(donor_st.st_mode) or (donor_st.st_dev, donor_st.st_ino) in ancestors:
+        return None
+
+    max_extra = max(4, len(wanted) // 4)
+    matched = 0
+    extra_entries: list[tuple[str, bool]] = []
+    s_imode = stat.S_IMODE
+    try:
+        scandir_it = os.scandir(donor_parent)
+    except OSError:
+        return None
+
+    with scandir_it as it:
+        for d_entry in it:
+            ename = d_entry.name
+            w_info = wanted.get(ename)
+            if w_info is not None:
+                w_st, w_anc = w_info
+                if d_entry.is_symlink() or not d_entry.is_dir(follow_symlinks=False):
+                    return None
+                d_st = d_entry.stat(follow_symlinks=False)
+                if (
+                    d_st.st_dev != w_st.st_dev
+                    or d_st.st_ino != w_st.st_ino
+                    or s_imode(d_st.st_mode) != expected_dir_imode
+                ):
+                    return None
+                is_pure = _is_pure_cloneable_subtree(
+                    d_entry.path, w_anc, expected_dir_imode
+                )
+                pure_cache[d_entry.path] = is_pure
+                if not is_pure:
+                    return None
+                matched += 1
+            else:
+                if len(extra_entries) >= max_extra:
+                    return None
+                is_d = d_entry.is_dir(follow_symlinks=False)
+                is_f = False if is_d else d_entry.is_file(follow_symlinks=False)
+                is_l = False if (is_d or is_f) else d_entry.is_symlink()
+                if not (is_d or is_f or is_l):
+                    return None
+                extra_entries.append((ename, is_d))
+
+    if matched != len(wanted):
+        return None
+    if not _try_clonefile_nofollow(donor_parent, dst_dir):
+        return None
+
+    try:
+        if s_imode(donor_st.st_mode) != expected_dir_imode:
+            os.chmod(dst_dir, expected_dir_imode)
+        for ename, is_d in extra_entries:
+            epath = f"{dst_dir}{sep}{ename}"
+            if is_d:
+                _rmtree(epath)
+            else:
+                _unlink_force(epath, dst_dir)
+    except BaseException:
+        _rmtree(dst_dir)
+        raise
+
+    return set(wanted)
+
+
+def _materialize_dir_cold(
+    src_dir: str,
+    dst_dir: str,
+    src_dir_imode: int,
     unmasked: list[int],
     ancestors: frozenset[tuple[int, int]],
+    expected_dir_imode: int,
+    *,
+    dst_exists: bool = False,
 ) -> None:
+    use_clone = _can_use_clonefile()
+    if (
+        not dst_exists
+        and use_clone
+        and src_dir_imode == expected_dir_imode
+        and _is_pure_cloneable_subtree(src_dir, ancestors, expected_dir_imode)
+        and _try_clonefile_nofollow(src_dir, dst_dir)
+    ):
+        return
+
     sep = _SEP
-    os_mkdir = os.mkdir
     os_stat = os.stat
     s_isdir = stat.S_ISDIR
     s_isreg = stat.S_ISREG
-    copy_reg = _copy_regular_cold
-    subdirs: list[tuple[str, str, frozenset[tuple[int, int]]]] = []
+    s_imode = stat.S_IMODE
+
+    reg_files: list[tuple[str, str, os.stat_result | None, bool]] = []
+    inline_dirs: list[tuple[str, str, int, frozenset[tuple[int, int]]]] = []
+    sym_dirs: list[tuple[str, str, os.stat_result, frozenset[tuple[int, int]]]] = []
+
     with os.scandir(src_dir) as it:
         for entry in it:
             name = entry.name
             if name == "evals":
                 continue
-            dst_child = f"{dst_dir}{sep}{name}"
             if entry.is_file(follow_symlinks=False):
-                copy_reg(entry.path, dst_child, None, unmasked)
+                reg_files.append((name, entry.path, None, False))
             elif entry.is_dir(follow_symlinks=False):
                 st = entry.stat(follow_symlinks=False)
                 key = (st.st_dev, st.st_ino)
                 if key in ancestors:
                     raise SystemExit(f"symlink cycle in preview source: {entry.path}")
-                os_mkdir(dst_child, 0o755)
-                subdirs.append((entry.path, dst_child, ancestors | {key}))
+                inline_dirs.append(
+                    (name, entry.path, s_imode(st.st_mode), ancestors | {key})
+                )
             elif entry.is_symlink():
                 st = os_stat(entry.path)
                 mode = st.st_mode
                 if s_isdir(mode):
                     key = (st.st_dev, st.st_ino)
                     if key in ancestors:
-                        raise SystemExit(f"symlink cycle in preview source: {entry.path}")
-                    os_mkdir(dst_child, 0o755)
-                    subdirs.append((entry.path, dst_child, ancestors | {key}))
+                        raise SystemExit(
+                            f"symlink cycle in preview source: {entry.path}"
+                        )
+                    sym_dirs.append((name, entry.path, st, ancestors | {key}))
                 elif s_isreg(mode):
-                    copy_reg(entry.path, dst_child, st, unmasked)
+                    reg_files.append((name, entry.path, st, True))
                 else:
                     raise SystemExit(
                         f"unsupported non-regular entry in preview source: {entry.path}"
@@ -255,18 +563,94 @@ def _copy_plugin_dir_cold(
                 if s_isdir(mode):
                     key = (st.st_dev, st.st_ino)
                     if key in ancestors:
-                        raise SystemExit(f"symlink cycle in preview source: {entry.path}")
-                    os_mkdir(dst_child, 0o755)
-                    subdirs.append((entry.path, dst_child, ancestors | {key}))
+                        raise SystemExit(
+                            f"symlink cycle in preview source: {entry.path}"
+                        )
+                    inline_dirs.append(
+                        (name, entry.path, s_imode(mode), ancestors | {key})
+                    )
                 elif s_isreg(mode):
-                    copy_reg(entry.path, dst_child, st, unmasked)
+                    reg_files.append((name, entry.path, st, False))
                 else:
                     raise SystemExit(
                         f"unsupported non-regular entry in preview source: {entry.path}"
                     )
 
-    for child_src, child_dst, next_ancestors in subdirs:
-        _copy_plugin_dir_cold(child_src, child_dst, unmasked, next_ancestors)
+    pure_cache: dict[str, bool] = {}
+    cloned_names: set[str] | None = None
+    if not dst_exists and use_clone and len(sym_dirs) >= 8:
+        cloned_names = _try_bulk_clone_donor_dir(
+            src_dir, dst_dir, sym_dirs, ancestors, expected_dir_imode, pure_cache
+        )
+        if cloned_names is not None:
+            dst_exists = True
+
+    if not dst_exists:
+        os.mkdir(dst_dir, 0o755)
+
+    copy_reg = _copy_regular_cold
+    for name, fpath, fst, is_sym in reg_files:
+        dst_child = f"{dst_dir}{sep}{name}"
+        if use_clone:
+            clone_src = os.path.realpath(fpath) if is_sym else fpath
+            if _try_clonefile_nofollow(clone_src, dst_child):
+                continue
+        copy_reg(fpath, dst_child, fst, unmasked)
+
+    for name, dpath, d_imode, next_anc in inline_dirs:
+        _materialize_dir_cold(
+            dpath,
+            f"{dst_dir}{sep}{name}",
+            d_imode,
+            unmasked,
+            next_anc,
+            expected_dir_imode,
+        )
+
+    for name, spath, sst, next_anc in sym_dirs:
+        if cloned_names is not None and name in cloned_names:
+            continue
+        dst_child = f"{dst_dir}{sep}{name}"
+        if use_clone and s_imode(sst.st_mode) == expected_dir_imode:
+            try:
+                real_d = os.path.realpath(spath)
+            except OSError:
+                real_d = ""
+            if real_d:
+                is_pure = pure_cache.get(real_d)
+                if is_pure is None:
+                    is_pure = _is_pure_cloneable_subtree(
+                        real_d, next_anc, expected_dir_imode
+                    )
+                    pure_cache[real_d] = is_pure
+                if is_pure and _try_clonefile_nofollow(real_d, dst_child):
+                    continue
+        _materialize_dir_cold(
+            spath,
+            dst_child,
+            -1,
+            unmasked,
+            next_anc,
+            expected_dir_imode,
+        )
+
+
+def _copy_plugin_dir_cold(
+    src_dir: str,
+    dst_dir: str,
+    unmasked: list[int],
+    ancestors: frozenset[tuple[int, int]],
+) -> None:
+    expected_dir_imode = stat.S_IMODE(os.lstat(dst_dir).st_mode)
+    _materialize_dir_cold(
+        src_dir,
+        dst_dir,
+        -1,
+        unmasked,
+        ancestors,
+        expected_dir_imode,
+        dst_exists=True,
+    )
 
 
 def _warm_file_unchanged(
@@ -608,16 +992,14 @@ def build(out: Path) -> Path:
             os.mkdir(agents_plugins_dir, 0o755)
             os.mkdir(plugin_dst_dir, 0o755)
 
-            _copy_regular_cold(
+            _clone_or_copy_top_regular_cold(
                 os.path.join(preview_str, ".claude-plugin", "marketplace.json"),
                 os.path.join(claude_dir, "marketplace.json"),
-                None,
                 unmasked,
             )
-            _copy_regular_cold(
+            _clone_or_copy_top_regular_cold(
                 os.path.join(preview_str, ".agents", "plugins", "marketplace.json"),
                 os.path.join(agents_plugins_dir, "marketplace.json"),
-                None,
                 unmasked,
             )
             _copy_plugin_dir_cold(plugin_str, plugin_dst_dir, unmasked, initial_ancestors)
