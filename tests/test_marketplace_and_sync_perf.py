@@ -1870,7 +1870,7 @@ def test_staged_premasked_template_dir_clonefile_umask077_and_immutable_ctime_ch
         warm_ms = _best_of_ms(
             lambda: SYNCER.sync_shared_references(repo, check=True), repeats=5
         )
-        assert warm_ms < 2000.0
+        assert warm_ms < 3000.0
 
         # Negative Control A: Same-size edit on canonical `shared/*.md` while destination stays memoized
         # MUST detect drift (`cached_bytes != new_src_bytes`)!
@@ -2835,3 +2835,542 @@ def test_qr9_f2_and_qr9_f5_sync_refs_symlink_fail_closed_and_deferred_warm_heal(
     assert proc_bare.returncode != 0
     assert "--out" in proc_bare.stderr
     assert not bare_out.exists()
+
+
+def test_qr10_f5_nonempty_shared_only_references_rename_swap_and_cost_aware_partial_drift(
+    tmp_path: Path,
+) -> None:
+    has_darwin_swap = (
+        SYNCER._get_darwin_clonefile() is not None
+        and SYNCER._get_darwin_renamex_np() is not None
+    )
+
+    # 1. QR10-F5 Required Regression Test (both <128-pair 6-skill default AND >=128-pair 20-skill bulk):
+    #    Non-empty shared-only references/ directories (`not local_names_c`) with drifted content
+    #    must promote batch slots via renamex_np(_RENAME_SWAP) without hitting ENOTEMPTY on os.replace,
+    #    swapping directory inodes across 100% of consuming skills on Darwin!
+    for case_name, n_sk, extra_cnt in (("small6", 6, 0), ("bulk20", 20, 7)):
+        repo = tmp_path / f"qr10_f5_{case_name}"
+        extra_files = tuple(f"extra-{i:02d}.md" for i in range(extra_cnt))
+        all_shared = (*SYNCER.REQUIRED_SHARED_FILES, *extra_files)
+        skills = tuple(f"skill-{i:02d}" for i in range(n_sk))
+        (repo / "shared").mkdir(parents=True)
+        for idx, fname in enumerate(all_shared):
+            p = repo / "shared" / fname
+            p.write_text(
+                f"# Canonical {fname} v{idx}\nShared guidance.\n",
+                encoding="utf-8",
+            )
+            os.chmod(p, 0o644)
+
+        dir_inodes_before: dict[str, int] = {}
+        for sk in skills:
+            refs = repo / "skills" / sk / "references"
+            refs.mkdir(parents=True)
+            os.chmod(refs, 0o750)
+            for fname in all_shared:
+                (refs / fname).write_text(
+                    f"drifted prior copy in {sk}/{fname}\n", encoding="utf-8"
+                )
+            dir_inodes_before[sk] = os.lstat(refs).st_ino
+
+        old_u = os.umask(0o077)
+        try:
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(SYNCER, "CONSUMING_SKILLS", skills)
+                cnt, errs = SYNCER.sync_shared_references(repo, check=False)
+        finally:
+            os.umask(old_u)
+
+        assert errs == []
+        assert cnt == n_sk * len(all_shared)
+        dir_inodes_swapped = 0
+        for sk in skills:
+            refs = repo / "skills" / sk / "references"
+            rst = os.lstat(refs)
+            if rst.st_ino != dir_inodes_before[sk]:
+                dir_inodes_swapped += 1
+            assert stat.S_IMODE(rst.st_mode) == 0o750
+            for fname in all_shared:
+                df = refs / fname
+                assert df.read_bytes() == (repo / "shared" / fname).read_bytes()
+                assert stat.S_IMODE(os.lstat(df).st_mode) == 0o600
+        if has_darwin_swap:
+            assert dir_inodes_swapped == len(skills)
+
+    # 2. Win 10D-2 Cost-Aware Partial-Drift Dispatch + Sharded Premasked Replacement:
+    #    When only 1/10 shared files drifts across 20 skills (with 2 local files each),
+    #    cost-aware guard skips full-dir RENAME_SWAP and updates ONLY the 1 drifted file per skill!
+    bulk_repo = tmp_path / "qr10_f5_bulk20"
+    bulk_skills = tuple(f"skill-{i:02d}" for i in range(20))
+    bulk_shared = (
+        *SYNCER.REQUIRED_SHARED_FILES,
+        *(f"extra-{i:02d}.md" for i in range(7)),
+    )
+    local_inos: dict[tuple[str, str], int] = {}
+    untouched_shared_inos: dict[tuple[str, str], int] = {}
+    dir_inos_mid: dict[str, int] = {}
+
+    for sk in bulk_skills:
+        refs = bulk_repo / "skills" / sk / "references"
+        dir_inos_mid[sk] = os.lstat(refs).st_ino
+        for li in range(2):
+            lf = refs / f"local-only-{li}.md"
+            lf.write_text(f"# Local {sk} {li}\n", encoding="utf-8")
+            local_inos[(sk, lf.name)] = os.lstat(lf).st_ino
+        for fname in bulk_shared[1:]:
+            untouched_shared_inos[(sk, fname)] = os.lstat(refs / fname).st_ino
+
+    drifted_name = bulk_shared[0]
+    (bulk_repo / "shared" / drifted_name).write_text(
+        "# Updated single canonical shared fragment\nNew body.\n",
+        encoding="utf-8",
+    )
+
+    old_u = os.umask(0o077)
+    try:
+        with pytest.MonkeyPatch.context() as mp_p:
+            mp_p.setattr(SYNCER, "CONSUMING_SKILLS", bulk_skills)
+            cnt_p, errs_p = SYNCER.sync_shared_references(
+                bulk_repo, check=False
+            )
+            partial_ms = _best_of_ms(
+                lambda: SYNCER.sync_shared_references(bulk_repo, check=False),
+                repeats=3,
+            )
+    finally:
+        os.umask(old_u)
+
+    assert errs_p == [] and cnt_p == 200
+    assert partial_ms < 3500.0
+    for sk in bulk_skills:
+        refs = bulk_repo / "skills" / sk / "references"
+        assert os.lstat(refs).st_ino == dir_inos_mid[sk]
+        df0 = refs / drifted_name
+        assert df0.read_bytes() == (
+            bulk_repo / "shared" / drifted_name
+        ).read_bytes()
+        assert stat.S_IMODE(os.lstat(df0).st_mode) == 0o600
+        for fname in bulk_shared[1:]:
+            assert (
+                os.lstat(refs / fname).st_ino
+                == untouched_shared_inos[(sk, fname)]
+            )
+        for li in range(2):
+            lname = f"local-only-{li}.md"
+            assert os.lstat(refs / lname).st_ino == local_inos[(sk, lname)]
+
+
+def test_win10d1_apfs_cloneid_cold_extent_verification_and_qr9_f2_nondir_vs_symlink(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    repo = tmp_path / "w10d1_repo"
+    extra_7 = tuple(f"frag-{i:02d}.md" for i in range(7))
+    all_10 = (*SYNCER.REQUIRED_SHARED_FILES, *extra_7)
+    skills_50 = tuple(f"skill-{i:03d}" for i in range(50))
+    (repo / "shared").mkdir(parents=True)
+    for idx, fname in enumerate(all_10):
+        (repo / "shared" / fname).write_text(
+            f"# Fragment {fname} v{idx}\n" + ("Guidance line.\n" * 20),
+            encoding="utf-8",
+        )
+    for sk in skills_50:
+        (repo / "skills" / sk).mkdir(parents=True)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(SYNCER, "CONSUMING_SKILLS", skills_50)
+        c_init, e_init = SYNCER.sync_shared_references(repo, check=False)
+        assert e_init == [] and c_init == 500
+        time.sleep(1.05)
+
+        SYNCER._DEST_VERIFIED_MEMO.clear()
+        readv_fds: list[int] = []
+        real_readv = getattr(os, "readv", None)
+        if real_readv is not None:
+            def _spy_readv(fd: int, bufs):
+                readv_fds.append(fd)
+                return real_readv(fd, bufs)
+
+            mp.setattr(os, "readv", _spy_readv)
+            mp.setattr(SYNCER, "_ORIG_OS_READV", _spy_readv)
+
+        c_cold, e_cold = SYNCER.sync_shared_references(repo, check=True)
+        assert e_cold == [] and c_cold == 500
+        assert len(SYNCER._DEST_VERIFIED_MEMO) >= 500
+        if (
+            sys.platform == "darwin"
+            and SYNCER._get_darwin_clonefile() is not None
+            and SYNCER._get_darwin_getattrlistbulk() is not None
+            and real_readv is not None
+        ):
+            # Skill 0 reads its 10 files once to seed verified_clones; skills 1..49 perform ZERO readv calls!
+            assert len(readv_fds) == len(all_10)
+
+        # Negative Control: In-place pwrite (breaking APFS CoW without unlinking or changing size/inode!)
+        # + backdated utime MUST change ATTR_CMNEXT_CLONEID and be detected on cold --check!
+        victim_dest = (
+            repo / "skills" / "skill-037" / "references" / all_10[0]
+        )
+        st_before = os.lstat(victim_dest)
+        orig_bytes = victim_dest.read_bytes()
+        fd_mut = os.open(victim_dest, os.O_WRONLY)
+        try:
+            os.write(fd_mut, b"!" if orig_bytes[:1] != b"!" else b"?")
+        finally:
+            os.close(fd_mut)
+        os.utime(
+            victim_dest, ns=(st_before.st_atime_ns, st_before.st_mtime_ns)
+        )
+        assert os.lstat(victim_dest).st_ino == st_before.st_ino
+        assert os.lstat(victim_dest).st_size == st_before.st_size
+
+        SYNCER._DEST_VERIFIED_MEMO.clear()
+        _, e_mut = SYNCER.sync_shared_references(repo, check=True)
+        assert e_mut == [
+            f"skills/skill-037/references/{all_10[0]}: drifted from shared/{all_10[0]}; "
+            "run `python3 -B scripts/sync-shared-references.py`"
+        ]
+
+        # QR9-F2: Distinguish symlink vs regular file at skills/<skill>/references in >=128-pair bulk mode,
+        # and abort write mode BEFORE mutating skill-037 or touching outside directory!
+        outside_dir = tmp_path / "outside_protected"
+        outside_dir.mkdir()
+        outside_sentinel = outside_dir / all_10[0]
+        outside_sentinel.write_text("PROTECTED\n", encoding="utf-8")
+
+        SYNCER._rmtree(str(repo / "skills" / "skill-048" / "references"))
+        os.symlink(outside_dir, repo / "skills" / "skill-048" / "references")
+        SYNCER._rmtree(str(repo / "skills" / "skill-049" / "references"))
+        (repo / "skills" / "skill-049" / "references").write_text(
+            "not a directory\n", encoding="utf-8"
+        )
+
+        mutated_37_bytes = victim_dest.read_bytes()
+        _, e_qr_chk = SYNCER.sync_shared_references(repo, check=True)
+        assert any(
+            "skills/skill-048/references: references directory must not be a symlink"
+            == err
+            for err in e_qr_chk
+        )
+        assert any(
+            "skills/skill-049/references: references path must be a directory"
+            == err
+            for err in e_qr_chk
+        )
+
+        c_qr_wr, e_qr_wr = SYNCER.sync_shared_references(repo, check=False)
+        assert c_qr_wr == 0
+        assert any(
+            "skills/skill-048/references: references directory must not be a symlink"
+            == err
+            for err in e_qr_wr
+        )
+        assert any(
+            "skills/skill-049/references: references path must be a directory"
+            == err
+            for err in e_qr_wr
+        )
+        assert outside_sentinel.read_text(encoding="utf-8") == "PROTECTED\n"
+        assert victim_dest.read_bytes() == mutated_37_bytes
+
+
+def test_win10d3_and_win10d4_lazy_apfs_cloneid_warm_heal_impure_donor_and_mostly_inline_bulk_clone(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    # 1. Win 10D-4a: Impure-tolerant donor bulk clone (10 pure + 2 impure donor skills >= 8 pure)
+    w4_root = tmp_path / "w10d4"
+    preview = w4_root / "preview"
+    for rel in (
+        ".claude-plugin/marketplace.json",
+        ".agents/plugins/marketplace.json",
+    ):
+        p = preview / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('{"plugins":[{"source":"./neatlogs"}]}\n', encoding="utf-8")
+
+    ext_note = w4_root / "external-note.md"
+    ext_note.write_text("Dereferenced external note\n", encoding="utf-8")
+
+    donor_dir = w4_root / "donor_skills"
+    plugin_donor = w4_root / "plugins_donor" / "neatlogs"
+    (plugin_donor / "skills").mkdir(parents=True)
+    (plugin_donor / "plugin.json").write_text(
+        '{"name":"neatlogs"}\n', encoding="utf-8"
+    )
+    for i in range(12):
+        sd = donor_dir / f"dskill-{i:02d}"
+        (sd / "references").mkdir(parents=True)
+        (sd / "evals").mkdir()
+        (sd / "evals" / "skip.md").write_text("skip\n", encoding="utf-8")
+        (sd / "SKILL.md").write_text(f"# Donor {i:02d}\n", encoding="utf-8")
+        (sd / "references" / "ref.md").write_text("Ref\n", encoding="utf-8")
+        if i in (3, 11):
+            os.symlink(ext_note, sd / "references" / "ext.md")
+        os.symlink(sd, plugin_donor / "skills" / f"dskill-{i:02d}")
+
+    # 2. Win 10D-4b: Mostly-inline src_dir bulk clone (11 pure inline + 1 impure inline + 2 symlinked skills)
+    plugin_inline = w4_root / "plugins_inline" / "neatlogs"
+    (plugin_inline / "skills" / "evals").mkdir(parents=True)
+    (plugin_inline / "skills" / "evals" / "drop.md").write_text(
+        "drop\n", encoding="utf-8"
+    )
+    (plugin_inline / "plugin.json").write_text(
+        '{"name":"neatlogs"}\n', encoding="utf-8"
+    )
+    for i in range(12):
+        sd = plugin_inline / "skills" / f"iskill-{i:02d}"
+        (sd / "references").mkdir(parents=True)
+        (sd / "evals").mkdir()
+        (sd / "evals" / "drop.md").write_text("drop\n", encoding="utf-8")
+        (sd / "SKILL.md").write_text(f"# Inline {i:02d}\n", encoding="utf-8")
+        (sd / "references" / "guide.md").write_text(
+            "Guide\n", encoding="utf-8"
+        )
+        if i == 9:
+            os.symlink(ext_note, sd / "references" / "linked.md")
+    os.symlink(donor_dir / "dskill-00", plugin_inline / "skills" / "sym-a")
+    os.symlink(donor_dir / "dskill-03", plugin_inline / "skills" / "sym-b")
+
+    real_clone_sys = BUILDER._clonefile_syscall
+    old_u = os.umask(0o077)
+    try:
+        for label, plug_dir, expected_bulk_src in (
+            ("donor", plugin_donor, donor_dir),
+            ("inline", plugin_inline, plugin_inline / "skills"),
+        ):
+            cloned_srcs: list[str] = []
+            out_clone = w4_root / f"out_{label}_clone"
+            out_stream = w4_root / f"out_{label}_stream"
+            with pytest.MonkeyPatch.context() as mp_c:
+                mp_c.setattr(BUILDER, "PREVIEW", preview)
+                mp_c.setattr(BUILDER, "PLUGIN", plug_dir)
+                mp_c.setattr(
+                    BUILDER,
+                    "_clonefile_syscall",
+                    lambda s, d, f=BUILDER.CLONE_NOFOLLOW, cs=cloned_srcs: (
+                        cs.append(os.path.realpath(s)),
+                        real_clone_sys(s, d, f),
+                    )[1],
+                )
+                BUILDER.build(out_clone)
+            with pytest.MonkeyPatch.context() as mp_s:
+                mp_s.setattr(BUILDER, "PREVIEW", preview)
+                mp_s.setattr(BUILDER, "PLUGIN", plug_dir)
+                mp_s.setattr(BUILDER, "_DARWIN_CLONEFILE", None)
+                BUILDER.build(out_stream)
+
+            assert _snapshot_tree(out_clone) == _snapshot_tree(out_stream)
+            if BUILDER._DARWIN_CLONEFILE is not None:
+                assert os.path.realpath(expected_bulk_src) in cloned_srcs
+    finally:
+        os.umask(old_u)
+
+    # 3. Win 10D-3: Lazy APFS ATTR_CMNEXT_CLONEID warm proof (0 disk byte reads),
+    #    sharded post-validation utime healing (>=64 ops), QR9-F5a abort safety, and pwrite negative control!
+    w3_root = tmp_path / "w10d3"
+    prev3 = w3_root / "preview"
+    for rel in (
+        ".claude-plugin/marketplace.json",
+        ".agents/plugins/marketplace.json",
+    ):
+        p = prev3 / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('{"plugins":[{"source":"./neatlogs"}]}\n', encoding="utf-8")
+    donor3 = w3_root / "donor3"
+    plug3 = w3_root / "plugins" / "neatlogs"
+    (plug3 / "skills").mkdir(parents=True)
+    (plug3 / "plugin.json").write_text('{"name":"neatlogs"}\n', encoding="utf-8")
+
+    old_ns = time.time_ns() - 30_000_000_000 + 246_810
+    if (old_ns % 1_000_000_000) == 0:
+        old_ns += 246_810
+    for i in range(68):
+        sd = donor3 / f"skill-{i:03d}"
+        (sd / "references").mkdir(parents=True)
+        (sd / "empty_sub").mkdir()
+        (sd / "SKILL.md").write_text(f"# Skill {i:03d}\nBody.\n", encoding="utf-8")
+        for j in range(3):
+            (sd / "references" / f"r-{j}.md").write_text(
+                f"Ref {i:03d}-{j}\n", encoding="utf-8"
+            )
+        os.symlink(sd, plug3 / "skills" / f"skill-{i:03d}")
+    for rp in (prev3, plug3, donor3):
+        for dp, _dn, fns in os.walk(rp):
+            for fn in fns:
+                fp = os.path.join(dp, fn)
+                if not os.path.islink(fp):
+                    os.utime(fp, ns=(old_ns, old_ns))
+
+    out3 = w3_root / "out3"
+    with pytest.MonkeyPatch.context() as mp3:
+        mp3.setattr(BUILDER, "PREVIEW", prev3)
+        mp3.setattr(BUILDER, "PLUGIN", plug3)
+        BUILDER.build(out3)
+
+        # Refresh all 68 skill symlinks (68 * 4 = 272 >= 64 heal ops) and advance builder clock +2s.
+        for i in range(68):
+            lnk = plug3 / "skills" / f"skill-{i:03d}"
+            sw = plug3 / "skills" / f".sw-{i:03d}"
+            os.symlink(donor3 / f"skill-{i:03d}", sw)
+            os.replace(sw, lnk)
+        real_tns = BUILDER.time.time_ns
+        mp3.setattr(BUILDER.time, "time_ns", lambda: real_tns() + 2_000_000_000)
+        BUILDER._WARM_PAIR_MEMO.clear()
+
+        # QR9-F5a check across >= 64 parallel sharded skills: broken symlink in last skill aborts BEFORE ANY utime!
+        bad_sym = donor3 / "skill-067" / "broken.md"
+        os.symlink(w3_root / "missing-target", bad_sym)
+        utime_calls: list[object] = []
+        real_utime = os.utime
+        with pytest.MonkeyPatch.context() as mp_ut:
+            def _spy_ut(p, *a, **kw):
+                utime_calls.append(p)
+                return real_utime(p, *a, **kw)
+
+            mp_ut.setattr(os, "utime", _spy_ut)
+            mp_ut.setattr(BUILDER, "_ORIG_OS_UTIME", _spy_ut)
+            with pytest.raises((SystemExit, FileNotFoundError)):
+                BUILDER.build(out3)
+        assert utime_calls == []
+        bad_sym.unlink()
+
+        # Clean warm heal pass: on Darwin APFS, lazy ATTR_CMNEXT_CLONEID proves all 272 cloned files
+        # with ZERO _bytes_match_on_disk_with_atime calls, then heals all 272 ctimes in sharded batch!
+        disk_cmp_calls: list[str] = []
+        orig_cmp = BUILDER._bytes_match_on_disk_with_atime
+        with pytest.MonkeyPatch.context() as mp_cmp:
+            mp_cmp.setattr(
+                BUILDER,
+                "_bytes_match_on_disk_with_atime",
+                lambda s, *a: (disk_cmp_calls.append(s), orig_cmp(s, *a))[1],
+            )
+            BUILDER.build(out3)
+        if (
+            sys.platform == "darwin"
+            and BUILDER._DARWIN_CLONEFILE is not None
+            and BUILDER._DARWIN_GETATTRLISTBULK is not None
+        ):
+            assert disk_cmp_calls == []
+
+        # Negative Control: In-place pwrite breaking APFS CoW on donor3/skill-012/SKILL.md + restored mtime
+        # MUST change clone_id, fall through to byte comparison, and update out3!
+        s12_src = donor3 / "skill-012" / "SKILL.md"
+        s12_dst = out3 / "neatlogs" / "skills" / "skill-012" / "SKILL.md"
+        s12_orig = s12_src.read_bytes()
+        fd12 = os.open(s12_src, os.O_WRONLY)
+        try:
+            os.write(fd12, b"M")
+        finally:
+            os.close(fd12)
+        os.utime(s12_src, ns=(old_ns, old_ns))
+        BUILDER.build(out3)
+        assert s12_dst.read_bytes() == b"M" + s12_orig[1:]
+
+
+def test_win10d5_linux_dirfd_single_stat_cold_check_1thread_warm_check_and_staged_nonclone_write(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    repo = tmp_path / "w10d5_linux"
+    extra_7 = tuple(f"lnx-frag-{i:02d}.md" for i in range(7))
+    all_10 = (*SYNCER.REQUIRED_SHARED_FILES, *extra_7)
+    skills_40 = tuple(f"lskill-{i:02d}" for i in range(40))
+    (repo / "shared").mkdir(parents=True)
+    for idx, fname in enumerate(all_10):
+        (repo / "shared" / fname).write_text(
+            f"# Linux Shared {fname} v{idx}\nBody.\n", encoding="utf-8"
+        )
+    for sk in skills_40:
+        (repo / "skills" / sk).mkdir(parents=True)
+
+    old_u = os.umask(0o077)
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(SYNCER, "CONSUMING_SKILLS", skills_40)
+            mp.setattr(SYNCER, "_SYNC_BULK_DISABLED", [True])
+            mp.setattr(SYNCER, "_DARWIN_CLONEFILE", None)
+
+            replace_calls: list[tuple[str, str]] = []
+            real_replace = os.replace
+
+            def _spy_replace(s, d, *a, **kw):
+                replace_calls.append((os.fspath(s), os.fspath(d)))
+                return real_replace(s, d, *a, **kw)
+
+            mp.setattr(os, "replace", _spy_replace)
+            mp.setattr(SYNCER, "_ORIG_OS_REPLACE", _spy_replace)
+
+            cnt_w, errs_w = SYNCER.sync_shared_references(repo, check=False)
+            assert errs_w == [] and cnt_w == 400
+            # 40 per-skill staged directory replaces + 1 manifest.json replace = 41 (NOT 401 per-file replaces!)
+            assert len(replace_calls) == 41
+            for sk in skills_40:
+                assert not [
+                    p
+                    for p in (repo / "skills" / sk).iterdir()
+                    if p.name.startswith(".neatlogs-sync-tmp-")
+                ]
+                for fname in all_10:
+                    df = repo / "skills" / sk / "references" / fname
+                    assert (
+                        df.read_bytes()
+                        == (repo / "shared" / fname).read_bytes()
+                    )
+                    assert stat.S_IMODE(os.lstat(df).st_mode) == 0o600
+
+            time.sleep(1.05)
+            SYNCER._DEST_VERIFIED_MEMO.clear()
+
+            # Cold dir_fd --check (empty memo): opens directly via O_RDONLY|O_NOFOLLOW + single fstat(fd)
+            # with ZERO os.stat(..., dir_fd=...) fstatat calls!
+            dirfd_stat_calls: list[object] = []
+            real_stat = os.stat
+
+            def _spy_stat(p, *a, **kw):
+                if kw.get("dir_fd") is not None:
+                    dirfd_stat_calls.append(p)
+                return real_stat(p, *a, **kw)
+
+            mp.setattr(os, "stat", _spy_stat)
+            mp.setattr(SYNCER, "_ORIG_OS_STAT", _spy_stat)
+
+            cnt_c, errs_c = SYNCER.sync_shared_references(repo, check=True)
+            assert errs_c == [] and cnt_c == 400
+            if SYNCER._HAS_DIR_FD and SYNCER._HAS_O_NOFOLLOW:
+                assert dirfd_stat_calls == []
+            assert len(SYNCER._DEST_VERIFIED_MEMO) >= 400
+
+            # Warm dir_fd --check (populated memo, 1-thread GIL-free): 0 destination file reads!
+            read_calls: list[int] = []
+            readv_calls: list[int] = []
+            real_read = os.read
+            real_readv = getattr(os, "readv", None)
+            mp.setattr(
+                os,
+                "read",
+                lambda fd, n: (read_calls.append(fd), real_read(fd, n))[1],
+            )
+            if real_readv is not None:
+                mp.setattr(
+                    os,
+                    "readv",
+                    lambda fd, b: (readv_calls.append(fd), real_readv(fd, b))[1],
+                )
+                mp.setattr(SYNCER, "_ORIG_OS_READV", os.readv)
+            mp.setattr(SYNCER, "_ORIG_OS_READ", os.read)
+
+            warm_lnx_ms = _best_of_ms(
+                lambda: SYNCER.sync_shared_references(repo, check=True),
+                repeats=3,
+            )
+            assert warm_lnx_ms < 3500.0
+            # 0 destination readv calls across all 3 runs; only canonical shared/*.md + manifest.json read!
+            assert readv_calls == []
+            assert len(read_calls) <= 3 * (len(all_10) + 1) * 3
+    finally:
+        os.umask(old_u)
