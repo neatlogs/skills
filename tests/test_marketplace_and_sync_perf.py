@@ -2000,3 +2000,718 @@ def test_qr2_f4_marker_byte_repair_and_qr2_f6_upfront_consuming_skill_and_stale_
     assert errs_wr_sym == [
         f"skills/{last_skill}: consuming skill directory must not be a symlink"
     ]
+
+
+def test_two_gen_sync_memo_above_4096_bulk_dirfd_readv_short_reads_and_skip_unmemoizable_fstat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    # 1. Explicit 2-generation memo rotation (`gen0 -> gen1`) + promotion on hit without thrashing.
+    SYNCER._DEST_VERIFIED_MEMO.clear()
+    with pytest.MonkeyPatch.context() as mp_rot:
+        mp_rot.setattr(SYNCER, "_DEST_MEMO_GEN_MAX", 64)
+        for idx in range(100):
+            SYNCER._DEST_VERIFIED_MEMO.store(
+                (1, idx + 1, 32, 1000, 1000, 0o100644),
+                f"payload-{idx:03d}".encode("utf-8"),
+            )
+        # Disjoint gen0 (36 items) + gen1 (64 items) retains all 100 items instead of wiping to 36!
+        assert len(SYNCER._DEST_VERIFIED_MEMO) == 100
+        # Accessing an early item from gen1 promotes it into gen0 cleanly.
+        assert SYNCER._DEST_VERIFIED_MEMO.lookup((1, 1, 32, 1000, 1000, 0o100644)) == b"payload-000"
+        assert (1, 1, 32, 1000, 1000, 0o100644) in SYNCER._DEST_VERIFIED_MEMO
+    SYNCER._DEST_VERIFIED_MEMO.clear()
+
+    # 2. > 4,096 synced files (`170` skills * `26` shared files = `4,420 > 4,096`, >= 2,048 parallel shards):
+    #    Cold (<1s) check skips redundant fstat(fd) on matched files; warm (>=1s) check hits 100% memo
+    #    with 0 destination file reads on BOTH Darwin getattrlistbulk and Linux dir_fd fallback!
+    big_repo = tmp_path / "big_sync_repo"
+    extra_shared = tuple(f"extra-shared-{idx:02d}.md" for idx in range(23))
+    all_shared = (*SYNCER.REQUIRED_SHARED_FILES, *extra_shared)
+    assert len(all_shared) == 26
+    skills_170 = tuple(f"skill-{idx:03d}" for idx in range(170))
+    (big_repo / "shared").mkdir(parents=True)
+    for idx, fname in enumerate(all_shared):
+        (big_repo / "shared" / fname).write_text(
+            f"# Shared {fname} v{idx}\nGuidance content body.\n",
+            encoding="utf-8",
+        )
+    for sk in skills_170:
+        (big_repo / "skills" / sk).mkdir(parents=True)
+
+    with pytest.MonkeyPatch.context() as mp_big:
+        mp_big.setattr(SYNCER, "CONSUMING_SKILLS", skills_170)
+        cnt_w, errs_w = SYNCER.sync_shared_references(big_repo, check=False)
+        assert errs_w == [] and cnt_w == 170 * 26
+
+        # Fresh (<1s) or coarse-second files skip os.fstat(fd) on cold verification match!
+        coarse_file = tmp_path / "coarse_dest.md"
+        coarse_bytes = b"# Coarse clock verification payload\n"
+        coarse_file.write_bytes(coarse_bytes)
+        fstat_calls: list[int] = []
+        real_fstat = os.fstat
+        with pytest.MonkeyPatch.context() as mp_fs:
+            mp_fs.setattr(
+                os,
+                "fstat",
+                lambda fd: (fstat_calls.append(fd), real_fstat(fd))[1],
+            )
+            # now_ns right after creation -> (now_ns - l_ctime) < 1s -> eligible_for_memo is False -> 0 fstat!
+            st_fresh = SYNCER._classify_dest_file(
+                str(coarse_file), coarse_bytes, now_ns=os.lstat(coarse_file).st_ctime_ns + 100
+            )
+            assert st_fresh == SYNCER._STATE_MATCH
+            assert fstat_calls == []
+
+        time.sleep(1.05)
+        SYNCER._DEST_VERIFIED_MEMO.clear()
+        cnt_c1, errs_c1 = SYNCER.sync_shared_references(big_repo, check=True)
+        assert errs_c1 == [] and cnt_c1 == 4420
+        assert len(SYNCER._DEST_VERIFIED_MEMO) >= 4420
+
+        # Warm pass on Darwin bulk + 4 shards: 0 os.read / 0 os.readv on destination copies!
+        readv_calls: list[int] = []
+        real_readv = getattr(os, "readv", None)
+        if real_readv is not None:
+            mp_big.setattr(
+                os,
+                "readv",
+                lambda fd, bufs: (readv_calls.append(fd), real_readv(fd, bufs))[1],
+            )
+        warm_darwin_ms = _best_of_ms(
+            lambda: SYNCER.sync_shared_references(big_repo, check=True), repeats=3
+        )
+        assert warm_darwin_ms < 2500.0
+        assert readv_calls == []
+
+        # Forced non-bulk Linux dir_fd fallback also hits 100% memo with 0 destination reads!
+        with pytest.MonkeyPatch.context() as mp_linux:
+            mp_linux.setattr(SYNCER, "_SYNC_BULK_DISABLED", [True])
+            cnt_lnx, errs_lnx = SYNCER.sync_shared_references(big_repo, check=True)
+            assert errs_lnx == [] and cnt_lnx == 4420
+            assert readv_calls == []
+
+        # Negative Control: same-size drift on 1 destination file + backdated utime advances ctime_ns -> detected!
+        drift_target = big_repo / "skills" / "skill-123" / "references" / all_shared[0]
+        orig_b = drift_target.read_bytes()
+        drifted_b = b"!" + orig_b[1:]
+        past_ns = time.time_ns() - 20_000_000_000 + 54321
+        drift_target.write_bytes(drifted_b)
+        os.utime(drift_target, ns=(past_ns, past_ns))
+        _, errs_drift = SYNCER.sync_shared_references(big_repo, check=True)
+        assert errs_drift == [
+            f"skills/skill-123/references/{all_shared[0]}: drifted from shared/{all_shared[0]}; "
+            "run `python3 -B scripts/sync-shared-references.py`"
+        ]
+
+    # 3. Wave-7 POSIX short-read & post-stat concurrent-growth loop on os.readv + TLS bytearray!
+    if hasattr(os, "readv"):
+        real_rv = os.readv
+        rv_probe = tmp_path / "readv_probe.md"
+        expected_rv = b"0123456789ABCDEF_EXACT_LEN"
+        rv_probe.write_bytes(expected_rv)
+
+        # 3a. 5-byte short reads via os.readv still verify exact match with zero heap bytes allocation.
+        def _chunked_5_readv(fd: int, bufs) -> int:
+            mv0 = memoryview(bufs[0])[:5]
+            return real_rv(fd, (mv0,))
+
+        with pytest.MonkeyPatch.context() as mp_rv1:
+            mp_rv1.setattr(os, "readv", _chunked_5_readv)
+            assert (
+                SYNCER._classify_dest_file(str(rv_probe), expected_rv, now_ns=0)
+                == SYNCER._STATE_MATCH
+            )
+
+        # 3b. Post-lstat growth where 1st readv returns exactly len(expected_rv) matching bytes and
+        #     2nd readv returns grown tail byte MUST loop and reject as _STATE_DRIFTED!
+        grown_rv_file = tmp_path / "readv_grown.md"
+        grown_rv_file.write_bytes(expected_rv + b"_TAIL")
+        orig_lstat = os.lstat
+
+        class _FakeSt:
+            def __init__(self, st, fake_sz: int) -> None:
+                self.st_mode = st.st_mode
+                self.st_size = fake_sz
+                self.st_dev = st.st_dev
+                self.st_ino = st.st_ino
+                self.st_mtime_ns = st.st_mtime_ns
+                self.st_ctime_ns = st.st_ctime_ns
+
+        rv_call_no = 0
+
+        def _short_at_exact_len_readv(fd: int, bufs) -> int:
+            nonlocal rv_call_no
+            rv_call_no += 1
+            if rv_call_no == 1:
+                mv0 = memoryview(bufs[0])[: len(expected_rv)]
+                return real_rv(fd, (mv0,))
+            return real_rv(fd, bufs)
+
+        with pytest.MonkeyPatch.context() as mp_rv2:
+            mp_rv2.setattr(
+                os,
+                "lstat",
+                lambda p: _FakeSt(orig_lstat(p), len(expected_rv))
+                if os.fspath(p) == str(grown_rv_file)
+                else orig_lstat(p),
+            )
+            mp_rv2.setattr(SYNCER, "_ORIG_OS_LSTAT", os.lstat)
+            mp_rv2.setattr(os, "readv", _short_at_exact_len_readv)
+            assert (
+                SYNCER._classify_dest_file(str(grown_rv_file), expected_rv, now_ns=0)
+                == SYNCER._STATE_DRIFTED
+            )
+            assert rv_call_no >= 2
+
+
+def test_warm_marketplace_ctime_healing_2gen_pair_memo_and_parallel_w6_f5_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    BUILDER._WARM_PAIR_MEMO.clear()
+
+    # Build >= 64 skills (70 skills * 5 files = 350 files) to exercise 4-worker parallel warm diffing
+    # on BOTH Darwin getattrlistbulk and forced os.scandir fallback!
+    for mode_idx, disable_bulk in enumerate((False, True)):
+        case_dir = tmp_path / f"heal_case_{mode_idx}"
+        preview = case_dir / "preview"
+        for rel in (".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"):
+            p = preview / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text('{"plugins":[{"source":"./neatlogs"}]}\n', encoding="utf-8")
+
+        donor_skills = case_dir / "skills"
+        plugin = case_dir / "plugins" / "neatlogs"
+        (plugin / "skills").mkdir(parents=True)
+        (plugin / "plugin.json").write_text('{"name":"neatlogs"}\n', encoding="utf-8")
+
+        past_subsec_ns = time.time_ns() - 30_000_000_000 + 246_813_579
+        if (past_subsec_ns % 1_000_000_000) == 0:
+            past_subsec_ns += 246_813_579
+
+        for idx in range(70):
+            sdir = donor_skills / f"skill-{idx:03d}"
+            (sdir / "references").mkdir(parents=True)
+            (sdir / "SKILL.md").write_text(f"# Skill {idx:03d}\n", encoding="utf-8")
+            for r_i in range(4):
+                (sdir / "references" / f"ref-{r_i}.md").write_text(
+                    f"Reference {idx:03d}-{r_i} body.\n", encoding="utf-8"
+                )
+            os.symlink(sdir, plugin / "skills" / f"skill-{idx:03d}")
+
+        # Pre-existing v2 skill directory with identical sizes, modes, and old subsecond mtimes for W6-F5 check!
+        v2_dir = donor_skills / "skill-000-v2"
+        (v2_dir / "references").mkdir(parents=True)
+        v1_md_b = (donor_skills / "skill-000" / "SKILL.md").read_bytes()
+        v2_md_b = b"V" + v1_md_b[1:]
+        (v2_dir / "SKILL.md").write_bytes(v2_md_b)
+        for r_i in range(4):
+            orig_rb = (donor_skills / "skill-000" / "references" / f"ref-{r_i}.md").read_bytes()
+            (v2_dir / "references" / f"ref-{r_i}.md").write_bytes(b"W" + orig_rb[1:])
+
+        for root_p in (preview, plugin, donor_skills):
+            for dp, _dn, fn in os.walk(root_p):
+                for fname in fn:
+                    fp = os.path.join(dp, fname)
+                    if not os.path.islink(fp):
+                        os.utime(fp, ns=(past_subsec_ns, past_subsec_ns))
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(BUILDER, "PREVIEW", preview)
+            mp.setattr(BUILDER, "PLUGIN", plugin)
+            if disable_bulk:
+                mp.setattr(BUILDER, "_DARWIN_GETATTRLISTBULK", None)
+
+            out_dir = case_dir / "out"
+            BUILDER.build(out_dir)
+            snap_before, inodes_before = _snapshot_tree_with_inodes(out_dir)
+
+            # Simulate git checkout / symlink refresh advancing symlink ctime_ns > dst_ctime_ns!
+            time.sleep(0.02)
+            for idx in range(70):
+                lnk = plugin / "skills" / f"skill-{idx:03d}"
+                swap_lnk = plugin / "skills" / f".refresh-{idx:03d}"
+                os.symlink(donor_skills / f"skill-{idx:03d}", swap_lnk)
+                os.replace(swap_lnk, lnk)
+            time.sleep(1.05)
+
+            # Pass 1 after symlink refresh: verifies bytes match and heals dst_ctime_ns > eff_src_ctime_ns
+            # with 0 inode churn and 0 mtime churn!
+            BUILDER.build(out_dir)
+            snap_healed, inodes_healed = _snapshot_tree_with_inodes(out_dir)
+            assert snap_healed == snap_before
+            assert inodes_healed == inodes_before
+
+            # Pass 2+ steady warm rebuild: 0 skill/marketplace file opens, 0 reads, 0 utime!
+            opened_paths: list[str] = []
+            utime_ops: list[object] = []
+            real_open = os.open
+            real_utime = os.utime
+            with pytest.MonkeyPatch.context() as mp_spy:
+                mp_spy.setattr(
+                    os,
+                    "open",
+                    lambda p, *a, **kw: (
+                        opened_paths.append(os.fspath(p)),
+                        real_open(p, *a, **kw),
+                    )[1],
+                )
+                mp_spy.setattr(BUILDER, "_ORIG_OS_OPEN", os.open)
+                mp_spy.setattr(
+                    os,
+                    "utime",
+                    lambda p, *a, **kw: (utime_ops.append(p), real_utime(p, *a, **kw))[1],
+                )
+                mp_spy.setattr(BUILDER, "_ORIG_OS_UTIME", os.utime)
+
+                steady_ms = _best_of_ms(lambda: BUILDER.build(out_dir), repeats=3)
+                assert steady_ms < 2500.0
+                # Only .neatlogs-preview marker (QR2-F4) or directories (getattrlistbulk) opened;
+                # ZERO skill/plugin/marketplace regular files opened and ZERO utimes!
+                non_dir_non_marker = [
+                    p
+                    for p in opened_paths
+                    if os.path.basename(p) != ".neatlogs-preview"
+                    and not os.path.isdir(p)
+                ]
+                assert non_dir_non_marker == []
+                assert utime_ops == []
+
+            # Immediately after healing, verify 100% W6-F5 safety:
+            # (a) directory symlink retarget to older pre-existing v2_dir
+            swap_v2 = plugin / "skills" / ".swap-v2"
+            os.symlink(v2_dir, swap_v2)
+            os.replace(swap_v2, plugin / "skills" / "skill-000")
+            # (b) cp -p equal-size overwrite preserving old subsecond mtime_ns
+            cp_p_src = donor_skills / "skill-001" / "SKILL.md"
+            cp_p_orig = cp_p_src.read_bytes()
+            cp_p_edit = b"Z" + cp_p_orig[1:]
+            cp_p_src.write_bytes(cp_p_edit)
+            os.utime(cp_p_src, ns=(past_subsec_ns, past_subsec_ns))
+            # (c) future-dated src_mtime_ns > now_ns equal-size edit
+            pj_src = plugin / "plugin.json"
+            pj_dst = out_dir / "neatlogs" / "plugin.json"
+            pj_edit = pj_src.read_bytes()[:-2] + b" \n"
+            fut_ns = time.time_ns() + 60_000_000_000 + 333_222
+            pj_src.write_bytes(pj_edit)
+            os.utime(pj_src, ns=(fut_ns, fut_ns))
+            os.utime(pj_dst, ns=(fut_ns, fut_ns))
+
+            BUILDER.build(out_dir)
+            assert (out_dir / "neatlogs" / "skills" / "skill-000" / "SKILL.md").read_bytes() == v2_md_b
+            assert (out_dir / "neatlogs" / "skills" / "skill-001" / "SKILL.md").read_bytes() == cp_p_edit
+            assert pj_dst.read_bytes() == pj_edit
+
+    # Fallback check: when os.utime raises EACCES/EROFS during heal, _WARM_PAIR_MEMO prevents re-reading!
+    BUILDER._WARM_PAIR_MEMO.clear()
+    ro_case = tmp_path / "eacces_memo_case"
+    prev_ro, plug_ro, sh_ro = _make_synthetic_marketplace_sources(ro_case / "src")
+    old_ns = time.time_ns() - 25_000_000_000 + 111_222
+    for dp, _dn, fn in os.walk(ro_case / "src"):
+        for fname in fn:
+            fp = os.path.join(dp, fname)
+            if not os.path.islink(fp):
+                os.utime(fp, ns=(old_ns, old_ns))
+    with pytest.MonkeyPatch.context() as mp_ro:
+        mp_ro.setattr(BUILDER, "PREVIEW", prev_ro)
+        mp_ro.setattr(BUILDER, "PLUGIN", plug_ro)
+        out_ro = ro_case / "out"
+        BUILDER.build(out_ro)
+        time.sleep(0.02)
+        lnk_ro = plug_ro / "skills" / "linked-skill"
+        sw_ro = plug_ro / "skills" / ".sw-ro"
+        os.symlink(sh_ro / "linked-skill", sw_ro)
+        os.replace(sw_ro, lnk_ro)
+        time.sleep(1.05)
+
+        def _eacces_utime(*_a, **_kw):
+            raise PermissionError(errno.EACCES, "read-only destination")
+
+        mp_ro.setattr(BUILDER, "_ORIG_OS_UTIME", _eacces_utime)
+        mp_ro.setattr(os, "utime", _eacces_utime)
+        BUILDER.build(out_ro)
+        assert len(BUILDER._WARM_PAIR_MEMO) >= 3
+
+        # Next warm build hits _WARM_PAIR_MEMO with 0 _bytes_match_on_disk calls!
+        bm_calls: list[str] = []
+        mp_ro.setattr(
+            BUILDER,
+            "_bytes_match_on_disk_with_atime",
+            lambda s, *_a: (bm_calls.append(s), (True, None))[1],
+        )
+        BUILDER.build(out_ro)
+        assert bm_calls == []
+
+
+def test_sync_preexisting_refs_hierarchical_batch_slots_rename_swap_umask077_and_large_qrf5(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "batch_slot_repo"
+    extra_shared = tuple(f"shared-frag-{idx:02d}.md" for idx in range(7))
+    all_shared = (*SYNCER.REQUIRED_SHARED_FILES, *extra_shared)
+    assert len(all_shared) == 10
+    (repo / "shared").mkdir(parents=True)
+    for idx, fname in enumerate(all_shared):
+        p = repo / "shared" / fname
+        p.write_text(f"# Canonical {fname} v{idx}\nBody text.\n", encoding="utf-8")
+        os.chmod(p, 0o644)
+
+    # 40 skills (> 32 batch fanout -> exercises multi-batch b0 -> b1 + tail bt cloning!):
+    # - 00..13 (14 skills): missing references/
+    # - 14..25 (12 skills): empty pre-existing references/ with custom 0o750 mode
+    # - 26..37 (12 skills): pre-existing references/ with 3 skill-local regular files + drifted shared copy
+    # - 38..39 (2 skills): pre-existing references/ with 18 local files (>16) or local subdir (per-file premasked clone)
+    skills_40 = tuple(f"skill-{idx:02d}" for idx in range(40))
+    local_inodes_before: dict[tuple[str, str], tuple[int, int, int]] = {}
+
+    for idx, sk in enumerate(skills_40):
+        sdir = repo / "skills" / sk
+        sdir.mkdir(parents=True)
+        refs = sdir / "references"
+        if 14 <= idx <= 25:
+            refs.mkdir()
+            os.chmod(refs, 0o750)
+        elif 26 <= idx <= 37:
+            refs.mkdir()
+            os.chmod(refs, 0o750)
+            for l_i in range(3):
+                lf = refs / f"local-{l_i}.md"
+                lf.write_text(f"# Local {sk}-{l_i}\n", encoding="utf-8")
+                os.chmod(lf, 0o640)
+                lst = os.lstat(lf)
+                local_inodes_before[(sk, lf.name)] = (
+                    lst.st_ino,
+                    stat.S_IMODE(lst.st_mode),
+                    lst.st_mtime_ns,
+                )
+            # Drifted prior shared copy
+            (refs / all_shared[0]).write_text("old drifted content\n", encoding="utf-8")
+        elif idx == 38:
+            refs.mkdir()
+            for l_i in range(18):
+                (refs / f"many-local-{l_i:02d}.md").write_text("keep\n", encoding="utf-8")
+        elif idx == 39:
+            (refs / "local_subdir").mkdir(parents=True)
+            (refs / "local_subdir" / "nested.md").write_text("keep nested\n", encoding="utf-8")
+
+    orig_umask = os.umask
+    old_u = orig_umask(0o077)
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(SYNCER, "CONSUMING_SKILLS", skills_40)
+            mp.setattr(
+                os,
+                "umask",
+                lambda _m: (_ for _ in ()).throw(
+                    AssertionError("sync_shared_references must not call os.umask")
+                ),
+            )
+            t0 = os.times()
+            cnt, errs = SYNCER.sync_shared_references(repo, check=False)
+            elapsed_cpu_ms = ((os.times().user + os.times().system) - (t0.user + t0.system)) * 1000.0
+    finally:
+        orig_umask(old_u)
+
+    assert errs == [] and cnt == 400
+    assert elapsed_cpu_ms < 2500.0
+    assert not [p for p in (repo / "shared").iterdir() if p.name.startswith(".neatlogs-sync-tpl-")]
+
+    for idx, sk in enumerate(skills_40):
+        refs = repo / "skills" / sk / "references"
+        if 14 <= idx <= 37:
+            assert stat.S_IMODE(os.lstat(refs).st_mode) == 0o750
+        for fname in all_shared:
+            df = refs / fname
+            assert df.read_bytes() == (repo / "shared" / fname).read_bytes()
+            # Every synced file is born masked to 0o666 & ~0o077 == 0o600 (F3)!
+            assert stat.S_IMODE(os.lstat(df).st_mode) == 0o600
+
+    for (sk, lname), (ino_b, mode_b, mtime_b) in local_inodes_before.items():
+        lf = repo / "skills" / sk / "references" / lname
+        lst_a = os.lstat(lf)
+        assert lst_a.st_ino == ino_b
+        assert stat.S_IMODE(lst_a.st_mode) == mode_b
+        assert lst_a.st_mtime_ns == mtime_b
+
+    assert len(list((repo / "skills" / "skill-38" / "references").glob("many-local-*.md"))) == 18
+    assert (repo / "skills" / "skill-39" / "references" / "local_subdir" / "nested.md").is_file()
+
+    # Large-scale (>= 16 skills os.scandir fast path) QR-F5 symlinked/missing consuming skill rejection!
+    ext_dir = tmp_path / "ext_skill_target"
+    (ext_dir / "references").mkdir(parents=True)
+    for fname in all_shared:
+        (ext_dir / "references" / fname).write_bytes((repo / "shared" / fname).read_bytes())
+    SYNCER._rmtree(str(repo / "skills" / "skill-39"))
+    os.symlink(ext_dir, repo / "skills" / "skill-39")
+
+    with pytest.MonkeyPatch.context() as mp_qr:
+        mp_qr.setattr(SYNCER, "CONSUMING_SKILLS", skills_40)
+        c_chk, e_chk = SYNCER.sync_shared_references(repo, check=True)
+        assert c_chk == 39 * 10
+        assert e_chk == ["skills/skill-39: consuming skill directory must not be a symlink"]
+        c_wr, e_wr = SYNCER.sync_shared_references(repo, check=False)
+        assert c_wr == 0
+        assert e_wr == ["skills/skill-39: consuming skill directory must not be a symlink"]
+
+
+def test_cross_device_exdev_intra_stage_cow_umask077_bulk_donor_and_deep_dirfd_rmtree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Cross-Device EXDEV cold build (`src -> stage_dir` fails EXDEV, intra-`stage_dir` succeeds):
+    #    Shared pure-file directories and shared symlinked files cross the mount boundary ONCE!
+    xdev_root = tmp_path / "xdev_case"
+    preview = xdev_root / "preview"
+    for rel in (".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"):
+        p = preview / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('{"plugins":[{"source":"./neatlogs"}]}\n', encoding="utf-8")
+
+    shared_refs = xdev_root / "shared_refs"
+    shared_refs.mkdir(parents=True)
+    ref_body = "Shared cross-mount reference payload line.\n" * 80
+    for j in range(12):
+        (shared_refs / f"shared-{j:02d}.md").write_text(
+            f"# Shared {j:02d}\n{ref_body}", encoding="utf-8"
+        )
+    shared_single = xdev_root / "shared-single.md"
+    shared_single.write_text("# Single shared file\n" + ref_body, encoding="utf-8")
+
+    donor_skills = xdev_root / "donor_skills"
+    plugin = xdev_root / "plugins" / "neatlogs"
+    (plugin / "skills").mkdir(parents=True)
+    (plugin / "plugin.json").write_text('{"name":"neatlogs"}\n', encoding="utf-8")
+    for i in range(36):
+        sd = donor_skills / f"skill-{i:02d}"
+        sd.mkdir(parents=True)
+        (sd / "SKILL.md").write_text(f"# Skill {i:02d}\n", encoding="utf-8")
+        os.symlink(shared_refs, sd / "references")
+        os.symlink(shared_single, sd / "common.md")
+        os.symlink(sd, plugin / "skills" / f"skill-{i:02d}")
+
+    monkeypatch.setattr(BUILDER, "PREVIEW", preview)
+    monkeypatch.setattr(BUILDER, "PLUGIN", plugin)
+
+    ref_out = xdev_root / "ref_same_mount"
+    BUILDER.build(ref_out)
+    expected_snap = _snapshot_tree(ref_out)
+    total_shared_bytes_once = sum(
+        (shared_refs / f"shared-{j:02d}.md").stat().st_size for j in range(12)
+    ) + shared_single.stat().st_size
+
+    # 1a. Cross-mount clonefile EXDEV + intra-stage_dir CoW clonefile (Darwin) or intra-stage_dir copy_file_range (Linux):
+    mnt_b = xdev_root / "mount_b"
+    mnt_b.mkdir()
+    mnt_b_prefix = os.fspath(mnt_b) + os.sep
+    real_clone_sys = BUILDER._clonefile_syscall
+    real_write = os.write
+    real_read = os.read
+
+    if BUILDER._DARWIN_CLONEFILE is not None:
+        intra_clones: list[tuple[str, str]] = []
+        written_bytes_darwin = 0
+
+        def _xdev_clonefile(src_p: str, dst_p: str, flags: int = BUILDER.CLONE_NOFOLLOW) -> None:
+            if not (
+                os.path.abspath(src_p).startswith(mnt_b_prefix)
+                and os.path.abspath(dst_p).startswith(mnt_b_prefix)
+            ):
+                raise OSError(errno.EXDEV, "Cross-device link", src_p, None, dst_p)
+            intra_clones.append((src_p, dst_p))
+            real_clone_sys(src_p, dst_p, flags)
+
+        def _counting_write_d(fd: int, data: bytes) -> int:
+            nonlocal written_bytes_darwin
+            n = real_write(fd, data)
+            written_bytes_darwin += max(n, 0)
+            return n
+
+        with pytest.MonkeyPatch.context() as mp_xd:
+            mp_xd.setattr(BUILDER, "_clonefile_syscall", _xdev_clonefile)
+            mp_xd.setattr(os, "write", _counting_write_d)
+            # Note: monkeypatching os.write disables clonefile guard unless _ORIG_OS_WRITE matches os.write
+            mp_xd.setattr(BUILDER, "_ORIG_OS_WRITE", os.write)
+            out_xd = mnt_b / "darwin_xdev_out"
+            BUILDER.build(out_xd)
+
+        assert _snapshot_tree(out_xd) == expected_snap
+        # 35 intra-stage_dir directory clones + 35 intra-stage_dir single-file clones!
+        assert len(intra_clones) == 70
+        # Physical bytes written is ~1x shared payload, NOT 36x!
+        assert written_bytes_darwin < total_shared_bytes_once * 3
+
+    # 1b. Linux cross-mount copy_file_range EXDEV (`src -> stage_dir` fails EXDEV, `stage_dir -> stage_dir` succeeds):
+    fd_path_map: dict[int, str] = {}
+    real_open = os.open
+    real_close = os.close
+    intra_cfr_calls = 0
+    stream_write_bytes_linux = 0
+
+    def _tracking_open_l(path, flags, mode=0o777):
+        fd = real_open(path, flags, mode)
+        fd_path_map[fd] = os.path.abspath(os.fspath(path))
+        return fd
+
+    def _tracking_close_l(fd: int) -> None:
+        fd_path_map.pop(fd, None)
+        real_close(fd)
+
+    def _xdev_cfr_linux(fd_in: int, fd_out: int, count: int) -> int:
+        nonlocal intra_cfr_calls
+        p_in = fd_path_map.get(fd_in, "")
+        p_out = fd_path_map.get(fd_out, "")
+        if not (p_in.startswith(mnt_b_prefix) and p_out.startswith(mnt_b_prefix)):
+            raise OSError(errno.EXDEV, "Cross-device copy_file_range")
+        intra_cfr_calls += 1
+        chunk = real_read(fd_in, count)
+        return real_write(fd_out, chunk) if chunk else 0
+
+    def _counting_userland_write_l(fd: int, data: bytes) -> int:
+        nonlocal stream_write_bytes_linux
+        n = real_write(fd, data)
+        stream_write_bytes_linux += max(n, 0)
+        return n
+
+    with pytest.MonkeyPatch.context() as mp_lnx:
+        mp_lnx.setattr(BUILDER, "_DARWIN_CLONEFILE", None)
+        mp_lnx.setattr(BUILDER, "_HAS_COPY_FILE_RANGE", True)
+        mp_lnx.setattr(os, "open", _tracking_open_l)
+        mp_lnx.setattr(BUILDER, "_ORIG_OS_OPEN", _tracking_open_l)
+        mp_lnx.setattr(os, "close", _tracking_close_l)
+        mp_lnx.setattr(BUILDER, "_ORIG_OS_CLOSE", _tracking_close_l)
+        mp_lnx.setattr(os, "write", _counting_userland_write_l)
+        mp_lnx.setattr(BUILDER, "_ORIG_OS_WRITE", _counting_userland_write_l)
+        mp_lnx.setattr(os, "copy_file_range", _xdev_cfr_linux, raising=False)
+
+        out_lnx_xdev = mnt_b / "linux_xdev_out"
+        BUILDER.build(out_lnx_xdev)
+
+    assert _snapshot_tree(out_lnx_xdev) == expected_snap
+    # 35 * (12 + 1) = 455 intra-stage_dir files copied via kernel copy_file_range (2 calls each for EOF proof)
+    assert intra_cfr_calls >= 455
+    assert stream_write_bytes_linux < total_shared_bytes_once * 3
+
+    # 2. Bulk donor clonefile under strict `umask 0o077` with post-clone dir os.chmod!
+    u77_root = tmp_path / "umask077_donor"
+    prev_77 = u77_root / "preview"
+    for rel in (".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"):
+        p = prev_77 / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('{"plugins":[{"source":"./neatlogs"}]}\n', encoding="utf-8")
+    donor_77 = u77_root / "donor_skills"
+    plug_77 = u77_root / "plugins" / "neatlogs"
+    (plug_77 / "skills").mkdir(parents=True)
+    (plug_77 / "plugin.json").write_text('{"name":"neatlogs"}\n', encoding="utf-8")
+    for idx in range(10):
+        sd = donor_77 / f"dskill-{idx:02d}"
+        (sd / "references").mkdir(parents=True)
+        (sd / "evals").mkdir(parents=True)
+        (sd / "evals" / "drop.md").write_text("drop\n", encoding="utf-8")
+        (sd / "SKILL.md").write_text(f"# DSkill {idx}\n", encoding="utf-8")
+        sh_f = sd / "references" / "tool.sh"
+        sh_f.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+        os.chmod(sh_f, 0o755 if idx % 2 == 0 else 0o640)
+        os.chmod(sd, 0o755)
+        os.chmod(sd / "references", 0o755)
+        os.symlink(sd, plug_77 / "skills" / f"dskill-{idx:02d}")
+
+    bulk_cloned_srcs: list[str] = []
+    old_u = os.umask(0o077)
+    try:
+        with pytest.MonkeyPatch.context() as mp_77:
+            mp_77.setattr(BUILDER, "PREVIEW", prev_77)
+            mp_77.setattr(BUILDER, "PLUGIN", plug_77)
+            mp_77.setattr(
+                BUILDER,
+                "_clonefile_syscall",
+                lambda s, d, f=BUILDER.CLONE_NOFOLLOW: (
+                    bulk_cloned_srcs.append(os.path.realpath(s)),
+                    real_clone_sys(s, d, f),
+                )[1],
+            )
+            out_77_clone = u77_root / "out_77_clone"
+            BUILDER.build(out_77_clone)
+
+        with pytest.MonkeyPatch.context() as mp_77_stream:
+            mp_77_stream.setattr(BUILDER, "PREVIEW", prev_77)
+            mp_77_stream.setattr(BUILDER, "PLUGIN", plug_77)
+            mp_77_stream.setattr(BUILDER, "_DARWIN_CLONEFILE", None)
+            out_77_stream = u77_root / "out_77_stream"
+            BUILDER.build(out_77_stream)
+    finally:
+        os.umask(old_u)
+
+    if BUILDER._DARWIN_CLONEFILE is not None:
+        assert os.path.realpath(donor_77) in bulk_cloned_srcs
+    assert _snapshot_tree(out_77_clone) == _snapshot_tree(out_77_stream)
+    assert (
+        stat.S_IMODE(
+            os.lstat(out_77_clone / "neatlogs" / "skills" / "dskill-00" / "references").st_mode
+        )
+        == 0o700
+    )
+
+    # 3. Iterative dir_fd-anchored _rmtree on >1,024-byte (Darwin PATH_MAX) AND 1,150-level deep
+    #    (RecursionError + 256-FD EMFILE window) stale tree with 0o500 read-only interior dirs
+    #    and rogue symlinks to protected external directories!
+    protected_dir = tmp_path / "protected_target"
+    protected_dir.mkdir()
+    protected_keep = protected_dir / "must_survive.txt"
+    protected_keep.write_text("untouched\n", encoding="utf-8")
+
+    def _build_deep_long_tree(root_dir: Path, depth: int = 1150) -> None:
+        root_dir.mkdir(parents=True, exist_ok=True)
+        seg_name = "d" * 40  # 1,150 * 41 = 47,150 bytes >> 1,024 Darwin PATH_MAX & 4,096 Linux PATH_MAX!
+        curr_fd = os.open(root_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        ro_fds_to_lock: list[int] = []
+        try:
+            for level in range(depth):
+                os.mkdir(seg_name, 0o755, dir_fd=curr_fd)
+                next_fd = os.open(
+                    seg_name,
+                    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+                    dir_fd=curr_fd,
+                )
+                if level in (10, 500, 1140):
+                    f_fd = os.open(
+                        "leaf.txt",
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                        0o444,
+                        dir_fd=next_fd,
+                    )
+                    os.write(f_fd, b"stale")
+                    os.close(f_fd)
+                    os.symlink(os.fspath(protected_dir), "rogue_sym", dir_fd=next_fd)
+                    ro_fds_to_lock.append(os.dup(next_fd))
+                os.close(curr_fd)
+                curr_fd = next_fd
+        finally:
+            os.close(curr_fd)
+            for lfd in ro_fds_to_lock:
+                try:
+                    os.fchmod(lfd, 0o500)
+                finally:
+                    os.close(lfd)
+
+    # 3a. Direct SYNCER._rmtree on 47,150-byte / 1,150-deep read-only stale tree!
+    deep_sync_stale = tmp_path / "deep_sync_stale"
+    _build_deep_long_tree(deep_sync_stale, depth=1150)
+    SYNCER._rmtree(str(deep_sync_stale))
+    assert not deep_sync_stale.exists()
+    assert protected_keep.read_text(encoding="utf-8") == "untouched\n"
+
+    # 3b. Warm BUILDER.build(out) pruning a 47,150-byte / 1,150-deep read-only stale tree inside out/neatlogs/skills/!
+    warm_deep_out = u77_root / "warm_deep_out"
+    with pytest.MonkeyPatch.context() as mp_wd:
+        mp_wd.setattr(BUILDER, "PREVIEW", prev_77)
+        mp_wd.setattr(BUILDER, "PLUGIN", plug_77)
+        BUILDER.build(warm_deep_out)
+        clean_snap = _snapshot_tree(warm_deep_out)
+        stale_deep_inside = warm_deep_out / "neatlogs" / "skills" / "deep_stale_tree"
+        _build_deep_long_tree(stale_deep_inside, depth=1150)
+        BUILDER.build(warm_deep_out)
+        assert not stale_deep_inside.exists()
+        assert _snapshot_tree(warm_deep_out) == clean_snap
+        assert protected_keep.read_text(encoding="utf-8") == "untouched\n"
