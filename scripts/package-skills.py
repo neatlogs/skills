@@ -94,11 +94,12 @@ _ZIP64_COUNT_LIMIT = 0xFFFF
 _ZIP64_SIZE_LIMIT = 0xFFFFFFFF
 
 _TARGETED_OUT_PROBE_MAX = 128
-_MEMO_MAX_ITEM_BYTES = 1_048_576
+_MEMO_MAX_ITEM_BYTES = 8_388_608
 _VERIFY_MEMO_MAX_ITEM_BYTES = 25_165_824
 _MEMO_MAX_SEEN_KEYS = 8192
 _MEMO_MAX_ENTRIES = 2048
-_MEMO_MAX_TOTAL_BYTES = 33_554_432
+_MEMO_MAX_TOTAL_BYTES = 67_108_864
+_SINGLEFLIGHT_MIN_BYTES = 16_384
 _PARALLEL_DEFLATE_MIN_FILE_BYTES = 65_536
 _PARALLEL_DEFLATE_MIN_TOTAL_BYTES = 524_288
 _MEMO_LOCK = threading.Lock()
@@ -106,6 +107,9 @@ _VERIFY_MEMO_LOCK = threading.Lock()
 _DEFLATE_SEEN_ONCE: set[tuple[int, int]] = set()
 _DEFLATE_MEMO: dict[tuple[int, int], tuple[bytes, bytes]] = {}
 _DEFLATE_MEMO_BYTES: list[int] = [0]
+_DEFLATE_INFLIGHT: dict[
+    tuple[int, int], tuple[threading.Event, bytes, list[object]]
+] = {}
 _VERIFY_SEEN_ONCE: set[tuple[int, int]] = set()
 _VERIFY_MEMO: dict[tuple[int, int], bytes] = {}
 _VERIFY_MEMO_BYTES: list[int] = [0]
@@ -148,7 +152,19 @@ _ZIP_VERIFIED_MEMO_OLD: dict[
     tuple[int, int, int, int, int],
     tuple[int, int, tuple[tuple[str, int, int, int, bytes], ...], str | None],
 ] = {}
-_ZIP_VERIFIED_MEMO._companions = (_ZIP_VERIFIED_MEMO_OLD,)
+_CANONICAL_ZIP_SHA256_MEMO: dict[
+    tuple[int, int, tuple[tuple[str, int, int, int, bytes], ...]],
+    tuple[int, bytes, str | None],
+] = {}
+_CANONICAL_ZIP_SHA256_MEMO_OLD: dict[
+    tuple[int, int, tuple[tuple[str, int, int, int, bytes], ...]],
+    tuple[int, bytes, str | None],
+] = {}
+_ZIP_VERIFIED_MEMO._companions = (
+    _ZIP_VERIFIED_MEMO_OLD,
+    _CANONICAL_ZIP_SHA256_MEMO,
+    _CANONICAL_ZIP_SHA256_MEMO_OLD,
+)
 
 
 def _src_memo_put_locked(
@@ -198,6 +214,14 @@ def _src_memo_get(
     return None
 
 
+def _refresh_zip_memo_companions_locked() -> None:
+    _ZIP_VERIFIED_MEMO._companions = (
+        _ZIP_VERIFIED_MEMO_OLD,
+        _CANONICAL_ZIP_SHA256_MEMO,
+        _CANONICAL_ZIP_SHA256_MEMO_OLD,
+    )
+
+
 def _zip_memo_put_locked(
     zkey: tuple[int, int, int, int, int],
     zval: tuple[
@@ -211,8 +235,43 @@ def _zip_memo_put_locked(
     ):
         _ZIP_VERIFIED_MEMO_OLD = dict(_ZIP_VERIFIED_MEMO)
         _ZIP_VERIFIED_MEMO.clear_self_only()
-        _ZIP_VERIFIED_MEMO._companions = (_ZIP_VERIFIED_MEMO_OLD,)
+        _refresh_zip_memo_companions_locked()
     _ZIP_VERIFIED_MEMO[zkey] = zval
+
+
+def _canonical_zip_sha_put_locked(
+    ckey: tuple[int, int, tuple[tuple[str, int, int, int, bytes], ...]],
+    cval: tuple[int, bytes, str | None],
+) -> None:
+    global _CANONICAL_ZIP_SHA256_MEMO, _CANONICAL_ZIP_SHA256_MEMO_OLD
+    if cval[2] is None:
+        prev = _CANONICAL_ZIP_SHA256_MEMO.get(ckey)
+        if prev is None:
+            prev = _CANONICAL_ZIP_SHA256_MEMO_OLD.get(ckey)
+        if prev is not None and prev[2] is not None:
+            cval = (cval[0], cval[1], prev[2])
+    if (
+        ckey not in _CANONICAL_ZIP_SHA256_MEMO
+        and len(_CANONICAL_ZIP_SHA256_MEMO) >= _ZIP_VERIFIED_MEMO_MAX_ENTRIES
+    ):
+        _CANONICAL_ZIP_SHA256_MEMO_OLD = _CANONICAL_ZIP_SHA256_MEMO
+        _CANONICAL_ZIP_SHA256_MEMO = {}
+        _refresh_zip_memo_companions_locked()
+    _CANONICAL_ZIP_SHA256_MEMO[ckey] = cval
+
+
+def _canonical_zip_sha_get(
+    ckey: tuple[int, int, tuple[tuple[str, int, int, int, bytes], ...]],
+) -> tuple[int, bytes, str | None] | None:
+    hit = _CANONICAL_ZIP_SHA256_MEMO.get(ckey)
+    if hit is not None:
+        return hit
+    old_hit = _CANONICAL_ZIP_SHA256_MEMO_OLD.get(ckey)
+    if old_hit is not None:
+        with _ZIP_VERIFIED_MEMO_LOCK:
+            _canonical_zip_sha_put_locked(ckey, old_hit)
+        return old_hit
+    return None
 
 
 def _zip_memo_has(zkey: tuple[int, int, int, int, int]) -> bool:
@@ -386,38 +445,40 @@ def _crc32_regular_file_no_follow(
     check_now_ns = 0
     if can_memo:
         check_now_ns = time.time_ns() if now_ns is None else now_ns
-        lst = lst_hint
-        if lst is None:
-            try:
-                lst = os.lstat(path)
-            except OSError:
-                lst = None
-        if lst is not None and stat.S_ISREG(lst.st_mode):
-            l_ctime = lst.st_ctime_ns
-            l_mtime = lst.st_mtime_ns
-            if (
-                l_mtime <= check_now_ns
-                and (check_now_ns - l_mtime) >= 1_000_000_000
-                and (check_now_ns - l_ctime) >= 1_000_000_000
-                and (l_ctime % 1_000_000_000) != 0
-            ):
-                mkey = (
-                    lst.st_dev,
-                    lst.st_ino,
-                    lst.st_size,
-                    l_mtime,
-                    l_ctime,
-                    lst.st_mode,
-                )
-                memo_pair = _src_memo_get(mkey)
-                if memo_pair is not None:
-                    hit, hit_sha = memo_pair
-                    if not keep_bytes:
-                        _LAST_SRC_SHA256_TLS.val = hit_sha
-                        return hit[0], hit[1], hit[2], None
-                    if hit[3] is not None:
-                        _LAST_SRC_SHA256_TLS.val = hit_sha
-                        return hit
+        if len(_SRC_CRC_MEMO) > 0 or len(_SRC_CRC_MEMO_OLD) > 0:
+            lst = lst_hint
+            if lst is None:
+                try:
+                    lst = os.lstat(path)
+                except OSError:
+                    lst = None
+            if lst is not None and stat.S_ISREG(lst.st_mode):
+                l_ctime = lst.st_ctime_ns
+                l_mtime = lst.st_mtime_ns
+                if (
+                    0 < l_mtime <= check_now_ns
+                    and 0 < l_ctime <= check_now_ns
+                    and (check_now_ns - l_mtime) >= 1_000_000_000
+                    and (check_now_ns - l_ctime) >= 1_000_000_000
+                    and (l_ctime % 1_000_000_000) != 0
+                ):
+                    mkey = (
+                        lst.st_dev,
+                        lst.st_ino,
+                        lst.st_size,
+                        l_mtime,
+                        l_ctime,
+                        lst.st_mode,
+                    )
+                    memo_pair = _src_memo_get(mkey)
+                    if memo_pair is not None:
+                        hit, hit_sha = memo_pair
+                        if not keep_bytes:
+                            _LAST_SRC_SHA256_TLS.val = hit_sha
+                            return hit[0], hit[1], hit[2], None
+                        if hit[3] is not None:
+                            _LAST_SRC_SHA256_TLS.val = hit_sha
+                            return hit
 
     try:
         fd = os.open(path, _OPEN_REGULAR_READ_FLAGS)
@@ -429,7 +490,7 @@ def _crc32_regular_file_no_follow(
             raise PackagingError(f"non-regular file rejected: {path}")
         import hashlib
 
-        if keep_bytes or fst.st_size <= 262144:
+        if keep_bytes or fst.st_size <= _MEMO_MAX_ITEM_BYTES:
             data = _read_all_fd(fd, fst.st_size)
             crc = zlib.crc32(data) & 0xFFFFFFFF
             sha256_digest = hashlib.sha256(data).digest()
@@ -454,7 +515,8 @@ def _crc32_regular_file_no_follow(
             f_mtime = fst.st_mtime_ns
             if (
                 fst.st_size == actual_size
-                and f_mtime <= check_now_ns
+                and 0 < f_mtime <= check_now_ns
+                and 0 < f_ctime <= check_now_ns
                 and (check_now_ns - f_mtime) >= 1_000_000_000
                 and (check_now_ns - f_ctime) >= 1_000_000_000
                 and (f_ctime % 1_000_000_000) != 0
@@ -903,52 +965,132 @@ def _encode_pkzip_zip64_fallback(
     return buf.getvalue()
 
 
-def _deflate_raw_cached(data: bytes) -> tuple[int, bytes]:
-    """Compute `(crc32, raw_deflate_level6)` releasing the GIL, with 2-hit bounded memoization."""
+def _promote_verify_memo(
+    memo_key: tuple[int, int], comp_data: bytes
+) -> None:
+    comp_len = len(comp_data)
+    with _VERIFY_MEMO_LOCK:
+        if memo_key not in _VERIFY_MEMO:
+            if (
+                len(_VERIFY_MEMO) >= _MEMO_MAX_ENTRIES
+                or _VERIFY_MEMO_BYTES[0] + comp_len > _MEMO_MAX_TOTAL_BYTES
+            ):
+                _VERIFY_MEMO.clear()
+                _VERIFY_SEEN_ONCE.clear()
+                _VERIFY_MEMO_BYTES[0] = 0
+            _VERIFY_MEMO[memo_key] = comp_data
+            _VERIFY_MEMO_BYTES[0] += comp_len
+
+
+def _insert_deflate_memo_locked(
+    memo_key: tuple[int, int],
+    data: bytes,
+    comp_data: bytes,
+) -> bool:
+    if memo_key in _DEFLATE_MEMO:
+        return False
+    added_bytes = len(data) + len(comp_data)
+    if (
+        len(_DEFLATE_MEMO) >= _MEMO_MAX_ENTRIES
+        or _DEFLATE_MEMO_BYTES[0] + added_bytes > _MEMO_MAX_TOTAL_BYTES
+    ):
+        _DEFLATE_MEMO.clear()
+        _DEFLATE_SEEN_ONCE.clear()
+        _DEFLATE_MEMO_BYTES[0] = 0
+    _DEFLATE_MEMO[memo_key] = (data, comp_data)
+    _DEFLATE_MEMO_BYTES[0] += added_bytes
+    return True
+
+
+def _deflate_raw_cached(
+    data: bytes, pre_crc: int | None = None
+) -> tuple[int, bytes]:
+    """Compute `(crc32, raw_deflate_level6)` releasing the GIL, with single-flight & 2-hit memo."""
     uncomp_size = len(data)
-    crc = zlib.crc32(data) & 0xFFFFFFFF
+    crc = (zlib.crc32(data) & 0xFFFFFFFF) if pre_crc is None else pre_crc
     memo_key = (uncomp_size, crc)
     deflate_memo = _DEFLATE_MEMO
     hit = deflate_memo.get(memo_key)
     if hit is not None and hit[0] == data:
         return crc, hit[1]
 
+    if _SINGLEFLIGHT_MIN_BYTES <= uncomp_size <= _MEMO_MAX_ITEM_BYTES:
+        is_leader = False
+        ev: threading.Event | None = None
+        state: list[object] | None = None
+        inflight: tuple[threading.Event, bytes, list[object]] | None = None
+        with _MEMO_LOCK:
+            hit2 = deflate_memo.get(memo_key)
+            if hit2 is not None and hit2[0] == data:
+                return crc, hit2[1]
+            inflight = _DEFLATE_INFLIGHT.get(memo_key)
+            if inflight is None:
+                had_prev = memo_key in _DEFLATE_SEEN_ONCE
+                if not had_prev:
+                    if len(_DEFLATE_SEEN_ONCE) >= _MEMO_MAX_SEEN_KEYS:
+                        _DEFLATE_SEEN_ONCE.clear()
+                    _DEFLATE_SEEN_ONCE.add(memo_key)
+                ev = threading.Event()
+                state = [None, had_prev]
+                _DEFLATE_INFLIGHT[memo_key] = (ev, data, state)
+                is_leader = True
+
+        if not is_leader and inflight is not None:
+            f_ev, inflight_raw, f_state = inflight
+            if inflight_raw == data:
+                late_promote = False
+                done_comp: bytes | None = None
+                with _MEMO_LOCK:
+                    f_state[1] = True
+                    if f_state[0] is not None:
+                        done_comp = f_state[0]  # type: ignore[assignment]
+                        late_promote = _insert_deflate_memo_locked(
+                            memo_key, data, done_comp
+                        )
+                if late_promote and done_comp is not None:
+                    _promote_verify_memo(memo_key, done_comp)
+                if done_comp is None:
+                    f_ev.wait()
+                    done_comp = f_state[0]  # type: ignore[assignment]
+                if done_comp is not None:
+                    return crc, done_comp
+
+        if is_leader:
+            assert ev is not None and state is not None
+            comp_out: bytes | None = None
+            promoted_verify_sf = False
+            try:
+                comp_out = zlib.compress(data, 6, wbits=-15)
+            finally:
+                with _MEMO_LOCK:
+                    cur_in = _DEFLATE_INFLIGHT.get(memo_key)
+                    if cur_in is not None and cur_in[0] is ev:
+                        _DEFLATE_INFLIGHT.pop(memo_key, None)
+                    if comp_out is not None:
+                        state[0] = comp_out
+                        if state[1]:
+                            promoted_verify_sf = _insert_deflate_memo_locked(
+                                memo_key, data, comp_out
+                            )
+                    ev.set()
+                if promoted_verify_sf and comp_out is not None:
+                    _promote_verify_memo(memo_key, comp_out)
+            return crc, comp_out
+
     comp_data = zlib.compress(data, 6, wbits=-15)
     if uncomp_size <= _MEMO_MAX_ITEM_BYTES:
         promoted_verify = False
         with _MEMO_LOCK:
             if memo_key in _DEFLATE_SEEN_ONCE:
-                if memo_key not in deflate_memo:
-                    added_bytes = uncomp_size + len(comp_data)
-                    if (
-                        len(deflate_memo) >= _MEMO_MAX_ENTRIES
-                        or _DEFLATE_MEMO_BYTES[0] + added_bytes
-                        > _MEMO_MAX_TOTAL_BYTES
-                    ):
-                        deflate_memo.clear()
-                        _DEFLATE_SEEN_ONCE.clear()
-                        _DEFLATE_MEMO_BYTES[0] = 0
-                    deflate_memo[memo_key] = (data, comp_data)
-                    _DEFLATE_MEMO_BYTES[0] += added_bytes
-                    promoted_verify = True
+                promoted_verify = _insert_deflate_memo_locked(
+                    memo_key, data, comp_data
+                )
             else:
                 if len(_DEFLATE_SEEN_ONCE) >= _MEMO_MAX_SEEN_KEYS:
                     _DEFLATE_SEEN_ONCE.clear()
                 _DEFLATE_SEEN_ONCE.add(memo_key)
         if promoted_verify:
-            comp_len = len(comp_data)
-            with _VERIFY_MEMO_LOCK:
-                if memo_key not in _VERIFY_MEMO:
-                    if (
-                        len(_VERIFY_MEMO) >= _MEMO_MAX_ENTRIES
-                        or _VERIFY_MEMO_BYTES[0] + comp_len
-                        > _MEMO_MAX_TOTAL_BYTES
-                    ):
-                        _VERIFY_MEMO.clear()
-                        _VERIFY_SEEN_ONCE.clear()
-                        _VERIFY_MEMO_BYTES[0] = 0
-                    _VERIFY_MEMO[memo_key] = comp_data
-                    _VERIFY_MEMO_BYTES[0] += comp_len
+            _promote_verify_memo(memo_key, comp_data)
     return crc, comp_data
 
 
@@ -957,6 +1099,7 @@ def _encode_pkzip_archive(
     zip_dt: tuple[int, int, int, int, int, int],
     *,
     deflate_workers: int = 1,
+    precomputed_crcs: list[int | None] | None = None,
 ) -> bytes:
     """GIL-releasing PKZIP encoder bit-identical to stdlib zipfile (deflate level 6)."""
     entry_count = len(raw_entries)
@@ -992,8 +1135,13 @@ def _encode_pkzip_archive(
                     e_idx = large_indices[slot]
                     payload = raw_entries[e_idx][1]
                     assert payload is not None
+                    e_crc = (
+                        precomputed_crcs[e_idx]
+                        if precomputed_crcs is not None
+                        else None
+                    )
                     try:
-                        precomputed[e_idx] = _deflate_raw_cached(payload)
+                        precomputed[e_idx] = _deflate_raw_cached(payload, e_crc)
                     except BaseException as exc:
                         with worker_err_lock:
                             worker_errors.append(exc)
@@ -1059,7 +1207,12 @@ def _encode_pkzip_archive(
             if pre_hit is not None:
                 crc, comp_data = pre_hit
             else:
-                crc, comp_data = _deflate_raw_cached(data)
+                e_crc = (
+                    precomputed_crcs[entry_idx]
+                    if precomputed_crcs is not None
+                    else None
+                )
+                crc, comp_data = _deflate_raw_cached(data, e_crc)
             comp_size = len(comp_data)
             if comp_size >= _ZIP64_SIZE_LIMIT:
                 return _encode_pkzip_zip64_fallback(raw_entries, zip_dt)
@@ -1144,6 +1297,7 @@ def _build_skill_zip_bytes(
                     tuple[int, int, int, int, int, int],
                     tuple[int, int, int, bytes | None],
                     bytes,
+                    int,
                 ]
             ],
             tuple[tuple[str, int, int, int, bytes], ...],
@@ -1171,6 +1325,7 @@ def _build_skill_zip_bytes(
             tuple[int, int, int, int, int, int],
             tuple[int, int, int, bytes | None],
             bytes,
+            int,
         ]
     ] = []
     cd_sha256_entries: list[tuple[str, int, int, int, bytes]] = []
@@ -1186,6 +1341,7 @@ def _build_skill_zip_bytes(
     raw_entries: list[tuple[str, bytes | None, int]] = [
         (root_arc, None, _ZIP_DIR_EXTERNAL_ATTR)
     ]
+    entry_crcs: list[int | None] | None = [None] if can_collect_seeds else None
 
     def _walk(
         abs_dir: str,
@@ -1252,6 +1408,8 @@ def _build_skill_zip_bytes(
                     )
                 dir_arc = f"{arc_prefix}{name}/"
                 raw_entries.append((dir_arc, None, _ZIP_DIR_EXTERNAL_ATTR))
+                if entry_crcs is not None:
+                    entry_crcs.append(None)
                 if can_collect_seeds:
                     cd_sha256_entries.append(
                         (dir_arc, 0, _ZIP_DIR_EXTERNAL_ATTR, 0, b"")
@@ -1261,6 +1419,7 @@ def _build_skill_zip_bytes(
             elif is_file:
                 file_arc = f"{arc_prefix}{name}"
                 if can_collect_seeds:
+                    read_start_ns = time.time_ns()
                     try:
                         rfd = os.open(entry.path, _OPEN_REGULAR_READ_FLAGS)
                     except (OSError, RuntimeError) as exc:
@@ -1289,6 +1448,8 @@ def _build_skill_zip_bytes(
                     actual_len = len(data)
                     fcrc = zlib.crc32(data) & 0xFFFFFFFF
                     fsha = hashlib.sha256(data).digest()
+                    if entry_crcs is not None:
+                        entry_crcs.append(fcrc)
                     ext_attr = (
                         _ZIP_EXEC_EXTERNAL_ATTR
                         if (fmode & 0o111)
@@ -1297,16 +1458,22 @@ def _build_skill_zip_bytes(
                     cd_sha256_entries.append(
                         (file_arc, actual_len, ext_attr, fcrc, fsha)
                     )
+                    f_mtime = rfst.st_mtime_ns
+                    f_ctime = rfst.st_ctime_ns
                     if (
                         rfst.st_size == actual_len
-                        and (rfst.st_ctime_ns % 1_000_000_000) != 0
+                        and 0 < f_mtime <= read_start_ns
+                        and 0 < f_ctime <= read_start_ns
+                        and (read_start_ns - f_mtime) >= 1_000_000_000
+                        and (read_start_ns - f_ctime) >= 1_000_000_000
+                        and (f_ctime % 1_000_000_000) != 0
                     ):
                         fkey = (
                             rfst.st_dev,
                             rfst.st_ino,
                             rfst.st_size,
-                            rfst.st_mtime_ns,
-                            rfst.st_ctime_ns,
+                            f_mtime,
+                            f_ctime,
                             fmode,
                         )
                         cached_raw = (
@@ -1315,10 +1482,17 @@ def _build_skill_zip_bytes(
                             else None
                         )
                         src_seeds.append(
-                            (fkey, (fcrc, actual_len, fmode, cached_raw), fsha)
+                            (
+                                fkey,
+                                (fcrc, actual_len, fmode, cached_raw),
+                                fsha,
+                                read_start_ns,
+                            )
                         )
                 else:
                     data, fmode = _read_regular_file_no_follow(entry.path)
+                    if entry_crcs is not None:
+                        entry_crcs.append(None)
                     ext_attr = (
                         _ZIP_EXEC_EXTERNAL_ATTR
                         if (fmode & 0o111)
@@ -1342,9 +1516,12 @@ def _build_skill_zip_bytes(
     if skill_md_bytes is None:
         raise PackagingError(f"missing regular SKILL.md in {skill_dir}")
 
-    if deflate_workers > 1 and _encode_pkzip_archive is _ORIG_ENCODE_PKZIP_ARCHIVE:
+    if _encode_pkzip_archive is _ORIG_ENCODE_PKZIP_ARCHIVE:
         zip_bytes = _encode_pkzip_archive(
-            raw_entries, zip_dt, deflate_workers=deflate_workers
+            raw_entries,
+            zip_dt,
+            deflate_workers=deflate_workers,
+            precomputed_crcs=entry_crcs,
         )
     else:
         zip_bytes = _encode_pkzip_archive(raw_entries, zip_dt)
@@ -1842,13 +2019,17 @@ def _try_warm_cd_causality_skip(
     zip_mtime_ns = zip_st.st_mtime_ns
     zip_ctime_ns = zip_st.st_ctime_ns
     check_now_ns = time.time_ns() if now_ns is None else now_ns
-    zip_memo_eligible = (
+    can_csha_memo = (
         os.open is _ORIG_OS_OPEN
         and os.read is _ORIG_OS_READ
         and os.write is _ORIG_OS_WRITE
         and _encode_pkzip_archive is _ORIG_ENCODE_PKZIP_ARCHIVE
         and _verify_persisted_zip_bytes is _ORIG_VERIFY_PERSISTED_ZIP_BYTES
-        and zip_mtime_ns <= check_now_ns
+    )
+    zip_memo_eligible = (
+        can_csha_memo
+        and 0 < zip_mtime_ns <= check_now_ns
+        and 0 < zip_ctime_ns <= check_now_ns
         and (check_now_ns - zip_mtime_ns) >= 1_000_000_000
         and (check_now_ns - zip_ctime_ns) >= 1_000_000_000
         and (zip_ctime_ns % 1_000_000_000) != 0
@@ -1861,10 +2042,25 @@ def _try_warm_cd_causality_skip(
         zip_ctime_ns,
     )
     cached_zhit = _zip_memo_get(zip_memo_key) if zip_memo_eligible else None
-    need_canonical_bytes = cached_zhit is None
+    defer_canonical_raw = (
+        cached_zhit is None
+        and can_csha_memo
+        and _crc32_regular_file_no_follow is _ORIG_CRC32_REGULAR_FILE_NO_FOLLOW
+        and (
+            len(_CANONICAL_ZIP_SHA256_MEMO) > 0
+            or len(_CANONICAL_ZIP_SHA256_MEMO_OLD) > 0
+        )
+    )
+    need_canonical_bytes = cached_zhit is None and not defer_canonical_raw
     has_cached_desc = (
         cached_zhit is not None and cached_zhit[3] is not None
     )
+    src_memo_nonempty = (
+        len(_SRC_CRC_MEMO) > 0 or len(_SRC_CRC_MEMO_OLD) > 0
+    )
+    deferred_file_specs: list[tuple[str, str | None, int]] = [
+        (f"{skill_id}/", None, _ZIP_DIR_EXTERNAL_ATTR)
+    ]
 
     manifest_rel = f"{skill_id}/SKILL.md"
     has_skill_md = False
@@ -1961,6 +2157,10 @@ def _try_warm_cd_causality_skip(
                     canonical_raw_entries.append(
                         (dir_arc, None, _ZIP_DIR_EXTERNAL_ATTR)
                     )
+                elif defer_canonical_raw:
+                    deferred_file_specs.append(
+                        (dir_arc, None, _ZIP_DIR_EXTERNAL_ATTR)
+                    )
                 entry_names.append(dir_arc)
                 _walk_meta(entry.path, dir_arc, ancestors | {dir_key})
             elif is_file:
@@ -1974,10 +2174,12 @@ def _try_warm_cd_causality_skip(
                     _crc32_regular_file_no_follow
                     is _ORIG_CRC32_REGULAR_FILE_NO_FOLLOW
                 ):
-                    try:
-                        est_hint = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        est_hint = None
+                    est_hint: os.stat_result | None = None
+                    if src_memo_nonempty:
+                        try:
+                            est_hint = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            est_hint = None
                     file_crc, actual_size, fmode, maybe_raw = (
                         _crc32_regular_file_no_follow(
                             entry.path,
@@ -2009,6 +2211,8 @@ def _try_warm_cd_causality_skip(
                 if need_canonical_bytes:
                     assert maybe_raw is not None
                     canonical_raw_entries.append((file_arc, maybe_raw, ext_attr))
+                elif defer_canonical_raw:
+                    deferred_file_specs.append((file_arc, entry.path, ext_attr))
                 entry_names.append(file_arc)
             else:
                 raise PackagingError(
@@ -2057,6 +2261,19 @@ def _try_warm_cd_causality_skip(
             return True, description
         return False, ""
 
+    csha_key = (dos_date, dos_time, expected_cd_sha256_tuple)
+    csha_hit = (
+        _canonical_zip_sha_get(csha_key)
+        if (
+            can_csha_memo
+            and all(
+                e[0].endswith("/") or len(e[4]) == 32
+                for e in expected_cd_sha256_tuple
+            )
+        )
+        else None
+    )
+
     try:
         fd = os.open(final_zip_path, _OPEN_REGULAR_READ_FLAGS)
     except OSError as exc:
@@ -2084,6 +2301,8 @@ def _try_warm_cd_causality_skip(
             or zfst.st_ctime_ns != zip_ctime_ns
         ):
             return False, ""
+        if csha_hit is not None and zfst.st_size != csha_hit[0]:
+            return False, ""
         disk_bytes = _read_all_fd(fd, zfst.st_size)
     except PackagingError:
         raise
@@ -2098,10 +2317,62 @@ def _try_warm_cd_causality_skip(
     if len(disk_bytes) != zip_st.st_size:
         return False, ""
 
+    if csha_hit is not None:
+        exp_len, exp_zip_sha, csha_desc = csha_hit
+        if (
+            len(disk_bytes) != exp_len
+            or hashlib.sha256(disk_bytes).digest() != exp_zip_sha
+        ):
+            return False, ""
+        description = ""
+        memo_desc: str | None = csha_desc
+        if need_description:
+            if csha_desc is not None:
+                description = csha_desc
+            else:
+                assert skill_md_bytes is not None
+                description = extract_skill_description(
+                    skill_md_bytes, skill_id
+                )
+                memo_desc = description
+                with _ZIP_VERIFIED_MEMO_LOCK:
+                    _canonical_zip_sha_put_locked(
+                        csha_key, (exp_len, exp_zip_sha, memo_desc)
+                    )
+        if zip_memo_eligible:
+            with _ZIP_VERIFIED_MEMO_LOCK:
+                _zip_memo_put_locked(
+                    zip_memo_key,
+                    (
+                        dos_date,
+                        dos_time,
+                        expected_cd_sha256_tuple,
+                        memo_desc,
+                    ),
+                )
+        return True, description
+
     if not _zip_central_directory_matches_expected(
         disk_bytes, expected_cd, dos_date, dos_time
     ):
         return False, ""
+
+    if defer_canonical_raw:
+        canonical_raw_entries = []
+        for d_arc, d_src_path, d_ext in deferred_file_specs:
+            if d_src_path is None:
+                canonical_raw_entries.append((d_arc, None, d_ext))
+            else:
+                _, _, _, r_bytes = _crc32_regular_file_no_follow(
+                    d_src_path,
+                    keep_bytes=True,
+                    now_ns=check_now_ns,
+                )
+                if r_bytes is None:
+                    return False, ""
+                if d_arc == manifest_rel and skill_md_bytes is None:
+                    skill_md_bytes = r_bytes
+                canonical_raw_entries.append((d_arc, r_bytes, d_ext))
 
     canonical_zip_bytes = _encode_pkzip_archive(canonical_raw_entries, zip_dt)
     if disk_bytes != canonical_zip_bytes:
@@ -2115,7 +2386,7 @@ def _try_warm_cd_causality_skip(
         return False, ""
 
     description = ""
-    memo_desc: str | None = None
+    memo_desc = None
     if need_description:
         assert skill_md_bytes is not None
         description = extract_skill_description(skill_md_bytes, skill_id)
@@ -2126,7 +2397,25 @@ def _try_warm_cd_causality_skip(
         except PackagingError:
             memo_desc = None
 
-    if zip_memo_eligible:
+    if can_csha_memo and all(
+        e[0].endswith("/") or len(e[4]) == 32 for e in expected_cd_sha256_tuple
+    ):
+        c_digest = hashlib.sha256(canonical_zip_bytes).digest()
+        with _ZIP_VERIFIED_MEMO_LOCK:
+            _canonical_zip_sha_put_locked(
+                csha_key, (len(canonical_zip_bytes), c_digest, memo_desc)
+            )
+            if zip_memo_eligible:
+                _zip_memo_put_locked(
+                    zip_memo_key,
+                    (
+                        dos_date,
+                        dos_time,
+                        expected_cd_sha256_tuple,
+                        memo_desc,
+                    ),
+                )
+    elif zip_memo_eligible:
         with _ZIP_VERIFIED_MEMO_LOCK:
             _zip_memo_put_locked(
                 zip_memo_key,
@@ -2512,16 +2801,17 @@ def package_skills(
     )
     built_seed_bundles: list[
         tuple[
-            str,
-            bool,
             list[
                 tuple[
                     tuple[int, int, int, int, int, int],
                     tuple[int, int, int, bytes | None],
                     bytes,
+                    int,
                 ]
             ],
             tuple[tuple[str, int, int, int, bytes], ...],
+            int,
+            bytes,
             str | None,
         ]
         | None
@@ -2563,6 +2853,7 @@ def package_skills(
                         tuple[int, int, int, int, int, int],
                         tuple[int, int, int, bytes | None],
                         bytes,
+                        int,
                     ]
                 ],
                 tuple[tuple[str, int, int, int, bytes], ...],
@@ -2604,12 +2895,14 @@ def package_skills(
             )
         ):
             if seed_collector and slot_idx >= 0:
+                import hashlib
+
                 s_files, cd_sha_t = seed_collector[0]
                 built_seed_bundles[slot_idx] = (
-                    final_zip_path,
-                    False,
                     s_files,
                     cd_sha_t,
+                    len(zip_bytes),
+                    hashlib.sha256(zip_bytes).digest(),
                     memo_desc,
                 )
             return skill_id, None, final_zip_path, description
@@ -2638,12 +2931,14 @@ def package_skills(
                 _register_tmp,
             )
         if seed_collector and slot_idx >= 0:
+            import hashlib
+
             s_files, cd_sha_t = seed_collector[0]
             built_seed_bundles[slot_idx] = (
-                final_zip_path,
-                True,
                 s_files,
                 cd_sha_t,
+                len(zip_bytes),
+                hashlib.sha256(zip_bytes).digest(),
                 memo_desc,
             )
         return skill_id, tmp_path, final_zip_path, description
@@ -2668,7 +2963,8 @@ def package_skills(
             if (
                 can_probe_zip_memo
                 and existing_zst is not None
-                and existing_zst.st_mtime_ns <= now_ns
+                and 0 < existing_zst.st_mtime_ns <= now_ns
+                and 0 < existing_zst.st_ctime_ns <= now_ns
                 and (now_ns - existing_zst.st_mtime_ns) >= 1_000_000_000
                 and (now_ns - existing_zst.st_ctime_ns) >= 1_000_000_000
                 and (existing_zst.st_ctime_ns % 1_000_000_000) != 0
@@ -2841,7 +3137,6 @@ def package_skills(
                 ) from exc
 
         if can_seed_memos and n_pending > 0:
-            seed_now_ns = time.time_ns()
             year, month, day, hour, minute, second = zip_dt
             dos_date = ((year - 1980) << 9) | (month << 5) | day
             dos_time = (hour << 11) | (minute << 5) | (second >> 1)
@@ -2851,46 +3146,33 @@ def package_skills(
                     bundle = built_seed_bundles[idx]
                     if bundle is None:
                         continue
-                    for fkey, crc_ent, fsha in bundle[2]:
+                    for fkey, crc_ent, fsha, read_start_ns in bundle[0]:
                         f_mtime = fkey[3]
                         f_ctime = fkey[4]
                         if (
-                            f_mtime <= seed_now_ns
-                            and (seed_now_ns - f_mtime) >= 1_000_000_000
-                            and (seed_now_ns - f_ctime) >= 1_000_000_000
+                            0 < f_mtime <= now_ns
+                            and 0 < f_ctime <= now_ns
+                            and (now_ns - f_mtime) >= 1_000_000_000
+                            and (now_ns - f_ctime) >= 1_000_000_000
+                            and 0 < f_mtime <= read_start_ns
+                            and 0 < f_ctime <= read_start_ns
+                            and (read_start_ns - f_mtime) >= 1_000_000_000
+                            and (read_start_ns - f_ctime) >= 1_000_000_000
                             and (f_ctime % 1_000_000_000) != 0
                         ):
                             _src_memo_put_locked(fkey, crc_ent, fsha)
 
-            with _ZIP_VERIFIED_MEMO_LOCK:
-                for idx in pending_indices:
-                    bundle = built_seed_bundles[idx]
-                    if bundle is None:
-                        continue
-                    final_p, _was_replaced, _s_files, cd_sha_t, memo_desc = bundle
-                    try:
-                        zst = os.lstat(final_p)
-                    except OSError:
-                        continue
-                    if (
-                        not stat.S_ISREG(zst.st_mode)
-                        or (zst.st_ctime_ns % 1_000_000_000) == 0
-                    ):
-                        continue
-                    if (
-                        zst.st_mtime_ns <= seed_now_ns
-                        and (seed_now_ns - zst.st_mtime_ns) >= 1_000_000_000
-                        and (seed_now_ns - zst.st_ctime_ns) >= 1_000_000_000
-                    ):
-                        zkey = (
-                            zst.st_dev,
-                            zst.st_ino,
-                            zst.st_size,
-                            zst.st_mtime_ns,
-                            zst.st_ctime_ns,
+            if _encode_pkzip_archive is _ORIG_ENCODE_PKZIP_ARCHIVE:
+                with _ZIP_VERIFIED_MEMO_LOCK:
+                    for idx in pending_indices:
+                        bundle = built_seed_bundles[idx]
+                        if bundle is None:
+                            continue
+                        _s_files, cd_sha_t, z_len, z_sha, memo_desc = bundle
+                        _canonical_zip_sha_put_locked(
+                            (dos_date, dos_time, cd_sha_t),
+                            (z_len, z_sha, memo_desc),
                         )
-                        zval = (dos_date, dos_time, cd_sha_t, memo_desc)
-                        _zip_memo_put_locked(zkey, zval)
 
         return PackageResult(
             skill_ids=tuple(skill_ids),

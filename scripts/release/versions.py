@@ -496,10 +496,34 @@ _STRUCT_ONLY_DELETE = bytes(
 )
 _RE_STR_SPACES = re.compile(rb'" +"')
 _RE_UNQUOTED_NUM_CAND = re.compile(rb"(?:: |\n +)[-0-9]")
-_RE_FLAT_DEPTH3_ITEM = re.compile(
-    rb'\n    \{\n(?:      "": "",\n)*      "": ""\n    \},'
+_DEPTH3_FIELD_SKELETON = (
+    rb'      "": (?:'
+    rb'""|\[\]|\{\}|'
+    rb'|\[\n        (?:""|\[\]|\{\}|)(?:,\n        (?:""|\[\]|\{\}|))*+\n      \]'
+    rb'|\{\n        "": (?:""|\[\]|\{\}|)(?:,\n        "": (?:""|\[\]|\{\}|))*+\n      \}'
+    rb")"
 )
-_RE_FLAT_DEPTH2_STR_ITEMS = re.compile(rb'(?:\n    "",)+')
+_RE_FLAT_DEPTH3_ITEM = re.compile(
+    rb"\n    \{\n"
+    + _DEPTH3_FIELD_SKELETON
+    + rb"(?:,\n"
+    + _DEPTH3_FIELD_SKELETON
+    + rb")*+\n    \},",
+)
+_RE_FLAT_DEPTH2_STR_ITEMS = re.compile(rb'(?:\n    "",)++')
+_RE_DEPTH3_ARR_SIBLINGS = re.compile(
+    rb'(\n    "": \[\n)(?:      (?:""|\[\]|\{\}|),\n)++(?=      (?:""|\[\]|\{\}|)\n    \])'
+)
+_RE_DEPTH3_DICT_SIBLINGS = re.compile(
+    rb'(\n    "": \{\n)(?:      "": (?:""|\[\]|\{\}|),\n)++(?=      "": (?:""|\[\]|\{\}|)\n    \})'
+)
+_FAST_3KEY_SAFE_BYTES = bytes(
+    b for b in range(256) if b == 0x0A or (b >= 0x20 and b != 0x5C)
+)
+_MAX_FAST_3KEY_SCHEMAS = 32
+_FAST_3KEY_SCHEMA_CACHE: dict[
+    tuple[tuple[str, str, tuple[str, ...]], ...], re.Pattern[bytes]
+] = {}
 
 
 def _key_and_newline_counts(
@@ -789,6 +813,9 @@ def _verify_canonical_no_escape_and_unique_keys(
         c0_nl = out_rem.count(b"\n")
         s1 = _RE_FLAT_DEPTH3_ITEM.sub(b"", out_rem)
         s2 = _RE_FLAT_DEPTH2_STR_ITEMS.sub(b"", s1)
+        if len(s2) > 2048:
+            s2 = _RE_DEPTH3_ARR_SIBLINGS.sub(rb"\1", s2)
+            s2 = _RE_DEPTH3_DICT_SIBLINGS.sub(rb"\1", s2)
         elim_k += c0_k - s2.count(b":")
         elim_nl += c0_nl - s2.count(b"\n")
         out_rem = s2
@@ -1173,6 +1200,309 @@ def _resolve_splice_section_bounds(
     return sec_start, sec_end
 
 
+def _compile_fast_3key_schema_re(
+    item0_obj: dict,
+) -> re.Pattern[bytes] | None:
+    """Compile & cache a literal-key possessive `*+` C regex for canonical `marketplace.json` items."""
+    if not item0_obj:
+        return None
+    sig_parts: list[tuple[str, str, tuple[str, ...]]] = []
+    for fk, fv in item0_obj.items():
+        if type(fk) is not str or not _is_plain_json_str(fk):
+            return None
+        tfv = type(fv)
+        if tfv is str:
+            sig_parts.append((fk, "str", ()))
+        elif tfv is list:
+            if not fv:
+                sig_parts.append((fk, "empty_list", ()))
+            elif all(type(elem) is str for elem in fv):
+                sig_parts.append((fk, "str_list", ()))
+            else:
+                return None
+        elif tfv is dict:
+            if not fv:
+                sig_parts.append((fk, "empty_dict", ()))
+            elif all(
+                type(sk) is str and _is_plain_json_str(sk) and type(sv) is str
+                for sk, sv in fv.items()
+            ):
+                sig_parts.append((fk, "str_dict", tuple(fv.keys())))
+            else:
+                return None
+        else:
+            return None
+
+    schema_sig = tuple(sig_parts)
+    cached = _FAST_3KEY_SCHEMA_CACHE.get(schema_sig)
+    if cached is not None:
+        return cached
+
+    field_pats: list[bytes] = []
+    total_fields = len(schema_sig)
+    for idx, (fk, kind, subkeys) in enumerate(schema_sig):
+        comma = b"," if idx + 1 < total_fields else b""
+        fk_esc = re.escape(fk.encode("utf-8"))
+        if kind == "str":
+            field_pats.append(
+                b'      "' + fk_esc + b'": "[^"]*+"' + comma + b"\\n"
+            )
+        elif kind == "empty_list":
+            field_pats.append(
+                b'      "' + fk_esc + b'": \\[\\]' + comma + b"\\n"
+            )
+        elif kind == "str_list":
+            field_pats.append(
+                b'      "'
+                + fk_esc
+                + b'": \\[\\n        "[^"]*+"(?:,\\n        "[^"]*+")*+\\n      \\]'
+                + comma
+                + b"\\n"
+            )
+        elif kind == "empty_dict":
+            field_pats.append(
+                b'      "' + fk_esc + b'": \\{\\}' + comma + b"\\n"
+            )
+        else:
+            sub_lines: list[bytes] = []
+            total_sub = len(subkeys)
+            for s_idx, sk in enumerate(subkeys):
+                s_comma = b"," if s_idx + 1 < total_sub else b""
+                sub_lines.append(
+                    b'        "'
+                    + re.escape(sk.encode("utf-8"))
+                    + b'": "[^"]*+"'
+                    + s_comma
+                    + b"\\n"
+                )
+            field_pats.append(
+                b'      "'
+                + fk_esc
+                + b'": \\{\\n'
+                + b"".join(sub_lines)
+                + b"      \\}"
+                + comma
+                + b"\\n"
+            )
+
+    item_pat = b"    \\{\\n" + b"".join(field_pats) + b"    \\}"
+    compiled = re.compile(
+        b"\\n" + item_pat + b"(?:,\\n" + item_pat + b")*+\\Z"
+    )
+    if len(_FAST_3KEY_SCHEMA_CACHE) >= _MAX_FAST_3KEY_SCHEMAS:
+        del _FAST_3KEY_SCHEMA_CACHE[next(iter(_FAST_3KEY_SCHEMA_CACHE))]
+    _FAST_3KEY_SCHEMA_CACHE[schema_sig] = compiled
+    return compiled
+
+
+def _encode_plain_canonical_json(
+    obj: object,
+    indent: bytes = b"",
+) -> bytes | None:
+    """Serialize escape-free, float-free Python JSON structures to canonical `indent=2` UTF-8 bytes."""
+    t = type(obj)
+    if t is str:
+        if not _is_plain_json_str(obj):
+            return None
+        return b'"' + obj.encode("utf-8") + b'"'
+    if t is bool:
+        return b"true" if obj else b"false"
+    if obj is None:
+        return b"null"
+    if t is int:
+        return str(obj).encode("ascii")
+    if t is list:
+        if not obj:
+            return b"[]"
+        child_indent = indent + b"  "
+        enc_items: list[bytes] = []
+        for elem in obj:
+            enc_el = _encode_plain_canonical_json(elem, child_indent)
+            if enc_el is None:
+                return None
+            enc_items.append(child_indent + enc_el)
+        return b"[\n" + b",\n".join(enc_items) + b"\n" + indent + b"]"
+    if t is dict:
+        if not obj:
+            return b"{}"
+        child_indent = indent + b"  "
+        enc_pairs: list[bytes] = []
+        for dk, dv in obj.items():
+            if type(dk) is not str or not _is_plain_json_str(dk):
+                return None
+            enc_v = _encode_plain_canonical_json(dv, child_indent)
+            if enc_v is None:
+                return None
+            enc_pairs.append(
+                child_indent + b'"' + dk.encode("utf-8") + b'": ' + enc_v
+            )
+        return b"{\n" + b",\n".join(enc_pairs) + b"\n" + indent + b"}"
+    return None
+
+
+def _fast_probe_3key(
+    raw: bytes,
+    keys: tuple[str, ...],
+    *,
+    known_data: dict | None = None,
+    expected_old_ver: str | None = None,
+) -> tuple[int, int, int, str, bytes, dict] | None:
+    """Verify canonical 3-key `(k0, '*', k2)` UTF-8 manifest in C without full `json.loads`."""
+    if (
+        len(keys) != 3
+        or keys[0] == "*"
+        or keys[1] != "*"
+        or keys[2] == "*"
+        or len(raw) <= 512
+        or not (raw.startswith(b'{\n  "') and raw.endswith(b"\n}\n"))
+    ):
+        return None
+    k0, _, k2 = keys
+    if not _is_plain_json_str(k0) or not _is_plain_json_str(k2):
+        return None
+
+    # Reject `\r`, `\\`, and control chars `0x00..0x09, 0x0b..0x1f` in one zero-alloc C pass.
+    if raw.translate(None, _FAST_3KEY_SAFE_BYTES):
+        return None
+
+    hdr = b'\n  "' + k0.encode("utf-8") + b'": [\n'
+    first_hdr = raw.find(hdr)
+    if first_hdr < 0:
+        return None
+    sec_s = first_hdr + len(hdr) - 1
+    if raw[sec_s : sec_s + 7] != b"\n    {\n":
+        return None
+    end0 = raw.find(b"\n    }", sec_s + 7)
+    if end0 < 0:
+        return None
+    item0_end = end0 + 6
+    sec_e = raw.find(b"\n  ]", item0_end)
+    if sec_e < 0:
+        return None
+    after_arr = sec_e + 4
+    if not (
+        (after_arr + 3 == len(raw) and raw[after_arr:] == b"\n}\n")
+        or raw[after_arr : after_arr + 5] == b',\n  "'
+    ):
+        return None
+
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+    shell_raw = raw[:item0_end] + raw[sec_e:]
+    if known_data is not None:
+        if expected_old_ver is None or not _is_plain_json_str(expected_old_ver):
+            return None
+        known_seq = known_data.get(k0)
+        if (
+            type(known_seq) is not list
+            or not known_seq
+            or type(known_seq[0]) is not dict
+            or k2 not in known_seq[0]
+        ):
+            return None
+        item0_obj = {
+            fk: (expected_old_ver if fk == k2 else fv)
+            for fk, fv in known_seq[0].items()
+        }
+        shell_data = {
+            tk: ([item0_obj] if tk == k0 else tv)
+            for tk, tv in known_data.items()
+        }
+        enc_shell = _encode_plain_canonical_json(shell_data)
+        if enc_shell is None or (enc_shell + b"\n") != shell_raw:
+            return None
+        old_ver = expected_old_ver
+    else:
+        try:
+            shell_data = json.loads(shell_raw)
+        except ValueError:
+            return None
+        if (
+            type(shell_data) is not dict
+            or not _verify_canonical_no_escape_and_unique_keys(
+                shell_raw, shell_data
+            )
+        ):
+            return None
+        seq0 = shell_data.get(k0)
+        if type(seq0) is not list or len(seq0) != 1 or type(seq0[0]) is not dict:
+            return None
+        item0_obj = seq0[0]
+        if k2 not in item0_obj:
+            return None
+        old_ver = item0_obj[k2]
+        if type(old_ver) is not str or not _is_plain_json_str(old_ver):
+            return None
+
+    schema_re = _compile_fast_3key_schema_re(item0_obj)
+    if schema_re is None:
+        return None
+    m = schema_re.match(raw, sec_s, sec_e)
+    if m is None or m.end() != sec_e:
+        return None
+
+    slot_count = raw.count(b"\n    {\n", sec_s, sec_e)
+    if slot_count < 1:
+        return None
+
+    item0_raw = raw[sec_s + 1 : item0_end]
+    if 2 * raw.count(b"\n", sec_s, sec_e) - raw.count(
+        b'"', sec_s, sec_e
+    ) != slot_count * (
+        2 * (1 + item0_raw.count(b"\n")) - item0_raw.count(b'"')
+    ):
+        return None
+
+    k2_suffix = b"\n" if tuple(item0_obj.keys())[-1] == k2 else b",\n"
+    old_token_term = (
+        b'\n      "'
+        + k2.encode("utf-8")
+        + b'": "'
+        + old_ver.encode("utf-8")
+        + b'"'
+        + k2_suffix
+    )
+    if raw.count(old_token_term, sec_s, sec_e + 1) != slot_count:
+        return None
+
+    return sec_s, sec_e, slot_count, old_ver, k2_suffix, shell_data
+
+
+def _splice_verified_3key_section(
+    raw: bytes,
+    k2: str,
+    old_ver: str,
+    new_ver: str,
+    sec_s: int,
+    sec_e: int,
+    slot_count: int,
+    k2_suffix: bytes,
+) -> bytes | None:
+    field_prefix = b'\n      "' + k2.encode("utf-8") + b'": "'
+    old_tok = field_prefix + old_ver.encode("utf-8") + b'"' + k2_suffix
+    new_tok = field_prefix + new_ver.encode("utf-8") + b'"' + k2_suffix
+    scan_end = sec_e + 1
+    raw_len = len(raw)
+    if (
+        raw.find(old_tok, 0, sec_s) < 0
+        and raw.find(old_tok, scan_end) < 0
+    ):
+        spliced = raw.replace(old_tok, new_tok)
+    else:
+        spliced = (
+            raw[:sec_s]
+            + raw[sec_s:scan_end].replace(old_tok, new_tok)
+            + raw[scan_end:]
+        )
+    expected_len = raw_len + slot_count * (len(new_tok) - len(old_tok))
+    if len(spliced) != expected_len:
+        return None
+    return spliced
+
+
 def _try_snapshot_verified_splice(
     raw: bytes,
     data: dict,
@@ -1201,6 +1531,37 @@ def _try_snapshot_verified_splice(
 
     if not (raw.startswith(b'{\n  "') and raw.endswith(b"\n}\n")):
         return None
+
+    if (
+        slot_count >= 2
+        and len(keys) == 3
+        and keys[0] != "*"
+        and keys[1] == "*"
+        and keys[2] != "*"
+    ):
+        probed = _fast_probe_3key(
+            raw, keys, known_data=data, expected_old_ver=old_ver
+        )
+        if probed is not None:
+            p_sec_s, p_sec_e, p_slots, p_old_ver, p_suffix, _p_shell = probed
+            k0 = keys[0]
+            data_seq = data.get(k0)
+            if (
+                p_slots == slot_count
+                and p_old_ver == old_ver
+                and type(data_seq) is list
+                and len(data_seq) == slot_count
+            ):
+                return _splice_verified_3key_section(
+                    raw,
+                    leaf_key,
+                    old_ver,
+                    new_ver,
+                    p_sec_s,
+                    p_sec_e,
+                    slot_count,
+                    p_suffix,
+                )
 
     if not _verify_canonical_no_escape_and_unique_keys(raw, data):
         return None
@@ -1365,6 +1726,43 @@ def set_group_version(
             )
         else:
             raw_disk, disk_mode = _read_bytes_and_mode(dst_path)
+            if (
+                payloads is None
+                and len(keys) == 3
+                and keys[0] != "*"
+                and keys[1] == "*"
+                and keys[2] != "*"
+                and _is_plain_json_str(stored_ver)
+            ):
+                probed_disk = _fast_probe_3key(raw_disk, keys)
+                if probed_disk is not None:
+                    (
+                        d_sec_s,
+                        d_sec_e,
+                        d_slots,
+                        d_old_ver,
+                        d_suffix,
+                        _d_shell,
+                    ) = probed_disk
+                    if d_old_ver == stored_ver:
+                        continue
+                    fast_out = _splice_verified_3key_section(
+                        raw_disk,
+                        keys[2],
+                        d_old_ver,
+                        stored_ver,
+                        d_sec_s,
+                        d_sec_e,
+                        d_slots,
+                        d_suffix,
+                    )
+                    if fast_out is not None:
+                        if fast_out != raw_disk:
+                            pending_writes.append(
+                                (dst_path, fast_out, disk_mode, None)
+                            )
+                        continue
+
             data = json.loads(raw_disk)
             if payloads is not None:
                 payloads[relative] = data

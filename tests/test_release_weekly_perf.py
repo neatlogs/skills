@@ -5450,3 +5450,265 @@ def test_qr9_f4_versions_float_values_and_even_6space_depth2_misindents_fallback
             assert mf.read_bytes() == expected, (label, pad_len)
 
 
+def test_w10c_stratified_tree_bsearch_real_marketplace_c_splicer_and_in_memory_midx(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Win 10C-1: Stratified 16-anchor `>= 32 KiB` Git tree binary search + `< 32 KiB` alignment parity
+    # including hostile 20B OIDs (`\x00` + `40000 m_fake_oid_pad` + `100644 o_eat3`), `rec0` & `rec_hi`
+    # boundary hits, directory vs file `base_name_compare` gap > 1 KiB, and unsorted/malformed fallbacks!
+    def _te(mode: bytes, name: bytes, oid: bytes) -> bytes:
+        assert len(oid) == 20
+        return mode + b" " + name + b"\x00" + oid
+
+    def _tkey(item: tuple[bytes, bytes, bytes]) -> bytes:
+        return (item[1] + b"/") if item[0] in (b"40000", b"040000") else item[1]
+
+    hostile_oid_nul = b"\x22" * 10 + b"\x00" + b"\x22" * 9
+    hostile_oid_mode = b"40000 m_fake_oid_pad"
+    hostile_oid_pig = b"100644 pig\x00123456789"
+    big_items: list[tuple[bytes, bytes, bytes]] = [
+        (b"40000", b".claude-plugin", b"\x10" * 20),
+        (b"100644", b"CHANGELOG.md", b"\x11" * 20),
+        (b"100644", b"README.md", b"\x12" * 20),
+        (b"40000", b"contracts", b"\x13" * 20),
+        (b"100644", b"eat", hostile_oid_nul),
+        (b"40000", b"eat2", hostile_oid_mode),
+        (b"100644", b"o_eat3", hostile_oid_pig),
+        (b"100644", b"pig", b"\x33" * 20),
+        (b"100644", b"skills!bang", b"\x34" * 20),
+        (b"40000", b"skills", b"\x35" * 20),
+        (b"100644", b"skills0", b"\x36" * 20),
+        (b"100755", b"zz-tail.sh", b"\x37" * 20),
+    ]
+    for i in range(60):
+        big_items.append(
+            (b"100644", f"skills-{i:03d}.txt".encode("ascii"), b"\x38" * 20)
+        )
+    for i in range(1500):
+        oid = hostile_oid_nul if (i & 3) == 0 else hashlib.sha1(f"e{i}".encode()).digest()
+        big_items.append(
+            (b"100644", f" entry-pad-{i:04d}.ts".strip().encode("ascii"), oid)
+        )
+    big_items.sort(key=_tkey)
+    big_body = b"".join(_te(m, nm, o) for m, nm, o in big_items)
+    assert len(big_body) >= weekly._TREE_STRATIFIED_BSEARCH_MIN_BYTES
+
+    wanted_set = frozenset(
+        {
+            b".claude-plugin",
+            b"CHANGELOG.md",
+            b"README.md",
+            b"contracts",
+            b"eat",
+            b"eat2",
+            b"o_eat3",
+            b"pig",
+            b"skills",
+            b"skills0",
+            b"zz-tail.sh",
+            b"absent-key",
+        }
+    )
+    expected_big = weekly._parse_tree_body_subset(big_body, wanted_set)
+    got_big, tree_ms = _best_of_ms(
+        lambda: weekly._lookup_tree_body_subset(big_body, wanted_set),
+        repeats=5,
+    )
+    assert tree_ms < 2500.0
+    assert got_big == expected_big
+    assert got_big[b"o_eat3"] == (b"100644", hostile_oid_pig)
+    assert got_big[b"skills"] == (b"40000", b"\x35" * 20)
+
+    # Local unsorted swap inside `>= 32 KiB` tree fails closed to linear `_parse_tree_body_subset`:
+    swapped_items = list(big_items)
+    mid_i = len(swapped_items) // 2
+    swapped_items[mid_i], swapped_items[mid_i + 1] = (
+        swapped_items[mid_i + 1],
+        swapped_items[mid_i],
+    )
+    swapped_body = b"".join(_te(m, nm, o) for m, nm, o in swapped_items)
+    assert weekly._lookup_tree_body_subset(
+        swapped_body, wanted_set
+    ) == weekly._parse_tree_body_subset(swapped_body, wanted_set)
+    assert weekly._lookup_tree_body_subset(swapped_body[:-3], wanted_set) is None
+
+    # 2. Win 10C-2: Real-schema `marketplace.json` (`keywords` varying lengths + `author` sub-dict)
+    # C regex verifier & zero-full-`json.loads` splicer + negative adversarial controls!
+    vdir = tmp_path / "w10c_versions"
+    vdir.mkdir()
+    kw_variants = (
+        ["neatlogs", "llm", "observability", "tracing", "agents", "python", "sdk"],
+        ["neatlogs", "typescript", "nodejs", "openai", "anthropic", "vercel", "mcp", "sdk"],
+        ["neatlogs", "go"],
+        ["neatlogs", "cli", "public-api", "traces", "evals"],
+    )
+    real_mp_doc = {
+        "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+        "name": "neatlogs",
+        "description": "AI agent skills for NeatLogs — observability and tracing.",
+        "owner": {"name": "NeatLogs", "email": "support@example.invalid"},
+        "plugins": [
+            {
+                "name": f"neatlogs-plugin-{idx:04d}",
+                "source": ".",
+                "description": f"Plugin {idx:04d} — semantic spans, hooks, and wrappers.",
+                "version": "1.2.13",
+                "category": "observability",
+                "keywords": list(kw_variants[idx % len(kw_variants)]),
+                "author": {
+                    "name": "NeatLogs",
+                    "email": "support@example.invalid",
+                },
+                "homepage": "https://neatlogs.com",
+                "repository": "https://github.com/neatlogs/skills",
+                "license": "MIT",
+            }
+            for idx in range(600)
+        ],
+    }
+    mp_raw = (
+        json.dumps(real_mp_doc, indent=2, ensure_ascii=False) + "\n"
+    ).encode("utf-8")
+    mp_file = vdir / "marketplace.json"
+    mp_file.write_bytes(mp_raw)
+
+    monkeypatch.setitem(
+        versions.VERSION_GROUPS,
+        "w10c_real_mp",
+        {"marketplace.json": ("plugins", "*", "version")},
+    )
+
+    probed = versions._fast_probe_3key(mp_raw, ("plugins", "*", "version"))
+    assert probed is not None
+    assert probed[2] == 600 and probed[3] == "1.2.13"
+
+    # Verify `set_group_version(..., payloads=None)` runs ZERO full `json.loads` and ZERO `json.dumps`!
+    full_loads_lengths: list[int] = []
+    dumps_calls = 0
+    real_loads = json.loads
+    real_dumps = json.dumps
+
+    def tracking_loads(s, *a, **kw):
+        full_loads_lengths.append(len(s))
+        return real_loads(s, *a, **kw)
+
+    def tracking_dumps(*a, **kw):
+        nonlocal dumps_calls
+        dumps_calls += 1
+        return real_dumps(*a, **kw)
+
+    with pytest.MonkeyPatch.context() as mp_j:
+        mp_j.setattr(json, "loads", tracking_loads)
+        mp_j.setattr(json, "dumps", tracking_dumps)
+        _, set_none_ms = _best_of_ms(
+            lambda: versions.set_group_version(vdir, "w10c_real_mp", "1.2.14"),
+            repeats=1,
+        )
+        assert set_none_ms < 2500.0
+        assert dumps_calls == 0
+        # Only the ~1 KiB `shell_raw` (outer shell + item_0) was passed to `json.loads`, NEVER full `mp_raw`!
+        assert all(ln < 4096 for ln in full_loads_lengths)
+
+        # Same-version no-op: still ZERO `json.dumps` and ZERO full `json.loads`!
+        full_loads_lengths.clear()
+        versions.set_group_version(vdir, "w10c_real_mp", "1.2.14")
+        assert dumps_calls == 0
+        assert all(ln < 4096 for ln in full_loads_lengths)
+
+    expected_14 = mp_raw.replace(
+        b'"version": "1.2.13"', b'"version": "1.2.14"'
+    )
+    assert mp_file.read_bytes() == expected_14
+
+    # Adversarial `_fast_probe_3key` negative controls (escapes, CRLF, tab indents,
+    # duplicate nested/author keys, extra item key violating newline-quote identity, non-uniform version):
+    bad_3key_cases = [
+        mp_raw.replace(b"\n", b"\r\n"),
+        mp_raw.replace(b'"MIT"', b'"MIT\\t"'),
+        mp_raw.replace(b'      "license": "MIT"', b'\t"license": "MIT"', 1),
+        mp_raw.replace(
+            b'"email": "support@example.invalid"\n      }',
+            b'"email": "support@example.invalid",\n        "name": "DupAuthor"\n      }',
+            1,
+        ),
+        mp_raw.replace(
+            b'"license": "MIT"\n    }',
+            b'"license": "MIT",\n      "extra": "1"\n    }',
+            1,
+        ),
+        mp_raw.replace(b'"version": "1.2.13"', b'"version": "0.9.0"', 1),
+    ]
+    for bad_3k in bad_3key_cases:
+        assert (
+            versions._fast_probe_3key(bad_3k, ("plugins", "*", "version"))
+            is None
+        )
+        mp_file.write_bytes(bad_3k)
+        versions.set_group_version(vdir, "w10c_real_mp", "2.0.0")
+        parsed_canon = json.loads(bad_3k)
+        versions._assign(parsed_canon, ("plugins", "*", "version"), "2.0.0")
+        assert mp_file.read_bytes() == (
+            json.dumps(parsed_canon, indent=2, ensure_ascii=False) + "\n"
+        ).encode("utf-8")
+
+    # Unescaped control char / raw newline inside string and invalid UTF-8 are rejected by `_fast_probe_3key`
+    # and raise `JSONDecodeError` / `UnicodeDecodeError` in `set_group_version`:
+    last_mit = mp_raw.rfind(b'"MIT"')
+    raw_nl_in_str = mp_raw[:last_mit] + b'"MI\nT"' + mp_raw[last_mit + 5 :]
+    for illegal_raw in (
+        mp_raw.replace(b'"MIT"', b'"MIT\t"', 1),
+        raw_nl_in_str,
+        mp_raw.replace(b'"MIT"', b'"MIT\xff"', 1),
+    ):
+        assert (
+            versions._fast_probe_3key(illegal_raw, ("plugins", "*", "version"))
+            is None
+        )
+        mp_file.write_bytes(illegal_raw)
+        with pytest.raises(ValueError):
+            versions.set_group_version(vdir, "w10c_real_mp", "2.0.0")
+
+    # 3. Win 10C-3: In-memory `<= 16 MiB` `MIDX` (`fd == -1`, `midx_buf` buffered), `fake_unaligned`
+    # cross-boundary 20B rejection in `_MultiPackIndexV1.find_oid` & `_CommitGraphV1.find_oid_index`,
+    # and `commit_graph` `FROM_TAG` `tag_queue` skip when `tag_cg_idx >= 0`!
+    midx_d = tmp_path / "w10c_midx"
+    midx_d.mkdir()
+    (midx_d / "pack-u.pack").write_bytes(
+        b"PACK\x00\x00\x00\x02\x00\x00\x00\x00" + (b"\x00" * 40)
+    )
+    m_oid_1 = bytes.fromhex("42" + "11" * 9 + "42" + "aa" * 9)
+    m_oid_2 = bytes.fromhex("42" + "cc" * 10 + "22" * 9)
+    m_fake_unaligned = m_oid_1[10:] + m_oid_2[:10]
+    assert len(m_fake_unaligned) == 20 and m_fake_unaligned[0] == 0x42
+    midx_bytes = _build_synthetic_midx_v1(
+        ["pack-u.idx"], [(m_oid_1, 0, 12), (m_oid_2, 0, 28)]
+    )
+    assert m_fake_unaligned in midx_bytes
+    midx_p = midx_d / "multi-pack-index"
+    midx_p.write_bytes(midx_bytes)
+
+    midx_mem = weekly._load_midx_v1(
+        os.fspath(midx_p), {"pack-u": os.fspath(midx_d / "pack-u.pack")}
+    )
+    assert midx_mem is not None
+    assert midx_mem.fd == -1 and midx_mem.midx_buf is not None
+    assert midx_mem.find_oid(m_fake_unaligned) == (True, -1, -1)
+    assert midx_mem.find_oid(m_oid_1) == (True, 0, 12)
+    assert midx_mem.find_oid(m_oid_2) == (True, 0, 28)
+    midx_mem.close()
+
+    # Streaming `pread` fallback when `st_size > _IDX_IN_MEMORY_MAX_BYTES`:
+    with pytest.MonkeyPatch.context() as mp_lim:
+        mp_lim.setattr(weekly, "_IDX_IN_MEMORY_MAX_BYTES", 32)
+        midx_stream = weekly._load_midx_v1(
+            os.fspath(midx_p), {"pack-u": os.fspath(midx_d / "pack-u.pack")}
+        )
+        assert midx_stream is not None
+        try:
+            assert midx_stream.fd >= 0 and midx_stream.midx_buf is None
+            assert midx_stream.find_oid(m_fake_unaligned) == (True, -1, -1)
+            assert midx_stream.find_oid(m_oid_1) == (True, 0, 12)
+            assert midx_stream.find_oid(m_oid_2) == (True, 0, 28)
+        finally:
+            midx_stream.close()
+

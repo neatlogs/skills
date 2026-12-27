@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import _thread
+import binascii
 from collections import deque
 import json
 import os
@@ -101,6 +102,8 @@ _MAX_LOOSE_TREE_COMPRESSED_BYTES = 66560
 _TREE_BSEARCH_MIN_BYTES = 2048
 _TREE_BSEARCH_MAX_WANTED = 32
 _TREE_BSEARCH_LEAF_BYTES = 512
+_TREE_STRATIFIED_BSEARCH_MIN_BYTES = 32768
+_TREE_STRATIFIED_LEAF_BYTES = 256
 _VALID_GIT_TREE_MODES = frozenset(
     {b"40000", b"040000", b"100644", b"100664", b"100755", b"120000", b"160000"}
 )
@@ -1404,12 +1407,46 @@ def _resolve_ref_to_oid(
     return None
 
 
+def _parse_commit_body_parents_raw(
+    body: bytes, is_eof: bool
+) -> tuple[bytes, ...] | None:
+    """Extract 20-byte binary `parent_oids` from the top of a decompressed commit body."""
+    if len(body) < 46 or not body.startswith(b"tree ") or body[45] != 10:
+        return None
+    unhexlify = binascii.unhexlify
+    try:
+        unhexlify(body[5:45])
+    except (binascii.Error, ValueError):
+        return None
+    pos = 46
+    parents: list[bytes] = []
+    n = len(body)
+    while pos + 7 <= n and body[pos : pos + 7] == b"parent ":
+        end = pos + 48
+        if end > n or body[end - 1] != 10:
+            return None
+        try:
+            parents.append(unhexlify(body[pos + 7 : end - 1]))
+        except (binascii.Error, ValueError):
+            return None
+        pos = end
+
+    if pos + 7 <= n and body[pos : pos + 7] == b"author ":
+        return tuple(parents)
+    if is_eof and pos == n:
+        return tuple(parents)
+    return None
+
+
 def _parse_commit_body_meta(body: bytes, is_eof: bool) -> tuple[str, tuple[str, ...]] | None:
     """Extract `(tree_oid, parent_oids)` from the top of a decompressed commit body."""
     if len(body) < 46 or not body.startswith(b"tree ") or body[45] != 10:
         return None
+    unhexlify = binascii.unhexlify
     tree_raw = body[5:45].lower()
-    if _SHA1_HEX_BYTES_RE.fullmatch(tree_raw) is None:
+    try:
+        unhexlify(tree_raw)
+    except (binascii.Error, ValueError):
         return None
     pos = 46
     parents: list[str] = []
@@ -1419,7 +1456,9 @@ def _parse_commit_body_meta(body: bytes, is_eof: bool) -> tuple[str, tuple[str, 
         if end > n or body[end - 1] != 10:
             return None
         parent_raw = body[pos + 7 : end - 1].lower()
-        if _SHA1_HEX_BYTES_RE.fullmatch(parent_raw) is None:
+        try:
+            unhexlify(parent_raw)
+        except (binascii.Error, ValueError):
             return None
         parents.append(parent_raw.decode("ascii"))
         pos = end
@@ -1588,9 +1627,9 @@ def _apply_git_delta(
     if res_size > max_res_bytes:
         return None
 
-    mv_base = memoryview(base)
-    mv_delta = memoryview(delta)
-    out = bytearray()
+    chunks: list[bytes] = []
+    append_chunk = chunks.append
+    out_len = 0
     while pos < n:
         cmd = delta[pos]
         pos += 1
@@ -1636,22 +1675,24 @@ def _apply_git_delta(
             if cp_size == 0:
                 cp_size = 0x10000
             end_cp = cp_off + cp_size
-            if end_cp > base_size or len(out) + cp_size > res_size:
+            if end_cp > base_size or out_len + cp_size > res_size:
                 return None
-            out.extend(mv_base[cp_off:end_cp])
+            append_chunk(base[cp_off:end_cp])
+            out_len += cp_size
         elif cmd > 0:
             end_ins = pos + cmd
-            if end_ins > n or len(out) + cmd > res_size:
+            if end_ins > n or out_len + cmd > res_size:
                 return None
-            out.extend(mv_delta[pos:end_ins])
+            append_chunk(delta[pos:end_ins])
+            out_len += cmd
             pos = end_ins
         else:
             # Reserved delta opcode 0 is invalid in Git patch-delta.c.
             return None
 
-    if len(out) != res_size:
+    if out_len != res_size:
         return None
-    return bytes(out)
+    return b"".join(chunks)
 
 
 def _decode_pack_entry_header(buf: bytes) -> tuple[int, int, int] | None:
@@ -1907,23 +1948,16 @@ class _OpenPackV2:
         idx_buf = self.idx_buf
 
         if idx_buf is not None:
-            left, right = lo, hi - 1
-            found_idx = -1
-            while left <= right:
-                mid = (left + right) >> 1
-                pos = 1032 + mid * 20
-                cand = idx_buf[pos : pos + 20]
-                if cand == raw_oid:
-                    found_idx = mid
-                    break
-                if cand < raw_oid:
-                    left = mid + 1
-                else:
-                    right = mid - 1
-            if found_idx < 0:
+            start_b = 1032 + lo * 20
+            end_b = 1032 + hi * 20
+            pos = idx_buf.find(raw_oid, start_b, end_b)
+            while pos >= 0 and (pos - start_b) % 20 != 0:
+                pos = idx_buf.find(raw_oid, pos + 1, end_b)
+            if pos < 0:
                 return True, -1
+            found_idx = lo + (pos - start_b) // 20
             off32_pos = 1032 + total * 24 + found_idx * 4
-            pack_off = struct.unpack_from(">I", idx_buf, off32_pos)[0]
+            pack_off = _UNPACK_1I(idx_buf, off32_pos)[0]
             if pack_off & 0x80000000:
                 large_idx = pack_off & 0x7FFFFFFF
                 off64_pos = 1032 + total * 28 + large_idx * 8
@@ -1942,18 +1976,11 @@ class _OpenPackV2:
             table = _pread_exact(fd, span, 1032 + lo * 20)
             if table is None or len(table) != span:
                 return False, -1
-            left, right = 0, count - 1
-            while left <= right:
-                mid = (left + right) >> 1
-                off = mid * 20
-                cand = table[off : off + 20]
-                if cand == raw_oid:
-                    found_idx = lo + mid
-                    break
-                if cand < raw_oid:
-                    left = mid + 1
-                else:
-                    right = mid - 1
+            pos = table.find(raw_oid)
+            while pos >= 0 and pos % 20 != 0:
+                pos = table.find(raw_oid, pos + 1)
+            if pos >= 0:
+                found_idx = lo + pos // 20
         else:
             left, right = lo, hi - 1
             while left <= right:
@@ -1991,10 +2018,11 @@ class _OpenPackV2:
 
 
 class _MultiPackIndexV1:
-    """Zero-slurp `pread` Git `multi-pack-index` (`MIDX` v1, SHA-1) reader."""
+    """In-memory (`<= 16 MiB`) or `pread` (`> 16 MiB`) Git `multi-pack-index` (`MIDX` v1, SHA-1) reader."""
 
     __slots__ = (
         "fd",
+        "midx_buf",
         "num_packs",
         "pack_stems",
         "fanout",
@@ -2018,8 +2046,10 @@ class _MultiPackIndexV1:
         has_loff: bool,
         loff_start: int,
         loff_end: int,
+        midx_buf: bytes | None = None,
     ) -> None:
         self.fd = fd
+        self.midx_buf = midx_buf
         self.num_packs = num_packs
         self.pack_stems = pack_stems
         self.fanout = fanout
@@ -2041,8 +2071,9 @@ class _MultiPackIndexV1:
 
     def find_oid(self, raw_oid: bytes) -> tuple[bool, int, int]:
         """Return `(ok, pack_slot, pack_off)` where `pack_slot == -1` if absent, `ok == False` if corrupt."""
+        midx_buf = self.midx_buf
         fd = self.fd
-        if fd < 0:
+        if midx_buf is None and fd < 0:
             return False, -1, -1
         first = raw_oid[0]
         lo = 0 if first == 0 else self.fanout[first - 1]
@@ -2051,6 +2082,34 @@ class _MultiPackIndexV1:
             return True, -1, -1
 
         oidl_start = self.oidl_start
+        if midx_buf is not None:
+            start_b = oidl_start + lo * 20
+            end_b = oidl_start + hi * 20
+            pos = midx_buf.find(raw_oid, start_b, end_b)
+            while pos >= 0 and (pos - start_b) % 20 != 0:
+                pos = midx_buf.find(raw_oid, pos + 1, end_b)
+            if pos < 0:
+                return True, -1, -1
+            found_idx = lo + (pos - start_b) // 20
+            pack_int_id, off32 = _UNPACK_2I(
+                midx_buf, self.ooff_start + found_idx * 8
+            )
+            if pack_int_id >= self.num_packs:
+                return False, -1, -1
+            if off32 & 0x80000000:
+                if not self.has_loff:
+                    return False, -1, -1
+                large_idx = off32 & 0x7FFFFFFF
+                loff_pos = self.loff_start + large_idx * 8
+                if loff_pos + 8 > self.loff_end:
+                    return False, -1, -1
+                pack_off = struct.unpack_from(">Q", midx_buf, loff_pos)[0]
+            else:
+                pack_off = off32
+            if pack_off < 12:
+                return False, -1, -1
+            return True, pack_int_id, pack_off
+
         found_idx = -1
         while (hi - lo) > _MIDX_OIDL_LEAF_MAX_ENTRIES:
             mid = (lo + hi) >> 1
@@ -2080,20 +2139,11 @@ class _MultiPackIndexV1:
                 )
             ):
                 return False, -1, -1
-            left, right = 0, count - 1
-            while left <= right:
-                mid = (left + right) >> 1
-                off = mid * 20
-                cand = leaf[off : off + 20]
-                if cand[0] != first:
-                    return False, -1, -1
-                if cand == raw_oid:
-                    found_idx = lo + mid
-                    break
-                if cand < raw_oid:
-                    left = mid + 1
-                else:
-                    right = mid - 1
+            pos = leaf.find(raw_oid)
+            while pos >= 0 and pos % 20 != 0:
+                pos = leaf.find(raw_oid, pos + 1)
+            if pos >= 0:
+                found_idx = lo + pos // 20
 
         if found_idx < 0:
             return True, -1, -1
@@ -2128,7 +2178,7 @@ def _load_midx_v1(
     midx_path: str,
     pack_map: dict[str, str],
 ) -> _MultiPackIndexV1 | None:
-    """Open & header/chunk-validate `objects/pack/multi-pack-index` via small `pread`s."""
+    """Open & header/chunk-validate `objects/pack/multi-pack-index` (buffered in-memory when `<= 16 MiB`)."""
     fd = -1
     try:
         fd = os.open(midx_path, os.O_RDONLY | _O_BINARY)
@@ -2138,10 +2188,25 @@ def _load_midx_v1(
             os.close(fd)
             return None
 
-        init_len = min(256, st_size)
-        hdr = _pread_exact(fd, init_len, 0)
-        if hdr is None or len(hdr) < 72 or hdr[:4] != _MIDX_MAGIC:
+        midx_buf: bytes | None = None
+        if st_size <= _IDX_IN_MEMORY_MAX_BYTES:
+            midx_buf = _pread_exact(fd, st_size, 0)
             os.close(fd)
+            fd = -1
+            if midx_buf is None or len(midx_buf) != st_size:
+                return None
+            hdr = midx_buf
+        else:
+            init_len = min(256, st_size)
+            hdr_read = _pread_exact(fd, init_len, 0)
+            if hdr_read is None:
+                os.close(fd)
+                return None
+            hdr = hdr_read
+
+        if len(hdr) < 72 or hdr[:4] != _MIDX_MAGIC:
+            if fd >= 0:
+                os.close(fd)
             return None
 
         version = hdr[4]
@@ -2157,19 +2222,22 @@ def _load_midx_v1(
             or num_base_midx != 0
             or num_packs > 1_000_000
         ):
-            os.close(fd)
+            if fd >= 0:
+                os.close(fd)
             return None
 
         trailer_off = st_size - 20
         table_end = 12 + (num_chunks + 1) * 12
         if table_end > trailer_off:
-            os.close(fd)
+            if fd >= 0:
+                os.close(fd)
             return None
 
         if table_end > len(hdr):
             hdr_full = _pread_exact(fd, table_end, 0)
             if hdr_full is None or len(hdr_full) != table_end:
-                os.close(fd)
+                if fd >= 0:
+                    os.close(fd)
                 return None
             hdr = hdr_full
 
@@ -2181,11 +2249,13 @@ def _load_midx_v1(
             table_entries.append((cid, coff))
 
         if table_entries[0][1] != table_end:
-            os.close(fd)
+            if fd >= 0:
+                os.close(fd)
             return None
         term_id, term_off = table_entries[num_chunks]
         if term_id != b"\x00\x00\x00\x00" or term_off != trailer_off:
-            os.close(fd)
+            if fd >= 0:
+                os.close(fd)
             return None
 
         chunks: dict[bytes, tuple[int, int]] = {}
@@ -2193,7 +2263,8 @@ def _load_midx_v1(
             cid, c_start = table_entries[idx]
             _, c_end = table_entries[idx + 1]
             if cid == b"\x00\x00\x00\x00" or c_end < c_start or cid in chunks:
-                os.close(fd)
+                if fd >= 0:
+                    os.close(fd)
                 return None
             chunks[cid] = (c_start, c_end)
 
@@ -2203,28 +2274,35 @@ def _load_midx_v1(
             or b"OIDL" not in chunks
             or b"OOFF" not in chunks
         ):
-            os.close(fd)
+            if fd >= 0:
+                os.close(fd)
             return None
 
         pnam_start, pnam_end = chunks[b"PNAM"]
         pnam_len = pnam_end - pnam_start
         if pnam_len > 16_777_216 or (num_packs > 0 and pnam_len == 0):
-            os.close(fd)
+            if fd >= 0:
+                os.close(fd)
             return None
 
         oidf_start, oidf_end = chunks[b"OIDF"]
         if oidf_end - oidf_start != 1024:
-            os.close(fd)
+            if fd >= 0:
+                os.close(fd)
             return None
-        oidf_raw = _pread_exact(fd, 1024, oidf_start)
-        if oidf_raw is None or len(oidf_raw) != 1024:
-            os.close(fd)
-            return None
-        fanout = struct.unpack_from(">256I", oidf_raw, 0)
+        if midx_buf is not None:
+            fanout = struct.unpack_from(">256I", midx_buf, oidf_start)
+        else:
+            oidf_raw = _pread_exact(fd, 1024, oidf_start)
+            if oidf_raw is None or len(oidf_raw) != 1024:
+                os.close(fd)
+                return None
+            fanout = struct.unpack_from(">256I", oidf_raw, 0)
         prev = 0
         for count_val in fanout:
             if count_val < prev:
-                os.close(fd)
+                if fd >= 0:
+                    os.close(fd)
                 return None
             prev = count_val
         total = fanout[255]
@@ -2234,8 +2312,26 @@ def _load_midx_v1(
         if (oidl_end - oidl_start) != total * 20 or (
             ooff_end - ooff_start
         ) != total * 8:
-            os.close(fd)
+            if fd >= 0:
+                os.close(fd)
             return None
+
+        if midx_buf is not None and total > 0:
+            b_lo = 0
+            for b_first, b_hi in enumerate(fanout):
+                if b_hi > b_lo:
+                    sb = oidl_start + b_lo * 20
+                    eb = oidl_start + b_hi * 20
+                    if (
+                        midx_buf[sb] != b_first
+                        or midx_buf[eb - 20] != b_first
+                        or (
+                            (b_hi - b_lo) >= 2
+                            and midx_buf[sb : sb + 20] >= midx_buf[eb - 20 : eb]
+                        )
+                    ):
+                        return None
+                    b_lo = b_hi
 
         has_loff = b"LOFF" in chunks
         loff_start = 0
@@ -2243,32 +2339,40 @@ def _load_midx_v1(
         if has_loff:
             loff_start, loff_end = chunks[b"LOFF"]
             if ((loff_end - loff_start) & 7) != 0:
-                os.close(fd)
+                if fd >= 0:
+                    os.close(fd)
                 return None
 
         pack_stems: list[str] = []
         if num_packs > 0:
-            pnam_raw = _pread_exact(fd, pnam_len, pnam_start)
+            if midx_buf is not None:
+                pnam_raw: bytes | None = midx_buf[pnam_start:pnam_end]
+            else:
+                pnam_raw = _pread_exact(fd, pnam_len, pnam_start)
             if pnam_raw is None or len(pnam_raw) != pnam_len:
-                os.close(fd)
+                if fd >= 0:
+                    os.close(fd)
                 return None
             pos = 0
             prev_raw_name: bytes | None = None
             for _ in range(num_packs):
                 nul = pnam_raw.find(b"\x00", pos)
                 if nul <= pos:
-                    os.close(fd)
+                    if fd >= 0:
+                        os.close(fd)
                     return None
                 raw_name = pnam_raw[pos:nul]
                 if prev_raw_name is not None and raw_name <= prev_raw_name:
-                    os.close(fd)
+                    if fd >= 0:
+                        os.close(fd)
                     return None
                 prev_raw_name = raw_name
                 pos = nul + 1
                 try:
                     name_str = raw_name.decode("utf-8")
                 except UnicodeDecodeError:
-                    os.close(fd)
+                    if fd >= 0:
+                        os.close(fd)
                     return None
                 if (
                     not name_str.endswith(".idx")
@@ -2277,20 +2381,24 @@ def _load_midx_v1(
                     or "\\" in name_str
                     or ".." in name_str
                 ):
-                    os.close(fd)
+                    if fd >= 0:
+                        os.close(fd)
                     return None
                 stem = name_str[:-4]
                 if stem not in pack_map:
-                    os.close(fd)
+                    if fd >= 0:
+                        os.close(fd)
                     return None
                 pack_stems.append(stem)
 
             tail_pad = pnam_raw[pos:]
             if len(tail_pad) >= 4 or any(b != 0 for b in tail_pad):
-                os.close(fd)
+                if fd >= 0:
+                    os.close(fd)
                 return None
         elif pnam_len != 0:
-            os.close(fd)
+            if fd >= 0:
+                os.close(fd)
             return None
 
         return _MultiPackIndexV1(
@@ -2304,6 +2412,7 @@ def _load_midx_v1(
             has_loff=has_loff,
             loff_start=loff_start,
             loff_end=loff_end,
+            midx_buf=midx_buf,
         )
     except OSError:
         if fd >= 0:
@@ -2868,12 +2977,98 @@ class _FastPackStore:
             self._cache_put(delta_loc, (res_type, cur_bytes))
         return res_type, cur_bytes
 
+    def _inflate_commit_probe(
+        self,
+        initial_comp: bytes,
+        expected_size: int,
+    ) -> tuple[bytes, bool] | None:
+        """Fast single-probe 512B commit header inflate; `None` if multi-chunk streaming is needed."""
+        if expected_size < 46 or not initial_comp:
+            return None
+        dobj = zlib.decompressobj()
+        max_out = expected_size + 1 if expected_size < 512 else 512
+        try:
+            first = dobj.decompress(initial_comp, max_out)
+        except zlib.error:
+            return None
+        if dobj.eof:
+            return (first, True) if len(first) == expected_size else None
+        if b"\nauthor " in first or b"\n\n" in first:
+            return first, False
+        return None
+
+    def _read_commit_parents_raw_at(
+        self,
+        slot: int,
+        pack_off: int,
+    ) -> tuple[bytes, ...] | None:
+        """Fast 20-byte binary parent extraction using single 512B probe for non-delta commits."""
+        cached = self._cache_get((slot, pack_off))
+        if cached is not None:
+            if cached[0] != _OBJ_COMMIT:
+                return None
+            return _parse_commit_body_parents_raw(cached[1], True)
+
+        if not self._valid or slot >= len(self._packs):
+            return None
+        pack = self._packs[slot]
+        if not pack.pack_opened and not pack.ensure_pack_open(pack_off):
+            self._invalidate()
+            return None
+        pack_data_end = pack.pack_size - 20
+        if pack_off < 12 or pack_off >= pack_data_end:
+            return None
+        probe_len = min(_PACK_COMMIT_HEADER_PROBE_BYTES, pack_data_end - pack_off)
+        probe = pack.read_slice(pack_off, probe_len)
+        if probe is None:
+            if pack.corrupt:
+                self._invalidate()
+            return None
+
+        parsed = _decode_pack_entry_header(probe)
+        if parsed is None:
+            return None
+        obj_type, size, pos = parsed
+
+        if obj_type == _OBJ_COMMIT:
+            fast_hdr = self._inflate_commit_probe(probe[pos:], size)
+            if fast_hdr is not None:
+                parents_fast = _parse_commit_body_parents_raw(
+                    fast_hdr[0], fast_hdr[1]
+                )
+                if parents_fast is not None or fast_hdr[1]:
+                    return parents_fast
+            meta = self._stream_packed_commit_header(
+                pack, pack_data_end, pack_off + pos, size
+            )
+            if meta is None:
+                return None
+            unhexlify = binascii.unhexlify
+            return tuple(unhexlify(p) for p in meta[1])
+
+        if size > _MAX_PACK_OBJECT_BYTES or obj_type not in (
+            _OBJ_OFS_DELTA,
+            _OBJ_REF_DELTA,
+        ):
+            return None
+
+        full = self._read_entry_at(slot, pack_off)
+        if full is None or full[0] != _OBJ_COMMIT:
+            return None
+        return _parse_commit_body_parents_raw(full[1], True)
+
+    def read_commit_parents_raw(self, raw_oid: bytes) -> tuple[bytes, ...] | None:
+        ok, slot, pack_off = self._locate_oid(raw_oid)
+        if not ok or slot < 0:
+            return None
+        return self._read_commit_parents_raw_at(slot, pack_off)
+
     def _read_commit_meta_at(
         self,
         slot: int,
         pack_off: int,
     ) -> tuple[str, tuple[str, ...]] | None:
-        """Stream 4 KiB header chunks for non-delta `OBJ_COMMIT`; delta fallback otherwise."""
+        """Single-probe 512B inflate (4 KiB streaming fallback) for `OBJ_COMMIT`; delta fallback otherwise."""
         cached = self._cache_get((slot, pack_off))
         if cached is not None:
             if cached[0] != _OBJ_COMMIT:
@@ -2889,7 +3084,7 @@ class _FastPackStore:
         pack_data_end = pack.pack_size - 20
         if pack_off < 12 or pack_off >= pack_data_end:
             return None
-        probe_len = min(64, pack_data_end - pack_off)
+        probe_len = min(_PACK_COMMIT_HEADER_PROBE_BYTES, pack_data_end - pack_off)
         probe = pack.read_slice(pack_off, probe_len)
         if probe is None:
             if pack.corrupt:
@@ -2902,6 +3097,11 @@ class _FastPackStore:
         obj_type, size, pos = parsed
 
         if obj_type == _OBJ_COMMIT:
+            fast_hdr = self._inflate_commit_probe(probe[pos:], size)
+            if fast_hdr is not None:
+                meta_fast = _parse_commit_body_meta(fast_hdr[0], fast_hdr[1])
+                if meta_fast is not None or fast_hdr[1]:
+                    return meta_fast
             return self._stream_packed_commit_header(
                 pack, pack_data_end, pack_off + pos, size
             )
@@ -2921,8 +3121,8 @@ class _FastPackStore:
         if len(oid) != 40:
             return None
         try:
-            raw_oid = bytes.fromhex(oid)
-        except ValueError:
+            raw_oid = binascii.unhexlify(oid)
+        except (binascii.Error, ValueError):
             return None
         ok, slot, pack_off = self._locate_oid(raw_oid)
         if not ok or slot < 0:
@@ -2933,12 +3133,12 @@ class _FastPackStore:
         self,
         oid: str,
     ) -> tuple[int, tuple[str, tuple[str, ...]] | bytes] | None:
-        """Read a packed commit header (4 KiB streaming path) or packed annotated tag body."""
+        """Read a packed commit header (512B single-probe / 4 KiB streaming) or packed annotated tag body."""
         if len(oid) != 40:
             return None
         try:
-            raw_oid = bytes.fromhex(oid)
-        except ValueError:
+            raw_oid = binascii.unhexlify(oid)
+        except (binascii.Error, ValueError):
             return None
         ok, slot, pack_off = self._locate_oid(raw_oid)
         if not ok or slot < 0:
@@ -2962,7 +3162,7 @@ class _FastPackStore:
         pack_data_end = pack.pack_size - 20
         if pack_off < 12 or pack_off >= pack_data_end:
             return None
-        probe_len = min(64, pack_data_end - pack_off)
+        probe_len = min(_PACK_COMMIT_HEADER_PROBE_BYTES, pack_data_end - pack_off)
         probe = pack.read_slice(pack_off, probe_len)
         if probe is None:
             if pack.corrupt:
@@ -2974,6 +3174,13 @@ class _FastPackStore:
         obj_type, size, pos = parsed
 
         if obj_type == _OBJ_COMMIT:
+            fast_hdr = self._inflate_commit_probe(probe[pos:], size)
+            if fast_hdr is not None:
+                meta = _parse_commit_body_meta(fast_hdr[0], fast_hdr[1])
+                if meta is not None:
+                    return (_OBJ_COMMIT, meta)
+                if fast_hdr[1]:
+                    return None
             meta = self._stream_packed_commit_header(
                 pack, pack_data_end, pack_off + pos, size
             )
@@ -3262,34 +3469,34 @@ class _CommitGraphV1:
             fanout = layer.fanout
             lo = 0 if first == 0 else fanout[first - 1]
             hi = fanout[first]
-            left, right = lo, hi - 1
-            oidl_off = layer.oidl_start
+            if lo >= hi:
+                continue
+            start_b = layer.oidl_start + lo * 20
+            end_b = layer.oidl_start + hi * 20
             buf = layer.buf
-            while left <= right:
-                mid = (left + right) >> 1
-                pos = oidl_off + mid * 20
-                cand = buf[pos : pos + 20]
-                if cand == raw_oid:
-                    return layer.base_start_idx + mid
-                if cand < raw_oid:
-                    left = mid + 1
-                else:
-                    right = mid - 1
+            pos = buf.find(raw_oid, start_b, end_b)
+            while pos >= 0 and (pos - start_b) % 20 != 0:
+                pos = buf.find(raw_oid, pos + 1, end_b)
+            if pos >= 0:
+                return layer.base_start_idx + lo + (pos - start_b) // 20
         return -1
 
     def lookup_oid(self, oid_hex: str) -> int:
         if len(oid_hex) != 40:
             return -1
         try:
-            raw_oid = bytes.fromhex(oid_hex)
-        except ValueError:
+            raw_oid = binascii.unhexlify(oid_hex)
+        except (binascii.Error, ValueError):
             return -1
         return self.find_oid_index(raw_oid)
 
-    def _oid_hex_at(self, g_idx: int) -> str:
+    def _oid_raw_at(self, g_idx: int) -> bytes:
         layer = self._layer_for_idx(g_idx)
         pos = layer.oidl_start + (g_idx - layer.base_start_idx) * 20
-        return layer.buf[pos : pos + 20].hex()
+        return layer.buf[pos : pos + 20]
+
+    def _oid_hex_at(self, g_idx: int) -> str:
+        return self._oid_raw_at(g_idx).hex()
 
     def parent_indices(self, idx: int) -> tuple[int, ...] | None:
         if idx < 0 or idx >= self.total:
@@ -3327,6 +3534,23 @@ class _CommitGraphV1:
             if word & _CG_EXTRA_EDGE_MASK:
                 return tuple(parents)
         return None
+
+    def parent_raw_oids_by_raw(self, raw_oid: bytes) -> tuple[bytes, ...] | None:
+        idx = self.find_oid_index(raw_oid)
+        if idx < 0:
+            return None
+        p_idxs = self.parent_indices(idx)
+        if p_idxs is None:
+            return None
+        if len(self._layers) == 1:
+            layer = self._layers[0]
+            buf = layer.buf
+            oidl_off = layer.oidl_start
+            return tuple(
+                buf[oidl_off + p * 20 : oidl_off + (p + 1) * 20]
+                for p in p_idxs
+            )
+        return tuple(self._oid_raw_at(p) for p in p_idxs)
 
     def commit_meta_by_oid(self, oid_hex: str) -> tuple[str, tuple[str, ...]] | None:
         idx = self.lookup_oid(oid_hex)
@@ -3819,62 +4043,80 @@ def _is_ancestor_packed_bidirectional(
     *,
     commit_graph: _CommitGraphV1 | None = None,
 ) -> bool | None:
-    """First-parent-first + Bidirectional `FROM_TAG` DAG stale-paint walk (`<= 32,768` commits)."""
-    tag_cg_idx = commit_graph.lookup_oid(tag_commit) if commit_graph is not None else -1
-    marks: dict[str, int] = {
-        head_commit: _ANC_HEAD_EXPANDED,
-        tag_commit: _ANC_FROM_TAG,
+    """First-parent-first + Bidirectional `FROM_TAG` 20B binary OID DAG walk (`<= 32,768` commits)."""
+    unhexlify = binascii.unhexlify
+    try:
+        tag_raw = unhexlify(tag_commit)
+        head_raw = unhexlify(head_commit)
+        head_parents_raw = tuple(unhexlify(p) for p in head_parents)
+    except (binascii.Error, ValueError):
+        return None
+    if len(tag_raw) != 20 or len(head_raw) != 20:
+        return None
+
+    tag_cg_idx = (
+        commit_graph.find_oid_index(tag_raw) if commit_graph is not None else -1
+    )
+    marks: dict[bytes, int] = {
+        head_raw: _ANC_HEAD_EXPANDED,
+        tag_raw: _ANC_FROM_TAG,
     }
-    parents_cache: dict[str, tuple[str, ...]] = {head_commit: head_parents}
-    head_stack: list[str] = []
-    tag_queue: deque[str] = deque([tag_commit])
+    parents_cache: dict[bytes, tuple[bytes, ...]] = {head_raw: head_parents_raw}
+    head_stack: list[bytes] = []
+    tag_queue: deque[bytes] = deque() if tag_cg_idx >= 0 else deque([tag_raw])
     active_head = 0
 
-    for parent in reversed(head_parents):
-        if parent == tag_commit:
+    for parent_raw in reversed(head_parents_raw):
+        if parent_raw == tag_raw:
             return True
         if commit_graph is not None and tag_cg_idx >= 0:
-            p_cg_idx = commit_graph.lookup_oid(parent)
+            p_cg_idx = commit_graph.find_oid_index(parent_raw)
             if p_cg_idx >= 0:
                 cg_res = commit_graph.is_ancestor_idx(tag_cg_idx, p_cg_idx)
                 if cg_res is True:
                     return True
                 if cg_res is False:
-                    marks[parent] = _ANC_HEAD_EXPANDED
-                    parents_cache[parent] = ()
+                    marks[parent_raw] = _ANC_HEAD_EXPANDED
+                    parents_cache[parent_raw] = ()
                     continue
-        p_st = marks.get(parent, 0)
+        p_st = marks.get(parent_raw, 0)
         if p_st & (_ANC_FROM_TAG | _ANC_HEAD_QUEUED | _ANC_HEAD_EXPANDED):
             continue
-        marks[parent] = p_st | _ANC_HEAD_QUEUED
-        head_stack.append(parent)
+        marks[parent_raw] = p_st | _ANC_HEAD_QUEUED
+        head_stack.append(parent_raw)
         active_head += 1
 
     prefer_pack = not os.path.exists(
         f"{common_dir}/objects/{head_commit[:2]}/{head_commit[2:]}"
     )
 
-    def _read_parents(oid: str) -> tuple[str, ...] | None:
+    def _read_loose_parents_raw(raw_oid: bytes) -> tuple[bytes, ...] | None:
+        meta = _read_loose_commit_meta(common_dir, raw_oid.hex())
+        if meta is None:
+            return None
+        return tuple(unhexlify(p) for p in meta[1])
+
+    def _read_parents(raw_oid: bytes) -> tuple[bytes, ...] | None:
         nonlocal prefer_pack
         if commit_graph is not None:
-            cg_meta = commit_graph.commit_meta_by_oid(oid)
-            if cg_meta is not None:
-                return cg_meta[1]
+            cg_parents = commit_graph.parent_raw_oids_by_raw(raw_oid)
+            if cg_parents is not None:
+                return cg_parents
         if prefer_pack:
-            meta = pack_store.read_commit_meta(oid)
-            if meta is None:
-                meta = _read_loose_commit_meta(common_dir, oid)
+            parents = pack_store.read_commit_parents_raw(raw_oid)
+            if parents is None:
+                parents = _read_loose_parents_raw(raw_oid)
         else:
-            meta = _read_loose_commit_meta(common_dir, oid)
-            if meta is None:
-                meta = pack_store.read_commit_meta(oid)
-                if meta is not None:
+            parents = _read_loose_parents_raw(raw_oid)
+            if parents is None:
+                parents = pack_store.read_commit_parents_raw(raw_oid)
+                if parents is not None:
                     prefer_pack = True
-        return meta[1] if meta is not None else None
+        return parents
 
-    def _paint_from_tag(start_oid: str) -> None:
+    def _paint_from_tag(start_raw: bytes) -> None:
         nonlocal active_head
-        paint_stack = [start_oid]
+        paint_stack = [start_raw]
         while paint_stack:
             cur_t = paint_stack.pop()
             st = marks.get(cur_t, 0)
@@ -3899,7 +4141,7 @@ def _is_ancestor_packed_bidirectional(
             complete_graph = False
             break
 
-        curr_h: str | None = None
+        curr_h: bytes | None = None
         while head_stack:
             cand_h = head_stack.pop()
             st_h = marks[cand_h]
@@ -3915,7 +4157,7 @@ def _is_ancestor_packed_bidirectional(
             break
 
         if commit_graph is not None and tag_cg_idx >= 0:
-            c_cg_idx = commit_graph.lookup_oid(curr_h)
+            c_cg_idx = commit_graph.find_oid_index(curr_h)
             if c_cg_idx >= 0:
                 cg_res = commit_graph.is_ancestor_idx(tag_cg_idx, c_cg_idx)
                 if cg_res is True:
@@ -3932,24 +4174,26 @@ def _is_ancestor_packed_bidirectional(
 
         head_inspected += 1
         parents_cache[curr_h] = h_parents
-        for parent in reversed(h_parents):
-            if parent == tag_commit:
+        for parent_raw in reversed(h_parents):
+            if parent_raw == tag_raw:
                 return True
             if commit_graph is not None and tag_cg_idx >= 0:
-                p_cg_idx = commit_graph.lookup_oid(parent)
+                p_cg_idx = commit_graph.find_oid_index(parent_raw)
                 if p_cg_idx >= 0:
                     cg_res = commit_graph.is_ancestor_idx(tag_cg_idx, p_cg_idx)
                     if cg_res is True:
                         return True
                     if cg_res is False:
-                        marks[parent] = marks.get(parent, 0) | _ANC_HEAD_EXPANDED
-                        parents_cache[parent] = ()
+                        marks[parent_raw] = (
+                            marks.get(parent_raw, 0) | _ANC_HEAD_EXPANDED
+                        )
+                        parents_cache[parent_raw] = ()
                         continue
-            p_st = marks.get(parent, 0)
+            p_st = marks.get(parent_raw, 0)
             if p_st & (_ANC_FROM_TAG | _ANC_HEAD_QUEUED | _ANC_HEAD_EXPANDED):
                 continue
-            marks[parent] = p_st | _ANC_HEAD_QUEUED
-            head_stack.append(parent)
+            marks[parent_raw] = p_st | _ANC_HEAD_QUEUED
+            head_stack.append(parent_raw)
             active_head += 1
 
         # Interleave FROM_TAG stale-painting (1:1 for first 256 tag ancestors, 1:8 thereafter).
@@ -4135,16 +4379,202 @@ def _parse_tree_record_at(
 
 
 _TREE_RECORDS_RE = re.compile(
-    rb"(?:(?:40000|040000|100644|100664|100755|120000|160000) [^\x00/]+\x00.{20})*+",
+    rb"(?:[^ \x00]+ [^\x00/]+\x00.{20})*+",
     re.DOTALL,
 )
+
+
+def _bsearch_sorted_tree_body_subset(
+    body: bytes,
+    n: int,
+    rec0: tuple[int, bytes, bytes, bytes, bytes],
+    wanted: frozenset[bytes],
+) -> dict[bytes, tuple[bytes, bytes]] | None:
+    """Stratified 16-anchor `O(log N)` binary search on `>= 32 KiB` sorted Git trees (`None` = fallback)."""
+    for w_chk in wanted:
+        if not w_chk or b"\x00" in w_chk or b"/" in w_chk:
+            return None
+
+    def _sync_4_records(
+        scan_from: int,
+        hi_limit: int,
+    ) -> tuple[int, int, bytes, bytes, int, bytes, int] | None:
+        cur_scan = scan_from
+        nul_bound = hi_limit - 21
+        for _ in range(8):
+            if cur_scan >= nul_bound:
+                return None
+            nul = body.find(b"\x00", cur_scan, nul_bound)
+            if nul < 0:
+                return None
+            cand = nul + 21
+            cur_scan = nul + 1
+            r0 = _parse_tree_record_at(body, n, cand)
+            if r0 is None or r0[0] > hi_limit:
+                continue
+            r1 = _parse_tree_record_at(body, n, r0[0])
+            if r1 is None or r1[0] > hi_limit or not (r0[4] < r1[4]):
+                continue
+            r2 = _parse_tree_record_at(body, n, r1[0])
+            if r2 is None or r2[0] > hi_limit or not (r1[4] < r2[4]):
+                continue
+            r3 = _parse_tree_record_at(body, n, r2[0])
+            if r3 is None or r3[0] > hi_limit or not (r2[4] < r3[4]):
+                continue
+            return r1[0], r2[0], r2[4], r0[4], cand, r3[4], r3[0]
+        return None
+
+    anchors: list[tuple[int, int, bytes]] = []
+    prev_end = rec0[0]
+    prev_key = rec0[4]
+    for k in range(1, 17):
+        probe = (k * n) // 17
+        if probe < prev_end:
+            probe = prev_end
+        got = _sync_4_records(probe, n)
+        if got is None:
+            return None
+        r2_start, r2_end, r2_key, r0_key, _r0_start, r3_key, r3_end = got
+        if not (prev_key < r0_key):
+            return None
+        anchors.append((r2_start, r2_end, r2_key))
+        prev_end = r3_end
+        prev_key = r3_key
+
+    found: dict[bytes, tuple[bytes, bytes]] = {}
+    if rec0[1] in wanted:
+        found[rec0[1]] = (rec0[2], rec0[3])
+
+    def _search_target_key(
+        target_key: bytes,
+        init_lo: int,
+        init_lo_key: bytes | None,
+    ) -> tuple[bool, int, bytes, int, bytes | None]:
+        lo = init_lo
+        lo_key = init_lo_key
+        hi = n
+        hi_key: bytes | None = None
+
+        a_lo = 0
+        a_hi = 15
+        while a_lo <= a_hi:
+            a_mid = (a_lo + a_hi) >> 1
+            anc_start, anc_end, anc_key = anchors[a_mid]
+            if anc_key < target_key:
+                if anc_end > lo:
+                    lo = anc_end
+                    lo_key = anc_key
+                a_lo = a_mid + 1
+            else:
+                if anc_start < hi and anc_start >= lo:
+                    hi = anc_start
+                    hi_key = anc_key
+                a_hi = a_mid - 1
+
+        while hi - lo > _TREE_STRATIFIED_LEAF_BYTES:
+            mid = (lo + hi) >> 1
+            got = _sync_4_records(mid, hi)
+            if got is None:
+                got = _sync_4_records((lo + mid) >> 1, hi)
+                if got is None:
+                    if hi - lo <= 1024:
+                        break
+                    return False, 0, b"", 0, None
+            r2_start, r2_end, r2_key, r0_key, _r0_start, r3_key, _r3_end = got
+            if lo_key is not None and not (lo_key < r0_key):
+                return False, 0, b"", 0, None
+            if hi_key is not None and not (r3_key < hi_key):
+                return False, 0, b"", 0, None
+            if r2_key < target_key:
+                lo = r2_end
+                lo_key = r2_key
+            else:
+                hi = r2_start
+                hi_key = r2_key
+
+        pos = lo
+        cur_prev_key = lo_key
+        while pos < hi:
+            rec = _parse_tree_record_at(body, n, pos)
+            if rec is None:
+                return False, 0, b"", 0, None
+            r_end, r_name, r_mode, r_oid, r_key = rec
+            if r_end > hi:
+                return False, 0, b"", 0, None
+            if cur_prev_key is not None and not (cur_prev_key < r_key):
+                return False, 0, b"", 0, None
+            if r_name in wanted:
+                found[r_name] = (r_mode, r_oid)
+            cur_prev_key = r_key
+            pos = r_end
+
+        if pos != hi:
+            return False, 0, b"", 0, None
+
+        if hi < n:
+            rec_hi = _parse_tree_record_at(body, n, hi)
+            if rec_hi is None:
+                return False, 0, b"", 0, None
+            r_end, r_name, r_mode, r_oid, r_key = rec_hi
+            if cur_prev_key is not None and not (cur_prev_key < r_key):
+                return False, 0, b"", 0, None
+            if hi_key is not None and r_key > hi_key:
+                return False, 0, b"", 0, None
+            if r_name in wanted:
+                found[r_name] = (r_mode, r_oid)
+            cur_prev_key = r_key
+            pos = r_end
+
+        return (
+            True,
+            pos,
+            (cur_prev_key if cur_prev_key is not None else b""),
+            lo,
+            lo_key,
+        )
+
+    prefix_end = rec0[0]
+    prefix_max_key = rec0[4]
+    carry_lo = prefix_end
+    carry_lo_key: bytes | None = prefix_max_key
+    for w_name in sorted(wanted):
+        dir_key = w_name + b"/"
+        if dir_key <= prefix_max_key:
+            continue
+        if carry_lo_key is not None and not (carry_lo_key < w_name):
+            carry_lo = prefix_end if prefix_max_key < w_name else 0
+            carry_lo_key = prefix_max_key if carry_lo > 0 else None
+        ok, reached_pos, last_key, used_lo, used_lo_key = _search_target_key(
+            w_name, carry_lo, carry_lo_key
+        )
+        if not ok:
+            return None
+        if used_lo <= prefix_end and reached_pos > prefix_end:
+            prefix_end = reached_pos
+            prefix_max_key = last_key
+        if used_lo_key is not None:
+            carry_lo = used_lo
+            carry_lo_key = used_lo_key
+        if reached_pos < n and last_key < dir_key:
+            ok2, reached2, last2, used2, _ = _search_target_key(
+                dir_key, reached_pos, last_key
+            )
+            if not ok2:
+                return None
+            if used2 <= prefix_end and reached2 > prefix_end:
+                prefix_end = reached2
+                prefix_max_key = last2
+            carry_lo = reached_pos
+            carry_lo_key = last_key
+
+    return found
 
 
 def _lookup_tree_body_subset(
     body: bytes,
     wanted: frozenset[bytes],
 ) -> dict[bytes, tuple[bytes, bytes]] | None:
-    """Lookup `wanted` entries via C-anchored prefix-free record alignment (`>= 2 KiB`, `<= 32` names)."""
+    """Lookup `wanted` entries via stratified `O(log N)` binary search (`>= 32 KiB`) or C record alignment."""
     n = len(body)
     if (
         n < _TREE_BSEARCH_MIN_BYTES
@@ -4152,7 +4582,16 @@ def _lookup_tree_body_subset(
         or len(wanted) > _TREE_BSEARCH_MAX_WANTED
     ):
         return _parse_tree_body_subset(body, wanted)
-    if body[n - 21] != 0 or _parse_tree_record_at(body, n, 0) is None:
+    if body[n - 21] != 0:
+        return _parse_tree_body_subset(body, wanted)
+    rec0 = _parse_tree_record_at(body, n, 0)
+    if rec0 is None:
+        return _parse_tree_body_subset(body, wanted)
+
+    if n >= _TREE_STRATIFIED_BSEARCH_MIN_BYTES:
+        bsearch_res = _bsearch_sorted_tree_body_subset(body, n, rec0, wanted)
+        if bsearch_res is not None:
+            return bsearch_res
         return _parse_tree_body_subset(body, wanted)
 
     cands: list[tuple[int, int, bytes, bytes, bytes]] = []
