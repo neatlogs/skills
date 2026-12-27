@@ -732,6 +732,7 @@ def test_workflows_and_publishing_validator_contract() -> None:
     validate_wf = (ROOT / ".github" / "workflows" / "validate-skills.yml").read_text(
         encoding="utf-8"
     )
+    assert "cancel-in-progress: ${{ github.event_name == 'pull_request' }}" in validate_wf
     assert 'cache: "pip"' in validate_wf
     assert "cache-dependency-path: requirements-ci.txt" in validate_wf
     assert (
@@ -739,7 +740,11 @@ def test_workflows_and_publishing_validator_contract() -> None:
         in validate_wf
     )
     assert (
-        'python scripts/package-skills.py --skills-dir skills --out-dir "$RUNNER_TEMP/neatlogs-skills" --jobs 4'
+        'python scripts/package-skills.py --skills-dir skills --skills-file "$RUNNER_TEMP/standalone-skills.txt" --out-dir "$RUNNER_TEMP/neatlogs-skills" --menu-out "$RUNNER_TEMP/neatlogs-skills/skill-menu.json" --version 0.0.0 --jobs 4'
+        in validate_wf
+    )
+    assert (
+        'jq -e --argjson expected "$expected_count" \'.version == "0.0.0" and (.categories.setup | type == "array" and length == $expected)\' "$RUNNER_TEMP/neatlogs-skills/skill-menu.json" >/dev/null'
         in validate_wf
     )
     assert 'test "$zip_count" -eq "$expected_count"' in validate_wf
@@ -748,6 +753,18 @@ def test_workflows_and_publishing_validator_contract() -> None:
 
     publish_wf = (ROOT / ".github" / "workflows" / "publish-skills.yml").read_text(
         encoding="utf-8"
+    )
+    assert "cache:" not in publish_wf
+    assert "release not found|HTTP 404" in publish_wf
+    assert 'trap \'git remote set-url origin "$clean_origin"\' EXIT' in publish_wf
+    assert 'git remote set-url origin "$clean_origin"' in publish_wf
+    assert (
+        "expected_zips=$(jq '.categories.setup | length' skills/skill-menu.json)"
+        in publish_wf
+    )
+    assert (
+        '([.assets[] | select((.name | endswith(".zip")) and (.size > 0))] | length) == $expected_zips'
+        in publish_wf
     )
     assert (
         'cp scripts/package-skills.py "$RUNNER_TEMP/package-skills.py"'

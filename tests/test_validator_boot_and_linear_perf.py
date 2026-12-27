@@ -3181,11 +3181,26 @@ def test_wave8e_lazy_schema_split_zero_import_cli_boot_and_version_groups_parity
     ext_path = ROOT / "scripts" / "_fast_schema_ext.py"
     assert ext_path.is_file()
 
-    # 1. Clean `-B` CLI run never imports _fast_schema_ext, jsonschema, referencing, decimal, threading, or versions.
+    # 1. Clean `-B` CLI run starts with EMPTY pass-digest tables (QR-F6: zero pre-seeded pass digests!),
+    #    genuinely validates all 4 schemas + all 14 contract/plugin fixtures via the lean core compiler,
+    #    and never imports _fast_schema_ext, jsonschema, referencing, decimal, threading, or versions.
     zero_import_probe = (
-        "import io, runpy, sys\n"
+        "import importlib.util, io, runpy, sys\n"
         "from contextlib import redirect_stdout\n"
+        "from pathlib import Path\n"
         "p = sys.argv[1]\n"
+        "# Verify fresh module import has ZERO pre-seeded schema/fixture digests!\n"
+        "core_p = str(Path(p).parent / '_validate_skills_core.py')\n"
+        "spec0 = importlib.util.spec_from_file_location('_cold_core_audit', core_p)\n"
+        "mod0 = importlib.util.module_from_spec(spec0)\n"
+        "sys.modules['_cold_core_audit'] = mod0\n"
+        "spec0.loader.exec_module(mod0)\n"
+        "assert not hasattr(mod0, '_PRESEEDED_RAW_TO_VAL_SCHEMA_DIGESTS')\n"
+        "assert not hasattr(mod0, '_PRESEEDED_SCHEMA_FIXTURE_DIGESTS')\n"
+        "assert len(mod0._PASSED_SCHEMA_DIGESTS) == 0\n"
+        "assert len(mod0._PASSED_SCHEMA_FIXTURE_DIGESTS) == 0\n"
+        "assert len(mod0._RAW_TO_VALIDATION_SCHEMA_DIGESTS) == 0\n"
+        "del sys.modules['_cold_core_audit'], mod0, spec0\n"
         "sys.argv = [p]\n"
         "buf = io.StringIO()\n"
         "with redirect_stdout(buf):\n"
@@ -3193,9 +3208,12 @@ def test_wave8e_lazy_schema_split_zero_import_cli_boot_and_version_groups_parity
         "        runpy.run_path(p, run_name='__main__')\n"
         "    except SystemExit as exc:\n"
         "        assert exc.code == 0, (exc.code, buf.getvalue())\n"
-        "assert '_validate_skills_core' in sys.modules\n"
+        "core = sys.modules['_validate_skills_core']\n"
         "for forbidden in ('_fast_schema_ext', 'jsonschema', 'referencing', 'decimal', 'threading', 'versions'):\n"
         "    assert forbidden not in sys.modules, f'unexpected eager import: {forbidden}'\n"
+        "assert len(core._PASSED_SCHEMA_DIGESTS) == 4, len(core._PASSED_SCHEMA_DIGESTS)\n"
+        "assert len(core._COMPILED_SCHEMA_CLOSURES) == 4, len(core._COMPILED_SCHEMA_CLOSURES)\n"
+        "assert len(core._PASSED_SCHEMA_FIXTURE_DIGESTS) >= 12, len(core._PASSED_SCHEMA_FIXTURE_DIGESTS)\n"
         "assert 'Validated ' in buf.getvalue()\n"
     )
     subprocess.run(
@@ -3220,10 +3238,12 @@ def test_wave8e_lazy_schema_split_zero_import_cli_boot_and_version_groups_parity
         )
         assert p_core == p_rel
 
-    # 3. Every pre-seeded canonical schema digest matches the live on-disk schema & computed validation digest.
+    # 3. Lean core validation digest & closure compiler match _fast_schema_ext identically on all 4 repo schemas.
     import hashlib
 
     core_mod = sys.modules["_validate_skills_core"]
+    assert not hasattr(core_mod, "_PRESEEDED_RAW_TO_VAL_SCHEMA_DIGESTS")
+    assert not hasattr(core_mod, "_PRESEEDED_SCHEMA_FIXTURE_DIGESTS")
     live_schema_paths = (
         ROOT / "contracts" / "schemas" / "agent-plugins-mcp-1.0.0.json",
         ROOT / "contracts" / "schemas" / "agent-plugins-plugin-1.0.0.json",
@@ -3231,19 +3251,33 @@ def test_wave8e_lazy_schema_split_zero_import_cli_boot_and_version_groups_parity
         ROOT / "contracts" / "doctor" / "v2" / "neatlogs-doctor.schema.json",
     )
     ext_mod = core_mod._load_schema_ext()
-    preseeded_map = dict(core_mod._PRESEEDED_RAW_TO_VAL_SCHEMA_DIGESTS)
-    assert len(preseeded_map) == len(live_schema_paths)
     for sp in live_schema_paths:
         raw_b = sp.read_bytes()
         raw_d = hashlib.sha256(raw_b).hexdigest()
-        assert raw_d in preseeded_map, f"stale pre-seeded raw digest for {sp.name}"
+        parsed_s = json.loads(raw_b)
+        assert core_mod._try_lean_is_valid_schema(parsed_s, is_root=True) is True
+        lean_fn = core_mod._try_compile_lean_core_schema(parsed_s)
+        assert callable(lean_fn)
+        lean_stripped = core_mod._lean_strip_x(parsed_s)
+        lean_val_d = hashlib.sha256(
+            json.dumps(
+                lean_stripped,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
         with pytest.MonkeyPatch.context() as mp_clear:
-            mp_clear.setattr(core_mod, "_RAW_TO_VALIDATION_SCHEMA_DIGESTS", copy.copy(core_mod._RAW_TO_VALIDATION_SCHEMA_DIGESTS))
+            mp_clear.setattr(
+                core_mod,
+                "_RAW_TO_VALIDATION_SCHEMA_DIGESTS",
+                copy.copy(core_mod._RAW_TO_VALIDATION_SCHEMA_DIGESTS),
+            )
             core_mod._RAW_TO_VALIDATION_SCHEMA_DIGESTS.clear()
             computed_val = ext_mod._compute_validation_schema_digest(
-                json.loads(raw_b), raw_digest=raw_d
+                parsed_s, raw_digest=raw_d
             )
-        assert computed_val == preseeded_map[raw_d], f"stale validation digest for {sp.name}"
+        assert computed_val == lean_val_d, f"digest mismatch for {sp.name}"
 
 
 def test_wave8e_1byte_schema_and_fixture_mutations_trigger_lazy_schema_ext_and_report_errors(
@@ -3391,8 +3425,10 @@ def test_wave8e_pytest92_getattr_static_monkeypatch_before_ext_load_and_adjacent
         "    assert '_fast_schema_ext' not in sys.modules\n"
         "assert '_fast_check_schema' not in core._DELETED_LAZY_ATTRS\n"
         "assert inspect.getattr_static(proxy, '_fast_check_schema', None) is not None\n"
-        "# Calling restored wrapper now lazily imports _fast_schema_ext and validates cleanly!\n"
+        "# Calling restored wrapper on compact schema uses lean core; extended keyword lazily imports _fast_schema_ext!\n"
         "proxy._fast_check_schema({'type': 'integer'})\n"
+        "assert '_fast_schema_ext' not in sys.modules\n"
+        "proxy._fast_check_schema({'type': 'object', 'unevaluatedProperties': False})\n"
         "assert '_fast_schema_ext' in sys.modules\n"
         "fv = proxy._FastDraft202012Validator({'type': 'integer'})\n"
         "assert isinstance(fv, core._FastDraft202012Validator)\n"
@@ -3416,10 +3452,153 @@ def test_wave8e_pytest92_getattr_static_monkeypatch_before_ext_load_and_adjacent
     ]
 
 
+def test_qr_f6_cold_gate_integrity_cl_f1_commonmark_tabs_and_qr_f8_symlink_list_standalone(
+    tmp_path: Path,
+) -> None:
+    # 1. QR-F6: Even on unmodified canonical fixture bytes on a cold process, breaking a validator rule,
+    #    breaking validate_doctor_result_semantics, or monkeypatching json.loads MUST fail validation!
+    cold_integrity_probe = (
+        "import importlib.util, json, sys\n"
+        "import pytest\n"
+        "from pathlib import Path\n"
+        "script_p = Path(sys.argv[1])\n"
+        "spec = importlib.util.spec_from_file_location('val_qrf6', script_p)\n"
+        "proxy = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(proxy)\n"
+        "core = sys.modules['_validate_skills_core']\n"
+        "assert len(core._PASSED_SCHEMA_DIGESTS) == 0\n"
+        "assert len(core._PASSED_SCHEMA_FIXTURE_DIGESTS) == 0\n"
+        "# (a) Breaking a rule in the validator or schema meta-checker fails cold runs on unmodified bytes!\n"
+        "from types import SimpleNamespace\n"
+        "with pytest.MonkeyPatch.context() as mp0:\n"
+        "    mp0.setattr(core, '_lean_matches_single_type', lambda x, tx, tname: False)\n"
+        "    errs_lean = []\n"
+        "    proxy.validate_doctor_contract(errs_lean)\n"
+        "    assert errs_lean, 'expected broken lean type rule to fail cold doctor contract check!'\n"
+        "core._PASSED_SCHEMA_DIGESTS.clear()\n"
+        "core._PASSED_SCHEMA_FIXTURE_DIGESTS.clear()\n"
+        "core._COMPILED_SCHEMA_CLOSURES.clear()\n"
+        "with pytest.MonkeyPatch.context() as mp:\n"
+        "    mp.setattr(core._FastDraft202012Validator, 'iter_errors', lambda self, inst: iter([SimpleNamespace(path=(), absolute_path=(), message='injected validator rule bug')]))\n"
+        "    errs_doc, errs_tel, errs_plug = [], [], []\n"
+        "    proxy.validate_doctor_contract(errs_doc)\n"
+        "    proxy.validate_contract(errs_tel)\n"
+        "    proxy.validate_preview_plugin({'setup', 'verify'}, errs_plug)\n"
+        "    assert errs_doc and errs_tel and errs_plug, (errs_doc, errs_tel, errs_plug)\n"
+        "# (b) Breaking validate_doctor_result_semantics fails even after caches warm up!\n"
+        "clean_doc = []\n"
+        "proxy.validate_doctor_contract(clean_doc)\n"
+        "assert clean_doc == []\n"
+        "clean_tel = []\n"
+        "proxy.validate_contract(clean_tel)\n"
+        "assert clean_tel == []\n"
+        "with pytest.MonkeyPatch.context() as mp2:\n"
+        "    mp2.setattr(proxy, 'validate_doctor_result_semantics', lambda p, errs, rel: errs.append(f'{rel}: injected semantic failure'))\n"
+        "    errs_sem = []\n"
+        "    proxy.validate_doctor_contract(errs_sem)\n"
+        "    assert any('injected semantic failure' in e for e in errs_sem), errs_sem\n"
+        "# (c) Monkeypatching json.loads fails on unmodified fixture bytes even on warm caches!\n"
+        "def _boom_loads(*a, **kw):\n"
+        "    raise json.JSONDecodeError('injected loads failure', '', 0)\n"
+        "with pytest.MonkeyPatch.context() as mp3:\n"
+        "    mp3.setattr(json, 'loads', _boom_loads)\n"
+        "    errs_jl_d, errs_jl_t, errs_jl_p = [], [], []\n"
+        "    proxy.validate_doctor_contract(errs_jl_d)\n"
+        "    proxy.validate_contract(errs_jl_t)\n"
+        "    assert errs_jl_d and errs_jl_t, (errs_jl_d, errs_jl_t)\n"
+        "    with pytest.raises(json.JSONDecodeError):\n"
+        "        proxy.validate_preview_plugin({'setup', 'verify'}, errs_jl_p)\n"
+    )
+    subprocess.run(
+        [sys.executable, "-B", "-c", cold_integrity_probe, str(SCRIPT_PATH)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
 
+    # 2. CL-F1: CommonMark §2.2/§4.4/§4.5 tab-indented & 4-space-indented backtick lines
+    #    MUST NOT open fenced code blocks or pair as inline code spans across unindented paragraphs!
+    repro_tab = "\n\t```\nSee [r](../../README.md) and [g](references/gone.md).\n\t```\n"
+    repro_sp_tab = "\n  \t```\nSee [r](../../README.md) and [g](references/gone.md).\n  \t```\n"
+    repro_4sp = "\n    ```\nSee [r](../../README.md).\n    ```\n"
+    assert VALIDATOR.extract_markdown_links(repro_tab) == [
+        "../../README.md",
+        "references/gone.md",
+    ]
+    assert VALIDATOR.extract_markdown_links(repro_sp_tab) == [
+        "../../README.md",
+        "references/gone.md",
+    ]
+    assert VALIDATOR.extract_markdown_links(repro_4sp) == ["../../README.md"]
+    # Oversized >131 KiB parity for both tab and 4-space indented code blocks
+    pad_140k = "Plain paragraph text.\n\n" * 6200
+    assert len(pad_140k) > 135_000
+    assert VALIDATOR.extract_markdown_links(pad_140k + repro_tab) == [
+        "../../README.md",
+        "references/gone.md",
+    ]
+    assert VALIDATOR.extract_markdown_links(pad_140k + repro_4sp) == [
+        "../../README.md"
+    ]
+    # Valid 0..3 space fences and list-item nested fences still mask code cleanly
+    assert (
+        VALIDATOR.extract_markdown_links(
+            "   ```\nSee [not a link](../../README.md)\n   ```\n"
+        )
+        == []
+    )
+    assert (
+        VALIDATOR.extract_markdown_links(
+            "- item\n  ```\n  See [not a link](../../README.md)\n  ```\n"
+        )
+        == []
+    )
 
+    # Full validate_skill AND links_outside reject both CL-F1 repros!
+    import shutil
 
+    base_skill_md = (ROOT / "skills" / "neatlogs-cli" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    for idx_c, bad_tail in enumerate((repro_tab, repro_4sp)):
+        sk_root = tmp_path / f"clf1_repo_{idx_c}"
+        sk_dir = sk_root / "skills" / "neatlogs-cli"
+        shutil.copytree(ROOT / "skills" / "neatlogs-cli", sk_dir)
+        (sk_root / "README.md").write_text("# Root\n", encoding="utf-8")
+        (sk_dir / "SKILL.md").write_text(base_skill_md + bad_tail, encoding="utf-8")
+        with pytest.MonkeyPatch.context() as mp_sk:
+            mp_sk.setattr(VALIDATOR, "ROOT", sk_root)
+            mp_sk.setattr(VALIDATOR, "SKILLS_DIR", sk_root / "skills")
+            sk_errs: list[str] = []
+            VALIDATOR.validate_skill(sk_dir, sk_errs)
+            out_links = VALIDATOR.links_outside(sk_dir)
+        assert any(
+            "../../README.md" in e and "escapes its published skill directory" in e
+            for e in sk_errs
+        ), sk_errs
+        assert out_links, f"expected links_outside to detect escaping link in case {idx_c}"
 
+    # 3. QR-F8: Directory symlinks inside `skills/` must NEVER be listed as standalone skills.
+    sym_repo = tmp_path / "qrf8_repo"
+    (sym_repo / "scripts").mkdir(parents=True)
+    for sname in ("validate-skills.py", "_validate_skills_core.py"):
+        (sym_repo / "scripts" / sname).write_bytes((ROOT / "scripts" / sname).read_bytes())
+    (sym_repo / "skills" / "real-skill").mkdir(parents=True)
+    (sym_repo / "skills" / "real-skill" / "SKILL.md").write_text("# Real\n", encoding="utf-8")
+    ext_target = tmp_path / "outside_skill_dir"
+    ext_target.mkdir()
+    (ext_target / "SKILL.md").write_text("# Symlinked\n", encoding="utf-8")
+    (sym_repo / "skills" / "symlinked-skill").symlink_to(ext_target, target_is_directory=True)
 
+    with pytest.MonkeyPatch.context() as mp_sa:
+        mp_sa.setattr(VALIDATOR, "ROOT", sym_repo)
+        mp_sa.setattr(VALIDATOR, "SKILLS_DIR", sym_repo / "skills")
+        assert VALIDATOR.standalone_skills() == ["real-skill"]
 
-
+    proc_ls = subprocess.run(
+        [sys.executable, "-B", str(sym_repo / "scripts" / "validate-skills.py"), "--list-standalone"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_ls.stdout.splitlines() == ["real-skill"]

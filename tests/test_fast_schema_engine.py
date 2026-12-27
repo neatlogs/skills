@@ -4437,8 +4437,167 @@ def test_wave8_dynamic_ref_into_x_metadata_no_digest_collision_and_qr2_f7_cache_
         assert len(VALIDATOR._COMPILED_SCHEMA_CLOSURES) == 0
 
 
+def test_qr_f7_failed_conditional_and_dependent_unevaluated_parity_plus_lean_core_compiler_parity() -> None:
+    from decimal import Decimal
 
+    # 1. QR-F7: Differential parity against jsonschema.Draft202012Validator when if/then/else,
+    #    dependentSchemas, allOf, oneOf, or anyOf defines properties/prefixItems + failing required/minItems
+    #    alongside unevaluatedProperties: false / unevaluatedItems: false.
+    obj_schemas = (
+        {
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "if": {"properties": {"a": {"const": "x"}}, "required": ["a"]},
+            "then": {"properties": {"b": {"type": "string"}}, "required": ["c"]},
+            "unevaluatedProperties": False,
+        },
+        {
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "if": {"properties": {"a": {"const": "other"}}, "required": ["a"]},
+            "else": {"properties": {"b": {"type": "string"}}, "required": ["c"]},
+            "unevaluatedProperties": False,
+        },
+        {
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "dependentSchemas": {
+                "a": {"properties": {"b": {"type": "string"}}, "required": ["c"]},
+            },
+            "unevaluatedProperties": False,
+        },
+        {
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "allOf": [
+                {"properties": {"b": {"type": "string"}}, "required": ["c"]},
+            ],
+            "unevaluatedProperties": False,
+        },
+        {
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "anyOf": [
+                {"properties": {"b": {"type": "string"}}, "required": ["c"]},
+                {"properties": {"d": {"type": "integer"}}, "required": ["d"]},
+            ],
+            "unevaluatedProperties": False,
+        },
+        {
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "oneOf": [
+                {"properties": {"b": {"type": "string"}}, "required": ["c"]},
+                {"properties": {"b": {"type": "string"}}},
+                {"type": "object"},
+            ],
+            "unevaluatedProperties": False,
+        },
+    )
+    obj_instances = (
+        {"a": "x", "b": "ok"},
+        {"a": "x", "b": "ok", "c": "present"},
+        {"a": "x", "b": 999},
+        {"a": "x", "b": "ok", "unexpected": 1},
+        {"b": "ok"},
+    )
+    for sc in obj_schemas:
+        fv = VALIDATOR._FastDraft202012Validator(sc)
+        sv = Draft202012Validator(sc)
+        for inst in obj_instances:
+            _assert_full_validator_parity(fv, sv, inst)
+        assert fv._fallback_validator is None
 
+    arr_schemas = (
+        {
+            "type": "array",
+            "prefixItems": [{"const": "x"}],
+            "if": {"prefixItems": [{"const": "x"}], "minItems": 1},
+            "then": {
+                "prefixItems": [{"const": "x"}, {"type": "string"}],
+                "minItems": 3,
+            },
+            "unevaluatedItems": False,
+        },
+        {
+            "type": "array",
+            "prefixItems": [{"const": "x"}],
+            "if": {"prefixItems": [{"const": "other"}], "minItems": 1},
+            "else": {
+                "prefixItems": [{"const": "x"}, {"type": "string"}],
+                "minItems": 3,
+            },
+            "unevaluatedItems": False,
+        },
+        {
+            "type": "array",
+            "prefixItems": [{"const": "x"}],
+            "allOf": [
+                {
+                    "prefixItems": [{"const": "x"}, {"type": "string"}],
+                    "minItems": 3,
+                }
+            ],
+            "unevaluatedItems": False,
+        },
+    )
+    for sc_a in arr_schemas:
+        fv_a = VALIDATOR._FastDraft202012Validator(sc_a)
+        sv_a = Draft202012Validator(sc_a)
+        for arr_inst in (["x", "ok"], ["x", "ok", "extra"], ["x", 123]):
+            _assert_full_validator_parity(fv_a, sv_a, arr_inst)
+        assert fv_a._fallback_validator is None
 
+    # 2. Lean core closure compiler differential parity across all 4 repo schemas + edge instances.
+    core_mod = sys.modules["_validate_skills_core"]
+    repo_root = VALIDATOR.ROOT
+    schema_fixture_pairs = (
+        (
+            repo_root / "contracts" / "schemas" / "agent-plugins-mcp-1.0.0.json",
+            [
+                json.loads((repo_root / "plugins" / "neatlogs" / "mcp.json").read_text(encoding="utf-8")),
+                {"mcpServers": "bad"},
+                {"mcpServers": {}, "extraTop": 1},
+            ],
+        ),
+        (
+            repo_root / "contracts" / "schemas" / "agent-plugins-plugin-1.0.0.json",
+            [
+                json.loads((repo_root / "plugins" / "neatlogs" / "plugin.json").read_text(encoding="utf-8")),
+                {"name": "BAD UPPER", "version": "0.1.0"},
+                {},
+            ],
+        ),
+        (
+            repo_root / "contracts" / "v2" / "neatlogs-telemetry.schema.json",
+            [
+                json.loads((repo_root / "contracts" / "v2" / "golden" / "llm-tool-envelope.json").read_text(encoding="utf-8")),
+                {"schema_version": 999},
+            ],
+        ),
+        (
+            repo_root / "contracts" / "doctor" / "v2" / "neatlogs-doctor.schema.json",
+            [
+                json.loads((repo_root / "contracts" / "doctor" / "v2" / "fixtures" / "local-pass.json").read_text(encoding="utf-8")),
+                json.loads((repo_root / "contracts" / "doctor" / "v2" / "fixtures" / "local-warning.json").read_text(encoding="utf-8")),
+                {"status": "fail", "checks": []},
+            ],
+        ),
+    )
+    for sp, samples in schema_fixture_pairs:
+        sc_obj = json.loads(sp.read_text(encoding="utf-8"))
+        lean_fn = core_mod._try_compile_lean_core_schema(sc_obj)
+        assert callable(lean_fn), sp.name
+        sv_repo = Draft202012Validator(sc_obj)
+        for smp in samples:
+            assert bool(lean_fn(smp)) is sv_repo.is_valid(smp), (sp.name, smp)
 
-
+    # Non-JSON types (Decimal / dict subclass) cleanly raise _LeanUnsupportedInstance and fall back to _fast_schema_ext!
+    num_sc = {"type": "number", "minimum": 1, "maximum": 10}
+    lean_num = core_mod._try_compile_lean_core_schema(num_sc)
+    assert callable(lean_num)
+    with pytest.raises(core_mod._LeanUnsupportedInstance):
+        lean_num(Decimal("5"))
+    fv_lean_wrap = core_mod._FastDraft202012Validator(num_sc, _compiled_fn=lean_num)
+    assert fv_lean_wrap.is_valid(Decimal("5")) is True
+    assert fv_lean_wrap.is_valid(Decimal("50")) is False

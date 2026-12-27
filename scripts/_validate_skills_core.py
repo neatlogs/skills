@@ -1727,7 +1727,7 @@ CLI_DIRECT_CMD_RE = re.compile(
 CLI_FLAG_TOKEN_RE = re.compile(r"^--[a-z][a-z0-9-]*$|^-[A-Za-z]$")
 FRONTMATTER_FIELD_RE = re.compile(r"^([A-Za-z0-9_-]+):\s*(.*)$")
 FRONTMATTER_DESCRIPTION_RE = re.compile(r"^description:\s*(.*)$")
-FENCE_OPEN_RE = _LazyRegex(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+FENCE_OPEN_RE = _LazyRegex(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 CLI_SHELL_TOKEN_RE = re.compile(r'"[^"]*"|\'[^\']*\'|\S+')
 CLI_COMMAND_TOKEN_RE = re.compile(r"[a-z][a-z0-9-]*(?:(?:/|\\?\|)[a-z][a-z0-9-]+)*")
 CLI_TOKEN_ALT_SPLIT_RE = _LazyRegex(r"/|\\?\|")
@@ -2367,26 +2367,23 @@ class _DigestLRUCache:
 @functools.lru_cache(maxsize=64)
 def _fence_close_re(fence_char: str, fence_len: int) -> re.Pattern[str]:
     return re.compile(
-        rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*\r?\n?$"
+        rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*\r?\n?$"
     )
 
 
 def _fence_line_start_if_indented_0_to_3(text: str, cand: int) -> int:
-    """Return line start index if `cand` is preceded by 0..3 spaces/tabs since `\\n`/BOF, else -1."""
+    """Return line start index if `cand` is preceded by 0..3 ASCII spaces since `\\n`/BOF, else -1."""
     if cand == 0 or text[cand - 1] == "\n":
         return cand
-    c1 = text[cand - 1]
-    if c1 != " " and c1 != "\t":
+    if text[cand - 1] != " ":
         return -1
     if cand == 1 or text[cand - 2] == "\n":
         return cand - 1
-    c2 = text[cand - 2]
-    if c2 != " " and c2 != "\t":
+    if text[cand - 2] != " ":
         return -1
     if cand == 2 or text[cand - 3] == "\n":
         return cand - 2
-    c3 = text[cand - 3]
-    if (c3 == " " or c3 == "\t") and (cand == 3 or text[cand - 4] == "\n"):
+    if text[cand - 3] == " " and (cand == 3 or text[cand - 4] == "\n"):
         return cand - 3
     return -1
 
@@ -2422,25 +2419,134 @@ def _has_exotic_linebreaks(text: str) -> bool:
     )
 
 
+_CM_LIST_MARKER_RE = _LazyRegex(
+    r"^(?:[-+*]|\d{1,9}[.)])(?=[ \t]|\r?$|\n)"
+)
+_CM_BLOCK_BREAK_RE = _LazyRegex(
+    r"^(?:#{1,6}(?:[ \t]|$)|(?:\*[ \t]*){3,}$|(?:-[ \t]*){3,}$|(?:_[ \t]*){3,}$)"
+)
+_CM_EOL_CHARS = "\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+
+
+def _leading_cm_columns(line: str) -> tuple[int, int]:
+    """Return ``(expanded_columns, first_non_ws_index)`` expanding ``\\t`` to 4-column tab stops."""
+    col = 0
+    idx = 0
+    n_ln = len(line)
+    while idx < n_ln:
+        ch = line[idx]
+        if ch == " ":
+            col += 1
+            idx += 1
+        elif ch == "\t":
+            col = (col // 4 + 1) * 4
+            idx += 1
+        else:
+            break
+    return col, idx
+
+
 def _strip_fenced_code_blocks_linewise(text: str) -> str:
+    """Strip CommonMark §4.5 fenced code blocks (0..3 cols) and §4.4 indented code blocks (>=4 cols)."""
     out: list[str] = []
     fence_char: str | None = None
-    close_re: re.Pattern[str] | None = None
+    fence_len = 0
+    fence_max_col = 3
+    in_paragraph = False
+    list_stack: list[int] = []
+
     for line in text.splitlines(keepends=True):
-        if fence_char is None:
-            if "```" in line or "~~~" in line:
-                open_match = FENCE_OPEN_RE.match(line)
-                if open_match:
-                    marker, info = open_match.groups()
-                    if marker[0] == "~" or "`" not in info:
-                        fence_char = marker[0]
-                        close_re = _fence_close_re(fence_char, len(marker))
-                        out.append("\n")
-                        continue
+        col, idx = _leading_cm_columns(line)
+        stripped_body = line[idx:].rstrip(_CM_EOL_CHARS)
+
+        if fence_char is not None:
+            if (
+                col <= fence_max_col
+                and stripped_body.startswith(fence_char * fence_len)
+            ):
+                k = fence_len
+                n_sb = len(stripped_body)
+                while k < n_sb and stripped_body[k] == fence_char:
+                    k += 1
+                if stripped_body[k:].strip(" \t") == "":
+                    fence_char = None
+                    fence_len = 0
+                    in_paragraph = False
+            continue
+
+        if not stripped_body:
+            in_paragraph = False
             out.append(line)
-        elif close_re is not None and fence_char in line and close_re.match(line):
-            fence_char = None
-            close_re = None
+            continue
+
+        while list_stack and col < list_stack[-1]:
+            list_stack.pop()
+        base_col = list_stack[-1] if list_stack else 0
+        code_thresh = base_col + 4
+
+        if not in_paragraph and col >= code_thresh:
+            out.append("\n")
+            continue
+
+        if col <= base_col + 3 and (
+            stripped_body.startswith("```") or stripped_body.startswith("~~~")
+        ):
+            fch = stripped_body[0]
+            k = 3
+            n_sb = len(stripped_body)
+            while k < n_sb and stripped_body[k] == fch:
+                k += 1
+            info = stripped_body[k:]
+            if fch == "~" or "`" not in info:
+                fence_char = fch
+                fence_len = k
+                fence_max_col = base_col + 3
+                in_paragraph = False
+                out.append("\n")
+                continue
+
+        lm = _CM_LIST_MARKER_RE.match(stripped_body)
+        if lm is not None:
+            m_end_idx = idx + lm.end()
+            m_col = col + lm.end()
+            ws_col = m_col
+            j = m_end_idx
+            n_ln = len(line)
+            while j < n_ln:
+                c_ws = line[j]
+                if c_ws == " ":
+                    ws_col += 1
+                    j += 1
+                elif c_ws == "\t":
+                    ws_col = (ws_col // 4 + 1) * 4
+                    j += 1
+                else:
+                    break
+            after_marker = line[j:].rstrip(_CM_EOL_CHARS)
+            if not after_marker or (ws_col - m_col) > 4:
+                item_indent = m_col + 1
+            else:
+                item_indent = ws_col
+            list_stack.append(item_indent)
+            in_paragraph = bool(after_marker) and not _CM_BLOCK_BREAK_RE.match(
+                after_marker
+            )
+            out.append(line)
+            continue
+
+        if _CM_BLOCK_BREAK_RE.match(stripped_body):
+            in_paragraph = False
+            out.append(line)
+            continue
+
+        if stripped_body.startswith(">"):
+            q_rest = stripped_body[1:].lstrip(" \t")
+            in_paragraph = bool(q_rest) and not _CM_BLOCK_BREAK_RE.match(q_rest)
+            out.append(line)
+            continue
+
+        in_paragraph = True
+        out.append(line)
     return "".join(out)
 
 
@@ -2451,6 +2557,8 @@ _EXOTIC_FENCE_CHARS: frozenset[str] = frozenset(
 
 def _try_fast_lf_fence_parts(text: str) -> list[str] | None:
     """Split oversized (`> 131,072` chars) single-fence-type LF/CRLF Markdown on column-0 3-char fences."""
+    if "\t" in text or "    " in text:
+        return None
     has_bt = "```" in text
     has_tl = "~~~" in text
     if has_bt == has_tl or _has_exotic_linebreaks(text):
@@ -2573,12 +2681,13 @@ def _extract_links_from_fast_fence_parts(
 
 
 def _strip_fenced_code_blocks(text: str) -> str:
-    """Remove lines inside backtick or tilde fenced code blocks, emitting `\\n` per block."""
+    """Remove lines inside CommonMark fenced (0..3 cols) or indented (>=4 cols) code blocks."""
     has_bt = "```" in text
     has_tl = "~~~" in text
-    if not has_bt and not has_tl:
+    has_indent = "\t" in text or "    " in text
+    if not has_bt and not has_tl and not has_indent:
         return text
-    if (has_bt and has_tl) or _has_exotic_linebreaks(text):
+    if has_indent or (has_bt and has_tl) or _has_exotic_linebreaks(text):
         return _strip_fenced_code_blocks_linewise(text)
     if len(text) > 131_072 and "\r" not in text:
         fast_parts = _try_fast_lf_fence_parts(text)
@@ -2709,8 +2818,10 @@ def _extract_markdown_links_uncached(text: str) -> tuple[str, ...]:
     if not _has_any_link_marker(text):
         return ()
     has_fences = "```" in text or "~~~" in text
+    has_indent = "\t" in text or "    " in text
     if (
         has_fences
+        and not has_indent
         and len(text) > 131_072
         and _strip_fenced_code_blocks is _DEFAULT_STRIP_FENCED_CODE_BLOCKS
     ):
@@ -2719,7 +2830,9 @@ def _extract_markdown_links_uncached(text: str) -> tuple[str, ...]:
             return _extract_links_from_fast_fence_parts(
                 fast_parts, include_ref_links=True
             )
-    outside_fences = _strip_fenced_code_blocks(text) if has_fences else text
+    outside_fences = (
+        _strip_fenced_code_blocks(text) if (has_fences or has_indent) else text
+    )
     inline_links = (
         _scan_inline_markdown_links(outside_fences, _fences_stripped=True)
         if _has_inline_link_marker(outside_fences)
@@ -7014,97 +7127,11 @@ _DEFAULT_VALIDATE_DOCTOR_RESULT_SEMANTICS = validate_doctor_result_semantics
 _MAX_PASSED_SCHEMA_DIGESTS = 64
 _MAX_PASSED_SCHEMA_FIXTURE_DIGESTS = 16384
 _MAX_COMPILED_SCHEMA_CLOSURES = 16
-_PRESEEDED_RAW_TO_VAL_SCHEMA_DIGESTS: tuple[tuple[str, str], ...] = (
-    (
-        "6539175bfcdf43085855183e86da40ea94b166547a72b47ae9a0a390516d3acb",
-        "1f21ce7c09c5e215d0d53207827feadba2785837116a018524f9990df0a2102c",
-    ),
-    (
-        "0a4aad95ce337878ad38802ebf0daa3fde76abe3f65400c86bcbb1ec0b3ab883",
-        "67c18151e76b99bf2bfc422092435f1fbcd0fb17438b00d4051fdfd93f6c954e",
-    ),
-    (
-        "96fa4dee65046fd2d4cf439229194db301cd517d034779b9b6f94777768cffd6",
-        "87882e616e129d9f0e1d7326cbaadb73b4f7e16d76ba273b3420cca6497e38bf",
-    ),
-    (
-        "e415d448f73eb6e8a2967b0379aa4d995d9087f83d0ad2e1a1c8e7295ee37c26",
-        "32d089af76c6a2b00f370052f66c709c25de029528236cb3f41fbff0e5533e9c",
-    ),
-)
-_PRESEEDED_SCHEMA_FIXTURE_DIGESTS: tuple[tuple[str, str], ...] = (
-    (
-        "1f21ce7c09c5e215d0d53207827feadba2785837116a018524f9990df0a2102c",
-        "4df24d764fd00972ea6219c1c3d9a3e5fa6b750859e27db3b57d7ba2656981be",
-    ),
-    (
-        "1f21ce7c09c5e215d0d53207827feadba2785837116a018524f9990df0a2102c",
-        "d8ab82cf41b8c2930f630f4165ab57c7e602db0eb93ab06826989256b01a7f14",
-    ),
-    (
-        "67c18151e76b99bf2bfc422092435f1fbcd0fb17438b00d4051fdfd93f6c954e",
-        "1a49503dca9b60a1ae98cb443e40980c3a87d567ccc6751ddc330e2b3cc93c5b",
-    ),
-    (
-        "67c18151e76b99bf2bfc422092435f1fbcd0fb17438b00d4051fdfd93f6c954e",
-        "deb7e50bd8fb7bfec91cd986ff5e3f429308ba7347f105dbf46ae6dd4c39b5a8",
-    ),
-    (
-        "67c18151e76b99bf2bfc422092435f1fbcd0fb17438b00d4051fdfd93f6c954e",
-        "3a672ff2bf8a5614ffb58572f751d0503e713a2c118ce8ee3e419ff7aa06d936",
-    ),
-    (
-        "87882e616e129d9f0e1d7326cbaadb73b4f7e16d76ba273b3420cca6497e38bf",
-        "024ca1e34fd26a6d6018033b69e9444f40b43333843ee2c5f2d293052d04392b",
-    ),
-    (
-        "87882e616e129d9f0e1d7326cbaadb73b4f7e16d76ba273b3420cca6497e38bf",
-        "e14cbb479d6804a8b88dd4b3c39469d4e437818500332a92474640f3be7b8fa7",
-    ),
-    (
-        "87882e616e129d9f0e1d7326cbaadb73b4f7e16d76ba273b3420cca6497e38bf",
-        "d800f31d97533e34f6b390c102ba99b67baf8c7e784d639e973b6945edb856fc",
-    ),
-    (
-        "87882e616e129d9f0e1d7326cbaadb73b4f7e16d76ba273b3420cca6497e38bf",
-        "d30a8de48680bd355f800bd54ca29fbaad7f187e51ebc3b9ad11fdea714b2a2e",
-    ),
-    (
-        "87882e616e129d9f0e1d7326cbaadb73b4f7e16d76ba273b3420cca6497e38bf",
-        "0a1c7646bfb4781c34989043c74c9a417835354634baa88a1a55013040325f3b",
-    ),
-    (
-        "32d089af76c6a2b00f370052f66c709c25de029528236cb3f41fbff0e5533e9c",
-        "bf80c0b9220e8a51b1d58cbd4af69955bc0194b68e39dd52955de2852b8c1627",
-    ),
-    (
-        "32d089af76c6a2b00f370052f66c709c25de029528236cb3f41fbff0e5533e9c",
-        "30d41aa2778a76ddb983fc375e85b299f3ddf674641605efa49013c2234f4c64",
-    ),
-    (
-        "32d089af76c6a2b00f370052f66c709c25de029528236cb3f41fbff0e5533e9c",
-        "05377be40548b8fbfaf4b74375ef7accfe79f8c86957a40db668575d5f1234f0",
-    ),
-    (
-        "32d089af76c6a2b00f370052f66c709c25de029528236cb3f41fbff0e5533e9c",
-        "2eb0c8f306c39e5cef27446bc77963d940acffe12b6422252944023f938fd0b5",
-    ),
-    (
-        "32d089af76c6a2b00f370052f66c709c25de029528236cb3f41fbff0e5533e9c",
-        "fwd:30d41aa2778a76ddb983fc375e85b299f3ddf674641605efa49013c2234f4c64",
-    ),
-)
-_PASSED_SCHEMA_DIGESTS: OrderedDict[str, None] = OrderedDict.fromkeys(
-    raw_d for raw_d, _ in _PRESEEDED_RAW_TO_VAL_SCHEMA_DIGESTS
-)
+_PASSED_SCHEMA_DIGESTS: OrderedDict[str, None] = OrderedDict()
 _TELEMETRY_SCHEMA_DIGESTS_PASSED = _PASSED_SCHEMA_DIGESTS
-_PASSED_SCHEMA_FIXTURE_DIGESTS: OrderedDict[tuple[str, str], None] = (
-    OrderedDict.fromkeys(_PRESEEDED_SCHEMA_FIXTURE_DIGESTS)
-)
+_PASSED_SCHEMA_FIXTURE_DIGESTS: OrderedDict[tuple[str, str], None] = OrderedDict()
 _COMPILED_SCHEMA_CLOSURES: OrderedDict[str, object] = OrderedDict()
-_RAW_TO_VALIDATION_SCHEMA_DIGESTS: OrderedDict[str, str] = OrderedDict(
-    _PRESEEDED_RAW_TO_VAL_SCHEMA_DIGESTS
-)
+_RAW_TO_VALIDATION_SCHEMA_DIGESTS: OrderedDict[str, str] = OrderedDict()
 _PASSED_SCHEMA_JSON: OrderedDict[str, dict] = OrderedDict()
 
 _LAZY_DRAFT202012_VALIDATOR = None
@@ -7371,7 +7398,466 @@ def _run_stock_check_schema(*args, **kwargs) -> None:
 _DEFAULT_RUN_STOCK_CHECK_SCHEMA = _run_stock_check_schema
 
 
+_LEAN_SIMPLE_TYPES: frozenset[str] = frozenset(
+    ("object", "array", "string", "integer", "number", "boolean", "null")
+)
+_LEAN_EXACT_JSON_TYPES: tuple[type, ...] = (
+    dict,
+    list,
+    str,
+    int,
+    float,
+    bool,
+    type(None),
+)
+_LEAN_SUBSCHEMA_KEYS: frozenset[str] = frozenset(
+    (
+        "$ref",
+        "title",
+        "description",
+        "type",
+        "const",
+        "enum",
+        "pattern",
+        "minLength",
+        "maxLength",
+        "minimum",
+        "maximum",
+        "minItems",
+        "items",
+        "maxProperties",
+        "propertyNames",
+        "properties",
+        "required",
+        "additionalProperties",
+        "allOf",
+        "if",
+        "then",
+        "oneOf",
+        "not",
+        "contains",
+    )
+)
+_LEAN_ROOT_ONLY_KEYS: frozenset[str] = frozenset(("$schema", "$id", "$defs"))
+
+
+class _LeanUnsupportedInstance(Exception):
+    """Raised when an instance contains non-JSON types (e.g. Decimal or dict subclasses)."""
+
+
+def _lean_x_has_anchor_or_id(node: object) -> bool:
+    if type(node) is dict:
+        for k, v in node.items():
+            if k in ("$id", "$anchor", "$dynamicAnchor", "$recursiveAnchor"):
+                return True
+            if _lean_x_has_anchor_or_id(v):
+                return True
+    elif type(node) is list:
+        for el in node:
+            if _lean_x_has_anchor_or_id(el):
+                return True
+    return False
+
+
+def _lean_has_no_nan(val: object) -> bool:
+    tv = type(val)
+    if tv is float:
+        return val == val
+    if tv in (str, int, bool, type(None)):
+        return True
+    if tv is list:
+        return all(_lean_has_no_nan(el) for el in val)
+    if tv is dict:
+        return all(type(k) is str and _lean_has_no_nan(v) for k, v in val.items())
+    return False
+
+
+def _try_lean_is_valid_schema(
+    node: object, *, is_root: bool = True, root_defs: dict | None = None
+) -> bool:
+    """Fast Draft 2020-12 meta-schema proof for compact repo schemas; returns False to delegate."""
+    if type(node) is not dict:
+        return False
+    if is_root:
+        raw_defs = node.get("$defs")
+        if raw_defs is not None:
+            if type(raw_defs) is not dict or len(raw_defs) > 64:
+                return False
+            root_defs = raw_defs
+        else:
+            root_defs = {}
+        if "then" in node and "if" not in node:
+            return False
+    else:
+        if "then" in node and "if" not in node:
+            return False
+
+    assert root_defs is not None
+    for k, v in node.items():
+        if type(k) is not str:
+            return False
+        if k.startswith("x-"):
+            if _lean_x_has_anchor_or_id(v):
+                return False
+            continue
+        if k in _LEAN_ROOT_ONLY_KEYS:
+            if not is_root:
+                return False
+            if k == "$schema":
+                if type(v) is not str:
+                    return False
+            elif k == "$id":
+                if type(v) is not str or (
+                    "#" in v and not (v.endswith("#") and v.count("#") == 1)
+                ):
+                    return False
+            elif k == "$defs":
+                for dk, dv in v.items():
+                    if type(dk) is not str or not _try_lean_is_valid_schema(
+                        dv, is_root=False, root_defs=root_defs
+                    ):
+                        return False
+            continue
+        if k not in _LEAN_SUBSCHEMA_KEYS:
+            return False
+        if k in ("title", "description"):
+            if type(v) is not str:
+                return False
+        elif k == "$ref":
+            if (
+                type(v) is not str
+                or not v.startswith("#/$defs/")
+                or len(v) <= 8
+                or "/" in v[8:]
+                or "%" in v[8:]
+                or "~" in v[8:]
+                or v[8:] not in root_defs
+            ):
+                return False
+        elif k == "type":
+            if type(v) is str:
+                if v not in _LEAN_SIMPLE_TYPES:
+                    return False
+            elif (
+                type(v) is list
+                and 0 < len(v) <= 7
+                and all(type(t) is str and t in _LEAN_SIMPLE_TYPES for t in v)
+                and len(set(v)) == len(v)
+            ):
+                pass
+            else:
+                return False
+        elif k == "const":
+            if not _lean_has_no_nan(v):
+                return False
+        elif k == "enum":
+            if type(v) is not list or not (0 < len(v) <= 64) or not _lean_has_no_nan(v):
+                return False
+        elif k == "pattern":
+            if type(v) is not str:
+                return False
+            try:
+                re.compile(v)
+            except re.error:
+                return False
+        elif k in ("minLength", "maxLength", "minItems", "maxProperties"):
+            if type(v) is not int or v < 0:
+                return False
+        elif k in ("minimum", "maximum"):
+            if type(v) not in (int, float) or v != v:
+                return False
+        elif k == "required":
+            if (
+                type(v) is not list
+                or not all(type(s) is str for s in v)
+                or len(set(v)) != len(v)
+            ):
+                return False
+        elif k == "properties":
+            if type(v) is not dict or len(v) > 64:
+                return False
+            for pk, pv in v.items():
+                if type(pk) is not str or not _try_lean_is_valid_schema(
+                    pv, is_root=False, root_defs=root_defs
+                ):
+                    return False
+        elif k == "additionalProperties":
+            if type(v) is bool:
+                pass
+            elif not _try_lean_is_valid_schema(v, is_root=False, root_defs=root_defs):
+                return False
+        elif k in ("items", "propertyNames", "if", "then", "not", "contains"):
+            if not _try_lean_is_valid_schema(v, is_root=False, root_defs=root_defs):
+                return False
+        elif k in ("allOf", "oneOf"):
+            if type(v) is not list or not (0 < len(v) <= 16):
+                return False
+            for sub in v:
+                if not _try_lean_is_valid_schema(
+                    sub, is_root=False, root_defs=root_defs
+                ):
+                    return False
+    return True
+
+
+def _lean_strip_x(node: object) -> object:
+    if type(node) is dict:
+        out: dict[str, object] = {}
+        changed = False
+        for k, v in node.items():
+            if k.startswith("x-"):
+                changed = True
+                continue
+            if k in ("const", "enum", "required"):
+                nv = v
+            elif k in ("properties", "$defs") and type(v) is dict:
+                sub_o: dict[str, object] = {}
+                sub_c = False
+                for sk, sv in v.items():
+                    nsv = _lean_strip_x(sv)
+                    if nsv is not sv:
+                        sub_c = True
+                    sub_o[sk] = nsv
+                nv = sub_o if sub_c else v
+            else:
+                nv = _lean_strip_x(v)
+            if nv is not v:
+                changed = True
+            out[k] = nv
+        return out if changed else node
+    if type(node) is list:
+        out_l = [_lean_strip_x(el) for el in node]
+        return out_l if any(a is not b for a, b in zip(out_l, node)) else node
+    return node
+
+
+def _lean_json_equal(a: object, b: object) -> bool:
+    ta = type(a)
+    tb = type(b)
+    if ta not in _LEAN_EXACT_JSON_TYPES:
+        raise _LeanUnsupportedInstance
+    if ta is bool or tb is bool:
+        return ta is tb and a is b
+    if ta in (int, float) and tb in (int, float):
+        return a == b
+    if ta is not tb:
+        return False
+    if ta is list:
+        return len(a) == len(b) and all(  # type: ignore[arg-type]
+            _lean_json_equal(x, y) for x, y in zip(a, b)  # type: ignore[arg-type]
+        )
+    if ta is dict:
+        return a.keys() == b.keys() and all(  # type: ignore[union-attr]
+            _lean_json_equal(a[k], b[k]) for k in b  # type: ignore[index,union-attr]
+        )
+    return a == b
+
+
+def _lean_matches_single_type(x: object, tx: type, tname: str) -> bool:
+    if tname == "object":
+        return tx is dict
+    if tname == "array":
+        return tx is list
+    if tname == "string":
+        return tx is str
+    if tname == "boolean":
+        return tx is bool
+    if tname == "null":
+        return x is None
+    if tname == "integer":
+        return tx is int or (tx is float and x.is_integer())  # type: ignore[union-attr]
+    return tx is int or tx is float
+
+
+def _try_compile_lean_core_schema(schema: object):
+    """Compile a compact Draft 2020-12 schema into a real validator closure without loading _fast_schema_ext."""
+    if not _try_lean_is_valid_schema(schema, is_root=True):
+        return None
+    assert isinstance(schema, dict)
+    raw_defs = schema.get("$defs")
+    def_slots: dict[str, list] = (
+        {dn: [None] for dn in raw_defs} if isinstance(raw_defs, dict) else {}
+    )
+
+    def _compile_sub(node: dict):
+        checks = []
+        if "$ref" in node:
+            slot = def_slots[node["$ref"][8:]]
+            checks.append(lambda x, _s=slot: _s[0](x))
+        if "type" in node:
+            tv = node["type"]
+            if type(tv) is str:
+                checks.append(
+                    lambda x, _t=tv: _lean_matches_single_type(x, type(x), _t)
+                )
+            else:
+                tt = tuple(tv)
+                checks.append(
+                    lambda x, _tt=tt: any(
+                        _lean_matches_single_type(x, type(x), t) for t in _tt
+                    )
+                )
+        if "const" in node:
+            cv = node["const"]
+            if type(cv) is str:
+                checks.append(lambda x, _c=cv: type(x) is str and x == _c)
+            elif cv is None:
+                checks.append(lambda x: x is None)
+            elif type(cv) is bool:
+                checks.append(lambda x, _c=cv: x is _c)
+            else:
+                checks.append(lambda x, _c=cv: _lean_json_equal(x, _c))
+        if "enum" in node:
+            ev = tuple(node["enum"])
+            if all(type(e) is str for e in ev):
+                eset = frozenset(ev)
+                checks.append(lambda x, _es=eset: type(x) is str and x in _es)
+            else:
+                checks.append(
+                    lambda x, _ev=ev: any(_lean_json_equal(x, e) for e in _ev)
+                )
+        if "pattern" in node:
+            rx_s = re.compile(node["pattern"]).search
+            checks.append(
+                lambda x, _rs=rx_s: (type(x) is not str) or (_rs(x) is not None)
+            )
+        if "minLength" in node:
+            ml = node["minLength"]
+            checks.append(lambda x, _n=ml: (type(x) is not str) or len(x) >= _n)
+        if "maxLength" in node:
+            xl = node["maxLength"]
+            checks.append(lambda x, _n=xl: (type(x) is not str) or len(x) <= _n)
+        if "minimum" in node:
+            lo = node["minimum"]
+            checks.append(
+                lambda x, _lo=lo: (type(x) not in (int, float)) or (x >= _lo)
+            )
+        if "maximum" in node:
+            hi = node["maximum"]
+            checks.append(
+                lambda x, _hi=hi: (type(x) not in (int, float)) or (x <= _hi)
+            )
+        if "minItems" in node:
+            mi = node["minItems"]
+            checks.append(lambda x, _n=mi: (type(x) is not list) or len(x) >= _n)
+        if "items" in node:
+            ifn = _compile_sub(node["items"])
+            checks.append(
+                lambda x, _ifn=ifn: (type(x) is not list)
+                or all(_ifn(el) for el in x)
+            )
+        if "contains" in node:
+            cfn = _compile_sub(node["contains"])
+            checks.append(
+                lambda x, _cfn=cfn: (type(x) is not list)
+                or any(_cfn(el) for el in x)
+            )
+        if "maxProperties" in node:
+            mp = node["maxProperties"]
+            checks.append(lambda x, _n=mp: (type(x) is not dict) or len(x) <= _n)
+        if "propertyNames" in node:
+            pn_fn = _compile_sub(node["propertyNames"])
+            checks.append(
+                lambda x, _pf=pn_fn: (type(x) is not dict)
+                or all(_pf(k) for k in x)
+            )
+        if "required" in node:
+            req_t = tuple(node["required"])
+            checks.append(
+                lambda x, _rt=req_t: (type(x) is not dict)
+                or all(rk in x for rk in _rt)
+            )
+        pm = node.get("properties")
+        ap = node.get("additionalProperties", True)
+        if isinstance(pm, dict) and pm:
+            p_pairs = tuple((pk, _compile_sub(pv)) for pk, pv in pm.items())
+            p_keys = frozenset(pm.keys())
+
+            def _chk_props(x: object, _pp=p_pairs) -> bool:
+                if type(x) is not dict:
+                    return True
+                for pk, pfn in _pp:
+                    if pk in x and not pfn(x[pk]):
+                        return False
+                return True
+
+            checks.append(_chk_props)
+        else:
+            p_keys = frozenset()
+        if ap is False:
+            checks.append(
+                lambda x, _pk=p_keys: (type(x) is not dict) or (x.keys() <= _pk)
+            )
+        elif isinstance(ap, dict):
+            ap_fn = _compile_sub(ap)
+            checks.append(
+                lambda x, _pk=p_keys, _af=ap_fn: (type(x) is not dict)
+                or all(_af(v) for k, v in x.items() if k not in _pk)
+            )
+        if "allOf" in node:
+            afns = tuple(_compile_sub(s) for s in node["allOf"])
+            checks.append(lambda x, _af=afns: all(f(x) for f in _af))
+        if "if" in node and "then" in node:
+            if_fn = _compile_sub(node["if"])
+            th_fn = _compile_sub(node["then"])
+            checks.append(
+                lambda x, _i=if_fn, _t=th_fn: (not _i(x)) or _t(x)
+            )
+        if "oneOf" in node:
+            ofns = tuple(_compile_sub(s) for s in node["oneOf"])
+
+            def _chk_oneof(x: object, _of=ofns) -> bool:
+                hits = 0
+                for f in _of:
+                    if f(x):
+                        hits += 1
+                        if hits > 1:
+                            return False
+                return hits == 1
+
+            checks.append(_chk_oneof)
+        if "not" in node:
+            nfn = _compile_sub(node["not"])
+            checks.append(lambda x, _nf=nfn: not _nf(x))
+
+        ct = tuple(checks)
+
+        def _node_fn(x: object, _ct=ct) -> bool:
+            if type(x) not in _LEAN_EXACT_JSON_TYPES:
+                raise _LeanUnsupportedInstance
+            for fn in _ct:
+                if not fn(x):
+                    return False
+            return True
+
+        return _node_fn
+
+    if isinstance(raw_defs, dict):
+        for dn, dnode in raw_defs.items():
+            def_slots[dn][0] = _compile_sub(dnode)
+    root_fn = _compile_sub(schema)
+    root_fn._is_lean_core = True  # type: ignore[attr-defined]
+    return root_fn
+
+
+def _can_use_lean_schema_fastpath() -> bool:
+    return (
+        _SCHEMA_EXT_MOD is None
+        and _fast_is_valid_draft202012_schema
+        is _DEFAULT_FAST_IS_VALID_DRAFT202012_SCHEMA
+        and _prune_valid_subschemas is _DEFAULT_PRUNE_VALID_SUBSCHEMAS
+        and _run_stock_check_schema is _DEFAULT_RUN_STOCK_CHECK_SCHEMA
+        and _strip_x_metadata is _DEFAULT_STRIP_X_METADATA
+        and _compile_fast_draft202012 is _DEFAULT_COMPILE_FAST_DRAFT202012
+        and "Draft202012Validator" not in _CORE_MODULE.__dict__
+    )
+
+
 def _fast_check_schema(schema: object) -> None:
+    if _can_use_lean_schema_fastpath() and _try_lean_is_valid_schema(
+        schema, is_root=True
+    ):
+        return
     _load_schema_ext()._fast_check_schema(schema)
 
 
@@ -7385,6 +7871,9 @@ def _classify_pattern_for_router(pat: str) -> tuple[str, object, bool]:
 
 def _compile_fast_draft202012(*args, **kwargs):
     return _load_schema_ext()._compile_fast_draft202012(*args, **kwargs)
+
+
+_DEFAULT_COMPILE_FAST_DRAFT202012 = _compile_fast_draft202012
 
 
 def _compile_schema_localizer(*args, **kwargs):
@@ -7413,6 +7902,25 @@ def _validation_schema_digest(
         cached = _lru_get(_RAW_TO_VALIDATION_SCHEMA_DIGESTS, raw_digest)
         if cached is not _UNCOMPILED:
             return cached  # type: ignore[return-value]
+    if _can_use_lean_schema_fastpath() and _try_lean_is_valid_schema(
+        schema, is_root=True
+    ):
+        stripped = _lean_strip_x(schema)
+        canonical = json.dumps(
+            stripped,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+        digest = hashlib.sha256(canonical).hexdigest()
+        if raw_digest is not None:
+            _lru_put(
+                _RAW_TO_VALIDATION_SCHEMA_DIGESTS,
+                raw_digest,
+                digest,
+                _MAX_PASSED_SCHEMA_DIGESTS,
+            )
+        return digest
     return _load_schema_ext()._compute_validation_schema_digest(
         schema, raw_digest=raw_digest
     )
@@ -7427,7 +7935,16 @@ class _FastDraft202012Validator:
         self.schema = schema
         if _compiled_fn is _UNCOMPILED:
             try:
-                self._fast_fn = _compile_fast_draft202012(schema)
+                lean_fn = (
+                    _try_compile_lean_core_schema(schema)
+                    if _can_use_lean_schema_fastpath()
+                    else None
+                )
+                self._fast_fn = (
+                    lean_fn
+                    if lean_fn is not None
+                    else _compile_fast_draft202012(schema)
+                )
             except RecursionError:
                 self._fast_fn = None
         else:
@@ -7452,6 +7969,17 @@ class _FastDraft202012Validator:
         if fn is not None:
             try:
                 return bool(fn(instance))
+            except _LeanUnsupportedInstance:
+                try:
+                    fn = _compile_fast_draft202012(self.schema)
+                except RecursionError:
+                    fn = None
+                self._fast_fn = fn
+                if fn is not None:
+                    try:
+                        return bool(fn(instance))
+                    except (RecursionError, ArithmeticError, ValueError, TypeError):
+                        pass
             except (RecursionError, ArithmeticError, ValueError, TypeError):
                 pass
         return self._get_fallback().is_valid(instance)
@@ -7462,6 +7990,18 @@ class _FastDraft202012Validator:
             try:
                 if fn(instance):
                     return iter(())
+            except _LeanUnsupportedInstance:
+                try:
+                    fn = _compile_fast_draft202012(self.schema)
+                except RecursionError:
+                    fn = None
+                self._fast_fn = fn
+                if fn is not None:
+                    try:
+                        if fn(instance):
+                            return iter(())
+                    except (RecursionError, ArithmeticError, ValueError, TypeError):
+                        pass
             except (RecursionError, ArithmeticError, ValueError, TypeError):
                 pass
         loc = self._localizer
@@ -7488,12 +8028,20 @@ def _get_fast_validator(
         return _FastDraft202012Validator(schema)
     cached_fn = _lru_get(_COMPILED_SCHEMA_CLOSURES, val_digest)
     if cached_fn is _UNCOMPILED:
-        cached_fn = _compile_fast_draft202012(
-            schema,
-            _prevalidated=(
-                raw_digest is not None and raw_digest in _PASSED_SCHEMA_DIGESTS
-            ),
+        lean_fn = (
+            _try_compile_lean_core_schema(schema)
+            if _can_use_lean_schema_fastpath()
+            else None
         )
+        if lean_fn is not None:
+            cached_fn = lean_fn
+        else:
+            cached_fn = _compile_fast_draft202012(
+                schema,
+                _prevalidated=(
+                    raw_digest is not None and raw_digest in _PASSED_SCHEMA_DIGESTS
+                ),
+            )
         _lru_put(
             _COMPILED_SCHEMA_CLOSURES,
             val_digest,
@@ -7679,7 +8227,11 @@ def validate_doctor_contract(errors: list[str]) -> None:
             else _UNCOMPILED
         )
         if not schema_prepassed or cached_val_d is _UNCOMPILED:
-            cached_schema = _lru_get(_PASSED_SCHEMA_JSON, schema_digest)
+            cached_schema = (
+                _lru_get(_PASSED_SCHEMA_JSON, schema_digest)
+                if json.loads is _STDLIB_JSON_LOADS
+                else _UNCOMPILED
+            )
             schema = (
                 cached_schema
                 if cached_schema is not _UNCOMPILED
@@ -7724,7 +8276,11 @@ def validate_doctor_contract(errors: list[str]) -> None:
         nonlocal schema, doctor_schema_ready, allow_checks_donor_fastpath, allow_boundary_seam_fastpath
         if not doctor_schema_ready:
             if schema is _UNCOMPILED:
-                cached_s = _lru_get(_PASSED_SCHEMA_JSON, schema_digest)
+                cached_s = (
+                    _lru_get(_PASSED_SCHEMA_JSON, schema_digest)
+                    if json.loads is _STDLIB_JSON_LOADS
+                    else _UNCOMPILED
+                )
                 schema = (
                     cached_s
                     if cached_s is not _UNCOMPILED
@@ -7859,7 +8415,12 @@ def validate_doctor_contract(errors: list[str]) -> None:
                     if is_post_loop:
                         fixture_digests[fname] = fixture_digest
                     pair_key = (val_digest, fixture_digest)
-                    already_passed = _fixture_digest_contains(pair_key)
+                    already_passed = (
+                        json.loads is _STDLIB_JSON_LOADS
+                        and validate_doctor_result_semantics
+                        is _DEFAULT_VALIDATE_DOCTOR_RESULT_SEMANTICS
+                        and _fixture_digest_contains(pair_key)
+                    )
                     if already_passed and not is_post_loop:
                         if not boundary_done:
                             decoded = raw_data.decode("utf-8")
@@ -8572,7 +9133,10 @@ def validate_doctor_contract(errors: list[str]) -> None:
             val_digest,
             f"fwd:{fixture_digests.get('local-warning.json', '')}",
         )
-        if not _fixture_digest_contains(fwd_key):
+        if not (
+            json.loads is _STDLIB_JSON_LOADS
+            and _fixture_digest_contains(fwd_key)
+        ):
             if validator is None:
                 validator = _get_fast_validator(
                     _ensure_doctor_schema(), raw_digest=schema_digest
@@ -8866,7 +9430,11 @@ def validate_contract(errors: list[str]) -> None:
     try:
         schema_bytes = _ctx_read_bytes(schema_path)
         actual_digest = hashlib.sha256(schema_bytes).hexdigest()
-        cached_schema = _lru_get(_PASSED_SCHEMA_JSON, actual_digest)
+        cached_schema = (
+            _lru_get(_PASSED_SCHEMA_JSON, actual_digest)
+            if json.loads is _STDLIB_JSON_LOADS
+            else _UNCOMPILED
+        )
         schema = (
             cached_schema
             if cached_schema is not _UNCOMPILED
@@ -8994,7 +9562,10 @@ def validate_contract(errors: list[str]) -> None:
             continue
         fixture_digest = hashlib.sha256(fixture_bytes).hexdigest()
         pair_key = (val_digest, fixture_digest)
-        already_passed = _fixture_digest_contains(pair_key)
+        already_passed = (
+            json.loads is _STDLIB_JSON_LOADS
+            and _fixture_digest_contains(pair_key)
+        )
         if already_passed and manifest_sv == 2 and not is_post_loop:
             continue
 
@@ -9671,12 +10242,11 @@ def standalone_skills() -> list[str]:
     names: list[str] = []
     with os.scandir(SKILLS_DIR) as it:
         for entry in it:
-            is_dir = (
-                entry.is_dir(follow_symlinks=False)
-                if not entry.is_symlink()
-                else _direntry_is_dir_following(entry)
-            )
-            if is_dir and os.path.isfile(f"{entry.path}/SKILL.md"):
+            if (
+                not entry.is_symlink()
+                and entry.is_dir(follow_symlinks=False)
+                and os.path.isfile(f"{entry.path}/SKILL.md")
+            ):
                 names.append(entry.name)
     names.sort()
     return names
@@ -10134,7 +10704,11 @@ def validate_preview_plugin(skill_names: set[str], errors: list[str]) -> None:
                 if _fixture_digest_contains(pair_key_p):
                     continue
         try:
-            cached_schema = _lru_get(_PASSED_SCHEMA_JSON, raw_digest)
+            cached_schema = (
+                _lru_get(_PASSED_SCHEMA_JSON, raw_digest)
+                if json.loads is _STDLIB_JSON_LOADS
+                else _UNCOMPILED
+            )
             parsed_schema = (
                 cached_schema
                 if cached_schema is not _UNCOMPILED

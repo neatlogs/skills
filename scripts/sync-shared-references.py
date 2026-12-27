@@ -704,19 +704,25 @@ def sync_shared_references(
 
     skill_targets: list[tuple[str, str, str]] = []
     skill_exists_cache: dict[str, bool] = {}
-    missing_skills: list[str] = []
     for skill in CONSUMING_SKILLS:
         skill_dir_str = os.path.join(skills_dir_str, skill)
         try:
             skill_lst = os.lstat(skill_dir_str)
-            skill_exists = (not stat.S_ISLNK(skill_lst.st_mode)) and stat.S_ISDIR(
-                skill_lst.st_mode
-            )
         except OSError:
-            skill_exists = False
-        skill_exists_cache[skill] = skill_exists
-        if not skill_exists:
-            missing_skills.append(skill)
+            skill_exists_cache[skill] = False
+            errors.append(f"skills/{skill}: consuming skill directory is missing")
+            continue
+        if stat.S_ISLNK(skill_lst.st_mode):
+            skill_exists_cache[skill] = False
+            errors.append(
+                f"skills/{skill}: consuming skill directory must not be a symlink"
+            )
+            continue
+        if not stat.S_ISDIR(skill_lst.st_mode):
+            skill_exists_cache[skill] = False
+            errors.append(f"skills/{skill}: consuming skill directory is missing")
+            continue
+        skill_exists_cache[skill] = True
         skill_targets.append(
             (
                 skill,
@@ -725,15 +731,12 @@ def sync_shared_references(
             )
         )
 
-    if not check and missing_skills:
-        for skill in missing_skills:
-            errors.append(f"skills/{skill}: consuming skill directory is missing")
+    if not check and errors:
         return 0, errors
 
     stale_unlink_paths: list[str] = []
     for stale_name in stale_names:
-        for skill in CONSUMING_SKILLS:
-            refs_dir_str = os.path.join(skills_dir_str, skill, "references")
+        for skill, _skill_dir_str, refs_dir_str in skill_targets:
             stale_dest_str = os.path.join(refs_dir_str, stale_name)
             try:
                 stale_st = os.lstat(stale_dest_str)

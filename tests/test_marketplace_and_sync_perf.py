@@ -1967,7 +1967,36 @@ def test_qr2_f4_marker_byte_repair_and_qr2_f6_upfront_consuming_skill_and_stale_
     assert stale_dir.is_dir()
     assert stale_file_early.is_file()
 
+    # 4. QR-F5: `check=True` rejects symlinked `skills/<skill>` consuming directories (even when target files match)
+    #    and emits exactly ONE error (not 3 duplicate per-file errors) when a consuming skill directory is missing!
+    repo_c = tmp_path / "sync_qrf5"
+    _make_shared_sync_repo(repo_c)
+    SYNCER.sync_shared_references(repo_c, check=False)
 
+    # Case A: Missing skill in `check=True` emits exactly 1 error (and verifies the remaining 5*3=15 copies).
+    shutil.rmtree(repo_c / "skills" / last_skill)
+    cnt_chk_miss, errs_chk_miss = SYNCER.sync_shared_references(repo_c, check=True)
+    assert cnt_chk_miss == (len(SYNCER.CONSUMING_SKILLS) - 1) * len(SYNCER.REQUIRED_SHARED_FILES)
+    assert errs_chk_miss == [
+        f"skills/{last_skill}: consuming skill directory is missing"
+    ]
 
+    # Case B: Symlinked skill directory pointing to a valid directory with matching synced files is rejected in BOTH modes.
+    real_ext_skill = tmp_path / "external_matching_skill"
+    (real_ext_skill / "references").mkdir(parents=True)
+    for fname in SYNCER.REQUIRED_SHARED_FILES:
+        (real_ext_skill / "references" / fname).write_bytes(
+            (repo_c / "shared" / fname).read_bytes()
+        )
+    (repo_c / "skills" / last_skill).symlink_to(real_ext_skill, target_is_directory=True)
 
-
+    cnt_chk_sym, errs_chk_sym = SYNCER.sync_shared_references(repo_c, check=True)
+    assert cnt_chk_sym == (len(SYNCER.CONSUMING_SKILLS) - 1) * len(SYNCER.REQUIRED_SHARED_FILES)
+    assert errs_chk_sym == [
+        f"skills/{last_skill}: consuming skill directory must not be a symlink"
+    ]
+    cnt_wr_sym, errs_wr_sym = SYNCER.sync_shared_references(repo_c, check=False)
+    assert cnt_wr_sym == 0
+    assert errs_wr_sym == [
+        f"skills/{last_skill}: consuming skill directory must not be a symlink"
+    ]

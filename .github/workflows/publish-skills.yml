@@ -48,10 +48,18 @@ jobs:
           commit=$(jq -r '.commit // false' "$RUNNER_TEMP/release-plan.json")
           retry=false
           # A previous run may have created the tag but failed before uploading
-          # the GitHub Release. Retry that exact version without bumping again.
-          if [[ "$action" == skip ]] && ! gh release view "skills-v${version}" >/dev/null 2>&1; then
-            action=publish
-            retry=true
+          # the GitHub Release. Retry that exact version without bumping again;
+          # fail closed on non-404 API, auth, or network errors.
+          if [[ "$action" == skip ]]; then
+            if ! release_err=$(gh release view "skills-v${version}" 2>&1 >/dev/null); then
+              if grep -qiE 'release not found|HTTP 404|\(404\)|not found' <<< "$release_err"; then
+                action=publish
+                retry=true
+              else
+                printf '%s\n' "$release_err" >&2
+                exit 1
+              fi
+            fi
           fi
           echo "action=$action" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -107,6 +115,8 @@ jobs:
           set -euo pipefail
           git config user.name 'neatlogs-release[bot]'
           git config user.email 'neatlogs-release[bot]@users.noreply.github.com'
+          clean_origin="https://github.com/${GITHUB_REPOSITORY}.git"
+          trap 'git remote set-url origin "$clean_origin"' EXIT
           git remote set-url origin "https://x-access-token:${RELEASE_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           if [[ "$RELEASE_COMMIT" == true ]]; then
             git add .claude-plugin/plugin.json .claude-plugin/marketplace.json contracts/launch-support-manifest.json
@@ -124,6 +134,8 @@ jobs:
             git tag -a "$tag" -m "Skills ${RELEASE_VERSION}"
           fi
           git push origin "refs/tags/${tag}"
+          git remote set-url origin "$clean_origin"
+          trap - EXIT
 
       - name: Package skills and generate skill-menu.json
         if: steps.plan.outputs.action == 'publish'
@@ -183,13 +195,16 @@ jobs:
         run: |
           set -euo pipefail
           tag="skills-v${RELEASE_VERSION}"
+          expected_zips=$(jq '.categories.setup | length' skills/skill-menu.json)
+          test "$expected_zips" -gt 0
           release=$(gh release view "$tag" --json url,tagName,isDraft,isPrerelease,assets)
-          jq -e --arg tag "$tag" '
+          jq -e --arg tag "$tag" --argjson expected_zips "$expected_zips" '
             .tagName == $tag and
             .isDraft == false and
             .isPrerelease == false and
-            any(.assets[]; .name == "skill-menu.json") and
-            any(.assets[]; .name | endswith(".zip"))
+            any(.assets[]; .name == "skill-menu.json" and .size > 0) and
+            ([.assets[] | select((.name | endswith(".zip")) and (.size > 0))] | length) == $expected_zips and
+            ([.assets[] | select(.name | endswith(".zip"))] | length) == $expected_zips
           ' <<< "$release" >/dev/null
           remote_tag=$(git ls-remote --tags origin "refs/tags/${tag}" | cut -f1)
           test -n "$remote_tag"

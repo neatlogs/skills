@@ -8,7 +8,7 @@ on:
 
 concurrency:
   group: skills-ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -42,7 +42,8 @@ jobs:
           expected_count=$(wc -l < "$RUNNER_TEMP/standalone-skills.txt" | tr -d '[:space:]')
           test "$expected_count" -gt 0
           rm -rf "$RUNNER_TEMP/neatlogs-skills"
-          python scripts/package-skills.py --skills-dir skills --out-dir "$RUNNER_TEMP/neatlogs-skills" --jobs 4
+          python scripts/package-skills.py --skills-dir skills --skills-file "$RUNNER_TEMP/standalone-skills.txt" --out-dir "$RUNNER_TEMP/neatlogs-skills" --menu-out "$RUNNER_TEMP/neatlogs-skills/skill-menu.json" --version 0.0.0 --jobs 4
+          jq -e --argjson expected "$expected_count" '.version == "0.0.0" and (.categories.setup | type == "array" and length == $expected)' "$RUNNER_TEMP/neatlogs-skills/skill-menu.json" >/dev/null
           shopt -s nullglob
           zips=("$RUNNER_TEMP/neatlogs-skills"/*.zip)
           shopt -u nullglob
