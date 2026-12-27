@@ -2255,5 +2255,189 @@ def test_qr2_f1_warm_rebuild_overwrites_noncanonical_compresslevel1_archive_with
     assert alt_zip_path.read_bytes() == canonical_bytes
 
 
+def test_wave9_64k_2gen_cold_seeded_memos_4350_files_write_through_verify_and_read_all_fd_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
 
+    assert PACKAGER._SRC_CRC_MEMO_MAX_ENTRIES == 65536
+    assert PACKAGER._ZIP_VERIFIED_MEMO_MAX_ENTRIES == 16384
 
+    PACKAGER._SRC_CRC_MEMO.clear()
+    PACKAGER._ZIP_VERIFIED_MEMO.clear()
+
+    # 1. `_read_all_fd` Wave-7 POSIX short-read & post-`fstat`-growth EOF loop guard:
+    sample_file = tmp_path / "short_grow.bin"
+    sample_bytes = b"0123456789abcdef" * 30  # 480 bytes
+    sample_file.write_bytes(sample_bytes)
+    real_read = os.read
+
+    # 1a. Chunked short reads returning 19 bytes at a time:
+    fd1 = os.open(sample_file, os.O_RDONLY)
+    try:
+        with pytest.MonkeyPatch.context() as mp_sr:
+            mp_sr.setattr(
+                os,
+                "read",
+                lambda fd, n: real_read(fd, min(n, 19)),
+            )
+            assert PACKAGER._read_all_fd(fd1, len(sample_bytes)) == sample_bytes
+    finally:
+        os.close(fd1)
+
+    # 1b. Post-fstat growth (`size_hint = 64 < 480`, initial read returns exact `size_hint = 64` bytes so `extra = os.read(fd, 1)` triggers):
+    fd2 = os.open(sample_file, os.O_RDONLY)
+    read_step = 0
+
+    def growing_read(fd: int, n: int) -> bytes:
+        nonlocal read_step
+        read_step += 1
+        if read_step == 1:
+            assert n == 65
+            return real_read(fd, 64)
+        return real_read(fd, n)
+
+    try:
+        with pytest.MonkeyPatch.context() as mp_gr:
+            mp_gr.setattr(os, "read", growing_read)
+            assert PACKAGER._read_all_fd(fd2, 64) == sample_bytes
+    finally:
+        os.close(fd2)
+
+    # 2. 2-generation memo rotation (no `.clear()` cliff!) and cascading `.clear()`:
+    with pytest.MonkeyPatch.context() as mp_rot:
+        mp_rot.setattr(PACKAGER, "_SRC_CRC_MEMO_MAX_ENTRIES", 4)
+        mp_rot.setattr(PACKAGER, "_ZIP_VERIFIED_MEMO_MAX_ENTRIES", 4)
+        for idx in range(5):
+            PACKAGER._src_memo_put_locked(
+                (1, idx, 10, 100, 101, 0o100644),
+                (idx, 10, 0o100644, None),
+                b"\xaa" * 32,
+            )
+            PACKAGER._zip_memo_put_locked(
+                (1, idx, 20, 100, 101),
+                (1, 2, (), f"desc-{idx}"),
+            )
+        # Entry 0 rotated into `_OLD` generation instead of being wiped, and promotes on lookup!
+        assert len(PACKAGER._SRC_CRC_MEMO) == 1
+        assert len(PACKAGER._SRC_CRC_MEMO_OLD) == 4
+        promoted_src = PACKAGER._src_memo_get((1, 0, 10, 100, 101, 0o100644))
+        assert promoted_src is not None and promoted_src[0][0] == 0
+        assert (1, 0, 10, 100, 101, 0o100644) in PACKAGER._SRC_CRC_MEMO
+
+        assert PACKAGER._zip_memo_has((1, 0, 20, 100, 101)) is True
+        promoted_zip = PACKAGER._zip_memo_get((1, 0, 20, 100, 101))
+        assert promoted_zip is not None and promoted_zip[3] == "desc-0"
+        assert (1, 0, 20, 100, 101) in PACKAGER._ZIP_VERIFIED_MEMO
+
+    PACKAGER._SRC_CRC_MEMO.clear()
+    PACKAGER._ZIP_VERIFIED_MEMO.clear()
+    assert len(PACKAGER._SRC_CRC_MEMO_OLD) == 0
+    assert len(PACKAGER._SRC_COLD_SEED_MEMO) == 0
+    assert len(PACKAGER._ZIP_VERIFIED_MEMO_OLD) == 0
+    assert len(PACKAGER._ZIP_COLD_SEED_MEMO) == 0
+
+    # 3. >4,200-file (`1,420` skills * 3 files = `4,260` files > 4,096!) cold-seeded build ->
+    # aged warm (`>= 1.05s`) Stage-1 hit with cached descriptions + 1-skill-changed incremental rebuild!
+    big_skills = tmp_path / "skills_4260"
+    big_skills.mkdir()
+    for idx in range(1420):
+        s_folder = big_skills / f"skill-{idx:04d}"
+        (s_folder / "references").mkdir(parents=True)
+        (s_folder / "SKILL.md").write_text(
+            f"---\nname: skill-{idx:04d}\ndescription: Summary for skill {idx:04d}.\n---\n# Skill {idx:04d}\n",
+            encoding="utf-8",
+        )
+        (s_folder / "references" / "a.md").write_text(
+            f"Reference A {idx:04d}\n", encoding="utf-8"
+        )
+        (s_folder / "references" / "b.md").write_text(
+            f"Reference B {idx:04d}\n", encoding="utf-8"
+        )
+
+    big_out = tmp_path / "out_4260"
+    menu_file = big_out / "skill-menu.json"
+    PACKAGER.package_skills(
+        skills_dir=big_skills,
+        out_dir=big_out,
+        menu_out=menu_file,
+        version="1.0.0",
+        jobs=4,
+    )
+    inodes_initial = {
+        f"skill-{idx:04d}.zip": os.lstat(big_out / f"skill-{idx:04d}.zip").st_ino
+        for idx in range(1420)
+    }
+
+    # Wait >= 1.05s once so strict 1s causality window makes cold-seeded memos eligible!
+    time.sleep(1.05)
+
+    encode_calls: list[int] = []
+    started_threads: list[str] = []
+    real_encode = PACKAGER._encode_pkzip_archive
+    real_th_start = threading.Thread.start
+
+    def tracking_th_start(self_t: threading.Thread) -> None:
+        started_threads.append(self_t.name)
+        real_th_start(self_t)
+
+    # First aged warm pass promotes all 4,260 files (> 4,096!) and 1,420 zips from cold-seed memos
+    # with ZERO worker threads and ZERO deflate rebuilds!
+    with pytest.MonkeyPatch.context() as mp_w:
+        mp_w.setattr(threading.Thread, "start", tracking_th_start)
+        _, warm_4260_ms = _best_of_ms(
+            lambda: PACKAGER.package_skills(
+                skills_dir=big_skills,
+                out_dir=big_out,
+                menu_out=menu_file,
+                version="1.0.0",
+                jobs=4,
+            ),
+            repeats=2,
+        )
+    assert warm_4260_ms < 2500.0
+    assert started_threads == []
+    assert len(PACKAGER._SRC_CRC_MEMO) >= 4260
+    assert len(PACKAGER._ZIP_VERIFIED_MEMO) == 1420
+
+    # Modify 1 skill (`skill-0500`): 1,419 untouched skills skip on Stage-1 main thread, only 1 rebuilds!
+    (big_skills / "skill-0500" / "SKILL.md").write_text(
+        "---\nname: skill-0500\ndescription: Updated 0500 summary.\n---\n# Updated\n",
+        encoding="utf-8",
+    )
+    _, one_chg_ms = _best_of_ms(
+        lambda: PACKAGER.package_skills(
+            skills_dir=big_skills,
+            out_dir=big_out,
+            menu_out=menu_file,
+            version="1.0.0",
+            jobs=4,
+        ),
+        repeats=1,
+    )
+    assert one_chg_ms < 2500.0
+    assert os.lstat(big_out / "skill-0000.zip").st_ino == inodes_initial["skill-0000.zip"]
+    assert os.lstat(big_out / "skill-1419.zip").st_ino == inodes_initial["skill-1419.zip"]
+    assert b"Updated 0500 summary." in menu_file.read_bytes()
+
+    # 4. Write-through canonical verify guard: when `_verify_persisted_zip_bytes` (or `os.write`) is
+    # monkeypatched, `_stage_and_verify_zip_single_fd` MUST still invoke `_verify_persisted_zip_bytes`!
+    verify_invocations: list[str] = []
+    real_verify = PACKAGER._verify_persisted_zip_bytes
+
+    def counting_verify(disk_b, zip_b, path_s, entries_l):
+        verify_invocations.append(os.path.basename(path_s))
+        return real_verify(disk_b, zip_b, path_s, entries_l)
+
+    one_sf = tmp_path / "one_sf.txt"
+    one_sf.write_text("skill-0500\n", encoding="utf-8")
+    verify_out = tmp_path / "verify_out"
+    with pytest.MonkeyPatch.context() as mp_v:
+        mp_v.setattr(PACKAGER, "_verify_persisted_zip_bytes", counting_verify)
+        PACKAGER.package_skills(
+            skills_dir=big_skills,
+            skills_file=one_sf,
+            out_dir=verify_out,
+            jobs=1,
+        )
+    assert len(verify_invocations) == 1

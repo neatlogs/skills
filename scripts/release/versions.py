@@ -9,6 +9,7 @@ from __future__ import annotations
 import errno
 import itertools
 import json
+import marshal
 import os
 import re
 import stat
@@ -20,6 +21,8 @@ _O_BINARY = getattr(os, "O_BINARY", 0)
 _SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 _TMP_SEQ = itertools.count(1)
 _MAX_SURGICAL_SPLICE_SLOTS = 256
+_MAX_PAYLOAD_SNAPSHOTS = 16
+_PAYLOAD_SNAPSHOTS: dict[int, tuple[bytes, bytes]] = {}
 
 VERSION_GROUPS: dict[str, dict[str, tuple[str, ...]]] = {
     "skills": {
@@ -69,6 +72,7 @@ def _read(path: Path | str) -> dict:
 
 
 read_json = _read
+_ORIG_READ = _read
 
 
 def _values(data: object, keys: tuple[str, ...]) -> list[object]:
@@ -105,6 +109,25 @@ def _values(data: object, keys: tuple[str, ...]) -> list[object]:
     return frontier
 
 
+_DICT_LEN = dict.__len__
+
+
+def _record_payload_snapshot(data: dict, raw: bytes) -> None:
+    if len(raw) <= 4096 or type(data) is not dict:
+        return
+    try:
+        marshaled = marshal.dumps(data)
+    except (ValueError, TypeError, RecursionError):
+        return
+    obj_id = id(data)
+    if (
+        obj_id not in _PAYLOAD_SNAPSHOTS
+        and len(_PAYLOAD_SNAPSHOTS) >= _MAX_PAYLOAD_SNAPSHOTS
+    ):
+        del _PAYLOAD_SNAPSHOTS[next(iter(_PAYLOAD_SNAPSHOTS))]
+    _PAYLOAD_SNAPSHOTS[obj_id] = (raw, marshaled)
+
+
 def group_versions(
     root: Path,
     group: str,
@@ -113,12 +136,30 @@ def group_versions(
     """Every (file, version) in the group, one entry per versioned value."""
     found: list[tuple[str, object]] = []
     root_str = os.fspath(root)
+    use_orig_read = _read is _ORIG_READ
+    last_str: str | None = None
+    last_copy: str = ""
     for relative, keys in VERSION_GROUPS[group].items():
-        data = _read(os.path.join(root_str, relative))
-        if payloads is not None:
-            payloads[relative] = data
+        full_path = os.path.join(root_str, relative)
+        if use_orig_read:
+            raw, _ = _read_bytes_and_mode(full_path)
+            data = json.loads(raw)
+            if payloads is not None:
+                payloads[relative] = data
+                _record_payload_snapshot(data, raw)
+        else:
+            data = _read(full_path)
+            if payloads is not None:
+                payloads[relative] = data
         for value in _values(data, keys):
-            found.append((relative, value))
+            if payloads is not None and type(value) is str:
+                if value is not last_str:
+                    last_str = value
+                    last_copy = value.encode("utf-8").decode("utf-8")
+                found.append((relative, last_copy))
+            else:
+                found.append((relative, value))
+    last_str = None
     return found
 
 
@@ -296,10 +337,135 @@ _SPACING_FILTER_DELETE = bytes(
 _RE_SPACING_LBRACK = re.compile(rb'\["')
 _RE_SPACING_LBRACE = re.compile(rb'\{"')
 _RE_SPACING_COLON = re.compile(rb':(?:\n|  |"|\[|\{)')
+_RE_QUOTE_SPACE_COLON = re.compile(rb'" +:')
+_RE_NL_SPACE_COLON = re.compile(rb"\n *:")
+_RE_EMPTY_ML_BRACE = re.compile(rb"\{\n *\}")
+_RE_EMPTY_ML_BRACK = re.compile(rb"\[\n *\]")
+
+
+def _has_noncanonical_lines_no_escape(
+    buf: bytes,
+    *,
+    check_braces: bool,
+    check_bracks: bool,
+    check_commas: bool,
+) -> bool:
+    """Inspect only lines containing `{`, `[`, or mid-line `,` outside quotes (`\\` absent)."""
+    n = len(buf)
+    pos = 0
+    while pos < n:
+        nl = buf.find(b"\n", pos)
+        line_end = n if nl < 0 else nl
+        line = buf[pos:line_end]
+        pos = n if nl < 0 else nl + 1
+        s_len = len(line) - len(line.lstrip(b" "))
+        if s_len & 1:
+            return True
+        need_line = (
+            (check_braces and b"{" in line)
+            or (check_bracks and b"[" in line)
+            or (
+                check_commas
+                and b"," in line
+                and (not line.endswith(b",") or line.count(b",") > 1)
+            )
+        )
+        if not need_line:
+            continue
+        in_str = False
+        l_len = len(line)
+        idx = s_len
+        while idx < l_len:
+            ch = line[idx]
+            if ch == 34:  # '"'
+                in_str = not in_str
+                idx += 1
+                continue
+            if not in_str:
+                if ch == 123:  # '{'
+                    if idx + 1 < l_len and not (
+                        (idx + 2 == l_len and line[idx + 1] == 125)
+                        or (
+                            idx + 3 == l_len
+                            and line[idx + 1] == 125
+                            and line[idx + 2] == 44
+                        )
+                    ):
+                        return True
+                elif ch == 91:  # '['
+                    if idx + 1 < l_len and not (
+                        (idx + 2 == l_len and line[idx + 1] == 93)
+                        or (
+                            idx + 3 == l_len
+                            and line[idx + 1] == 93
+                            and line[idx + 2] == 44
+                        )
+                    ):
+                        return True
+                elif ch == 44:  # ','
+                    if idx + 1 != l_len:
+                        return True
+                elif ch == 58:  # ':'
+                    if (
+                        idx == 0
+                        or line[idx - 1] != 34
+                        or idx + 1 >= l_len
+                        or line[idx + 1] != 32
+                    ):
+                        return True
+            idx += 1
+    return False
+
+
+def _has_empty_multiline_container(buf: bytes) -> bool:
+    n = len(buf)
+    pos = buf.find(b"{\n")
+    while pos >= 0:
+        p = pos + 2
+        while p < n and buf[p] == 32:
+            p += 1
+        if p < n and buf[p] == 125:
+            return True
+        pos = buf.find(b"{\n", p)
+    pos = buf.find(b"[\n")
+    while pos >= 0:
+        p = pos + 2
+        while p < n and buf[p] == 32:
+            p += 1
+        if p < n and buf[p] == 93:
+            return True
+        pos = buf.find(b"[\n", p)
+    return False
+
+
+def _has_noncanonical_structural_tokens_no_escape(buf: bytes) -> bool:
+    """Fast C `.count` & `memmem` structural canonicality check when `\\` is absent."""
+    if buf.count(b'":') != buf.count(b'": '):
+        return True
+    if b" :" in buf and (
+        b'" :' in buf
+        or _RE_QUOTE_SPACE_COLON.search(buf) is not None
+        or _RE_NL_SPACE_COLON.search(buf) is not None
+    ):
+        return True
+    if b"\n:" in buf or _has_empty_multiline_container(buf):
+        return True
+
+    check_braces = buf.count(b"{") != (buf.count(b"{\n") + buf.count(b"{}"))
+    check_bracks = buf.count(b"[") != (buf.count(b"[\n") + buf.count(b"[]"))
+    check_commas = buf.count(b",") != buf.count(b",\n")
+    if check_braces or check_bracks or check_commas:
+        return _has_noncanonical_lines_no_escape(
+            buf,
+            check_braces=check_braces,
+            check_bracks=check_bracks,
+            check_commas=check_commas,
+        )
+    return False
 
 
 def _has_noncanonical_spacing_exact(buf: bytes) -> bool:
-    return (
+    if (
         b" \n" in buf
         or b" ,\n" in buf
         or b":\n" in buf
@@ -315,7 +481,254 @@ def _has_noncanonical_spacing_exact(buf: bytes) -> bool:
         or b'", "' in buf
         or b'}, "' in buf
         or b'], "' in buf
+        or b"{ }" in buf
+        or b"[ ]" in buf
+    ):
+        return True
+    if b"\\" not in buf:
+        return _has_noncanonical_structural_tokens_no_escape(buf)
+    return False
+
+
+_STRUCT_ONLY_KEEP = frozenset(b' \n,:"[]{}\r\t\\')
+_STRUCT_ONLY_DELETE = bytes(
+    b for b in range(256) if b not in _STRUCT_ONLY_KEEP
+)
+_RE_STR_SPACES = re.compile(rb'" +"')
+
+
+def _key_and_newline_counts(
+    data: dict,
+    fast_list_key: str | None = None,
+) -> tuple[int, int]:
+    """Return `(total_dict_keys, canonical_indent2_newlines)` across all depths of `data`."""
+    keys = len(data)
+    nls = 1 + (1 + keys if keys else 0)
+    dict_t = dict
+    list_t = list
+    stack: list[object] = []
+    for tk, val in data.items():
+        tv = type(val)
+        if tk == fast_list_key and tv is list_t and val:
+            lm = len(val)
+            last_item = val[-1]
+            if (
+                type(last_item) is dict_t
+                and len(last_item) > 0
+                and all(
+                    type(iv) not in (dict_t, list_t)
+                    for iv in last_item.values()
+                )
+            ):
+                try:
+                    dk = sum(map(_DICT_LEN, val))
+                except TypeError:
+                    pass
+                else:
+                    keys += dk
+                    nls += (1 + lm) + lm + dk
+                    continue
+            elif type(last_item) not in (dict_t, list_t):
+                nls += 1 + lm
+                continue
+        if tv is list_t and val:
+            nls += 1 + len(val)
+            for item in val:
+                ti = type(item)
+                if ti is dict_t:
+                    ik = len(item)
+                    if ik:
+                        keys += ik
+                        nls += 1 + ik
+                        for iv in item.values():
+                            tiv = type(iv)
+                            if (tiv is dict_t or tiv is list_t) and iv:
+                                stack.append(iv)
+                elif ti is list_t and item:
+                    stack.append(item)
+        elif tv is dict_t and val:
+            stack.append(val)
+    while stack:
+        cur = stack.pop()
+        if type(cur) is dict_t:
+            n = len(cur)
+            if n:
+                keys += n
+                nls += 1 + n
+                for cv in cur.values():
+                    tcv = type(cv)
+                    if (tcv is dict_t or tcv is list_t) and cv:
+                        stack.append(cv)
+        else:
+            n = len(cur)  # type: ignore[arg-type]
+            if n:
+                nls += 1 + n
+                for cv in cur:  # type: ignore[union-attr]
+                    tcv = type(cv)
+                    if (tcv is dict_t or tcv is list_t) and cv:
+                        stack.append(cv)
+    return keys, nls
+
+
+def _is_clean_outside_quotes(out: bytes, raw: bytes) -> bool:
+    """Validate structural tokens & whitespace on a quote-emptied (`""`) projection."""
+    if b" \n" in out and (
+        b'" \n' in out
+        or b"} \n" in out
+        or b"] \n" in out
+        or b", \n" in out
+        or b" \n" in raw
+    ):
+        return False
+    colons = out.count(b":")
+    return not (
+        colons != out.count(b'": ')
+        or b" ," in out
+        or b":\n" in out
+        or b":  " in out
+        or b"\n:" in out
+        or b"\n\n" in out
+        or b"{ }" in out
+        or b"[ ]" in out
+        or b'\n "' in out
+        or b'\n   "' in out
+        or b'\n     "' in out
+        or out.count(b"{") != (out.count(b"{\n") + out.count(b"{}"))
+        or out.count(b"[") != (out.count(b"[\n") + out.count(b"[]"))
+        or out.count(b",")
+        != (out.count(b",\n") + (1 if out.endswith(b",") else 0))
     )
+
+
+def _strip_quoted_interiors(buf: bytes) -> bytes | None:
+    parts = buf.split(b'"')
+    if not (len(parts) & 1):
+        return None
+    return b'""'.join(parts[::2])
+
+
+def _verify_canonical_no_escape_and_unique_keys(
+    raw: bytes,
+    data: dict,
+) -> bool:
+    """Verify canonical `indent=2` spacing, no `\\`/`\\r`/`\\t`, and zero duplicate keys in C time."""
+    if len(raw) <= 2048:
+        if b"\\" in raw or b"\r" in raw or b"\t" in raw:
+            return False
+        out_small = _strip_quoted_interiors(raw)
+        if out_small is None or not _is_clean_outside_quotes(out_small, raw):
+            return False
+        expected_keys, expected_nls = _key_and_newline_counts(data)
+        return (
+            out_small.count(b"\n") == expected_nls
+            and out_small.count(b":") == expected_keys
+        )
+
+    s = raw.translate(None, _STRUCT_ONLY_DELETE)
+    s_len = len(s)
+    elim_k = 0
+    elim_nl = 0
+    s_rem = s
+    fast_list_key: str | None = None
+
+    lb = s.find(b"[\n", 0, 256)
+    if lb >= 0:
+        if s[lb + 2 : lb + 8] == b"    {\n":
+            end1 = s.find(b"\n    },", lb + 8, lb + 768)
+            if end1 > 0:
+                pat = s[lb + 1 : end1 + 7]
+                if b"\\" not in pat and b"\r" not in pat and b"\t" not in pat:
+                    pat_out = _strip_quoted_interiors(pat)
+                    if pat_out is not None and _is_clean_outside_quotes(
+                        pat_out, pat
+                    ):
+                        pat_len = len(pat)
+                        for tk, tv in data.items():
+                            if type(tv) is list and len(tv) >= 2:
+                                n_rep = len(tv) - 1
+                                span = n_rep * pat_len
+                                if (
+                                    lb + 1 + span <= s_len
+                                    and s[lb + 1 : lb + 1 + span]
+                                    == pat * n_rep
+                                ):
+                                    s_rem = s[: lb + 1] + s[lb + 1 + span :]
+                                    pk = pat_out.count(b":")
+                                    elim_k = n_rep * pk
+                                    elim_nl = n_rep * pat_out.count(b"\n")
+                                    if (
+                                        pk > 0
+                                        and pat_out.count(b"{") == 1
+                                        and b"[" not in pat_out
+                                    ):
+                                        fast_list_key = tk
+                                break
+        elif s[lb + 2 : lb + 6] == b"    ":
+            end1 = s.find(b",\n", lb + 6, lb + 384)
+            if end1 > 0:
+                pat = s[lb + 1 : end1 + 1]
+                if b"\\" not in pat and b"\r" not in pat and b"\t" not in pat:
+                    pat_out = _strip_quoted_interiors(pat)
+                    if pat_out is not None and _is_clean_outside_quotes(
+                        pat_out, pat
+                    ):
+                        pat_len = len(pat)
+                        for tk, tv in data.items():
+                            if type(tv) is list and len(tv) >= 2:
+                                n_rep = len(tv) - 1
+                                span = n_rep * pat_len
+                                if (
+                                    lb + 1 + span <= s_len
+                                    and s[lb + 1 : lb + 1 + span]
+                                    == pat * n_rep
+                                ):
+                                    s_rem = s[: lb + 1] + s[lb + 1 + span :]
+                                    elim_k = n_rep * pat_out.count(b":")
+                                    elim_nl = n_rep * pat_out.count(b"\n")
+                                    if (
+                                        b"{" not in pat_out
+                                        and b"[" not in pat_out
+                                    ):
+                                        fast_list_key = tk
+                                break
+
+    if b"\\" in s_rem or b"\r" in s_rem or b"\t" in s_rem:
+        return False
+
+    out_rem = _strip_quoted_interiors(s_rem)
+    if out_rem is None:
+        return False
+
+    if len(out_rem) > 2048:
+        l0 = len(out_rem)
+        s1 = out_rem.replace(b'\n      "": "",', b"")
+        dk1 = (l0 - len(s1)) // 14
+        elim_k += dk1
+        elim_nl += dk1
+        l1 = len(s1)
+        s2 = s1.replace(b'\n    {\n      "": ""\n    },', b"")
+        di2 = (l1 - len(s2)) // 26
+        elim_k += di2
+        elim_nl += di2 * 3
+        l2 = len(s2)
+        out_rem = s2.replace(b'\n    "",', b"")
+        elim_nl += (l2 - len(out_rem)) // 8
+
+    expected_keys, expected_nls = _key_and_newline_counts(data, fast_list_key)
+    if elim_nl + out_rem.count(b"\n") != expected_nls:
+        return False
+    if elim_k + out_rem.count(b":") != expected_keys:
+        return False
+    return _is_clean_outside_quotes(out_rem, raw)
+
+
+def _verify_canonical_no_escape_and_unique_keys_exact(
+    raw: bytes,
+    expected_keys: int,
+) -> bool:
+    if _has_noncanonical_spacing_exact(raw):
+        return False
+    return raw.count(b'": ') == expected_keys
 
 
 def _has_noncanonical_spacing(buf: bytes) -> bool:
@@ -327,15 +740,49 @@ def _has_noncanonical_spacing(buf: bytes) -> bool:
             or _RE_SPACING_LBRACE.search(shrunk) is not None
             or b" \n" in shrunk
             or b" ,\n" in shrunk
+            or b"\n:" in shrunk
+            or b" :" in shrunk
             or b'\n "' in shrunk
             or b'\n   "' in shrunk
             or b'\n     "' in shrunk
             or b'", "' in shrunk
             or b'}, "' in shrunk
             or b'], "' in shrunk
+            or b"{ }" in shrunk
+            or b"[ ]" in shrunk
+            or b"\n\n" in shrunk
+            or shrunk.count(b'":') != shrunk.count(b'": ')
+            or shrunk.count(b"{") != (shrunk.count(b"{\n") + shrunk.count(b"{}"))
+            or shrunk.count(b"[") != (shrunk.count(b"[\n") + shrunk.count(b"[]"))
+            or shrunk.count(b",") != shrunk.count(b",\n")
+            or _has_empty_multiline_container(shrunk)
         ):
             return False
     return _has_noncanonical_spacing_exact(buf)
+
+
+def recursive_dict_key_count(data: object) -> int:
+    """Count total surviving `dict` keys across every JSON nesting depth iteratively."""
+    if type(data) is not dict:
+        return 0
+    total = 0
+    stack: list[object] = [data]
+    dict_t = dict
+    list_t = list
+    while stack:
+        cur = stack.pop()
+        if type(cur) is dict_t:
+            total += len(cur)
+            for val in cur.values():
+                tv = type(val)
+                if (tv is dict_t or tv is list_t) and val:
+                    stack.append(val)
+        else:
+            for val in cur:  # type: ignore[union-attr]
+                tv = type(val)
+                if (tv is dict_t or tv is list_t) and val:
+                    stack.append(val)
+    return total
 
 
 def _dict_keys_unique_in_order(
@@ -445,17 +892,11 @@ def _try_surgical_splice(
         if k != "*" and not _is_plain_json_str(k):
             return None
 
-    if not (
-        raw.startswith(b'{\n  "')
-        and raw.endswith(b"\n}\n")
-        and b"\r" not in raw
-        and b"\t" not in raw
-        and b"\\" not in raw
-    ):
+    if not (raw.startswith(b'{\n  "') and raw.endswith(b"\n}\n")):
         return None
 
     raw_len = len(raw)
-    if _has_noncanonical_spacing(raw):
+    if not _verify_canonical_no_escape_and_unique_keys(raw, data):
         return None
 
     n_keys = len(keys)
@@ -595,6 +1036,155 @@ def _try_surgical_splice(
     return spliced
 
 
+def _resolve_splice_section_bounds(
+    raw: bytes,
+    data: dict,
+    keys: tuple[str, ...],
+    *,
+    canonical_verified: bool = False,
+) -> tuple[int, int] | None:
+    raw_len = len(raw)
+    n_keys = len(keys)
+    if n_keys == 1:
+        return 1, raw_len - 2
+    if keys[0] == "*" or keys[0] not in data:
+        return None
+    k0_b = keys[0].encode("utf-8")
+    open_ch = b"[" if keys[1] == "*" else b"{"
+    close_seq = b"\n  ]" if keys[1] == "*" else b"\n  }"
+    hdr = b'\n  "' + k0_b + b'": ' + open_ch + b"\n"
+    first_hdr = raw.find(hdr)
+    if first_hdr < 0:
+        return None
+    sec_start = first_hdr + len(hdr) - 1
+    top_keys = list(data)
+    idx0 = top_keys.index(keys[0])
+    cand_end = raw_len - 3 - len(close_seq)
+    if idx0 + 1 == len(top_keys):
+        if cand_end > sec_start and raw[cand_end : raw_len - 3] == close_seq:
+            sec_end = cand_end
+        else:
+            sec_end = raw.find(close_seq, sec_start + 1)
+            if sec_end < 0:
+                return None
+    else:
+        next_k = top_keys[idx0 + 1]
+        if type(next_k) is not str or not _is_plain_json_str(next_k):
+            return None
+        next_hdr = close_seq + b',\n  "' + next_k.encode("utf-8") + b'": '
+        sec_end = (
+            raw.find(next_hdr, sec_start + 1)
+            if canonical_verified
+            else raw.rfind(next_hdr, sec_start + 1)
+        )
+        if sec_end < 0:
+            sec_end = raw.find(close_seq, sec_start + 1)
+            if sec_end < 0:
+                return None
+    if not canonical_verified and (
+        raw.find(close_seq, sec_start + 1, sec_end) >= 0
+        or raw.find(hdr, sec_start, sec_end) >= 0
+        or raw.find(hdr, sec_end) >= 0
+    ):
+        return None
+    return sec_start, sec_end
+
+
+def _try_snapshot_verified_splice(
+    raw: bytes,
+    data: dict,
+    keys: tuple[str, ...],
+    old_ver: str,
+    new_ver: str,
+    slot_count: int,
+    *,
+    _uniform_verified: bool = False,
+) -> bytes | None:
+    """Unlimited-slot 2-scan C splice when `data` is snapshot-verified against `raw`."""
+    if (
+        slot_count < 1
+        or type(data) is not dict
+        or not _is_plain_json_str(old_ver)
+        or not _is_plain_json_str(new_ver)
+    ):
+        return None
+    for k in keys:
+        if k != "*" and not _is_plain_json_str(k):
+            return None
+
+    leaf_key = keys[-1]
+    if leaf_key == "*":
+        return None
+
+    if not (raw.startswith(b'{\n  "') and raw.endswith(b"\n}\n")):
+        return None
+
+    if not _verify_canonical_no_escape_and_unique_keys(raw, data):
+        return None
+
+    sec_bounds = _resolve_splice_section_bounds(
+        raw,
+        data,
+        keys,
+        canonical_verified=True,
+    )
+    if sec_bounds is None:
+        return None
+    sec_start, sec_end = sec_bounds
+    scan_end = sec_end + 1
+
+    n_keys = len(keys)
+    leaf_indent = b"  " * n_keys
+    field_prefix = b"\n" + leaf_indent + b'"' + leaf_key.encode("utf-8") + b'": '
+    old_token = field_prefix + b'"' + old_ver.encode("utf-8") + b'"'
+    new_token = field_prefix + b'"' + new_ver.encode("utf-8") + b'"'
+
+    if slot_count == 1:
+        pos1 = raw.find(field_prefix, sec_start, scan_end)
+        if (
+            pos1 < 0
+            or raw.find(field_prefix, pos1 + len(field_prefix), scan_end) >= 0
+        ):
+            return None
+        tok_end = pos1 + len(old_token)
+        if raw[pos1:tok_end] != old_token:
+            return None
+        after_two = raw[tok_end : tok_end + 2]
+        if not (after_two == b",\n" or after_two.startswith(b"\n")):
+            return None
+        return raw[:pos1] + new_token + raw[tok_end:]
+
+    if raw.count(field_prefix, sec_start, scan_end) != slot_count:
+        return None
+    if (
+        not _uniform_verified
+        and len(new_token) == len(old_token)
+        and raw.count(old_token, sec_start, scan_end) != slot_count
+    ):
+        return None
+
+    raw_len = len(raw)
+    if (
+        sec_start <= 128
+        and raw_len - scan_end <= 128
+        and raw.find(old_token, 0, sec_start) < 0
+        and raw.find(old_token, scan_end) < 0
+    ):
+        spliced = raw.replace(old_token, new_token)
+    else:
+        spliced = (
+            raw[:sec_start]
+            + raw[sec_start:scan_end].replace(old_token, new_token)
+            + raw[scan_end:]
+        )
+    expected_spliced_len = raw_len + slot_count * (
+        len(new_token) - len(old_token)
+    )
+    if len(spliced) != expected_spliced_len:
+        return None
+    return spliced
+
+
 def _write_all_bytes(fd: int, payload: bytes) -> None:
     view = memoryview(payload)
     total = len(payload)
@@ -614,16 +1204,13 @@ def set_group_version(
 ) -> None:
     group_spec = VERSION_GROUPS[group]
     root_str = os.fspath(root)
-    pending_writes: list[tuple[str, bytes, int | None]] = []
+    stored_ver = sys.intern(version) if len(version) <= 64 else version
+    pending_writes: list[tuple[str, bytes, int | None, dict | None]] = []
 
     for relative, keys in group_spec.items():
         dst_path = os.path.join(root_str, relative)
         if payloads is not None and relative in payloads:
             data = payloads[relative]
-            changed, slot_count, uniform_old = _inspect_and_assign(
-                data, keys, version, mutate=False
-            )
-
             raw: bytes | None = None
             existing_mode: int | None = None
             try:
@@ -631,66 +1218,118 @@ def set_group_version(
             except FileNotFoundError:
                 pass
 
+            unmutated = False
+            if raw is not None and type(data) is dict:
+                snap = _PAYLOAD_SNAPSHOTS.get(id(data))
+                if snap is not None and snap[0] == raw:
+                    try:
+                        unmutated = marshal.dumps(data) == snap[1]
+                    except (ValueError, TypeError, RecursionError):
+                        unmutated = False
+
+            changed, slot_count, uniform_old = _inspect_and_assign(
+                data, keys, stored_ver, mutate=False
+            )
+
+            if not changed and unmutated:
+                uniform_old = None
+                continue
+
             if changed:
-                _inspect_and_assign(data, keys, version, mutate=True)
+                _PAYLOAD_SNAPSHOTS.pop(id(data), None)
+                _inspect_and_assign(data, keys, stored_ver, mutate=True)
 
             out_bytes: bytes | None = None
             if raw is not None and uniform_old is not None:
-                if not changed and json.loads(raw) == data:
-                    continue
-                out_bytes = _try_surgical_splice(
-                    raw,
-                    data,
-                    keys,
-                    uniform_old,
-                    version,
-                    slot_count,
-                    verify_full_loads=True,
-                )
+                if not changed:
+                    parsed_raw = json.loads(raw)
+                    if parsed_raw == data and (
+                        type(parsed_raw) is not dict
+                        or type(data) is not dict
+                        or tuple(parsed_raw) == tuple(data)
+                    ):
+                        uniform_old = None
+                        continue
+                elif unmutated:
+                    out_bytes = _try_snapshot_verified_splice(
+                        raw,
+                        data,
+                        keys,
+                        uniform_old,
+                        stored_ver,
+                        slot_count,
+                        _uniform_verified=True,
+                    )
+                else:
+                    out_bytes = _try_surgical_splice(
+                        raw,
+                        data,
+                        keys,
+                        uniform_old,
+                        stored_ver,
+                        slot_count,
+                        verify_full_loads=True,
+                    )
+            uniform_old = None
             if out_bytes is None:
                 out_bytes = (
                     json.dumps(data, indent=2, ensure_ascii=False) + "\n"
                 ).encode("utf-8")
                 if raw is not None and out_bytes == raw:
                     continue
-            pending_writes.append((dst_path, out_bytes, existing_mode))
+            pending_writes.append(
+                (dst_path, out_bytes, existing_mode, data if type(data) is dict else None)
+            )
         else:
             raw_disk, disk_mode = _read_bytes_and_mode(dst_path)
             data = json.loads(raw_disk)
             if payloads is not None:
                 payloads[relative] = data
             changed, slot_count, uniform_old = _inspect_and_assign(
-                data, keys, version, mutate=True
+                data, keys, stored_ver, mutate=True
             )
             if not changed:
+                uniform_old = None
+                if payloads is not None and type(data) is dict:
+                    _record_payload_snapshot(data, raw_disk)
                 continue
 
             out_bytes = None
             if uniform_old is not None:
-                out_bytes = _try_surgical_splice(
+                out_bytes = _try_snapshot_verified_splice(
                     raw_disk,
                     data,
                     keys,
                     uniform_old,
-                    version,
+                    stored_ver,
                     slot_count,
-                    verify_full_loads=(len(raw_disk) <= 65536),
+                    _uniform_verified=True,
                 )
+            uniform_old = None
             if out_bytes is None:
                 out_bytes = (
                     json.dumps(data, indent=2, ensure_ascii=False) + "\n"
                 ).encode("utf-8")
             if out_bytes == raw_disk:
+                if payloads is not None and type(data) is dict:
+                    _record_payload_snapshot(data, raw_disk)
                 continue
-            pending_writes.append((dst_path, out_bytes, disk_mode))
+            pending_writes.append(
+                (
+                    dst_path,
+                    out_bytes,
+                    disk_mode,
+                    data if (payloads is not None and type(data) is dict) else None,
+                )
+            )
 
     if not pending_writes:
         return
 
     pid = os.getpid()
-    staged: list[tuple[str, str]] = []
+    staged: list[tuple[str, str, bytes, dict | None]] = []
     try:
-        for dst_path, out_bytes, existing_mode in pending_writes:
+        for dst_path, out_bytes, existing_mode, snap_dict in pending_writes:
             parent_dir, base_name = os.path.split(dst_path)
             tmp_path = os.path.join(
                 parent_dir,
@@ -701,7 +1340,7 @@ def set_group_version(
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY,
                 0o666,
             )
-            staged.append((tmp_path, dst_path))
+            staged.append((tmp_path, dst_path, out_bytes, snap_dict))
             try:
                 _write_all_bytes(fd, out_bytes)
             finally:
@@ -710,11 +1349,13 @@ def set_group_version(
                 os.chmod(tmp_path, existing_mode)
 
         while staged:
-            tmp_path, dst_path = staged[0]
+            tmp_path, dst_path, committed_bytes, snap_dict = staged[0]
             os.replace(tmp_path, dst_path)
             staged.pop(0)
+            if snap_dict is not None:
+                _record_payload_snapshot(snap_dict, committed_bytes)
     except BaseException:
-        for tmp_path, _ in staged:
+        for tmp_path, _, _, _ in staged:
             try:
                 os.unlink(tmp_path)
             except OSError:

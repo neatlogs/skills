@@ -59,6 +59,9 @@ _PREAD_LOCK = _thread.allocate_lock()
 
 _IDX_V2_MAGIC = b"\xfftOc\x00\x00\x00\x02"
 _PACK_V2_MAGIC = b"PACK\x00\x00\x00\x02"
+_MIDX_MAGIC = b"MIDX"
+_MIDX_OIDL_LEAF_MAX_ENTRIES = 204
+_SEMVER_TAG_BYTES_RE = re.compile(rb"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 _OBJ_COMMIT = 1
 _OBJ_TREE = 2
 _OBJ_BLOB = 3
@@ -605,6 +608,123 @@ def _bsearch_packed_refs_lower_bound(
     return lo, b"", lo
 
 
+def _parse_strict_packed_records(
+    chunk: bytes,
+    is_eof: bool,
+) -> list[tuple[int, int, bytes, bytes]] | None:
+    """Parse complete `packed-refs` records enforcing strict ref order and 40/64-hex OIDs."""
+    recs = _parse_complete_packed_records(chunk, is_eof)
+    if recs is None:
+        return None
+    prev_ref: bytes | None = None
+    for r_start, r_end, oid_b, ref_b in recs:
+        if prev_ref is not None and ref_b <= prev_ref:
+            return None
+        prev_ref = ref_b
+        if _HEX_40_OR_64_BYTES_RE.fullmatch(oid_b.lower()) is None:
+            return None
+        nl = chunk.find(b"\n", r_start, r_end)
+        if nl >= 0 and nl + 1 < r_end:
+            pos = nl + 1
+            while pos < r_end:
+                if chunk[pos] != 94:  # '^'
+                    return None
+                pnl = chunk.find(b"\n", pos + 1, r_end)
+                pend = r_end if pnl < 0 else pnl
+                peel_b = chunk[pos + 1 : pend].rstrip(b"\r").lower()
+                if _HEX_40_OR_64_BYTES_RE.fullmatch(peel_b) is None:
+                    return None
+                if pnl < 0:
+                    break
+                pos = pnl + 1
+    return recs
+
+
+def _gallop_packed_refs_lower_bound_from_hi(
+    fd: int,
+    st_size: int,
+    lo_limit: int,
+    hi_start: int,
+    target_key: bytes,
+) -> int | None:
+    """Find `lower_bound(target_key)` in `[lo_limit, hi_start)` via exponential backward gallop."""
+    if hi_start <= lo_limit:
+        return hi_start
+    step = 2048
+    cur_hi = hi_start
+    cur_lo = lo_limit
+    while cur_hi - cur_lo > _PACKED_REFS_LEAF_SPAN_BYTES:
+        probe_pos = cur_hi - step
+        if probe_pos <= lo_limit:
+            cur_lo = lo_limit
+            break
+        rec = _pread_packed_record_at(fd, lo_limit, cur_hi, probe_pos)
+        if rec is None:
+            return None
+        rec_start, rec_end, oid_b, ref_b = rec
+        if _HEX_40_OR_64_BYTES_RE.fullmatch(oid_b.lower()) is None:
+            return None
+        if ref_b < target_key:
+            cur_lo = rec_end
+            break
+        cur_hi = rec_start
+        step <<= 2
+    res = _bsearch_packed_refs_lower_bound(fd, st_size, cur_lo, cur_hi, target_key)
+    return None if res is None else res[0]
+
+
+def _read_aligned_packed_back_chunk(
+    fd: int,
+    lo_bound: int,
+    hi_bound: int,
+    chunk_bytes: int = 4096,
+) -> tuple[int, bytes, list[tuple[int, int, bytes, bytes]]] | None:
+    """Read up to `chunk_bytes` ending at record boundary `hi_bound`, aligned to first complete record."""
+    if hi_bound <= lo_bound:
+        return lo_bound, b"", []
+    if hi_bound - lo_bound <= chunk_bytes:
+        raw = _pread_exact(fd, hi_bound - lo_bound, lo_bound)
+        if raw is None:
+            return None
+        recs = _parse_strict_packed_records(raw, True)
+        if recs is None or not recs or recs[-1][1] != len(raw):
+            return None
+        return lo_bound, raw, recs
+
+    probe_start = max(lo_bound, hi_bound - chunk_bytes)
+    raw = _pread_exact(fd, hi_bound - probe_start, probe_start)
+    if raw is None:
+        return None
+    if probe_start > lo_bound:
+        nl = raw.find(b"\n")
+        pos = (nl + 1) if nl >= 0 else len(raw)
+        while pos < len(raw) and raw[pos] == 94:
+            pnl = raw.find(b"\n", pos + 1)
+            if pnl < 0:
+                pos = len(raw)
+                break
+            pos = pnl + 1
+        if pos >= len(raw):
+            rec = _pread_packed_record_at(fd, lo_bound, hi_bound, hi_bound - 1)
+            if rec is None:
+                return None
+            r_lo = rec[0]
+            raw2 = _pread_exact(fd, hi_bound - r_lo, r_lo)
+            if raw2 is None:
+                return None
+            recs2 = _parse_strict_packed_records(raw2, True)
+            if recs2 is None or not recs2 or recs2[-1][1] != len(raw2):
+                return None
+            return r_lo, raw2, recs2
+        raw = raw[pos:]
+        probe_start += pos
+
+    recs = _parse_strict_packed_records(raw, True)
+    if recs is None or not recs or recs[-1][1] != len(raw):
+        return None
+    return probe_start, raw, recs
+
+
 class _PackedRefsReader:
     """Zero-spawn `packed-refs` reader using O(log N) pread on `sorted` files >= 64 KiB."""
 
@@ -727,6 +847,309 @@ class _PackedRefsReader:
         if rec is None:
             return True
         return rec[3].startswith(b"refs/replace/")
+
+    def max_skill_tag_record(self, seen_bytes: set[bytes]) -> bytes | None:
+        """Resolve winning `skills-v<major>.<minor>.<patch>` packed record in O(log N) preads."""
+        if not self._is_sorted_bsearch:
+            return None
+        fd = self._fd
+        st_size = self._st_size
+        lb = _bsearch_packed_refs_lower_bound(
+            fd, st_size, self._data_start, st_size, _SKILL_TAG_PREFIX_KEY
+        )
+        if lb is None:
+            return None
+        skills_lo, leaf_buf, leaf_base = lb
+        if skills_lo >= st_size:
+            return b""
+
+        def _best_in_validated_records(
+            buf: bytes,
+            recs: list[tuple[int, int, bytes, bytes]],
+        ) -> tuple[bool, bytes]:
+            best_parts: tuple[int, int, int] | None = None
+            best_rec = b""
+            for r_start, r_end, _oid_b, ref_b in recs:
+                if not ref_b.startswith(_SKILL_TAG_PREFIX_KEY):
+                    continue
+                ver_b = ref_b[18:]
+                m = _SEMVER_TAG_BYTES_RE.fullmatch(ver_b)
+                if m is None:
+                    continue
+                g1, g2, g3 = m.group(1), m.group(2), m.group(3)
+                if len(g1) > 6 or len(g2) > 6 or len(g3) > 6:
+                    return False, b""
+                tag_b = ref_b[10:]
+                if seen_bytes and tag_b in seen_bytes:
+                    continue
+                parts = (int(g1), int(g2), int(g3))
+                if best_parts is None or parts > best_parts:
+                    best_parts = parts
+                    best_rec = buf[r_start:r_end]
+            return True, best_rec
+
+        if leaf_buf and leaf_base <= skills_lo < leaf_base + len(leaf_buf):
+            sub = leaf_buf[skills_lo - leaf_base :]
+            is_eof = (leaf_base + len(leaf_buf)) == st_size
+            recs = _parse_strict_packed_records(sub, is_eof)
+            if recs is None:
+                return None
+            for idx, (_r_start, _r_end, _oid_b, ref_b) in enumerate(recs):
+                if ref_b >= _SKILL_TAG_UPPER_KEY:
+                    ok_s, best_s = _best_in_validated_records(sub, recs[:idx])
+                    return best_s if ok_s else None
+            if is_eof and recs and recs[-1][1] == len(sub):
+                ok_s, best_s = _best_in_validated_records(sub, recs)
+                return best_s if ok_s else None
+            search_hi_from = skills_lo + (recs[-1][1] if recs else 0)
+        else:
+            search_hi_from = skills_lo
+
+        ub = _bsearch_packed_refs_lower_bound(
+            fd, st_size, search_hi_from, st_size, _SKILL_TAG_UPPER_KEY
+        )
+        if ub is None:
+            return None
+        skills_hi = ub[0]
+        if skills_hi <= skills_lo:
+            return b""
+
+        if skills_hi - skills_lo <= 4096:
+            aligned = _read_aligned_packed_back_chunk(
+                fd, skills_lo, skills_hi, 4096
+            )
+            if aligned is None:
+                return None
+            ok_s, best_s = _best_in_validated_records(aligned[1], aligned[2])
+            return best_s if ok_s else None
+
+        def _collect_distinct_dot_components(
+            pfx: bytes,
+            lo_off: int,
+            hi_off: int,
+        ) -> list[tuple[int, bytes, int, int, bool]] | None:
+            """Collect distinct valid `(width, digits, c_lo, c_hi, needs_dot_lb)` in descending order."""
+            by_width: tuple[list[tuple[bytes, int, int, bool]], ...] = (
+                [],
+                [],
+                [],
+                [],
+                [],
+                [],
+            )
+            cur_hi = hi_off
+            pfx_len = len(pfx)
+            prev_first_ref: bytes | None = None
+            while cur_hi > lo_off:
+                got = _read_aligned_packed_back_chunk(fd, lo_off, cur_hi, 1024)
+                if got is None:
+                    return None
+                chunk_lo, _raw, chunk_recs = got
+                if (
+                    prev_first_ref is not None
+                    and chunk_recs[-1][3] >= prev_first_ref
+                ):
+                    return None
+                prev_first_ref = chunk_recs[0][3]
+
+                seen_local: set[bytes] = set()
+                last_end_for: dict[bytes, int] = {}
+                first_start_for: dict[bytes, int] = {}
+                order: list[bytes] = []
+                for r_start, r_end, _oid_b, ref_b in reversed(chunk_recs):
+                    if not ref_b.startswith(pfx):
+                        continue
+                    tail = ref_b[pfx_len:]
+                    dot = tail.find(b".")
+                    if dot <= 0:
+                        continue
+                    comp = tail[:dot]
+                    if not comp.isdigit():
+                        continue
+                    c_len = len(comp)
+                    if c_len > 1 and comp[0] == 48:
+                        continue
+                    if c_len > 6:
+                        return None
+                    if comp not in seen_local:
+                        seen_local.add(comp)
+                        last_end_for[comp] = chunk_lo + r_end
+                        order.append(comp)
+                    first_start_for[comp] = chunk_lo + r_start
+
+                boundary_comp: bytes | None = None
+                first_ref = chunk_recs[0][3]
+                if chunk_lo > lo_off and first_ref.startswith(pfx):
+                    ftail = first_ref[pfx_len:]
+                    fdot = ftail.find(b".")
+                    if fdot > 0:
+                        fcomp = ftail[:fdot]
+                        if fcomp.isdigit():
+                            if len(fcomp) > 6:
+                                return None
+                            boundary_comp = fcomp
+
+                jumped = False
+                for comp in order:
+                    w_idx = len(comp) - 1
+                    if comp == boundary_comp and chunk_lo > lo_off:
+                        next_hi = _gallop_packed_refs_lower_bound_from_hi(
+                            fd, st_size, lo_off, chunk_lo, pfx + comp
+                        )
+                        if next_hi is None or next_hi > chunk_lo:
+                            return None
+                        by_width[w_idx].append(
+                            (comp, next_hi, last_end_for[comp], True)
+                        )
+                        cur_hi = next_hi
+                        prev_first_ref = None
+                        jumped = True
+                        break
+                    by_width[w_idx].append(
+                        (comp, first_start_for[comp], last_end_for[comp], False)
+                    )
+
+                if not jumped:
+                    if (
+                        boundary_comp is not None
+                        and len(boundary_comp) > 1
+                        and boundary_comp[0] == 48
+                        and chunk_lo > lo_off
+                    ):
+                        next_hi = _gallop_packed_refs_lower_bound_from_hi(
+                            fd, st_size, lo_off, chunk_lo, pfx + boundary_comp
+                        )
+                        if next_hi is None or next_hi > chunk_lo:
+                            return None
+                        cur_hi = next_hi
+                        prev_first_ref = None
+                    else:
+                        cur_hi = chunk_lo
+
+            out: list[tuple[int, bytes, int, int, bool]] = []
+            for w in range(6, 0, -1):
+                bucket = by_width[w - 1]
+                if bucket:
+                    bucket.sort(key=lambda item: item[0], reverse=True)
+                    for comp, c_lo, c_hi, need_lb in bucket:
+                        out.append((w, comp, c_lo, c_hi, need_lb))
+            return out
+
+        def _max_patch_in_span(
+            patch_pfx: bytes,
+            p_lo: int,
+            p_hi: int,
+        ) -> tuple[bool, bytes]:
+            if p_hi <= p_lo:
+                return True, b""
+            if p_hi - p_lo <= 4096:
+                got = _read_aligned_packed_back_chunk(fd, p_lo, p_hi, 4096)
+                if got is None:
+                    return False, b""
+                return _best_in_validated_records(got[1], got[2])
+
+            pfx_len = len(patch_pfx)
+            for w in range(6, 0, -1):
+                lo_num_b = b"0" if w == 1 else str(10 ** (w - 1)).encode("ascii")
+                hi_num_b = str((10**w) - 1).encode("ascii") + b"\xff"
+                lb_w = _bsearch_packed_refs_lower_bound(
+                    fd, st_size, p_lo, p_hi, patch_pfx + lo_num_b
+                )
+                if lb_w is None:
+                    return False, b""
+                s_lo = lb_w[0]
+                if s_lo >= p_hi:
+                    continue
+                ub_w = _bsearch_packed_refs_lower_bound(
+                    fd, st_size, s_lo, p_hi, patch_pfx + hi_num_b
+                )
+                if ub_w is None:
+                    return False, b""
+                s_hi = ub_w[0]
+                if s_hi <= s_lo:
+                    continue
+
+                cur_hi = s_hi
+                prev_first_ref: bytes | None = None
+                while cur_hi > s_lo:
+                    got = _read_aligned_packed_back_chunk(
+                        fd, s_lo, cur_hi, 4096
+                    )
+                    if got is None:
+                        return False, b""
+                    chunk_lo, raw, chunk_recs = got
+                    if (
+                        prev_first_ref is not None
+                        and chunk_recs[-1][3] >= prev_first_ref
+                    ):
+                        return False, b""
+                    prev_first_ref = chunk_recs[0][3]
+                    for r_start, r_end, _oid_b, ref_b in reversed(chunk_recs):
+                        if not ref_b.startswith(patch_pfx):
+                            continue
+                        tail = ref_b[pfx_len:]
+                        if not tail.isdigit():
+                            continue
+                        t_len = len(tail)
+                        if t_len > 1 and tail[0] == 48:
+                            continue
+                        if t_len > 6:
+                            return False, b""
+                        if t_len != w:
+                            continue
+                        tag_b = ref_b[10:]
+                        if seen_bytes and tag_b in seen_bytes:
+                            continue
+                        return True, raw[r_start:r_end]
+                    cur_hi = chunk_lo
+            return True, b""
+
+        majors = _collect_distinct_dot_components(
+            _SKILL_TAG_PREFIX_KEY, skills_lo, skills_hi
+        )
+        if majors is None:
+            return None
+
+        for _w_maj, maj_b, m_lo, m_hi, m_need_lb in majors:
+            maj_pfx = _SKILL_TAG_PREFIX_KEY + maj_b + b"."
+            if m_need_lb:
+                lb_m = _bsearch_packed_refs_lower_bound(
+                    fd, st_size, m_lo, m_hi, maj_pfx
+                )
+                if lb_m is None:
+                    return None
+                m_lo = lb_m[0]
+            if m_hi <= m_lo:
+                continue
+            if m_hi - m_lo <= 4096:
+                got_m = _read_aligned_packed_back_chunk(fd, m_lo, m_hi, 4096)
+                if got_m is None:
+                    return None
+                ok_m, best_m = _best_in_validated_records(got_m[1], got_m[2])
+                if not ok_m:
+                    return None
+                if best_m:
+                    return best_m
+                continue
+
+            minors = _collect_distinct_dot_components(maj_pfx, m_lo, m_hi)
+            if minors is None:
+                return None
+            for _w_min, min_b, n_lo, n_hi, n_need_lb in minors:
+                min_pfx = maj_pfx + min_b + b"."
+                if n_need_lb:
+                    lb_n = _bsearch_packed_refs_lower_bound(
+                        fd, st_size, n_lo, n_hi, min_pfx
+                    )
+                    if lb_n is None:
+                        return None
+                    n_lo = lb_n[0]
+                ok_p, best_p = _max_patch_in_span(min_pfx, n_lo, n_hi)
+                if not ok_p:
+                    return None
+                if best_p:
+                    return best_p
+        return b""
 
     def skill_tags_buffer(self) -> bytes:
         """Return either the exact `skills-v*` byte slice (`sorted` >= 64 KiB) or full buffer."""
@@ -1513,14 +1936,21 @@ class _OpenPackV2:
         idx_buf = self.idx_buf
 
         if idx_buf is not None:
-            start_b = 1032 + lo * 20
-            end_b = 1032 + hi * 20
-            pos = idx_buf.find(raw_oid, start_b, end_b)
-            while pos >= 0 and (pos - 1032) % 20 != 0:
-                pos = idx_buf.find(raw_oid, pos + 1, end_b)
-            if pos < 0:
+            left, right = lo, hi - 1
+            found_idx = -1
+            while left <= right:
+                mid = (left + right) >> 1
+                pos = 1032 + mid * 20
+                cand = idx_buf[pos : pos + 20]
+                if cand == raw_oid:
+                    found_idx = mid
+                    break
+                if cand < raw_oid:
+                    left = mid + 1
+                else:
+                    right = mid - 1
+            if found_idx < 0:
                 return True, -1
-            found_idx = (pos - 1032) // 20
             off32_pos = 1032 + total * 24 + found_idx * 4
             pack_off = struct.unpack_from(">I", idx_buf, off32_pos)[0]
             if pack_off & 0x80000000:
@@ -1589,13 +2019,340 @@ class _OpenPackV2:
         return True, pack_off
 
 
+class _MultiPackIndexV1:
+    """Zero-slurp `pread` Git `multi-pack-index` (`MIDX` v1, SHA-1) reader."""
+
+    __slots__ = (
+        "fd",
+        "num_packs",
+        "pack_stems",
+        "fanout",
+        "total",
+        "oidl_start",
+        "ooff_start",
+        "has_loff",
+        "loff_start",
+        "loff_end",
+    )
+
+    def __init__(
+        self,
+        fd: int,
+        num_packs: int,
+        pack_stems: tuple[str, ...],
+        fanout: tuple[int, ...],
+        total: int,
+        oidl_start: int,
+        ooff_start: int,
+        has_loff: bool,
+        loff_start: int,
+        loff_end: int,
+    ) -> None:
+        self.fd = fd
+        self.num_packs = num_packs
+        self.pack_stems = pack_stems
+        self.fanout = fanout
+        self.total = total
+        self.oidl_start = oidl_start
+        self.ooff_start = ooff_start
+        self.has_loff = has_loff
+        self.loff_start = loff_start
+        self.loff_end = loff_end
+
+    def close(self) -> None:
+        fd = self.fd
+        if fd >= 0:
+            self.fd = -1
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def find_oid(self, raw_oid: bytes) -> tuple[bool, int, int]:
+        """Return `(ok, pack_slot, pack_off)` where `pack_slot == -1` if absent, `ok == False` if corrupt."""
+        fd = self.fd
+        if fd < 0:
+            return False, -1, -1
+        first = raw_oid[0]
+        lo = 0 if first == 0 else self.fanout[first - 1]
+        hi = self.fanout[first]
+        if lo >= hi:
+            return True, -1, -1
+
+        oidl_start = self.oidl_start
+        found_idx = -1
+        while (hi - lo) > _MIDX_OIDL_LEAF_MAX_ENTRIES:
+            mid = (lo + hi) >> 1
+            cand = _pread_exact(fd, 20, oidl_start + mid * 20)
+            if cand is None or len(cand) != 20 or cand[0] != first:
+                return False, -1, -1
+            if cand == raw_oid:
+                found_idx = mid
+                break
+            if cand < raw_oid:
+                lo = mid + 1
+            else:
+                hi = mid
+
+        if found_idx < 0 and lo < hi:
+            count = hi - lo
+            span = count * 20
+            leaf = _pread_exact(fd, span, oidl_start + lo * 20)
+            if leaf is None or len(leaf) != span:
+                return False, -1, -1
+            if (
+                leaf[0] != first
+                or leaf[(count - 1) * 20] != first
+                or (
+                    count >= 2
+                    and leaf[:20] >= leaf[(count - 1) * 20 : count * 20]
+                )
+            ):
+                return False, -1, -1
+            left, right = 0, count - 1
+            while left <= right:
+                mid = (left + right) >> 1
+                off = mid * 20
+                cand = leaf[off : off + 20]
+                if cand[0] != first:
+                    return False, -1, -1
+                if cand == raw_oid:
+                    found_idx = lo + mid
+                    break
+                if cand < raw_oid:
+                    left = mid + 1
+                else:
+                    right = mid - 1
+
+        if found_idx < 0:
+            return True, -1, -1
+
+        ooff_raw = _pread_exact(fd, 8, self.ooff_start + found_idx * 8)
+        if ooff_raw is None or len(ooff_raw) != 8:
+            return False, -1, -1
+        pack_int_id, off32 = _UNPACK_2I(ooff_raw, 0)
+        if pack_int_id >= self.num_packs:
+            return False, -1, -1
+
+        if off32 & 0x80000000:
+            if not self.has_loff:
+                return False, -1, -1
+            large_idx = off32 & 0x7FFFFFFF
+            loff_pos = self.loff_start + large_idx * 8
+            if loff_pos + 8 > self.loff_end:
+                return False, -1, -1
+            loff_raw = _pread_exact(fd, 8, loff_pos)
+            if loff_raw is None or len(loff_raw) != 8:
+                return False, -1, -1
+            pack_off = struct.unpack(">Q", loff_raw)[0]
+        else:
+            pack_off = off32
+
+        if pack_off < 12:
+            return False, -1, -1
+        return True, pack_int_id, pack_off
+
+
+def _load_midx_v1(
+    midx_path: str,
+    pack_map: dict[str, str],
+) -> _MultiPackIndexV1 | None:
+    """Open & header/chunk-validate `objects/pack/multi-pack-index` via small `pread`s."""
+    fd = -1
+    try:
+        fd = os.open(midx_path, os.O_RDONLY | _O_BINARY)
+        st = os.fstat(fd)
+        st_size = st.st_size
+        if not stat.S_ISREG(st.st_mode) or st_size < 92:
+            os.close(fd)
+            return None
+
+        init_len = min(256, st_size)
+        hdr = _pread_exact(fd, init_len, 0)
+        if hdr is None or len(hdr) < 72 or hdr[:4] != _MIDX_MAGIC:
+            os.close(fd)
+            return None
+
+        version = hdr[4]
+        hash_version = hdr[5]
+        num_chunks = hdr[6]
+        num_base_midx = hdr[7]
+        num_packs = _UNPACK_1I(hdr, 8)[0]
+        if (
+            version != 1
+            or hash_version != 1
+            or num_chunks < 4
+            or num_chunks > 64
+            or num_base_midx != 0
+            or num_packs > 1_000_000
+        ):
+            os.close(fd)
+            return None
+
+        trailer_off = st_size - 20
+        table_end = 12 + (num_chunks + 1) * 12
+        if table_end > trailer_off:
+            os.close(fd)
+            return None
+
+        if table_end > len(hdr):
+            hdr_full = _pread_exact(fd, table_end, 0)
+            if hdr_full is None or len(hdr_full) != table_end:
+                os.close(fd)
+                return None
+            hdr = hdr_full
+
+        table_entries: list[tuple[bytes, int]] = []
+        for idx in range(num_chunks + 1):
+            pos = 12 + idx * 12
+            cid = hdr[pos : pos + 4]
+            coff = struct.unpack_from(">Q", hdr, pos + 4)[0]
+            table_entries.append((cid, coff))
+
+        if table_entries[0][1] != table_end:
+            os.close(fd)
+            return None
+        term_id, term_off = table_entries[num_chunks]
+        if term_id != b"\x00\x00\x00\x00" or term_off != trailer_off:
+            os.close(fd)
+            return None
+
+        chunks: dict[bytes, tuple[int, int]] = {}
+        for idx in range(num_chunks):
+            cid, c_start = table_entries[idx]
+            _, c_end = table_entries[idx + 1]
+            if cid == b"\x00\x00\x00\x00" or c_end < c_start or cid in chunks:
+                os.close(fd)
+                return None
+            chunks[cid] = (c_start, c_end)
+
+        if (
+            b"PNAM" not in chunks
+            or b"OIDF" not in chunks
+            or b"OIDL" not in chunks
+            or b"OOFF" not in chunks
+        ):
+            os.close(fd)
+            return None
+
+        pnam_start, pnam_end = chunks[b"PNAM"]
+        pnam_len = pnam_end - pnam_start
+        if pnam_len > 16_777_216 or (num_packs > 0 and pnam_len == 0):
+            os.close(fd)
+            return None
+
+        oidf_start, oidf_end = chunks[b"OIDF"]
+        if oidf_end - oidf_start != 1024:
+            os.close(fd)
+            return None
+        oidf_raw = _pread_exact(fd, 1024, oidf_start)
+        if oidf_raw is None or len(oidf_raw) != 1024:
+            os.close(fd)
+            return None
+        fanout = struct.unpack_from(">256I", oidf_raw, 0)
+        prev = 0
+        for count_val in fanout:
+            if count_val < prev:
+                os.close(fd)
+                return None
+            prev = count_val
+        total = fanout[255]
+
+        oidl_start, oidl_end = chunks[b"OIDL"]
+        ooff_start, ooff_end = chunks[b"OOFF"]
+        if (oidl_end - oidl_start) != total * 20 or (
+            ooff_end - ooff_start
+        ) != total * 8:
+            os.close(fd)
+            return None
+
+        has_loff = b"LOFF" in chunks
+        loff_start = 0
+        loff_end = 0
+        if has_loff:
+            loff_start, loff_end = chunks[b"LOFF"]
+            if ((loff_end - loff_start) & 7) != 0:
+                os.close(fd)
+                return None
+
+        pack_stems: list[str] = []
+        if num_packs > 0:
+            pnam_raw = _pread_exact(fd, pnam_len, pnam_start)
+            if pnam_raw is None or len(pnam_raw) != pnam_len:
+                os.close(fd)
+                return None
+            pos = 0
+            prev_raw_name: bytes | None = None
+            for _ in range(num_packs):
+                nul = pnam_raw.find(b"\x00", pos)
+                if nul <= pos:
+                    os.close(fd)
+                    return None
+                raw_name = pnam_raw[pos:nul]
+                if prev_raw_name is not None and raw_name <= prev_raw_name:
+                    os.close(fd)
+                    return None
+                prev_raw_name = raw_name
+                pos = nul + 1
+                try:
+                    name_str = raw_name.decode("utf-8")
+                except UnicodeDecodeError:
+                    os.close(fd)
+                    return None
+                if (
+                    not name_str.endswith(".idx")
+                    or len(name_str) <= 4
+                    or "/" in name_str
+                    or "\\" in name_str
+                    or ".." in name_str
+                ):
+                    os.close(fd)
+                    return None
+                stem = name_str[:-4]
+                if stem not in pack_map:
+                    os.close(fd)
+                    return None
+                pack_stems.append(stem)
+
+            tail_pad = pnam_raw[pos:]
+            if len(tail_pad) >= 4 or any(b != 0 for b in tail_pad):
+                os.close(fd)
+                return None
+        elif pnam_len != 0:
+            os.close(fd)
+            return None
+
+        return _MultiPackIndexV1(
+            fd=fd,
+            num_packs=num_packs,
+            pack_stems=tuple(pack_stems),
+            fanout=fanout,
+            total=total,
+            oidl_start=oidl_start,
+            ooff_start=ooff_start,
+            has_loff=has_loff,
+            loff_start=loff_start,
+            loff_end=loff_end,
+        )
+    except OSError:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return None
+
+
 class _FastPackStore:
-    """Lazy MRU zero-spawn Git `.idx` v2 + `.pack` v2 object, delta, and streaming commit reader."""
+    """Lazy MRU zero-spawn Git `MIDX` v1 / `.idx` v2 + `.pack` v2 object, delta, and streaming commit reader."""
 
     __slots__ = (
         "_common_dir",
         "_packs",
+        "_midx",
+        "_extra_pack_start",
         "_mru_slot",
+        "_mru_slot2",
         "_valid",
         "_initialized",
         "_obj_cache",
@@ -1606,7 +2363,10 @@ class _FastPackStore:
     def __init__(self, common_dir: str) -> None:
         self._common_dir = common_dir
         self._packs: list[_OpenPackV2] = []
+        self._midx: _MultiPackIndexV1 | None = None
+        self._extra_pack_start = 0
         self._mru_slot = 0
+        self._mru_slot2 = -1
         self._valid = True
         self._initialized = False
         self._obj_cache: dict[tuple[int, int], tuple[int, bytes]] = {}
@@ -1620,13 +2380,18 @@ class _FastPackStore:
         self.close()
 
     def close(self) -> None:
+        if self._midx is not None:
+            self._midx.close()
+            self._midx = None
         for pack in self._packs:
             pack.close()
         self._packs.clear()
         self._obj_cache.clear()
         self._obj_cache_old.clear()
         self._obj_cache_bytes = 0
+        self._extra_pack_start = 0
         self._mru_slot = 0
+        self._mru_slot2 = -1
 
     def _cache_get(self, loc: tuple[int, int]) -> tuple[int, bytes] | None:
         hit = self._obj_cache.get(loc)
@@ -1659,39 +2424,129 @@ class _FastPackStore:
             return self._valid
         self._initialized = True
         pack_dir = os.path.join(self._common_dir, "objects", "pack")
-        idx_entries: list[tuple[int, str, str, int]] = []
-        pack_stems: dict[str, tuple[str, int]] = {}
+        midx_path = ""
+        idx_map: dict[str, str] = {}
+        pack_map: dict[str, str] = {}
         try:
             with os.scandir(pack_dir) as entries:
                 for entry in entries:
                     name = entry.name
-                    if name.endswith(".idx") and len(name) > 4:
-                        st = entry.stat()
-                        if not stat.S_ISREG(st.st_mode):
+                    if name == "multi-pack-index":
+                        if not entry.is_file():
                             self._valid = False
                             return False
-                        idx_entries.append(
-                            (st.st_mtime_ns, name[:-4], entry.path, st.st_size)
-                        )
+                        midx_path = entry.path
+                    elif name.endswith(".idx") and len(name) > 4:
+                        if not entry.is_file():
+                            self._valid = False
+                            return False
+                        idx_map[name[:-4]] = entry.path
                     elif name.endswith(".pack") and len(name) > 5:
-                        st = entry.stat()
-                        if stat.S_ISREG(st.st_mode):
-                            pack_stems[name[:-5]] = (entry.path, st.st_size)
+                        if entry.is_file():
+                            pack_map[name[:-5]] = entry.path
         except FileNotFoundError:
             return True
         except OSError:
             self._valid = False
             return False
 
-        for _mtime_ns, stem, _idx_path, idx_size in idx_entries:
-            pack_info = pack_stems.get(stem)
-            if pack_info is None or idx_size < 1072 or pack_info[1] < 32:
+        # Zero-stat orphan-.idx guard BEFORE opening multi-pack-index or any .idx/.pack!
+        for stem in idx_map:
+            if stem not in pack_map:
                 self._valid = False
                 return False
 
+        if midx_path:
+            midx = _load_midx_v1(midx_path, pack_map)
+            if midx is None:
+                self._valid = False
+                return False
+            self._midx = midx
+            midx_stem_set = set(midx.pack_stems)
+            for stem in midx.pack_stems:
+                self._packs.append(
+                    _OpenPackV2(
+                        idx_path=idx_map.get(stem, ""),
+                        pack_path=pack_map[stem],
+                        idx_size=0,
+                        pack_size=0,
+                    )
+                )
+            self._extra_pack_start = len(self._packs)
+            extra_stems = [s for s in idx_map if s not in midx_stem_set]
+            if extra_stems:
+                extra_entries: list[tuple[int, str, str, int, str, int]] = []
+                try:
+                    for stem in extra_stems:
+                        i_path = idx_map[stem]
+                        p_path = pack_map[stem]
+                        ist = os.stat(i_path)
+                        pst = os.stat(p_path)
+                        if (
+                            not stat.S_ISREG(ist.st_mode)
+                            or not stat.S_ISREG(pst.st_mode)
+                            or ist.st_size < 1072
+                            or pst.st_size < 32
+                        ):
+                            self._invalidate()
+                            return False
+                        extra_entries.append(
+                            (
+                                ist.st_mtime_ns,
+                                stem,
+                                i_path,
+                                ist.st_size,
+                                p_path,
+                                pst.st_size,
+                            )
+                        )
+                except OSError:
+                    self._invalidate()
+                    return False
+                extra_entries.sort(key=lambda item: (-item[0], item[1]))
+                for _mt, _st, i_path, i_sz, p_path, p_sz in extra_entries:
+                    self._packs.append(
+                        _OpenPackV2(
+                            idx_path=i_path,
+                            pack_path=p_path,
+                            idx_size=i_sz,
+                            pack_size=p_sz,
+                        )
+                    )
+            self._mru_slot = self._extra_pack_start
+            self._mru_slot2 = -1
+            return True
+
+        idx_entries: list[tuple[int, str, str, int, str, int]] = []
+        try:
+            for stem, i_path in idx_map.items():
+                p_path = pack_map[stem]
+                ist = os.stat(i_path)
+                pst = os.stat(p_path)
+                if (
+                    not stat.S_ISREG(ist.st_mode)
+                    or not stat.S_ISREG(pst.st_mode)
+                    or ist.st_size < 1072
+                    or pst.st_size < 32
+                ):
+                    self._valid = False
+                    return False
+                idx_entries.append(
+                    (
+                        ist.st_mtime_ns,
+                        stem,
+                        i_path,
+                        ist.st_size,
+                        p_path,
+                        pst.st_size,
+                    )
+                )
+        except OSError:
+            self._valid = False
+            return False
+
         idx_entries.sort(key=lambda item: (-item[0], item[1]))
-        for _mtime_ns, stem, idx_path, idx_size in idx_entries:
-            pack_path, pack_size = pack_stems[stem]
+        for _mtime_ns, _stem, idx_path, idx_size, pack_path, pack_size in idx_entries:
             self._packs.append(
                 _OpenPackV2(
                     idx_path=idx_path,
@@ -1724,28 +2579,63 @@ class _FastPackStore:
             return False, -1, -1
         packs = self._packs
         n_packs = len(packs)
-        if n_packs == 0:
+        if n_packs == 0 and self._midx is None:
             return True, -1, -1
 
-        mru = self._mru_slot
-        if 0 <= mru < n_packs:
-            ok, pack_off = packs[mru].find_offset(raw_oid)
-            if not ok:
+        midx = self._midx
+        scan_start = 0
+        if midx is not None:
+            ok_m, midx_slot, midx_off = midx.find_oid(raw_oid)
+            if not ok_m:
                 self._invalidate()
                 return False, -1, -1
-            if pack_off >= 12:
-                return True, mru, pack_off
-        else:
-            mru = -1
+            if midx_slot >= 0:
+                pack = packs[midx_slot]
+                if not pack.pack_opened and not pack.ensure_pack_open(midx_off):
+                    self._invalidate()
+                    return False, -1, -1
+                if midx_off < 12 or midx_off >= pack.pack_size - 20:
+                    self._invalidate()
+                    return False, -1, -1
+                return True, midx_slot, midx_off
+            scan_start = self._extra_pack_start
+            if scan_start >= n_packs:
+                return True, -1, -1
 
-        for slot, pack in enumerate(packs):
-            if slot == mru:
-                continue
-            ok, pack_off = pack.find_offset(raw_oid)
+        mru0 = self._mru_slot
+        if scan_start <= mru0 < n_packs:
+            ok, pack_off = packs[mru0].find_offset(raw_oid)
             if not ok:
                 self._invalidate()
                 return False, -1, -1
             if pack_off >= 12:
+                return True, mru0, pack_off
+        else:
+            mru0 = -1
+
+        mru1 = self._mru_slot2
+        if scan_start <= mru1 < n_packs and mru1 != mru0:
+            ok, pack_off = packs[mru1].find_offset(raw_oid)
+            if not ok:
+                self._invalidate()
+                return False, -1, -1
+            if pack_off >= 12:
+                self._mru_slot = mru1
+                self._mru_slot2 = mru0
+                return True, mru1, pack_off
+        else:
+            mru1 = -1
+
+        for slot in range(scan_start, n_packs):
+            if slot == mru0 or slot == mru1:
+                continue
+            ok, pack_off = packs[slot].find_offset(raw_oid)
+            if not ok:
+                self._invalidate()
+                return False, -1, -1
+            if pack_off >= 12:
+                if mru0 >= 0:
+                    self._mru_slot2 = mru0
                 self._mru_slot = slot
                 return True, slot, pack_off
         return True, -1, -1
@@ -3547,11 +4437,13 @@ def _resolve_release_tag_state(
                         name = entry.name
                         if name.startswith("skills-v"):
                             value = name[8:]
-                            if version_fullmatch(value) and _is_entry_file(entry):
-                                seen_bytes.add(name.encode("ascii"))
+                            if version_fullmatch(value):
                                 a, b, c = value.split(".")
                                 parts = (int(a), int(b), int(c))
-                                if best_parts is None or parts > best_parts:
+                                if (
+                                    best_parts is None or parts > best_parts
+                                ) and _is_entry_file(entry):
+                                    seen_bytes.add(name.encode("ascii"))
                                     best_parts = parts
                                     best_tag = name
                                     best_is_packed = False
@@ -3573,7 +4465,15 @@ def _resolve_release_tag_state(
                     with _PackedRefsReader(common_dir) as packed_reader:
                         if packed_reader.has_replace_refs():
                             raise OSError("packed refs/replace active")
-                        packed_tags_buf = packed_reader.skill_tags_buffer()
+                        max_packed_rec = packed_reader.max_skill_tag_record(
+                            seen_bytes
+                        )
+                        if max_packed_rec is not None:
+                            packed_tags_buf = max_packed_rec
+                        elif packed_reader._is_sorted_bsearch:
+                            packed_tags_buf = packed_reader._fallback_full_buffer()
+                        else:
+                            packed_tags_buf = packed_reader.skill_tags_buffer()
                         bounds = (
                             _packed_skill_tags_scan_window(packed_tags_buf)
                             if packed_tags_buf

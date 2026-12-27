@@ -4405,9 +4405,936 @@ def test_wave8_qr2_f5_pre_mutated_payloads_write_and_tree_oid_fake_mode_boundary
         ) == weekly._parse_tree_body_subset(hostile_tree, wanted)
 
 
+def test_wave9_packed_refs_digit_width_bsearch_shadowing_and_corrupt_fallbacks(
+    _seed_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shas = _SEED_FIXTURE_SHAS[_seed_repo]
+    repo = _clone_seed(_seed_repo, tmp_path, name="w9_packed_refs")
+    git_dir = repo / ".git"
+    tags_dir = git_dir / "refs" / "tags"
+
+    for loose_ref in (
+        *(git_dir / "refs" / "heads").iterdir(),
+        *tags_dir.iterdir(),
+    ):
+        if loose_ref.is_file():
+            loose_ref.unlink()
+
+    # Build >= 64 KiB sorted `packed-refs` spanning digit widths 1..6 across major, minor, and patch,
+    # where ASCII order interleaves shorter widths (`skills-v9.*` > `skills-v100000.*`, `skills-v1.2.999` > `skills-v1.2.10000`).
+    records: list[tuple[str, str]] = [
+        ("refs/heads/main", f"{shas['c_1_2_10']} refs/heads/main\n"),
+        ("refs/tags/skills-v999999-rc1", f"{shas['c_main']} refs/tags/skills-v999999-rc1\n"),
+        ("refs/tags/skills-v9-rc1", f"{shas['c_main']} refs/tags/skills-v9-rc1\n"),
+        ("refs/tags/skills-v01.0.0", f"{shas['c_main']} refs/tags/skills-v01.0.0\n"),
+        ("refs/tags/skills-v1.02.0", f"{shas['c_main']} refs/tags/skills-v1.02.0\n"),
+        ("refs/tags/skills-v1.2.03", f"{shas['c_main']} refs/tags/skills-v1.2.03\n"),
+        (
+            "refs/tags/skills-v10.200.10000",
+            f"{shas['t_1_2_10']} refs/tags/skills-v10.200.10000\n^{shas['c_1_2_10']}\n",
+        ),
+        (
+            "refs/tags/skills-v10.200.9999",
+            f"{shas['t_1_2_3']} refs/tags/skills-v10.200.9999\n^{shas['c_main']}\n",
+        ),
+    ]
+    # Populate >4,000 `skills-v*` tags across majors 0..9 (`w=1` > `"10."` in ASCII!) and patches 0..180 (`> 4 KiB` patch span).
+    for idx in range(4200):
+        maj = idx % 10
+        min_v = (idx // 10) % 14
+        pat = idx // 140
+        t_ref = f"refs/tags/skills-v{maj}.{min_v}.{pat}"
+        records.append((t_ref, f"{shas['t_1_2_3']} {t_ref}\n^{shas['c_main']}\n"))
+    for pat in range(180):
+        t_ref = f"refs/tags/skills-v10.200.{pat}"
+        records.append((t_ref, f"{shas['t_1_2_3']} {t_ref}\n^{shas['c_main']}\n"))
+    for pat in range(90, 99):
+        t_ref = f"refs/tags/skills-v10.99.{pat}"
+        records.append((t_ref, f"{shas['t_1_2_3']} {t_ref}\n^{shas['c_main']}\n"))
+
+    records.sort(key=lambda kv: kv[0].encode("ascii"))
+    pr_path = git_dir / "packed-refs"
+    clean_payload = (
+        b"# pack-refs with: peeled fully-peeled sorted \n"
+        + "".join(line for _, line in records).encode("ascii")
+    )
+    assert len(clean_payload) > 400_000
+    pr_path.write_bytes(clean_payload)
+
+    _write_version_group_files(repo, version="10.200.10000")
+    (repo / "scripts" / "tool.py").write_text("VALUE = 2\n", encoding="utf-8")
+
+    monkeypatch.setattr(weekly, "ROOT", repo)
+    monkeypatch.setattr(weekly, "PLUGIN", repo / ".claude-plugin" / "plugin.json")
+    git_calls: list[tuple[str, ...]] = []
+    real_git = weekly.git
+    monkeypatch.setattr(
+        weekly,
+        "git",
+        lambda *a, **kw: (git_calls.append(a), real_git(*a, **kw))[1],
+    )
+
+    # 1. Direct `max_skill_tag_record` finds `10.200.10000` despite thousands of ASCII-higher `skills-v9.*` and `10.200.9999` tags!
+    with weekly._PackedRefsReader(os.fspath(git_dir)) as reader:
+        assert reader.has_replace_refs() is False
+        rec, bsearch_ms = _best_of_ms(
+            lambda: reader.max_skill_tag_record(set()),
+            repeats=5,
+        )
+        assert bsearch_ms < 2500.0
+        assert rec == (
+            f"{shas['t_1_2_10']} refs/tags/skills-v10.200.10000\n^{shas['c_1_2_10']}\n".encode(
+                "ascii"
+            )
+        )
+        # Loose-shadowing `skills-v10.200.10000` in `seen_bytes` steps back cleanly to `10.200.9999`!
+        rec_shadow = reader.max_skill_tag_record({b"skills-v10.200.10000"})
+        assert rec_shadow == (
+            f"{shas['t_1_2_3']} refs/tags/skills-v10.200.9999\n^{shas['c_main']}\n".encode(
+                "ascii"
+            )
+        )
+
+    plan_res, plan_ms = _best_of_ms(lambda: weekly.plan(False), repeats=3)
+    assert plan_ms < 2500.0
+    assert git_calls == []
+    assert plan_res == {
+        "action": "skip",
+        "version": "10.200.10000",
+        "baseline": "skills-v10.200.10000",
+    }
+
+    # 2. Loose `.git/refs/tags/` directory entry named like a higher semver tag (`skills-v999.0.0/`)
+    # is rejected by `_is_entry_file(entry)`, while a real loose tag `skills-v100000.0.0` wins over packed!
+    bogus_dir = tags_dir / "skills-v999.0.0"
+    bogus_dir.mkdir(parents=True)
+    assert weekly.latest_tag() == ("10.200.10000", "skills-v10.200.10000")
+    bogus_dir.rmdir()
+
+    loose_hi = tags_dir / "skills-v100000.0.0"
+    loose_hi.write_text(f"{shas['c_1_2_10']}\n", encoding="utf-8")
+    _write_version_group_files(repo, version="100000.0.0")
+    assert weekly.plan(False) == {
+        "action": "skip",
+        "version": "100000.0.0",
+        "baseline": "skills-v100000.0.0",
+    }
+    assert git_calls == []
+    loose_hi.unlink()
+    _write_version_group_files(repo, version="10.200.10000")
+
+    # 3. Fail-closed (`return None` -> fallback to `_fallback_full_buffer()`) on unsorted line,
+    # invalid 40-char hex OID, or >6-digit semver component in a `sorted`-header `packed-refs`:
+    # 3a. Unsorted line injected near the tail of `skills-v*`:
+    unsorted_tail = (
+        clean_payload
+        + f"{shas['t_1_2_3']} refs/tags/skills-v0.0.0\n".encode("ascii")
+    )
+    pr_path.write_bytes(unsorted_tail)
+    with weekly._PackedRefsReader(os.fspath(git_dir)) as bad_r1:
+        assert bad_r1.max_skill_tag_record(set()) is None
+    assert weekly.latest_tag() == ("10.200.10000", "skills-v10.200.10000")
+
+    # 3b. Invalid 40-char non-hex OID (`zzzz...`):
+    bad_oid_payload = clean_payload.replace(
+        f"{shas['t_1_2_10']} refs/tags/skills-v10.200.10000".encode("ascii"),
+        (b"z" * 40) + b" refs/tags/skills-v10.200.10000",
+    )
+    pr_path.write_bytes(bad_oid_payload)
+    with weekly._PackedRefsReader(os.fspath(git_dir)) as bad_r2:
+        assert bad_r2.max_skill_tag_record(set()) is None
+    _write_version_group_files(repo, version="10.200.9999")
+    assert weekly.latest_tag() == ("10.200.9999", "skills-v10.200.9999")
+
+    # 3c. >6-digit semver component (`skills-v1000000.0.0`) fails closed (`None`) and resolves via full buffer:
+    seven_digit_records = [
+        *records,
+        (
+            "refs/tags/skills-v1000000.0.0",
+            f"{shas['t_1_2_10']} refs/tags/skills-v1000000.0.0\n^{shas['c_1_2_10']}\n",
+        ),
+    ]
+    seven_digit_records.sort(key=lambda kv: kv[0].encode("ascii"))
+    pr_path.write_bytes(
+        b"# pack-refs with: peeled fully-peeled sorted \n"
+        + "".join(line for _, line in seven_digit_records).encode("ascii")
+    )
+    with weekly._PackedRefsReader(os.fspath(git_dir)) as r7:
+        assert r7.max_skill_tag_record(set()) is None
+    assert weekly.latest_tag() == ("1000000.0.0", "skills-v1000000.0.0")
 
 
+def test_wave9_versions_4k_snapshot_splice_marshal_guards_and_qr_f6_canonical_normalization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vdir = tmp_path / "w9_versions"
+    vdir.mkdir()
+    versions._PAYLOAD_SNAPSHOTS.clear()
+
+    mp_4k_doc = {
+        "name": "neatlogs",
+        "homepage": "https://github.com:443/neatlogs/skills",
+        "plugins": [
+            {
+                "name": f"plugin-{idx:04d}",
+                "source": f"./plugins/plugin-{idx:04d}",
+                "description": f"Plugin {idx:04d}, [docs](https://neatlogs.com) ready.",
+                "version": "1.0.0",
+            }
+            for idx in range(4100)
+        ],
+    }
+    sm_doc = {
+        "skills_version": "1.0.0",
+        "notes": [f"item-{idx:04d}-" + ("n" * 160) for idx in range(600)],
+    }
+    mp_path = vdir / "marketplace.json"
+    sm_path = vdir / "support.json"
+    mp_raw = (json.dumps(mp_4k_doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    sm_raw = (json.dumps(sm_doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    mp_path.write_bytes(mp_raw)
+    sm_path.write_bytes(sm_raw)
+
+    monkeypatch.setitem(
+        versions.VERSION_GROUPS,
+        "w9_grp",
+        {
+            "marketplace.json": ("plugins", "*", "version"),
+            "support.json": ("skills_version",),
+        },
+    )
+
+    # 1. Preserve `_try_surgical_splice(..., >256 slots, verify_full_loads=True) is None`,
+    # while `_try_snapshot_verified_splice` splices all 4,100 plugins in C!
+    mut_4k = json.loads(mp_raw)
+    versions._assign(mut_4k, ("plugins", "*", "version"), "1.0.1")
+    assert (
+        versions._try_surgical_splice(
+            mp_raw,
+            mut_4k,
+            ("plugins", "*", "version"),
+            "1.0.0",
+            "1.0.1",
+            4100,
+            verify_full_loads=True,
+        )
+        is None
+    )
+    snap_spliced, splice_ms = _best_of_ms(
+        lambda: versions._try_snapshot_verified_splice(
+            mp_raw,
+            mut_4k,
+            ("plugins", "*", "version"),
+            "1.0.0",
+            "1.0.1",
+            4100,
+        ),
+        repeats=3,
+    )
+    assert splice_ms < 2500.0
+    assert snap_spliced == mp_raw.replace(
+        b'"version": "1.0.0"', b'"version": "1.0.1"'
+    )
+
+    # 2. `group_versions(..., payloads)` + `set_group_version(..., payloads)` uses `_PAYLOAD_SNAPSHOTS`
+    # with ZERO `json.dumps` calls on clean bump, and ZERO `json.loads` calls on unmutated no-op!
+    payloads: dict[str, dict] = {}
+    versions.group_versions(vdir, "w9_grp", payloads)
+    assert len(versions._PAYLOAD_SNAPSHOTS) == 2
+
+    real_dumps = json.dumps
+    real_loads = json.loads
+    dumps_calls = 0
+    loads_calls = 0
+
+    def counting_dumps(*a, **kw):
+        nonlocal dumps_calls
+        dumps_calls += 1
+        return real_dumps(*a, **kw)
+
+    def counting_loads(*a, **kw):
+        nonlocal loads_calls
+        loads_calls += 1
+        return real_loads(*a, **kw)
+
+    with pytest.MonkeyPatch.context() as mp_cnt:
+        mp_cnt.setattr(json, "dumps", counting_dumps)
+        mp_cnt.setattr(json, "loads", counting_loads)
+        _, set_ms = _best_of_ms(
+            lambda: versions.set_group_version(vdir, "w9_grp", "1.0.1", payloads),
+            repeats=1,
+        )
+        assert set_ms < 2500.0
+        assert dumps_calls == 0
+        assert loads_calls == 0
+        # Repeat same-version no-op: 0 `json.loads`, 0 `json.dumps`, 0 writes!
+        versions.set_group_version(vdir, "w9_grp", "1.0.1", payloads)
+        assert dumps_calls == 0
+        assert loads_calls == 0
+
+    assert mp_path.read_bytes() == mp_raw.replace(
+        b'"version": "1.0.0"', b'"version": "1.0.1"'
+    )
+    assert sm_path.read_bytes() == sm_raw.replace(
+        b'"skills_version": "1.0.0"', b'"skills_version": "1.0.1"'
+    )
+
+    # 3. Bounded `_PAYLOAD_SNAPSHOTS` (maxsize 16) FIFO eviction:
+    many_holders: list[dict] = []
+    for idx in range(22):
+        d_obj = {"version": "1.0.0", "idx": idx}
+        many_holders.append(d_obj)
+        versions._record_payload_snapshot(
+            d_obj, (b'{\n  "pad": "' + (b"x" * 5000) + b'"\n}\n')
+        )
+        assert len(versions._PAYLOAD_SNAPSHOTS) <= 16
+
+    # 4. Caller mutations (`W6-F2` nested mutation, reordered keys, same-version metadata edit, and
+    # `QR2-F5` pre-mutated version after `group_versions`) are ALL caught by `marshal.dumps`!
+    p_mut: dict[str, dict] = {}
+    versions.group_versions(vdir, "w9_grp", p_mut)
+    # 4a. Same-version (`not changed`) + nested caller mutation MUST write caller's edit!
+    p_mut["marketplace.json"]["plugins"][2050]["description"] = "nested-same-ver-edit"
+    versions.set_group_version(vdir, "w9_grp", "1.0.1", p_mut)
+    assert (
+        json.loads(mp_path.read_bytes())["plugins"][2050]["description"]
+        == "nested-same-ver-edit"
+    )
+
+    # 4b. Reordered keys on >4 KiB dict caught by `marshal.dumps`!
+    p_reord: dict[str, dict] = {}
+    versions.group_versions(vdir, "w9_grp", p_reord)
+    sm_d = p_reord["support.json"]
+    rebuilt = {"notes": sm_d["notes"], "skills_version": sm_d["skills_version"]}
+    sm_d.clear()
+    sm_d.update(rebuilt)
+    versions.set_group_version(vdir, "w9_grp", "1.0.2", p_reord)
+    assert tuple(json.loads(sm_path.read_bytes()).keys()) == (
+        "notes",
+        "skills_version",
+    )
+
+    # 4c. `QR2-F5` pre-mutated dict even when originally snapshotted by `group_versions`:
+    p_pre: dict[str, dict] = {}
+    versions.group_versions(vdir, "w9_grp", p_pre)
+    versions._assign(p_pre["marketplace.json"], ("plugins", "*", "version"), "1.0.9")
+    versions._assign(p_pre["support.json"], ("skills_version",), "1.0.9")
+    versions.set_group_version(vdir, "w9_grp", "1.0.9", p_pre)
+    assert {v for _, v in versions.group_versions(vdir, "w9_grp")} == {"1.0.9"}
+
+    # 5. `QR-F6` + Escape + Duplicate-Key Canonical Normalization across `_try_surgical_splice`,
+    # `_try_snapshot_verified_splice`, and `set_group_version`:
+    single_grp_dir = tmp_path / "qr_f6_dir"
+    single_grp_dir.mkdir()
+    monkeypatch.setitem(
+        versions.VERSION_GROUPS,
+        "qr_f6_single",
+        {"manifest.json": ("version",)},
+    )
+    monkeypatch.setitem(
+        versions.VERSION_GROUPS,
+        "qr_f6_multi",
+        {"mp.json": ("plugins", "*", "version")},
+    )
+
+    qr_f6_single_cases: list[tuple[str, bytes]] = [
+        (
+            "missing_colon_space",
+            b'{\n  "version": "1.0.0",\n  "count":1\n}\n',
+        ),
+        (
+            "inline_array_two",
+            b'{\n  "version": "1.0.0",\n  "items": [1, 2]\n}\n',
+        ),
+        (
+            "inline_array_one",
+            b'{\n  "version": "1.0.0",\n  "items": [1]\n}\n',
+        ),
+        (
+            "padded_empty_brace",
+            b'{\n  "version": "1.0.0",\n  "empty": { }\n}\n',
+        ),
+        (
+            "padded_empty_brack",
+            b'{\n  "version": "1.0.0",\n  "empty": [ ]\n}\n',
+        ),
+        (
+            "multiline_empty_brace",
+            b'{\n  "version": "1.0.0",\n  "empty": {\n  }\n}\n',
+        ),
+        (
+            "top_dup_keys",
+            b'{\n  "version": "1.0.0",\n  "dup": 1,\n  "dup": 2\n}\n',
+        ),
+        (
+            "nested_dup_keys",
+            b'{\n  "version": "1.0.0",\n  "meta": {\n    "dup": 1,\n    "dup": 2\n  }\n}\n',
+        ),
+        (
+            "single_line_dup_keys",
+            b'{\n  "version": "1.0.0",\n  "dup": 1, "dup": 2\n}\n',
+        ),
+        (
+            "backslash_escape",
+            b'{\n  "version": "1.0.0",\n  "quote": "say \\"hi\\""\n}\n',
+        ),
+    ]
+
+    mf_path = single_grp_dir / "manifest.json"
+    for case_name, raw_case in qr_f6_single_cases:
+        # Test both <=16 KiB and >16 KiB (`shrunk` fast filter) variants!
+        for pad_len in (0, 20_000):
+            if pad_len:
+                raw_in = (
+                    raw_case[:-2]
+                    + b',\n  "pad": "'
+                    + (b"p" * pad_len)
+                    + b'"\n}\n'
+                )
+            else:
+                raw_in = raw_case
+            parsed_in = json.loads(raw_in)
+            parsed_in["version"] = "2.0.0"
+            assert (
+                versions._try_surgical_splice(
+                    raw_in,
+                    parsed_in,
+                    ("version",),
+                    "1.0.0",
+                    "2.0.0",
+                    1,
+                    verify_full_loads=True,
+                )
+                is None
+            ), f"_try_surgical_splice accepted {case_name} (pad={pad_len})"
+            assert (
+                versions._try_snapshot_verified_splice(
+                    raw_in,
+                    parsed_in,
+                    ("version",),
+                    "1.0.0",
+                    "2.0.0",
+                    1,
+                )
+                is None
+            ), f"_try_snapshot_verified_splice accepted {case_name} (pad={pad_len})"
+
+            mf_path.write_bytes(raw_in)
+            versions.set_group_version(single_grp_dir, "qr_f6_single", "2.0.0")
+            expected_canon = (
+                json.dumps(parsed_in, indent=2, ensure_ascii=False) + "\n"
+            ).encode("utf-8")
+            assert mf_path.read_bytes() == expected_canon, case_name
+
+    # Multi-slot `QR-F6` duplicate key & non-canonical spacing check:
+    mp_f6_path = single_grp_dir / "mp.json"
+    for raw_mp_case in (
+        b'{\n  "plugins": [\n    {\n      "name": "a",\n      "count":1,\n      "version": "1.0.0"\n    },\n    {\n      "name": "b",\n      "items": [1, 2],\n      "version": "1.0.0"\n    }\n  ]\n}\n',
+        b'{\n  "plugins": [\n    {\n      "dup": 1,\n      "dup": 2,\n      "version": "1.0.0"\n    },\n    {\n      "empty": { },\n      "version": "1.0.0"\n    }\n  ]\n}\n',
+    ):
+        parsed_mp_in = json.loads(raw_mp_case)
+        versions._assign(parsed_mp_in, ("plugins", "*", "version"), "2.0.0")
+        assert (
+            versions._try_surgical_splice(
+                raw_mp_case,
+                parsed_mp_in,
+                ("plugins", "*", "version"),
+                "1.0.0",
+                "2.0.0",
+                2,
+                verify_full_loads=True,
+            )
+            is None
+        )
+        assert (
+            versions._try_snapshot_verified_splice(
+                raw_mp_case,
+                parsed_mp_in,
+                ("plugins", "*", "version"),
+                "1.0.0",
+                "2.0.0",
+                2,
+            )
+            is None
+        )
+        mp_f6_path.write_bytes(raw_mp_case)
+        versions.set_group_version(single_grp_dir, "qr_f6_multi", "2.0.0")
+        assert mp_f6_path.read_bytes() == (
+            json.dumps(parsed_mp_in, indent=2, ensure_ascii=False) + "\n"
+        ).encode("utf-8")
 
 
+def _build_synthetic_midx_v1(
+    pack_idx_names: list[str],
+    entries: list[tuple[bytes, int, int]],
+    *,
+    force_loff: bool = False,
+    hash_version: int = 1,
+    version: int = 1,
+    magic: bytes = b"MIDX",
+    omit_loff: bool = False,
+) -> bytes:
+    """Build a Git `MIDX` v1 binary buffer with `PNAM`, `OIDF`, `OIDL`, `OOFF`, and optional `LOFF`."""
+    import struct
+
+    sorted_entries = sorted(entries, key=lambda item: item[0])
+    pnam = bytearray()
+    for name in pack_idx_names:
+        pnam.extend(name.encode("utf-8") + b"\x00")
+    while len(pnam) & 3:
+        pnam.append(0)
+
+    counts = [0] * 256
+    oidl = bytearray()
+    ooff = bytearray()
+    loff = bytearray()
+    for raw_oid, pack_id, pack_off in sorted_entries:
+        assert len(raw_oid) == 20
+        counts[raw_oid[0]] += 1
+        oidl.extend(raw_oid)
+        if force_loff or pack_off >= 0x80000000:
+            large_idx = len(loff) // 8
+            loff.extend(struct.pack(">Q", pack_off))
+            ooff.extend(struct.pack(">2I", pack_id, 0x80000000 | large_idx))
+        else:
+            ooff.extend(struct.pack(">2I", pack_id, pack_off))
+
+    oidf = bytearray()
+    running = 0
+    for c in counts:
+        running += c
+        oidf.extend(struct.pack(">I", running))
+
+    chunk_list: list[tuple[bytes, bytes]] = [
+        (b"PNAM", bytes(pnam)),
+        (b"OIDF", bytes(oidf)),
+        (b"OIDL", bytes(oidl)),
+        (b"OOFF", bytes(ooff)),
+    ]
+    if loff and not omit_loff:
+        chunk_list.append((b"LOFF", bytes(loff)))
+
+    num_chunks = len(chunk_list)
+    out = bytearray(magic + bytes([version, hash_version, num_chunks, 0]))
+    out.extend(struct.pack(">I", len(pack_idx_names)))
+    cur_off = 12 + (num_chunks + 1) * 12
+    for cid, payload in chunk_list:
+        out.extend(cid)
+        out.extend(struct.pack(">Q", cur_off))
+        cur_off += len(payload)
+    out.extend(b"\x00\x00\x00\x00")
+    out.extend(struct.pack(">Q", cur_off))
+    for _cid, payload in chunk_list:
+        out.extend(payload)
+    out.extend(hashlib.sha1(out).digest())
+    return bytes(out)
+
+
+def test_wave9_midx_v1_zero_slurp_loff_unindexed_newer_pack_2slot_mru_and_corrupt_fallbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty_tpl = tmp_path / "empty_tpl"
+    empty_tpl.mkdir()
+    repo = tmp_path / "midx_repo"
+    repo.mkdir()
+
+    subprocess.run(
+        ["git", "init", "--quiet", f"--template={empty_tpl}", "-b", "main"],
+        cwd=repo,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    _write_version_group_files(repo, version="1.2.3")
+    pack_dir = repo / ".git" / "objects" / "pack"
+    pack_dir.mkdir(parents=True, exist_ok=True)
+
+    # Create 12 packs (`pack-00` .. `pack-11`) via fast-import + pack-objects, then write real Git `multi-pack-index`!
+    fi_chunks: list[bytes] = []
+    for idx in range(12):
+        mark = idx + 1
+        msg = f"midx commit {idx}".encode("ascii")
+        hdr = (
+            f"commit refs/heads/main\nmark :{mark}\nauthor ".encode("ascii")
+            + _FAST_IMPORT_IDENT
+            + b"\ncommitter "
+            + _FAST_IMPORT_IDENT
+            + f"\ndata {len(msg)}\n".encode("ascii")
+            + msg
+            + b"\n"
+        )
+        if mark > 1:
+            hdr += f"from :{mark - 1}\n".encode("ascii")
+        if idx == 0:
+            files = _version_group_payloads("1.2.3")
+            body = b"".join(
+                f"M 100644 inline {rp}\ndata {len(pl)}\n".encode("ascii")
+                + pl
+                + b"\n"
+                for rp, pl in files.items()
+            )
+        else:
+            pl = f"STEP = {idx}\n".encode("ascii")
+            body = (
+                f"M 100644 inline scripts/s_{idx:02d}.py\ndata {len(pl)}\n".encode(
+                    "ascii"
+                )
+                + pl
+                + b"\n"
+            )
+        fi_chunks.append(hdr + body)
+        if idx == 0:
+            fi_chunks.append(_fi_tag("skills-v1.2.3", 1, "Skills 1.2.3"))
+
+    marks_f = tmp_path / "midx_marks.txt"
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "fastimport.unpackLimit=5000",
+            "fast-import",
+            "--quiet",
+            "--date-format=raw",
+            f"--export-marks={marks_f}",
+        ],
+        cwd=repo,
+        input=b"".join(fi_chunks),
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    mark_sha = {
+        int(line.split()[0][1:]): line.split()[1]
+        for line in marks_f.read_text(encoding="ascii").splitlines()
+        if line.startswith(":")
+    }
+
+    objects_root = repo / ".git" / "objects"
+    type_map = {b"commit": 1, b"tree": 2, b"blob": 3, b"tag": 4}
+    seen_oids: set[bytes] = set()
+
+    def _read_loose(oid_h: str) -> tuple[int, bytes]:
+        full = zlib.decompress((objects_root / oid_h[:2] / oid_h[2:]).read_bytes())
+        nul = full.index(b"\x00")
+        t_nm = full[: full.index(b" ", 0, nul)]
+        return type_map[t_nm], full[nul + 1 :]
+
+    def _collect_tree(t_raw: bytes, dest: list[tuple[bytes, int, bytes]]) -> None:
+        if t_raw in seen_oids:
+            return
+        seen_oids.add(t_raw)
+        tt, tb = _read_loose(t_raw.hex())
+        dest.append((t_raw, tt, tb))
+        pos = 0
+        while pos < len(tb):
+            sp = tb.index(b" ", pos)
+            md = tb[pos:sp]
+            nl = tb.index(b"\x00", sp + 1)
+            ch = tb[nl + 1 : nl + 21]
+            pos = nl + 21
+            if md == b"40000":
+                _collect_tree(ch, dest)
+            elif ch not in seen_oids:
+                seen_oids.add(ch)
+                ct, cb = _read_loose(ch.hex())
+                dest.append((ch, ct, cb))
+
+    for p_i in range(12):
+        grp: list[tuple[bytes, int, bytes]] = []
+        c_sha = mark_sha[p_i + 1]
+        c_raw = bytes.fromhex(c_sha)
+        seen_oids.add(c_raw)
+        _, c_body = _read_loose(c_sha)
+        grp.append((c_raw, 1, c_body))
+        _collect_tree(bytes.fromhex(c_body[5:45].decode("ascii")), grp)
+        if p_i == 0:
+            t_sha = (
+                (repo / ".git/refs/tags/skills-v1.2.3")
+                .read_text(encoding="utf-8")
+                .strip()
+            )
+            t_raw = bytes.fromhex(t_sha)
+            seen_oids.add(t_raw)
+            _, t_body = _read_loose(t_sha)
+            grp.append((t_raw, 4, t_body))
+        _write_rfc1950_pack_and_idx_v2(pack_dir, f"pack-{p_i:02d}", grp)
+
+    for bdir in list(objects_root.iterdir()):
+        if len(bdir.name) == 2 and bdir.is_dir():
+            shutil.rmtree(bdir)
+
+    subprocess.run(
+        ["git", "pack-refs", "--all"],
+        cwd=repo,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    (repo / ".git/refs/heads/main").unlink(missing_ok=True)
+    (repo / ".git/refs/tags/skills-v1.2.3").unlink(missing_ok=True)
+    subprocess.run(
+        ["git", "multi-pack-index", "write"],
+        cwd=repo,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    midx_file = pack_dir / "multi-pack-index"
+    assert midx_file.is_file()
+    orig_midx_bytes = midx_file.read_bytes()
+
+    monkeypatch.setattr(weekly, "ROOT", repo)
+    monkeypatch.setattr(weekly, "PLUGIN", repo / ".claude-plugin" / "plugin.json")
+    git_calls: list[tuple[str, ...]] = []
+    real_git = weekly.git
+    monkeypatch.setattr(
+        weekly,
+        "git",
+        lambda *a, **kw: (git_calls.append(a), real_git(*a, **kw))[1],
+    )
+
+    def _cli_plan() -> dict:
+        with pytest.MonkeyPatch.context() as mp_c:
+            mp_c.setattr(weekly, "_resolve_git_dirs", lambda _r: None)
+            mp_c.setattr(weekly, "git", real_git)
+            return weekly.plan(False)
+
+    # 1. Valid `MIDX` v1 opens ZERO `.idx` files and spawns ZERO `git` subprocesses!
+    opened_idx: list[str] = []
+    real_open = os.open
+
+    def tracking_open(path, flags, mode=0o777):
+        p_s = os.fspath(path)
+        if p_s.endswith(".idx"):
+            opened_idx.append(os.path.basename(p_s))
+        return real_open(path, flags, mode)
+
+    with pytest.MonkeyPatch.context() as mp_o:
+        mp_o.setattr(os, "open", tracking_open)
+        res_midx, midx_ms = _best_of_ms(lambda: weekly.plan(False), repeats=3)
+    assert midx_ms < 2500.0
+    assert git_calls == []
+    assert opened_idx == []
+    assert res_midx == _cli_plan()
+    assert res_midx["action"] == "skip"
+
+    # 2. Newer unindexed `.pack` + `.idx` added AFTER `multi-pack-index` was written (touching `skills/`)
+    # is searched alongside `MIDX` with ZERO `git` subprocesses!
+    new_blob = b"---\nname: neatlogs-example\ndescription: Unindexed pack.\n---\n"
+    new_blob_oid = hashlib.sha1(
+        f"blob {len(new_blob)}\x00".encode("ascii") + new_blob
+    ).digest()
+    ex_tree = (
+        b"100644 SKILL.md\x00" + new_blob_oid
+    )
+    ex_tree_oid = hashlib.sha1(
+        f"tree {len(ex_tree)}\x00".encode("ascii") + ex_tree
+    ).digest()
+    skills_tree = b"40000 neatlogs-example\x00" + ex_tree_oid
+    skills_tree_oid = hashlib.sha1(
+        f"tree {len(skills_tree)}\x00".encode("ascii") + skills_tree
+    ).digest()
+    # Clone tip root tree replacing `skills` subtree OID with `skills_tree_oid`
+    with weekly._FastPackStore(os.fspath(repo / ".git")) as st_tmp:
+        tip_meta = st_tmp.read_commit_meta(mark_sha[12])
+        assert tip_meta is not None
+        old_root_body = st_tmp.read_tree_body(tip_meta[0])
+        assert old_root_body is not None
+    sp_sk = old_root_body.index(b"40000 skills\x00")
+    oid_off = sp_sk + len(b"40000 skills\x00")
+    new_root_body = (
+        old_root_body[:oid_off] + skills_tree_oid + old_root_body[oid_off + 20 :]
+    )
+    new_root_oid = hashlib.sha1(
+        f"tree {len(new_root_body)}\x00".encode("ascii") + new_root_body
+    ).digest()
+    new_commit_body = (
+        f"tree {new_root_oid.hex()}\nparent {mark_sha[12]}\nauthor ".encode("ascii")
+        + _FAST_IMPORT_IDENT
+        + b"\ncommitter "
+        + _FAST_IMPORT_IDENT
+        + b"\n\nunindexed newer pack commit\n"
+    )
+    new_commit_oid = hashlib.sha1(
+        f"commit {len(new_commit_body)}\x00".encode("ascii") + new_commit_body
+    ).digest()
+    extra_idx_p, extra_pack_p = _write_rfc1950_pack_and_idx_v2(
+        pack_dir,
+        "pack-99-extra",
+        [
+            (new_blob_oid, 3, new_blob),
+            (ex_tree_oid, 2, ex_tree),
+            (skills_tree_oid, 2, skills_tree),
+            (new_root_oid, 2, new_root_body),
+            (new_commit_oid, 1, new_commit_body),
+        ],
+    )
+    (repo / ".git/refs/heads/main").write_text(
+        f"{new_commit_oid.hex()}\n", encoding="utf-8"
+    )
+    git_calls.clear()
+    res_extra = weekly.plan(False)
+    assert git_calls == []
+    assert res_extra == _cli_plan()
+    assert res_extra["action"] == "publish"
+    (repo / ".git/refs/heads/main").unlink()
+    extra_idx_p.unlink()
+    extra_pack_p.unlink()
+
+    # 3. Synthetic 64-bit `LOFF` chunk lookup (>204 entries in one fanout bucket exercising
+    # multi-step 20B pread + <=4 KiB leaf + 64-bit `LOFF` offset!) & missing/OOB `LOFF` fail-closed:
+    loff_dir = tmp_path / "syn_loff"
+    loff_dir.mkdir()
+    (loff_dir / "pack-a.pack").write_bytes(b"PACK\x00\x00\x00\x02\x00\x00\x00\x00" + (b"\x00" * 40))
+    many_b0 = [
+        (bytes([0x42]) + idx.to_bytes(19, "big"), 0, 12 + idx)
+        for idx in range(260)
+    ]
+    target_oid_64 = bytes([0x42]) + (259).to_bytes(19, "big")
+    large_64_off = (1 << 33) + 4096
+    many_b0[-1] = (target_oid_64, 0, large_64_off)
+    midx_loff_bytes = _build_synthetic_midx_v1(
+        ["pack-a.idx"], many_b0, force_loff=True
+    )
+    midx_loff_p = loff_dir / "multi-pack-index"
+    midx_loff_p.write_bytes(midx_loff_bytes)
+    loaded_loff = weekly._load_midx_v1(
+        os.fspath(midx_loff_p), {"pack-a": os.fspath(loff_dir / "pack-a.pack")}
+    )
+    assert loaded_loff is not None and loaded_loff.has_loff is True
+    try:
+        assert loaded_loff.find_oid(target_oid_64) == (True, 0, large_64_off)
+        assert loaded_loff.find_oid(bytes([0x42]) + (9999).to_bytes(19, "big")) == (
+            True,
+            -1,
+            -1,
+        )
+    finally:
+        loaded_loff.close()
+
+    # Missing `LOFF` chunk when `0x80000000` bit is set fails closed (`(False, -1, -1)`):
+    midx_no_loff_p = loff_dir / "midx-no-loff"
+    midx_no_loff_p.write_bytes(
+        _build_synthetic_midx_v1(
+            ["pack-a.idx"], many_b0, force_loff=True, omit_loff=True
+        )
+    )
+    loaded_bad_loff = weekly._load_midx_v1(
+        os.fspath(midx_no_loff_p), {"pack-a": os.fspath(loff_dir / "pack-a.pack")}
+    )
+    assert loaded_bad_loff is not None
+    try:
+        assert loaded_bad_loff.find_oid(target_oid_64) == (False, -1, -1)
+    finally:
+        loaded_bad_loff.close()
+
+    # 4. Corrupt `MIDX` (bad magic, SHA-256 `hash_version=2`, truncated, missing `.pack`, and orphan `.idx`)
+    # ALL fail closed in `_FastPackStore` and fall back to `git` CLI cleanly!
+    # 4a. Orphan `.idx` alongside valid `MIDX` fails closed with ZERO `os.open` calls!
+    orphan_idx = pack_dir / "pack-orphan.idx"
+    orphan_idx.write_bytes(b"\xfftOc\x00\x00\x00\x02" + (b"\x00" * 1064))
+    open_calls_orphan: list[str] = []
+
+    def track_orphan_open(path, flags, mode=0o777):
+        if os.fspath(path).startswith(os.fspath(pack_dir)):
+            open_calls_orphan.append(os.path.basename(os.fspath(path)))
+        return real_open(path, flags, mode)
+
+    with pytest.MonkeyPatch.context() as mp_orph:
+        mp_orph.setattr(os, "open", track_orphan_open)
+        st_orph = weekly._FastPackStore(os.fspath(repo / ".git"))
+        assert st_orph._ensure_loaded() is False
+        assert open_calls_orphan == []
+    orphan_idx.unlink()
+
+    # 4b. Bad magic, SHA-256 hash version 2, missing `.pack` in PNAM, and truncated file
+    # fail closed in `_FastPackStore` and delegate to `git` CLI (`len(git_calls) >= 1`) with exact CLI parity!
+    sha256_midx = bytearray(orig_midx_bytes)
+    sha256_midx[5] = 2
+    missing_pack_midx = _build_synthetic_midx_v1(
+        ["pack-nonexistent.idx"], [(bytes([0x10]) * 20, 0, 12)]
+    )
+    for bad_midx in (
+        b"BADX" + orig_midx_bytes[4:],
+        bytes(sha256_midx),
+        missing_pack_midx,
+        orig_midx_bytes[:-24],
+    ):
+        os.chmod(midx_file, 0o644)
+        midx_file.write_bytes(bad_midx)
+        st_bad = weekly._FastPackStore(os.fspath(repo / ".git"))
+        assert st_bad._ensure_loaded() is False
+        git_calls.clear()
+        try:
+            got_bad = ("ok", weekly.plan(False))
+        except RuntimeError as exc_bad:
+            got_bad = ("err", type(exc_bad).__name__)
+        assert len(git_calls) >= 1
+        with pytest.MonkeyPatch.context() as mp_cli_bad:
+            mp_cli_bad.setattr(weekly, "_resolve_git_dirs", lambda _r: None)
+            mp_cli_bad.setattr(weekly, "git", real_git)
+            try:
+                exp_bad = ("ok", weekly.plan(False))
+            except RuntimeError as exc_cli:
+                exp_bad = ("err", type(exc_cli).__name__)
+        assert got_bad == exp_bad
+
+    os.chmod(midx_file, 0o644)
+    midx_file.unlink()
+
+    # 5. Aligned 20-byte `.idx` binary search (rejecting unaligned cross-boundary 20B byte splice!)
+    # and 2-slot MRU (`_mru_slot`, `_mru_slot2`) zero-thrash alternating lookups!
+    oid_a = bytes.fromhex("30" + "11" * 9 + "aa" * 10)
+    oid_b = bytes.fromhex("30" + "bb" * 10 + "22" * 9)
+    cross_boundary_oid = oid_a[10:] + oid_b[:10]
+    assert len(cross_boundary_oid) == 20 and cross_boundary_oid[0] == 0xAA
+    # Force `cross_boundary_oid[0] == 0x30` so it lands in the SAME fanout bucket `0x30`!
+    oid_1 = bytes.fromhex("30" + "11" * 9 + "30" + "aa" * 9)
+    oid_2 = bytes.fromhex("30" + "cc" * 10 + "22" * 9)
+    fake_unaligned = oid_1[10:] + oid_2[:10]
+    assert len(fake_unaligned) == 20 and fake_unaligned[0] == 0x30
+    align_dir = tmp_path / "align_idx"
+    align_dir.mkdir()
+    a_pack, a_idx = _write_rfc1950_pack_and_idx_v2(
+        align_dir,
+        "pack-align",
+        [(oid_1, 3, b"one"), (oid_2, 3, b"two")],
+    )
+    open_p = weekly._OpenPackV2(
+        idx_path=os.fspath(a_idx),
+        pack_path=os.fspath(a_pack),
+        idx_size=a_idx.stat().st_size,
+        pack_size=a_pack.stat().st_size,
+    )
+    try:
+        assert fake_unaligned in a_idx.read_bytes()
+        assert open_p.find_offset(fake_unaligned) == (True, -1)
+        ok1, off1 = open_p.find_offset(oid_1)
+        ok2, off2 = open_p.find_offset(oid_2)
+        assert ok1 and off1 >= 12 and ok2 and off2 >= 12
+    finally:
+        open_p.close()
+
+    # 2-slot MRU alternating lookups between pack-00 (tag) and pack-11 (HEAD) without MIDX:
+    with weekly._FastPackStore(os.fspath(repo / ".git")) as store_2mru:
+        raw_old = bytes.fromhex(mark_sha[1])
+        raw_new = bytes.fromhex(mark_sha[12])
+        assert store_2mru._locate_oid(raw_new)[1] >= 0
+        assert store_2mru._locate_oid(raw_old)[1] >= 0
+        find_calls = 0
+        orig_find = weekly._OpenPackV2.find_offset
+
+        def counting_find(self_p, roid):
+            nonlocal find_calls
+            find_calls += 1
+            return orig_find(self_p, roid)
+
+        with pytest.MonkeyPatch.context() as mp_f:
+            mp_f.setattr(weekly._OpenPackV2, "find_offset", counting_find)
+            for _ in range(10):
+                assert store_2mru._locate_oid(raw_new)[1] >= 0
+                assert store_2mru._locate_oid(raw_old)[1] >= 0
+        # 20 alternating lookups across 12 packs touch at most 2 `.idx` lookups per call (<= 40, vs 120+ with 1-slot MRU)!
+        assert find_calls <= 40
 
 
