@@ -766,14 +766,22 @@ def test_workflows_and_publishing_validator_contract() -> None:
     assert 'trap \'git remote set-url origin "$clean_origin"\' EXIT' in publish_wf
     assert 'git remote set-url origin "$clean_origin"' in publish_wf
     assert (
-        "expected_zip_names=$(jq -c '[.categories.setup[].id + \".zip\"] | sort' skills/skill-menu.json)"
+        "expected_all_names=$(jq -c '[(.categories.setup[].id + \".zip\"), \"skill-menu.json\"] | sort' skills/skill-menu.json)"
         in publish_wf
     )
     assert (
-        '([.assets[] | select((.name | endswith(".zip")) and (.size > 0) and ((.state // "uploaded") == "uploaded")) | .name] | sort) == $expected_zip_names'
+        "([.assets[] | select(asset_ok) | .name] | sort) == $expected_all_names"
         in publish_wf
     )
-    assert 'gh release delete-asset "$tag" "$stale_zip" --yes' in publish_wf
+    assert "([.assets[].name] | sort) == $expected_all_names" in publish_wf
+    assert ".state // \"uploaded\"" not in publish_wf
+    assert "< <(" not in publish_wf
+    assert 'gh release view --json assets -- "$tag"' in publish_wf
+    assert (
+        'gh release view --json url,tagName,isDraft,isPrerelease,assets -- "$tag"'
+        in publish_wf
+    )
+    assert 'gh release delete-asset --yes -- "$tag" "$stale_name"' in publish_wf
     assert (
         'cp scripts/package-skills.py "$RUNNER_TEMP/package-skills.py"'
         in publish_wf
@@ -2847,6 +2855,9 @@ def test_publish_workflow_preflight_packaging_and_partial_draft_release_retry(
     assert val_idx < tok_idx < tag_idx
     val_block = publish_wf[val_idx:tok_idx]
     assert "RELEASE_VERSION: ${{ steps.plan.outputs.version }}" in val_block
+    assert "RELEASE_RETRY: ${{ steps.plan.outputs.retry }}" in val_block
+    assert 'if [[ "$RELEASE_RETRY" != true && -f requirements-ci.txt ]]; then' in val_block
+    assert 'if [[ "$RELEASE_RETRY" != true && -f scripts/package-skills.py ]]; then' in val_block
     assert (
         'python scripts/package-skills.py --skills-dir skills '
         '--out-dir "$RUNNER_TEMP/preflight-dist" '
@@ -2861,12 +2872,16 @@ def test_publish_workflow_preflight_packaging_and_partial_draft_release_retry(
     )
     assert 'rm -rf "$RUNNER_TEMP/preflight-dist"' in val_block
 
-    # 1b. Rung 4 subprocess proof for historical-tag preflight fallback:
+    # 1b. Rung 4 subprocess proof for historical-tag AND retry preflight fallback:
     # In GitHub Actions for repo `neatlogs/skills`, `RUNNER_TEMP` is `<work>/_temp` while
     # the checkout `cwd` is `<work>/skills`. Without `--skills-dir skills`,
     # `Path(__file__).resolve().parents[1] / "skills"` resolves to `<work>/skills` (the checkout root)
     # instead of `<work>/skills/skills`!
     import shutil
+
+    bash_bin = shutil.which("bash")
+    jq_bin = shutil.which("jq")
+    assert bash_bin is not None and jq_bin is not None
 
     ga_work = tmp_path / "work"
     ga_runner_temp = ga_work / "_temp"
@@ -2876,6 +2891,7 @@ def test_publish_workflow_preflight_packaging_and_partial_draft_release_retry(
     (ga_checkout / "contracts").mkdir(parents=True)
     copied_packager = ga_runner_temp / "package-skills.py"
     shutil.copy2(ROOT / "scripts" / "package-skills.py", copied_packager)
+    (ga_runner_temp / "requirements-ci.txt").write_text("# runner-temp-reqs\n", encoding="utf-8")
     for sid, desc in (("alpha", "Alpha setup skill."), ("beta", "Beta setup skill.")):
         sdir = ga_checkout / "skills" / sid
         sdir.mkdir(parents=True)
@@ -2932,6 +2948,94 @@ def test_publish_workflow_preflight_packaging_and_partial_draft_release_retry(
         "alpha",
         "beta",
     ]
+    saved_menu_json = (ok_preflight / "skill-menu.json").read_bytes()
+
+    # 1c. Executed Rung-4 test of the literal "Validate release inputs" bash block (`F1`):
+    # When a broken `scripts/package-skills.py` (`exit 42`) exists in the checked-out tag,
+    # `RELEASE_RETRY=true` MUST execute `$RUNNER_TEMP/package-skills.py` (and `$RUNNER_TEMP/requirements-ci.txt`),
+    # whereas `RELEASE_RETRY=false` executes checkout `scripts/package-skills.py` and fails with rc == 42!
+    run_marker = "        run: |\n"
+    val_script = textwrap.dedent(
+        val_block[val_block.index(run_marker) + len(run_marker) :]
+    )
+    (ga_checkout / "scripts").mkdir(parents=True, exist_ok=True)
+    (ga_checkout / "requirements-ci.txt").write_text("# tagged-reqs\n", encoding="utf-8")
+    (ga_checkout / "scripts" / "validate-skills.py").write_text(
+        "import sys\nsys.exit(0)\n",
+        encoding="utf-8",
+    )
+    (ga_checkout / "scripts" / "package-skills.py").write_text(
+        "import sys\nsys.exit(42)\n",
+        encoding="utf-8",
+    )
+    py_stub_dir = tmp_path / "py_stub_bin"
+    py_stub_dir.mkdir()
+    py_log = tmp_path / "validate_py_invocations.jsonl"
+    py_wrapper = py_stub_dir / "python"
+    py_wrapper.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys\n"
+        f"real_py = {sys.executable!r}\n"
+        "args = sys.argv[1:]\n"
+        "log_p = pathlib.Path(os.environ['F1_PY_LOG'])\n"
+        "with log_p.open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps(args) + '\\n')\n"
+        "if args[:3] == ['-m', 'pip', 'install'] or args[:2] == ['-m', 'pytest']:\n"
+        "    raise SystemExit(0)\n"
+        "os.execv(real_py, [real_py, *args])\n",
+        encoding="utf-8",
+    )
+    py_wrapper.chmod(0o755)
+
+    f1_env = dict(os.environ)
+    f1_env["PATH"] = f"{py_stub_dir}{os.pathsep}{f1_env.get('PATH', '')}"
+    f1_env["RUNNER_TEMP"] = str(ga_runner_temp)
+    f1_env["RELEASE_VERSION"] = "1.2.3"
+    f1_env["F1_PY_LOG"] = str(py_log)
+
+    py_log.write_text("", encoding="utf-8")
+    retry_val_proc = subprocess.run(
+        [bash_bin, "-c", val_script],
+        cwd=ga_checkout,
+        env={**f1_env, "RELEASE_RETRY": "true"},
+        capture_output=True,
+        text=True,
+    )
+    assert retry_val_proc.returncode == 0, retry_val_proc.stderr
+    retry_calls = [
+        json.loads(line)
+        for line in py_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert ["-m", "pip", "install", "-r", str(ga_runner_temp / "requirements-ci.txt")] in retry_calls
+    assert any(
+        call and call[0] == str(copied_packager) and "--skills-dir" in call
+        for call in retry_calls
+    )
+    assert not any(
+        call and call[0] == "scripts/package-skills.py" for call in retry_calls
+    )
+    assert not (ga_runner_temp / "preflight-dist").exists()
+
+    # Negative control (`RELEASE_RETRY=false`): executes checkout `scripts/package-skills.py` -> exits 42!
+    py_log.write_text("", encoding="utf-8")
+    fresh_val_proc = subprocess.run(
+        [bash_bin, "-c", val_script],
+        cwd=ga_checkout,
+        env={**f1_env, "RELEASE_RETRY": "false"},
+        capture_output=True,
+        text=True,
+    )
+    assert fresh_val_proc.returncode == 42
+    fresh_calls = [
+        json.loads(line)
+        for line in py_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert ["-m", "pip", "install", "-r", "requirements-ci.txt"] in fresh_calls
+    assert any(
+        call and call[0] == "scripts/package-skills.py" for call in fresh_calls
+    )
 
     # 2. Extract and run the inline Python release-completeness check from "Plan the daily release".
     assert (
@@ -3047,6 +3151,58 @@ def test_publish_workflow_preflight_packaging_and_partial_draft_release_retry(
                 {"name": "beta.zip", "size": 640, "state": ""},
             ],
         },
+        {
+            "isDraft": False,
+            "isPrerelease": False,
+            "assets": [
+                *healthy_assets,
+                {"name": "notes.txt", "size": 64, "state": "starter"},
+            ],
+        },
+        {
+            "isDraft": False,
+            "isPrerelease": False,
+            "assets": [
+                *healthy_assets,
+                {"name": "notes.txt", "size": 64, "state": "uploaded"},
+            ],
+        },
+        {
+            "isDraft": False,
+            "isPrerelease": False,
+            "assets": [
+                {"name": "skill-menu.json", "size": 128, "state": "uploaded"},
+                {"name": "skill-menu.json", "size": 128, "state": "starter"},
+                healthy_assets[1],
+                healthy_assets[2],
+            ],
+        },
+        {
+            "isDraft": False,
+            "isPrerelease": False,
+            "assets": [
+                {"name": "skill-menu.json", "size": 128, "state": False},
+                healthy_assets[1],
+                healthy_assets[2],
+            ],
+        },
+        {
+            "isDraft": False,
+            "isPrerelease": False,
+            "assets": [
+                healthy_assets[0],
+                healthy_assets[1],
+                {"name": "beta.zip", "size": 640, "state": False},
+            ],
+        },
+        {
+            "isDraft": False,
+            "isPrerelease": False,
+            "assets": [
+                *healthy_assets,
+                {"name": "-stale.zip", "size": 256, "state": "uploaded"},
+            ],
+        },
     ):
         assert _eval_release(incomplete_payload) == "incomplete"
 
@@ -3063,18 +3219,17 @@ def test_publish_workflow_preflight_packaging_and_partial_draft_release_retry(
         == "healthy"
     )
 
-    # 3. Executed bash + jq tests for "Prune unexpected release assets on retry" and
-    #    "Verify the published release and assets" using a stubbed `gh` binary.
-    bash_bin = shutil.which("bash")
-    jq_bin = shutil.which("jq")
-    assert bash_bin is not None and jq_bin is not None
-
+    # 3. Executed bash + jq Rung-4 tests for "Prune unexpected release assets on retry"
+    #    (ordered BEFORE "Create the GitHub Release") and "Verify the published release and assets",
+    #    proving bijective convergence across Plan -> Prune -> simulated upload -> Verify -> next-day Plan == "healthy"!
+    pkg_idx = publish_wf.index("- name: Package skills and generate skill-menu.json")
     prune_idx = publish_wf.index("- name: Prune unexpected release assets on retry")
+    create_idx = publish_wf.index("- name: Create the GitHub Release")
     verify_idx = publish_wf.index("- name: Verify the published release and assets")
     notify_idx = publish_wf.index("  notify-slack:")
-    assert prune_idx < verify_idx < notify_idx
+    assert pkg_idx < prune_idx < create_idx < verify_idx < notify_idx
 
-    prune_step = publish_wf[prune_idx:verify_idx]
+    prune_step = publish_wf[prune_idx:create_idx]
     prune_run_marker = "        run: |\n"
     prune_script = textwrap.dedent(
         prune_step[prune_step.index(prune_run_marker) + len(prune_run_marker) :]
@@ -3090,22 +3245,87 @@ def test_publish_workflow_preflight_packaging_and_partial_draft_release_retry(
     stub_bin = tmp_path / "stub_bin"
     stub_bin.mkdir()
     gh_stub = stub_bin / "gh"
+    # Enforce real `gh` (`spf13/pflag`) `--` end-of-options parsing and single-asset deletion semantics:
     gh_stub.write_text(
-        "#!/usr/bin/env python3\n"
+        f"#!{sys.executable}\n"
         "import json, os, pathlib, sys\n"
         "state_path = pathlib.Path(os.environ['STUB_GH_STATE'])\n"
         "log_path = pathlib.Path(os.environ['STUB_GH_LOG'])\n"
         "args = sys.argv[1:]\n"
         "if args[:2] == ['release', 'view']:\n"
+        "    rest = args[2:]\n"
+        "    pos = []\n"
+        "    json_fields = None\n"
+        "    i = 0\n"
+        "    after_dd = False\n"
+        "    while i < len(rest):\n"
+        "        tok = rest[i]\n"
+        "        if not after_dd and tok == '--':\n"
+        "            after_dd = True\n"
+        "            i += 1\n"
+        "            continue\n"
+        "        if not after_dd and tok == '--json':\n"
+        "            if i + 1 >= len(rest):\n"
+        "                sys.stderr.write('flag needs an argument: --json\\n')\n"
+        "                raise SystemExit(1)\n"
+        "            json_fields = rest[i + 1]\n"
+        "            i += 2\n"
+        "            continue\n"
+        "        if not after_dd and tok.startswith('-'):\n"
+        "            sys.stderr.write(f'unknown flag: {tok}\\n')\n"
+        "            raise SystemExit(1)\n"
+        "        pos.append(tok)\n"
+        "        i += 1\n"
+        "    if len(pos) > 1:\n"
+        "        sys.stderr.write(f'accepts at most 1 arg(s), received {len(pos)}\\n')\n"
+        "        raise SystemExit(1)\n"
+        "    if len(pos) != 1 or not json_fields:\n"
+        "        sys.stderr.write(f'invalid gh release view args: {args!r}\\n')\n"
+        "        raise SystemExit(1)\n"
+        "    forced_rc = os.environ.get('STUB_GH_VIEW_EXIT')\n"
+        "    if forced_rc:\n"
+        "        sys.stderr.write(os.environ.get('STUB_GH_VIEW_ERR', '') + '\\n')\n"
+        "        raise SystemExit(int(forced_rc))\n"
+        "    raw_out = os.environ.get('STUB_GH_RAW_STDOUT')\n"
+        "    if raw_out is not None:\n"
+        "        sys.stdout.write(raw_out)\n"
+        "        raise SystemExit(0)\n"
         "    sys.stdout.write(state_path.read_text(encoding='utf-8'))\n"
         "    raise SystemExit(0)\n"
         "if args[:2] == ['release', 'delete-asset']:\n"
-        "    tag, asset_name = args[2], args[3]\n"
-        "    assert '--yes' in args[4:], args\n"
+        "    rest = args[2:]\n"
+        "    pos = []\n"
+        "    saw_yes = False\n"
+        "    after_dd = False\n"
+        "    for tok in rest:\n"
+        "        if not after_dd and tok == '--':\n"
+        "            after_dd = True\n"
+        "            continue\n"
+        "        if not after_dd and tok in ('--yes', '-y'):\n"
+        "            saw_yes = True\n"
+        "            continue\n"
+        "        if not after_dd and tok.startswith('-'):\n"
+        "            sys.stderr.write(f'unknown flag: {tok}\\n')\n"
+        "            raise SystemExit(1)\n"
+        "        pos.append(tok)\n"
+        "    if not saw_yes or not after_dd or len(pos) != 2:\n"
+        "        sys.stderr.write(f'invalid gh release delete-asset args: {args!r}\\n')\n"
+        "        raise SystemExit(1)\n"
+        "    tag, asset_name = pos\n"
         "    with log_path.open('a', encoding='utf-8') as fh:\n"
         "        fh.write(f'{tag}\\t{asset_name}\\n')\n"
         "    data = json.loads(state_path.read_text(encoding='utf-8'))\n"
-        "    data['assets'] = [a for a in data['assets'] if a.get('name') != asset_name]\n"
+        "    removed = False\n"
+        "    new_assets = []\n"
+        "    for a in data['assets']:\n"
+        "        if not removed and a.get('name') == asset_name:\n"
+        "            removed = True\n"
+        "            continue\n"
+        "        new_assets.append(a)\n"
+        "    if not removed:\n"
+        "        sys.stderr.write(f'asset {asset_name} not found in release {tag}\\n')\n"
+        "        raise SystemExit(1)\n"
+        "    data['assets'] = new_assets\n"
         "    state_path.write_text(json.dumps(data), encoding='utf-8')\n"
         "    raise SystemExit(0)\n"
         "raise SystemExit(f'unexpected gh invocation: {args!r}')\n",
@@ -3115,73 +3335,249 @@ def test_publish_workflow_preflight_packaging_and_partial_draft_release_retry(
 
     sim_repo = tmp_path / "sim_release_repo"
     (sim_repo / "skills").mkdir(parents=True)
-    shutil.copy2(ok_preflight / "skill-menu.json", sim_repo / "skills" / "skill-menu.json")
+    (sim_repo / "skills" / "skill-menu.json").write_bytes(saved_menu_json)
     gh_state_file = tmp_path / "gh_release_state.json"
     gh_log_file = tmp_path / "gh_delete_log.txt"
 
     base_env = dict(os.environ)
     base_env["PATH"] = f"{stub_bin}{os.pathsep}{base_env.get('PATH', '')}"
+    base_env["RUNNER_TEMP"] = str(ga_runner_temp)
     base_env["RELEASE_VERSION"] = "1.2.3"
     base_env["STUB_GH_STATE"] = str(gh_state_file)
     base_env["STUB_GH_LOG"] = str(gh_log_file)
 
-    # Prior partial release had stale `extra.zip` and `wrong.zip`; verification MUST fail before pruning:
-    gh_state_file.write_text(
-        json.dumps(
-            {
-                "url": "https://example.invalid/releases/skills-v1.2.3",
-                "tagName": "skills-v1.2.3",
-                "isDraft": False,
-                "isPrerelease": False,
-                "assets": [
-                    {"name": "skill-menu.json", "size": 128, "state": "uploaded"},
-                    {"name": "alpha.zip", "size": 512, "state": "uploaded"},
-                    {"name": "beta.zip", "size": 640, "state": "uploaded"},
-                    {"name": "extra.zip", "size": 300, "state": "uploaded"},
-                    {"name": "wrong.zip", "size": 400, "state": "uploaded"},
-                    {"name": "checksums.txt", "size": 64, "state": "uploaded"},
-                ],
-            }
-        ),
-        encoding="utf-8",
+    fresh_upload_specs = (
+        ("skill-menu.json", 128),
+        ("alpha.zip", 512),
+        ("beta.zip", 640),
     )
+
+    def _simulate_gh_release_upload() -> dict:
+        """Simulate `softprops/action-gh-release@v2` running right AFTER `Prune`."""
+        if gh_state_file.is_file():
+            data = json.loads(gh_state_file.read_text(encoding="utf-8"))
+        else:
+            data = {}
+        data["url"] = "https://example.invalid/releases/skills-v1.2.3"
+        data["tagName"] = "skills-v1.2.3"
+        data["isDraft"] = False
+        data["isPrerelease"] = False
+        assets = list(data.get("assets", []))
+        for up_name, up_size in fresh_upload_specs:
+            for idx, existing in enumerate(assets):
+                if isinstance(existing, dict) and existing.get("name") == up_name:
+                    del assets[idx]
+                    break
+            assets.append({"name": up_name, "size": up_size, "state": "uploaded"})
+        data["assets"] = assets
+        gh_state_file.write_text(json.dumps(data), encoding="utf-8")
+        return data
+
+    def _assert_bijective_retry_convergence(
+        case_label: str,
+        initial_assets: list[dict],
+        expected_deleted: list[str],
+    ) -> None:
+        init_payload = {
+            "url": "https://example.invalid/releases/skills-v1.2.3",
+            "tagName": "skills-v1.2.3",
+            "isDraft": False,
+            "isPrerelease": False,
+            "assets": initial_assets,
+        }
+        # Step A: Plan marks the broken/non-bijective release as "incomplete" (triggering retry=true)
+        assert _eval_release(init_payload) == "incomplete", case_label
+        gh_state_file.write_text(json.dumps(init_payload), encoding="utf-8")
+        gh_log_file.write_text("", encoding="utf-8")
+
+        # Pre-prune Verify MUST ALSO reject the non-bijective state (exact predicate parity with Plan!)
+        pre_verify = subprocess.run(
+            [bash_bin, "-c", verify_assets_script],
+            cwd=sim_repo,
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        assert pre_verify.returncode != 0, f"{case_label}: Verify unexpectedly passed before Prune"
+
+        # Step B: Prune runs BEFORE Create the GitHub Release and deletes unexpected/broken/duplicate assets
+        prune_res = subprocess.run(
+            [bash_bin, "-c", prune_script],
+            cwd=sim_repo,
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        assert prune_res.returncode == 0, f"{case_label}: {prune_res.stderr}"
+        actual_deleted = [
+            line
+            for line in gh_log_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert actual_deleted == [
+            f"skills-v1.2.3\t{name}" for name in expected_deleted
+        ], case_label
+
+        # Step C: Simulated `Create the GitHub Release` uploads fresh `skills/*.zip` and `skills/skill-menu.json`
+        final_payload = _simulate_gh_release_upload()
+
+        # Step D: Verify passes on the converged release
+        post_verify = subprocess.run(
+            [bash_bin, "-c", verify_assets_script],
+            cwd=sim_repo,
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        assert post_verify.returncode == 0, f"{case_label}: {post_verify.stderr}"
+
+        # Step E: Next-day Plan evaluates the exact same converged release as "healthy" (0 infinite retry loop!)
+        assert _eval_release(final_payload) == "healthy", case_label
+
+    # (i) Non-zip `"starter"` asset `notes.txt` (plus non-zip `"uploaded"` `checksums.txt` + extra `.zip`s):
+    _assert_bijective_retry_convergence(
+        "non_zip_starter_notes_txt",
+        [
+            {"name": "skill-menu.json", "size": 128, "state": "uploaded"},
+            {"name": "alpha.zip", "size": 512, "state": "uploaded"},
+            {"name": "beta.zip", "size": 640, "state": "uploaded"},
+            {"name": "notes.txt", "size": 64, "state": "starter"},
+        ],
+        ["notes.txt"],
+    )
+    _assert_bijective_retry_convergence(
+        "extra_zips_and_uploaded_non_zip",
+        [
+            {"name": "skill-menu.json", "size": 128, "state": "uploaded"},
+            {"name": "alpha.zip", "size": 512, "state": "uploaded"},
+            {"name": "beta.zip", "size": 640, "state": "uploaded"},
+            {"name": "extra.zip", "size": 300, "state": "uploaded"},
+            {"name": "wrong.zip", "size": 400, "state": "uploaded"},
+            {"name": "checksums.txt", "size": 64, "state": "uploaded"},
+        ],
+        ["extra.zip", "wrong.zip", "checksums.txt"],
+    )
+
+    # (ii) Duplicate `"starter"` `skill-menu.json` alongside `"uploaded"` `skill-menu.json`
+    #      (plus duplicate `"uploaded"` `skill-menu.json` and missing asset with 0 stale deletions):
+    _assert_bijective_retry_convergence(
+        "duplicate_starter_skill_menu",
+        [
+            {"name": "skill-menu.json", "size": 128, "state": "uploaded"},
+            {"name": "skill-menu.json", "size": 128, "state": "starter"},
+            {"name": "alpha.zip", "size": 512, "state": "uploaded"},
+            {"name": "beta.zip", "size": 640, "state": "uploaded"},
+        ],
+        ["skill-menu.json", "skill-menu.json"],
+    )
+    _assert_bijective_retry_convergence(
+        "duplicate_uploaded_skill_menu",
+        [
+            {"name": "skill-menu.json", "size": 128, "state": "uploaded"},
+            {"name": "skill-menu.json", "size": 128, "state": "uploaded"},
+            {"name": "alpha.zip", "size": 512, "state": "uploaded"},
+            {"name": "beta.zip", "size": 640, "state": "uploaded"},
+        ],
+        ["skill-menu.json", "skill-menu.json"],
+    )
+    _assert_bijective_retry_convergence(
+        "partial_upload_zero_stale_assets",
+        [
+            {"name": "skill-menu.json", "size": 128, "state": "uploaded"},
+            {"name": "alpha.zip", "size": 512, "state": "uploaded"},
+        ],
+        [],
+    )
+
+    # (iii) Leading-dash `-stale.zip` passed safely via `--yes -- "$tag" "$stale_name"`:
+    _assert_bijective_retry_convergence(
+        "leading_dash_stale_zip",
+        [
+            {"name": "skill-menu.json", "size": 128, "state": "uploaded"},
+            {"name": "alpha.zip", "size": 512, "state": "uploaded"},
+            {"name": "beta.zip", "size": 640, "state": "uploaded"},
+            {"name": "-stale.zip", "size": 256, "state": "uploaded"},
+        ],
+        ["-stale.zip"],
+    )
+
+    # (iv) `state: False` rejected identically by BOTH `Plan` and `Verify`, pruned, and healed:
+    _assert_bijective_retry_convergence(
+        "state_false_skill_menu",
+        [
+            {"name": "skill-menu.json", "size": 128, "state": False},
+            {"name": "alpha.zip", "size": 512, "state": "uploaded"},
+            {"name": "beta.zip", "size": 640, "state": "uploaded"},
+        ],
+        ["skill-menu.json"],
+    )
+    _assert_bijective_retry_convergence(
+        "state_false_zip",
+        [
+            {"name": "skill-menu.json", "size": 128, "state": "uploaded"},
+            {"name": "alpha.zip", "size": 512, "state": "uploaded"},
+            {"name": "beta.zip", "size": 640, "state": False},
+        ],
+        ["beta.zip"],
+    )
+
+    # (v) `404 release not found` is a clean no-op in `Prune` (before `Create` creates the release),
+    # while non-404 `gh` errors fail closed (`rc != 0`):
+    if gh_state_file.exists():
+        gh_state_file.unlink()
     gh_log_file.write_text("", encoding="utf-8")
-
-    pre_prune_verify = subprocess.run(
-        [bash_bin, "-c", verify_assets_script],
-        cwd=sim_repo,
-        env=base_env,
-        capture_output=True,
-        text=True,
-    )
-    assert pre_prune_verify.returncode != 0
-
-    # Running the prune step deletes ONLY `extra.zip` and `wrong.zip`, leaving expected `.zip`s + non-zips intact:
-    subprocess.run(
+    prune_404 = subprocess.run(
         [bash_bin, "-c", prune_script],
         cwd=sim_repo,
-        env=base_env,
-        check=True,
+        env={
+            **base_env,
+            "STUB_GH_VIEW_EXIT": "1",
+            "STUB_GH_VIEW_ERR": "release not found",
+        },
         capture_output=True,
         text=True,
     )
-    deleted_lines = gh_log_file.read_text(encoding="utf-8").strip().splitlines()
-    assert deleted_lines == [
-        "skills-v1.2.3\textra.zip",
-        "skills-v1.2.3\twrong.zip",
-    ]
-
-    # After pruning stale `.zip`s, exact-name verification passes:
-    post_prune_verify = subprocess.run(
+    assert prune_404.returncode == 0, prune_404.stderr
+    assert gh_log_file.read_text(encoding="utf-8") == ""
+    converged_after_404 = _simulate_gh_release_upload()
+    verify_after_404 = subprocess.run(
         [bash_bin, "-c", verify_assets_script],
         cwd=sim_repo,
         env=base_env,
         capture_output=True,
         text=True,
     )
-    assert post_prune_verify.returncode == 0
+    assert verify_after_404.returncode == 0, verify_after_404.stderr
+    assert _eval_release(converged_after_404) == "healthy"
 
-    # Same-count `wrong.zip` (replacing `beta.zip`) and non-`"uploaded"` state both fail verification:
+    prune_502 = subprocess.run(
+        [bash_bin, "-c", prune_script],
+        cwd=sim_repo,
+        env={
+            **base_env,
+            "STUB_GH_VIEW_EXIT": "1",
+            "STUB_GH_VIEW_ERR": "HTTP 502: Bad Gateway",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert prune_502.returncode != 0
+    assert "HTTP 502: Bad Gateway" in prune_502.stderr
+
+    # (vi) Malformed JSON / `jq` error in `Prune` fails closed (`rc != 0`) instead of being swallowed by `< <(...)`:
+    for bad_stdout in ("{malformed-json", json.dumps({"unexpected": "no_assets_key"})):
+        gh_log_file.write_text("", encoding="utf-8")
+        prune_bad_json = subprocess.run(
+            [bash_bin, "-c", prune_script],
+            cwd=sim_repo,
+            env={**base_env, "STUB_GH_RAW_STDOUT": bad_stdout},
+            capture_output=True,
+            text=True,
+        )
+        assert prune_bad_json.returncode != 0
+        assert gh_log_file.read_text(encoding="utf-8") == ""
+
+    # Same-count `wrong.zip` (replacing `beta.zip`), 0-byte asset, and non-`"uploaded"` states all fail `Verify`:
     for bad_verify_assets in (
         [
             {"name": "skill-menu.json", "size": 128, "state": "uploaded"},
@@ -3195,6 +3591,16 @@ def test_publish_workflow_preflight_packaging_and_partial_draft_release_retry(
         ],
         [
             {"name": "skill-menu.json", "size": 128, "state": "starter"},
+            {"name": "alpha.zip", "size": 512, "state": "uploaded"},
+            {"name": "beta.zip", "size": 640, "state": "uploaded"},
+        ],
+        [
+            {"name": "skill-menu.json", "size": 128, "state": "uploaded"},
+            {"name": "alpha.zip", "size": 512, "state": "uploaded"},
+            {"name": "beta.zip", "size": 0, "state": "uploaded"},
+        ],
+        [
+            {"name": "skill-menu.json", "size": 128, "state": False},
             {"name": "alpha.zip", "size": 512, "state": "uploaded"},
             {"name": "beta.zip", "size": 640, "state": "uploaded"},
         ],
