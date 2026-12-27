@@ -6338,6 +6338,9 @@ def _is_recursive_json_value_def(node: object, def_name: str) -> bool:
     return len(cleaned) == 6 and all(req in cleaned for req in expected)
 
 
+from decimal import Decimal, InvalidOperation
+
+
 def _json_equal(one: object, two: object) -> bool:
     if one is two:
         return True
@@ -6348,87 +6351,42 @@ def _json_equal(one: object, two: object) -> bool:
         return isinstance(one, str) and isinstance(two, str) and one == two
     if isinstance(one, (list, tuple)) and isinstance(two, (list, tuple)):
         return len(one) == len(two) and all(_json_equal(a, b) for a, b in zip(one, two))
-    if isinstance(one, dict) and isinstance(two, dict):
+    if (t1 is dict or t1 is OrderedDict) and (t2 is dict or t2 is OrderedDict):
         return (
-            len(one) == len(two)
-            and one.keys() == two.keys()
-            and all(_json_equal(one[k], two[k]) for k in one)
+            len(one) == len(two)  # type: ignore[arg-type]
+            and one.keys() == two.keys()  # type: ignore[union-attr]
+            and all(_json_equal(one[k], two[k]) for k in one)  # type: ignore[index,union-attr]
+        )
+    if isinstance(one, dict) and isinstance(two, dict):
+        return len(one) == len(two) and all(
+            k in two and _json_equal(v, two[k]) for k, v in one.items()
         )
     return not (isinstance(one, bool) or isinstance(two, bool)) and one == two
 
 
 _UNBOOL_TRUE = object()
 _UNBOOL_FALSE = object()
+_FAST_DICT_TYPES: frozenset[type] = frozenset((dict, OrderedDict))
+_EXTENDED_UNIQ_TYPES_SET: frozenset[type] = frozenset(
+    (dict, OrderedDict, list, tuple, str, int, float, Decimal, bool, type(None))
+)
+
+
+def _lazy_stock_uniq(seq: list) -> bool:
+    from jsonschema._utils import uniq as _stock_uniq
+
+    return _stock_uniq(seq)
 
 
 def _uniq_key(val: object) -> object:
-    tv = type(val)
-    if tv is str:
-        return ("s", val)
-    if tv is int:
-        return ("d", val)
-    if tv is float:
-        if math.isnan(val):
-            raise TypeError
-        return ("d", val)
-    if tv is bool:
-        return ("b", val)
-    if val is None:
-        return ("n",)
-    if tv is list:
-        return ("a", tuple(_uniq_key(el) for el in val))
-    if tv is dict:
-        for k in val:
-            if type(k) is not str:
-                raise TypeError
-        return ("o", tuple((k, _uniq_key(val[k])) for k in sorted(val)))
-    raise TypeError
+    try:
+        return _strict_uniq_key(val)
+    except _UniqBailout as exc:
+        raise TypeError from exc
 
 
 def _json_uniq(seq: list) -> bool:
-    n = len(seq)
-    if n <= 1:
-        return True
-    tset = set(map(type, seq))
-    if (
-        tset <= _FAST_STR_TYPES
-        or tset == frozenset((int,))
-        or tset <= _FAST_BOOL_TYPES
-        or tset == frozenset((type(None),))
-    ):
-        return len(set(seq)) == n
-    if tset <= _FAST_INT_FLOAT_TYPES:
-        try:
-            if not math.isnan(sum(seq)):
-                return len(set(seq)) == n
-        except OverflowError:
-            pass
-    try:
-        seen = set()
-        for item in seq:
-            key = _uniq_key(item)
-            if key in seen:
-                return False
-            seen.add(key)
-        return True
-    except TypeError:
-        try:
-            ub = [
-                _UNBOOL_TRUE if i is True else (_UNBOOL_FALSE if i is False else i)
-                for i in seq
-            ]
-            srt = sorted(ub)
-            for idx in range(len(srt) - 1):
-                if _json_equal(srt[idx], srt[idx + 1]):
-                    return False
-            return True
-        except (NotImplementedError, TypeError):
-            prior: list[object] = []
-            for item in seq:
-                if any(_json_equal(prev, item) for prev in prior):
-                    return False
-                prior.append(item)
-            return True
+    return _fast_uniq_parity(seq, _lazy_stock_uniq)
 
 
 def _is_int_or_null(x: object) -> bool:
@@ -6481,7 +6439,6 @@ _LOCALIZER_DIRECT_FALLBACK_KEYS: frozenset[str] = frozenset(
         "minProperties",
         "maxProperties",
         "required",
-        "dependentRequired",
         "format",
     )
 )
@@ -6506,13 +6463,73 @@ def _strict_uniq_key(val: object) -> object:
         return ("b", val)
     if val is None:
         return ("n",)
-    if tv is list:
+    if tv is Decimal:
+        if val.is_nan():
+            raise _UniqBailout
+        return ("d", val)
+    if tv is list or tv is tuple:
         return ("a", tuple(_strict_uniq_key(el) for el in val))
-    if tv is dict:
+    if tv is dict or tv is OrderedDict:
         for k in val:
             if type(k) is not str:
                 raise _UniqBailout
         return ("o", tuple((k, _strict_uniq_key(val[k])) for k in sorted(val)))
+    raise _UniqBailout
+
+
+def _uniq_key_qnan(
+    val: object,
+    allow_dec_qnan: bool,
+    live_nans: list[object],
+    hit_qnan: list[bool],
+) -> object:
+    tv = type(val)
+    if tv is str:
+        return ("s", val)
+    if tv is int:
+        return ("d", val)
+    if tv is float:
+        if math.isnan(val):
+            hit_qnan[0] = True
+            live_nans.append(val)
+            return ("q", id(val))
+        return ("d", val)
+    if tv is bool:
+        return ("b", val)
+    if val is None:
+        return ("n",)
+    if tv is Decimal:
+        if val.is_nan():
+            if not allow_dec_qnan or val.is_snan():
+                raise _UniqBailout
+            hit_qnan[0] = True
+            live_nans.append(val)
+            return ("q", id(val))
+        return ("d", val)
+    if tv is list or tv is tuple:
+        return (
+            "a",
+            tuple(
+                _uniq_key_qnan(el, allow_dec_qnan, live_nans, hit_qnan)
+                for el in val
+            ),
+        )
+    if tv is dict or tv is OrderedDict:
+        for k in val:
+            if type(k) is not str:
+                raise _UniqBailout
+        return (
+            "o",
+            tuple(
+                (
+                    k,
+                    _uniq_key_qnan(
+                        val[k], allow_dec_qnan, live_nans, hit_qnan
+                    ),
+                )
+                for k in sorted(val)
+            ),
+        )
     raise _UniqBailout
 
 
@@ -6534,17 +6551,51 @@ def _fast_uniq_parity(seq: list, fallback_uniq) -> bool:
                 return len(set(seq)) == n
         except OverflowError:
             pass
+    if not (tset <= _EXTENDED_UNIQ_TYPES_SET):
         return fallback_uniq(seq)
-    if not (tset <= _CONCRETE_JSON_TYPES_SET):
-        return fallback_uniq(seq)
+    dict_mode = tset <= _FAST_DICT_TYPES
+    pure_json_mode = tset <= _CONCRETE_JSON_TYPES_SET
     try:
         seen: set[object] = set()
-        for item in seq:
+        for idx, item in enumerate(seq):
             key = _strict_uniq_key(item)
             if key in seen:
+                if not dict_mode and not pure_json_mode:
+                    for rem in seq[idx + 1 :]:
+                        _strict_uniq_key(rem)
                 return False
             seen.add(key)
         return True
+    except _UniqBailout:
+        pass
+
+    live_nans: list[object] = []
+    hit_qnan = [False]
+    try:
+        seen_q: set[object] = set()
+        if dict_mode:
+            for item in seq:
+                key = _uniq_key_qnan(item, True, live_nans, hit_qnan)
+                if key in seen_q:
+                    return False
+                seen_q.add(key)
+            return True
+        nan_elems = 0
+        dup_found = False
+        for item in seq:
+            hit_qnan[0] = False
+            key = _uniq_key_qnan(item, False, live_nans, hit_qnan)
+            if hit_qnan[0]:
+                nan_elems += 1
+                if nan_elems >= 2 or dup_found:
+                    return fallback_uniq(seq)
+            if key in seen_q:
+                if nan_elems >= 1:
+                    return fallback_uniq(seq)
+                dup_found = True
+            else:
+                seen_q.add(key)
+        return not dup_found
     except _UniqBailout:
         return fallback_uniq(seq)
 
@@ -7294,7 +7345,18 @@ def _build_discriminator_union(
 ):
     info = _analyze_discriminator_union(subs, root_defs, disc_memo)
     if info is None:
-        return None
+        sc_fn = _build_scalar_const_union(
+            subs, root_defs, is_one_of=is_one_of
+        )
+        if sc_fn is not None:
+            return sc_fn
+        return _build_required_partition_union(
+            subs,
+            fns,
+            root_defs,
+            is_one_of=is_one_of,
+            disc_memo=disc_memo,
+        )
     disc_key, buckets, all_req_obj, null_indices, max_b = info
     all_fns = tuple(fns)
     n_null = len(null_indices)
@@ -7500,6 +7562,435 @@ def _build_discriminator_union(
     return _disc_mix_multi
 
 
+def _extract_pure_scalar_const_arm(
+    sub: object, root_defs: dict[str, object]
+) -> tuple[bool, object]:
+    cur = sub
+    for _ in range(4):
+        if (
+            isinstance(cur, dict)
+            and "$ref" in cur
+            and cur.keys() <= _PURE_REF_ALLOWED_KEYS
+            and isinstance(cur["$ref"], str)
+            and cur["$ref"].startswith("#/$defs/")
+            and "/" not in cur["$ref"][8:]
+            and "~" not in cur["$ref"][8:]
+            and "%" not in cur["$ref"][8:]
+        ):
+            cur = root_defs.get(cur["$ref"][8:])
+        else:
+            break
+    if _pure_simple_type_of_subschema(cur) == "null":
+        return (True, None)
+    if not isinstance(cur, dict) or "const" not in cur:
+        return (False, None)
+    cv = cur["const"]
+    tcv = type(cv)
+    if tcv not in (str, int, float, Decimal, bool, type(None)):
+        return (False, None)
+    if tcv is Decimal and cv.is_snan():
+        return (False, None)
+    for k, kv in cur.items():
+        if k == "const" or k in _ANNOTATION_ONLY_KEYS or k.startswith("x-"):
+            continue
+        if k == "type" and (
+            (kv == "string" and tcv is str)
+            or (kv == "boolean" and tcv is bool)
+            or (kv == "null" and cv is None)
+        ):
+            continue
+        return (False, None)
+    return (True, cv)
+
+
+def _build_scalar_const_union(
+    subs: list[object],
+    root_defs: dict[str, object],
+    *,
+    is_one_of: bool,
+):
+    if len(subs) < 16:
+        return None
+    vals: list[object] = []
+    for sub in subs:
+        ok, cv = _extract_pure_scalar_const_arm(sub, root_defs)
+        if not ok:
+            return None
+        vals.append(cv)
+    if not is_one_of:
+        return _compile_enum_matcher(vals)
+
+    str_counts: dict[str, int] = {}
+    num_counts: dict[object, int] = {}
+    nan_id_counts: dict[int, int] = {}
+    nan_keep: list[object] = []
+    none_count = 0
+    true_count = 0
+    false_count = 0
+    for v in vals:
+        tv = type(v)
+        if v is None:
+            none_count += 1
+        elif tv is bool:
+            if v:
+                true_count += 1
+            else:
+                false_count += 1
+        elif tv is str:
+            str_counts[v] = str_counts.get(v, 0) + 1
+        elif tv is float and math.isnan(v):
+            nan_keep.append(v)
+            vid = id(v)
+            nan_id_counts[vid] = nan_id_counts.get(vid, 0) + 1
+        elif tv is Decimal and v.is_qnan():
+            nan_keep.append(v)
+            vid = id(v)
+            nan_id_counts[vid] = nan_id_counts.get(vid, 0) + 1
+        else:
+            num_counts[v] = num_counts.get(v, 0) + 1
+
+    ustrs = frozenset(s for s, c in str_counts.items() if c == 1)
+    unums = frozenset(nv for nv, c in num_counts.items() if c == 1)
+    unans = frozenset(nid for nid, c in nan_id_counts.items() if c == 1)
+    has_num = bool(num_counts or nan_id_counts)
+    ok_none = none_count == 1
+    ok_true = true_count == 1
+    ok_false = false_count == 1
+
+    if not has_num and not none_count and not true_count and not false_count:
+        return lambda x, _s=ustrs: isinstance(x, str) and x in _s
+    if not has_num and not true_count and not false_count and ok_none:
+        return lambda x, _s=ustrs: x is None or (isinstance(x, str) and x in _s)
+    keep_t = tuple(nan_keep)
+
+    def _scalar_const_one_of(
+        x: object,
+        _us: frozenset = ustrs,
+        _un: frozenset = unums,
+        _uq: frozenset = unans,
+        _hn: bool = has_num,
+        _on: bool = ok_none,
+        _ot: bool = ok_true,
+        _of: bool = ok_false,
+        _kp: tuple = keep_t,
+    ) -> bool:
+        tx = type(x)
+        if tx is str:
+            return x in _us
+        if tx is int:
+            return x in _un
+        if tx is float:
+            return (id(x) in _uq) if math.isnan(x) else (x in _un)
+        if x is None:
+            return _on
+        if tx is bool:
+            return _ot if x else _of
+        if tx is Decimal:
+            if x.is_snan():
+                if _hn:
+                    _ = x == 0
+                return False
+            if x.is_qnan():
+                return id(x) in _uq
+            return x in _un
+        if isinstance(x, str):
+            return x in _us
+        if _is_json_num(x):
+            if x != x:
+                return id(x) in _uq
+            return x in _un
+        return False
+
+    return _scalar_const_one_of
+
+
+def _build_localizer_scalar_const_candidates_fn(
+    subs: list[object],
+    root_defs: dict[str, object],
+):
+    if len(subs) < 16:
+        return None
+    str_map: dict[str, list[tuple[int, object]]] = {}
+    num_map: dict[object, list[tuple[int, object]]] = {}
+    nan_map: dict[int, list[tuple[int, object]]] = {}
+    nan_keep: list[object] = []
+    none_list: list[tuple[int, object]] = []
+    true_list: list[tuple[int, object]] = []
+    false_list: list[tuple[int, object]] = []
+    for idx, sub in enumerate(subs):
+        ok, cv = _extract_pure_scalar_const_arm(sub, root_defs)
+        if not ok:
+            return None
+        pair = (idx, sub)
+        tcv = type(cv)
+        if cv is None:
+            none_list.append(pair)
+        elif tcv is bool:
+            if cv:
+                true_list.append(pair)
+            else:
+                false_list.append(pair)
+        elif tcv is str:
+            str_map.setdefault(cv, []).append(pair)
+        elif (tcv is float and math.isnan(cv)) or (
+            tcv is Decimal and cv.is_qnan()
+        ):
+            nan_keep.append(cv)
+            nan_map.setdefault(id(cv), []).append(pair)
+        else:
+            num_map.setdefault(cv, []).append(pair)
+
+    s_tbl = {k: tuple(v) for k, v in str_map.items()}
+    n_tbl = {k: tuple(v) for k, v in num_map.items()}
+    q_tbl = {k: tuple(v) for k, v in nan_map.items()}
+    has_num = bool(n_tbl or q_tbl)
+    n_tup = tuple(none_list)
+    t_tup = tuple(true_list)
+    f_tup = tuple(false_list)
+    keep_t = tuple(nan_keep)
+
+    def _lookup_scalar_const(
+        subinstance: object,
+        _st: dict = s_tbl,
+        _nt: dict = n_tbl,
+        _qt: dict = q_tbl,
+        _hn: bool = has_num,
+        _none: tuple = n_tup,
+        _true: tuple = t_tup,
+        _false: tuple = f_tup,
+        _kp: tuple = keep_t,
+    ) -> tuple:
+        tx = type(subinstance)
+        if tx is str:
+            return _st.get(subinstance, ())
+        if tx is int:
+            return _nt.get(subinstance, ())
+        if tx is float:
+            return (
+                _qt.get(id(subinstance), ())
+                if math.isnan(subinstance)
+                else _nt.get(subinstance, ())
+            )
+        if subinstance is None:
+            return _none
+        if tx is bool:
+            return _true if subinstance else _false
+        if tx is Decimal:
+            if subinstance.is_snan():
+                if _hn:
+                    _ = subinstance == 0
+                return ()
+            if subinstance.is_qnan():
+                return _qt.get(id(subinstance), ())
+            return _nt.get(subinstance, ())
+        if isinstance(subinstance, str):
+            return _st.get(subinstance, ())
+        if _is_json_num(subinstance):
+            if subinstance != subinstance:
+                return _qt.get(id(subinstance), ())
+            return _nt.get(subinstance, ())
+        return ()
+
+    return _lookup_scalar_const
+
+
+def _analyze_required_partition_union(
+    subs: list[object],
+    root_defs: dict[str, object],
+    disc_memo: dict[int, object] | None = None,
+) -> tuple[dict[str, tuple[int, ...]], tuple[int, ...], bool, tuple[int, ...]] | None:
+    """Partition ``>= 16`` object union arms by rarest conjunctive ``required`` key."""
+    if len(subs) < 16:
+        return None
+    m_key = ("req_part", id(subs))
+    if disc_memo is not None and m_key in disc_memo:
+        return disc_memo[m_key]  # type: ignore[return-value]
+
+    null_indices: list[int] = []
+    always_indices: list[int] = []
+    req_arms: list[tuple[int, bool, frozenset[str]]] = []
+    for idx, sub in enumerate(subs):
+        if _resolve_pure_null_arm(sub, root_defs):
+            null_indices.append(idx)
+            continue
+        shape = _extract_conjunctive_arm_shape(sub, root_defs, disc_memo)
+        if shape is None or not shape[1]:
+            always_indices.append(idx)
+            if len(always_indices) > 2:
+                if disc_memo is not None:
+                    disc_memo[m_key] = None
+                return None
+            continue
+        req_arms.append((idx, shape[0], shape[1]))
+
+    if len(req_arms) < 8:
+        if disc_memo is not None:
+            disc_memo[m_key] = None
+        return None
+
+    arm_freq: dict[str, int] = {}
+    for _, _, rset in req_arms:
+        for rk in rset:
+            arm_freq[rk] = arm_freq.get(rk, 0) + 1
+
+    buckets: dict[str, list[int]] = {}
+    for arm_idx, _, rset in req_arms:
+        sig_k = min(rset, key=lambda rk: (arm_freq[rk], rk))
+        buckets.setdefault(sig_k, []).append(arm_idx)
+
+    max_b = max(len(v) for v in buckets.values())
+    if len(buckets) < 2 or max_b > (len(req_arms) >> 1):
+        if disc_memo is not None:
+            disc_memo[m_key] = None
+        return None
+
+    all_req_obj = (not always_indices) and all(ro for _, ro, _ in req_arms)
+    res = (
+        {k: tuple(idxs) for k, idxs in buckets.items()},
+        tuple(always_indices),
+        all_req_obj,
+        tuple(null_indices),
+    )
+    if disc_memo is not None:
+        disc_memo[m_key] = res
+    return res
+
+
+def _build_required_partition_union(
+    subs: list[object],
+    fns: list[object],
+    root_defs: dict[str, object],
+    *,
+    is_one_of: bool,
+    disc_memo: dict[int, object] | None = None,
+):
+    info = _analyze_required_partition_union(subs, root_defs, disc_memo)
+    if info is None:
+        return None
+    buckets, always_indices, all_req_obj, null_indices = info
+    all_fns = tuple(fns)
+    n_null = len(null_indices)
+    has_null = n_null > 0
+
+    def _non_dict_result(
+        x: object,
+        _req_obj: bool = all_req_obj,
+        _is_one: bool = is_one_of,
+        _n_null: int = n_null,
+        _has_null: bool = has_null,
+        _afns: tuple = all_fns,
+    ) -> bool:
+        if _req_obj:
+            if x is None:
+                return (_n_null == 1) if _is_one else _has_null
+            return False
+        if _is_one:
+            return _eval_one_of_fns(x, _afns)
+        for fn in _afns:
+            if fn(x):
+                return True
+        return False
+
+    fn_tbl = {k: tuple(fns[i] for i in idxs) for k, idxs in buckets.items()}
+    fn_tbl_items = tuple(fn_tbl.items())
+    always_fns = tuple(fns[i] for i in always_indices)
+    half_tbl = len(fn_tbl) >> 1
+
+    if not is_one_of:
+
+        def _req_part_any_of(
+            x: object,
+            _t: dict = fn_tbl,
+            _ti: tuple = fn_tbl_items,
+            _af: tuple = always_fns,
+            _half: int = half_tbl,
+            _nd=_non_dict_result,
+        ) -> bool:
+            if type(x) is dict:
+                for fn in _af:
+                    if fn(x):
+                        return True
+                if len(x) < _half:
+                    for k in x:
+                        bfns = _t.get(k)
+                        if bfns is not None:
+                            for fn in bfns:
+                                if fn(x):
+                                    return True
+                    return False
+                for k, bfns in _ti:
+                    if k in x:
+                        for fn in bfns:
+                            if fn(x):
+                                return True
+                return False
+            if not isinstance(x, dict):
+                return _nd(x)
+            for fn in _af:
+                if fn(x):
+                    return True
+            for k, bfns in _ti:
+                if k in x:
+                    for fn in bfns:
+                        if fn(x):
+                            return True
+            return False
+
+        return _req_part_any_of
+
+    def _req_part_one_of(
+        x: object,
+        _t: dict = fn_tbl,
+        _ti: tuple = fn_tbl_items,
+        _af: tuple = always_fns,
+        _half: int = half_tbl,
+        _nd=_non_dict_result,
+    ) -> bool:
+        if type(x) is dict:
+            m = 0
+            for fn in _af:
+                if fn(x):
+                    m += 1
+                    if m > 1:
+                        return False
+            if len(x) < _half:
+                for k in x:
+                    bfns = _t.get(k)
+                    if bfns is not None:
+                        for fn in bfns:
+                            if fn(x):
+                                m += 1
+                                if m > 1:
+                                    return False
+                return m == 1
+            for k, bfns in _ti:
+                if k in x:
+                    for fn in bfns:
+                        if fn(x):
+                            m += 1
+                            if m > 1:
+                                return False
+            return m == 1
+        if not isinstance(x, dict):
+            return _nd(x)
+        m = 0
+        for fn in _af:
+            if fn(x):
+                m += 1
+                if m > 1:
+                    return False
+        for k, bfns in _ti:
+            if k in x:
+                for fn in bfns:
+                    if fn(x):
+                        m += 1
+                        if m > 1:
+                            return False
+        return m == 1
+
+    return _req_part_one_of
+
+
 def _build_discriminator_one_of(
     one_subs: list[object],
     one_fns: list[object],
@@ -7519,7 +8010,43 @@ def _build_localizer_union_candidates_fn(
     """Build an O(1) dict->candidate ``((arm_idx, arm_subschema), ...)`` lookup for ``iter_errors``."""
     info = _analyze_discriminator_union(subs, root_defs, disc_memo)
     if info is None:
-        return None
+        req_info = _analyze_required_partition_union(subs, root_defs, disc_memo)
+        if req_info is None:
+            return None
+        buckets_rp, always_idxs_rp, _, _ = req_info
+        cand_tbl = {
+            k: tuple((i, subs[i]) for i in idxs)
+            for k, idxs in buckets_rp.items()
+        }
+        cand_tbl_items = tuple(cand_tbl.items())
+        always_cands = tuple((i, subs[i]) for i in always_idxs_rp)
+        half_cand = len(cand_tbl) >> 1
+
+        def _lookup_req_part(
+            subinstance: dict,
+            _t: dict = cand_tbl,
+            _ti: tuple = cand_tbl_items,
+            _ac: tuple = always_cands,
+            _half: int = half_cand,
+        ) -> tuple | list:
+            if not _ac and type(subinstance) is dict and len(subinstance) == 1:
+                (only_k,) = subinstance
+                return _t.get(only_k, ())
+            out: list[tuple[int, object]] = list(_ac) if _ac else []
+            if type(subinstance) is dict and len(subinstance) < _half:
+                for k in subinstance:
+                    bc = _t.get(k)
+                    if bc is not None:
+                        out.extend(bc)
+            else:
+                for k, bc in _ti:
+                    if k in subinstance:
+                        out.extend(bc)
+            if len(out) > 1:
+                out.sort(key=lambda item: item[0])
+            return out
+
+        return _lookup_req_part
     disc_key, buckets, _, _, _ = info
     tag_kinds = {tk[0] for tk in buckets}  # type: ignore[index]
     if tag_kinds == {"s"}:
@@ -7654,6 +8181,691 @@ def _extract_allof_if_then_disc_arm(
     else:
         return None
     return (disc_key, vals, sub["then"])
+
+
+def _extract_allof_if_then_req_arm(
+    sub: object,
+) -> tuple[tuple[str, ...], bool, object] | None:
+    """Extract ``(required_keys, has_type_object, then_sub)`` for pure ``if: {type?: object, required: [...]} / then``."""
+    if not isinstance(sub, dict) or "if" not in sub or "then" not in sub or "else" in sub:
+        return None
+    for k in sub:
+        if k not in ("if", "then") and k not in _ANNOTATION_ONLY_KEYS and not k.startswith("x-"):
+            return None
+    if_node = sub["if"]
+    if not isinstance(if_node, dict) or "required" not in if_node or "properties" in if_node:
+        return None
+    for k in if_node:
+        if (
+            k not in ("type", "required")
+            and k not in _ANNOTATION_ONLY_KEYS
+            and not k.startswith("x-")
+        ):
+            return None
+    has_type_obj = "type" in if_node
+    if has_type_obj and if_node["type"] != "object":
+        return None
+    reqs = if_node["required"]
+    if not isinstance(reqs, list) or not reqs or not all(isinstance(rk, str) for rk in reqs):
+        return None
+    return (tuple(reqs), has_type_obj, sub["then"])
+
+
+_PAT_QUANT_LENGTHS: tuple[int, ...] = (16, 12, 8, 6, 4, 3, 2, 1)
+_PAT_BACKREF_RE = re.compile(r"\\[1-9]")
+
+
+def _compile_regex_direct(pattern: str) -> re.Pattern[str] | None:
+    try:
+        return re.compile(pattern)
+    except re.error:
+        return None
+
+
+def _quantize_pat_lit_len(n_chars: int) -> int:
+    for ql in _PAT_QUANT_LENGTHS:
+        if n_chars >= ql:
+            return ql
+    return 1
+
+
+def _classify_pattern_for_router(pat: str) -> tuple[str, object, bool]:
+    """Classify regex ``pat`` into ``('prefix'|'suffix'|'substr'|'fallback', literal_or_lits, is_exact_prefix)``."""
+    if not pat or "(?" in pat:
+        return ("fallback", None, False)
+    n = len(pat)
+    tokens: list[tuple[str, str]] = []
+    i = 0
+    while i < n:
+        ch = pat[i]
+        if ch == "|":
+            return ("fallback", None, False)
+        if ch in "*+?":
+            i += 1
+            while i < n and pat[i] in "?+":
+                i += 1
+            if tokens and tokens[-1][0] == "lit":
+                tokens[-1] = ("wild", "")
+            elif not tokens or tokens[-1][0] != "wild":
+                tokens.append(("wild", ""))
+            continue
+        if ch == "{":
+            j = i + 1
+            while j < n and pat[j] in "0123456789,":
+                j += 1
+            if j > i + 1 and j < n and pat[j] == "}" and pat[i + 1 : j] != ",":
+                i = j + 1
+                while i < n and pat[i] in "?+":
+                    i += 1
+                if tokens and tokens[-1][0] == "lit":
+                    tokens[-1] = ("wild", "")
+                elif not tokens or tokens[-1][0] != "wild":
+                    tokens.append(("wild", ""))
+                continue
+            tokens.append(("wild", ""))
+            i += 1
+            continue
+        if ch == "^":
+            tokens.append(("anchor_start", "") if i == 0 else ("wild", ""))
+            i += 1
+            continue
+        if ch == "$":
+            tokens.append(("anchor_end", "$") if i == n - 1 else ("wild", ""))
+            i += 1
+            continue
+        if ch == ".":
+            tokens.append(("wild", ""))
+            i += 1
+            continue
+        if ch == "[":
+            i += 1
+            if i < n and pat[i] == "^":
+                i += 1
+            if i < n and pat[i] == "]":
+                i += 1
+            while i < n and pat[i] != "]":
+                i += 2 if pat[i] == "\\" else 1
+            i += 1
+            tokens.append(("wild", ""))
+            continue
+        if ch == "(":
+            depth = 1
+            i += 1
+            while i < n and depth > 0:
+                c2 = pat[i]
+                if c2 == "\\":
+                    i += 2
+                    continue
+                if c2 == "[":
+                    i += 1
+                    if i < n and pat[i] == "^":
+                        i += 1
+                    if i < n and pat[i] == "]":
+                        i += 1
+                    while i < n and pat[i] != "]":
+                        i += 2 if pat[i] == "\\" else 1
+                    i += 1
+                    continue
+                if c2 == "(":
+                    depth += 1
+                elif c2 == ")":
+                    depth -= 1
+                i += 1
+            tokens.append(("wild", ""))
+            continue
+        if ch == "\\":
+            if i + 1 >= n:
+                return ("fallback", None, False)
+            nxt = pat[i + 1]
+            if nxt == "A" and i == 0 and not (i + 2 < n and pat[i + 2] in "*+?{"):
+                tokens.append(("anchor_start", ""))
+            elif nxt == "Z" and i + 2 == n:
+                tokens.append(("anchor_end", "Z"))
+            elif "!" <= nxt <= "~" and not nxt.isalnum():
+                tokens.append(("lit", nxt))
+            else:
+                tokens.append(("wild", ""))
+            i += 2
+            continue
+        if ch in "\n\r)":
+            tokens.append(("wild", ""))
+            i += 1
+            continue
+        tokens.append(("lit", ch))
+        i += 1
+
+    runs: list[tuple[str, str]] = []
+    for kind, val in tokens:
+        if kind == "lit" and runs and runs[-1][0] == "lit":
+            runs[-1] = ("lit", runs[-1][1] + val)
+        elif kind == "wild" and runs and runs[-1][0] == "wild":
+            pass
+        else:
+            runs.append((kind, val))
+
+    if not runs:
+        return ("fallback", None, False)
+    if runs[0][0] == "anchor_start" and len(runs) >= 2 and runs[1][0] == "lit":
+        return ("prefix", runs[1][1], len(runs) == 2)
+    if runs[-1][0] == "anchor_end" and len(runs) >= 2 and runs[-2][0] == "lit":
+        return ("suffix", runs[-2][1], False)
+    lits = tuple(val for kind, val in runs if kind == "lit" and len(val) >= 4)
+    if lits:
+        return ("substr", lits, False)
+    return ("fallback", None, False)
+
+
+def _build_indexed_pattern_tables(
+    raw_entries: list[tuple[int, str, object, object]]
+) -> tuple[tuple, tuple, tuple, dict[str, tuple], tuple]:
+    """Partition ``(pat_idx, pat_str, search_fn, payload)`` into prefix/suffix/4-gram/fallback tables."""
+    raw_prefixes: list[tuple[str, bool, tuple]] = []
+    raw_suffixes: list[tuple[str, tuple]] = []
+    raw_substrs: list[tuple[tuple[str, ...], tuple]] = []
+    fallbacks: list[tuple] = []
+
+    for pidx, pat_str, sfn, payload in raw_entries:
+        ent = (pidx, pat_str, sfn, payload)
+        kind, info, is_exact = _classify_pattern_for_router(pat_str)
+        if kind == "prefix":
+            raw_prefixes.append((info, is_exact, ent))  # type: ignore[arg-type]
+        elif kind == "suffix":
+            raw_suffixes.append((info, ent))  # type: ignore[arg-type]
+        elif kind == "substr":
+            raw_substrs.append((info, ent))  # type: ignore[arg-type]
+        else:
+            fallbacks.append(ent)
+
+    p_lens = {len(lit) for lit, _, _ in raw_prefixes}
+    quant_p = len(p_lens) > 8
+    p_by_len: dict[int, dict[str, list]] = {}
+    for lit, is_exact, ent in raw_prefixes:
+        blen = _quantize_pat_lit_len(len(lit)) if quant_p else len(lit)
+        bkey = lit if blen == len(lit) else lit[:blen]
+        exact_ok = is_exact and (blen == len(lit))
+        p_by_len.setdefault(blen, {}).setdefault(bkey, []).append((exact_ok, ent))
+    prefix_groups = tuple(
+        (plen, {bk: tuple(elist) for bk, elist in bmap.items()})
+        for plen, bmap in sorted(p_by_len.items())
+    )
+
+    s_lens = {len(lit) for lit, _ in raw_suffixes}
+    quant_s = len(s_lens) > 8
+    s_by_len: dict[int, dict[str, list]] = {}
+    for lit, ent in raw_suffixes:
+        blen = _quantize_pat_lit_len(len(lit)) if quant_s else len(lit)
+        bkey = lit if blen == len(lit) else lit[-blen:]
+        s_by_len.setdefault(blen, {}).setdefault(bkey, []).append(ent)
+    suffix_groups = tuple(
+        (slen, {bk: tuple(elist) for bk, elist in bmap.items()})
+        for slen, bmap in sorted(s_by_len.items())
+    )
+
+    gram_freq: dict[str, int] = {}
+    for lits, _ in raw_substrs:
+        seen_g: set[str] = set()
+        for lit in lits:
+            for j in range(len(lit) - 3):
+                seen_g.add(lit[j : j + 4])
+        for g in seen_g:
+            gram_freq[g] = gram_freq.get(g, 0) + 1
+
+    gram_map: dict[str, list] = {}
+    for lits, ent in raw_substrs:
+        best_g: str | None = None
+        best_c = 1 << 30
+        for lit in lits:
+            for j in range(len(lit) - 3):
+                g = lit[j : j + 4]
+                c = gram_freq[g]
+                if c < best_c:
+                    best_c = c
+                    best_g = g
+                    if c == 1:
+                        break
+            if best_c == 1:
+                break
+        assert best_g is not None
+        gram_map.setdefault(best_g, []).append(ent)
+    gram_tbl = {g: tuple(ents) for g, ents in gram_map.items()}
+    gram_keys = list(gram_tbl)
+    prefilter_searches = tuple(
+        re.compile("|".join(re.escape(g) for g in gram_keys[c : c + 200])).search
+        for c in range(0, len(gram_keys), 200)
+    )
+    return (
+        prefix_groups,
+        suffix_groups,
+        prefilter_searches,
+        gram_tbl,
+        tuple(fallbacks),
+    )
+
+
+def _build_pattern_key_matcher_from_tables(tables: tuple):
+    pg, sg, pf, gt, fb = tables
+
+    def _matches_any(
+        k: str,
+        _pg: tuple = pg,
+        _sg: tuple = sg,
+        _pf: tuple = pf,
+        _gt: dict = gt,
+        _fb: tuple = fb,
+    ) -> bool:
+        nk = len(k)
+        for plen, ptbl in _pg:
+            if nk >= plen:
+                hits = ptbl.get(k[:plen])
+                if hits is not None:
+                    for exact_ok, (_, _, sfn, _) in hits:
+                        if exact_ok or sfn(k) is not None:
+                            return True
+        if _sg:
+            if nk and k[-1] == "\n":
+                k_nl = k[:-1]
+                nk_nl = nk - 1
+                for slen, stbl in _sg:
+                    if nk >= slen:
+                        hits = stbl.get(k[-slen:])
+                        if hits is not None:
+                            for _, _, sfn, _ in hits:
+                                if sfn(k) is not None:
+                                    return True
+                    if nk_nl >= slen:
+                        hits2 = stbl.get(k_nl[-slen:])
+                        if hits2 is not None:
+                            for _, _, sfn, _ in hits2:
+                                if sfn(k) is not None:
+                                    return True
+            else:
+                for slen, stbl in _sg:
+                    if nk >= slen:
+                        hits = stbl.get(k[-slen:])
+                        if hits is not None:
+                            for _, _, sfn, _ in hits:
+                                if sfn(k) is not None:
+                                    return True
+        if _pf and nk >= 4:
+            min_s = nk
+            for pfs in _pf:
+                m = pfs(k)
+                if m is not None:
+                    ms = m.start()
+                    if ms < min_s:
+                        min_s = ms
+                        if min_s == 0:
+                            break
+            if min_s <= nk - 4:
+                seen_gm: set[str] | None = set() if (nk - min_s) > 4 else None
+                for j in range(min_s, nk - 3):
+                    g = k[j : j + 4]
+                    if seen_gm is not None:
+                        if g in seen_gm:
+                            continue
+                        seen_gm.add(g)
+                    hits = _gt.get(g)
+                    if hits is not None:
+                        for _, _, sfn, _ in hits:
+                            if sfn(k) is not None:
+                                return True
+        for _, _, sfn, _ in _fb:
+            if sfn(k) is not None:
+                return True
+        return False
+
+    return _matches_any
+
+
+def _build_fused_pattern_and_ap_validator(
+    all_entries: list[tuple[int, str, object, object]],
+    known_keys: frozenset[str],
+    ap_fn_or_false: object,
+    fallback_pair: tuple,
+):
+    pg, sg, pf, gt, fb = _build_indexed_pattern_tables(all_entries)
+    fb_pat_fn, fb_ap_fn = fallback_pair
+    ap_is_false = ap_fn_or_false is False
+
+    def _fused_pat_ap(
+        x: object,
+        _pg: tuple = pg,
+        _sg: tuple = sg,
+        _pf: tuple = pf,
+        _gt: dict = gt,
+        _fb: tuple = fb,
+        _kk: frozenset = known_keys,
+        _ap_false: bool = ap_is_false,
+        _ap_fn=ap_fn_or_false,
+        _fb1=fb_pat_fn,
+        _fb2=fb_ap_fn,
+    ) -> bool:
+        if type(x) is not dict:
+            if not isinstance(x, dict):
+                return True
+            return (_fb1 is None or _fb1(x)) and _fb2(x)
+        for k, v in x.items():
+            matched_any = False
+            nk = len(k)
+            for plen, ptbl in _pg:
+                if nk >= plen:
+                    hits = ptbl.get(k[:plen])
+                    if hits is not None:
+                        for exact_ok, (_, _, sfn, vfn) in hits:
+                            if exact_ok or sfn(k) is not None:
+                                matched_any = True
+                                if vfn is not _always_true and not vfn(v):
+                                    return False
+            if _sg:
+                if nk and k[-1] == "\n":
+                    k_nl = k[:-1]
+                    nk_nl = nk - 1
+                    seen_sfx: set[int] = set()
+                    for slen, stbl in _sg:
+                        if nk >= slen:
+                            hits = stbl.get(k[-slen:])
+                            if hits is not None:
+                                for pidx, _, sfn, vfn in hits:
+                                    seen_sfx.add(pidx)
+                                    if sfn(k) is not None:
+                                        matched_any = True
+                                        if vfn is not _always_true and not vfn(v):
+                                            return False
+                        if nk_nl >= slen:
+                            hits2 = stbl.get(k_nl[-slen:])
+                            if hits2 is not None:
+                                for pidx, _, sfn, vfn in hits2:
+                                    if pidx not in seen_sfx and sfn(k) is not None:
+                                        matched_any = True
+                                        if vfn is not _always_true and not vfn(v):
+                                            return False
+                else:
+                    for slen, stbl in _sg:
+                        if nk >= slen:
+                            hits = stbl.get(k[-slen:])
+                            if hits is not None:
+                                for _, _, sfn, vfn in hits:
+                                    if sfn(k) is not None:
+                                        matched_any = True
+                                        if vfn is not _always_true and not vfn(v):
+                                            return False
+            if _pf and nk >= 4:
+                min_s = nk
+                for pfs in _pf:
+                    m = pfs(k)
+                    if m is not None:
+                        ms = m.start()
+                        if ms < min_s:
+                            min_s = ms
+                            if min_s == 0:
+                                break
+                if min_s <= nk - 4:
+                    seen_gm: set[str] | None = set() if (nk - min_s) > 4 else None
+                    for j in range(min_s, nk - 3):
+                        g = k[j : j + 4]
+                        if seen_gm is not None:
+                            if g in seen_gm:
+                                continue
+                            seen_gm.add(g)
+                        hits = _gt.get(g)
+                        if hits is not None:
+                            for _, _, sfn, vfn in hits:
+                                if sfn(k) is not None:
+                                    matched_any = True
+                                    if vfn is not _always_true and not vfn(v):
+                                        return False
+            for _, _, sfn, vfn in _fb:
+                if sfn(k) is not None:
+                    matched_any = True
+                    if vfn is not _always_true and not vfn(v):
+                        return False
+            if not matched_any and k not in _kk:
+                if _ap_false or not _ap_fn(v):  # type: ignore[operator]
+                    return False
+        return True
+
+    return _fused_pat_ap
+
+
+def _build_fast_pattern_props_validator(
+    raw_entries: list[tuple[int, str, object, object]]
+):
+    pg, sg, pf, gt, fb = _build_indexed_pattern_tables(raw_entries)
+
+    def _pat_props_indexed(
+        x: object,
+        _pg: tuple = pg,
+        _sg: tuple = sg,
+        _pf: tuple = pf,
+        _gt: dict = gt,
+        _fb: tuple = fb,
+    ) -> bool:
+        if not isinstance(x, dict):
+            return True
+        for k, v in x.items():
+            nk = len(k)
+            for plen, ptbl in _pg:
+                if nk >= plen:
+                    hits = ptbl.get(k[:plen])
+                    if hits is not None:
+                        for exact_ok, (_, _, sfn, vfn) in hits:
+                            if (exact_ok or sfn(k) is not None) and not vfn(v):
+                                return False
+            if _sg:
+                if nk and k[-1] == "\n":
+                    k_nl = k[:-1]
+                    nk_nl = nk - 1
+                    seen_sfx: set[int] = set()
+                    for slen, stbl in _sg:
+                        if nk >= slen:
+                            hits = stbl.get(k[-slen:])
+                            if hits is not None:
+                                for pidx, _, sfn, vfn in hits:
+                                    seen_sfx.add(pidx)
+                                    if sfn(k) is not None and not vfn(v):
+                                        return False
+                        if nk_nl >= slen:
+                            hits2 = stbl.get(k_nl[-slen:])
+                            if hits2 is not None:
+                                for pidx, _, sfn, vfn in hits2:
+                                    if (
+                                        pidx not in seen_sfx
+                                        and sfn(k) is not None
+                                        and not vfn(v)
+                                    ):
+                                        return False
+                else:
+                    for slen, stbl in _sg:
+                        if nk >= slen:
+                            hits = stbl.get(k[-slen:])
+                            if hits is not None:
+                                for _, _, sfn, vfn in hits:
+                                    if sfn(k) is not None and not vfn(v):
+                                        return False
+            if _pf and nk >= 4:
+                min_s = nk
+                for pfs in _pf:
+                    m = pfs(k)
+                    if m is not None:
+                        ms = m.start()
+                        if ms < min_s:
+                            min_s = ms
+                            if min_s == 0:
+                                break
+                if min_s <= nk - 4:
+                    seen_gm: set[str] | None = set() if (nk - min_s) > 4 else None
+                    for j in range(min_s, nk - 3):
+                        g = k[j : j + 4]
+                        if seen_gm is not None:
+                            if g in seen_gm:
+                                continue
+                            seen_gm.add(g)
+                        hits = _gt.get(g)
+                        if hits is not None:
+                            for _, _, sfn, vfn in hits:
+                                if sfn(k) is not None and not vfn(v):
+                                    return False
+            for _, _, sfn, vfn in _fb:
+                if sfn(k) is not None and not vfn(v):
+                    return False
+        return True
+
+    return _pat_props_indexed
+
+
+def _build_localizer_pattern_props_router(
+    raw_entries: list[tuple[int, str, object, object]]
+):
+    pg, sg, pf, gt, fb = _build_indexed_pattern_tables(raw_entries)
+
+    def _collect_failing(
+        subinstance: dict,
+        _pg: tuple = pg,
+        _sg: tuple = sg,
+        _pf: tuple = pf,
+        _gt: dict = gt,
+        _fb: tuple = fb,
+    ) -> list[tuple[int, int, str, object, str, object]]:
+        failing: list[tuple[int, int, str, object, str, object]] = []
+        for key_idx, (prop, p_val) in enumerate(subinstance.items()):
+            nk = len(prop)
+            for plen, ptbl in _pg:
+                if nk >= plen:
+                    hits = ptbl.get(prop[:plen])
+                    if hits is not None:
+                        for exact_ok, (pidx, pat_str, sfn, payload) in hits:
+                            if exact_ok or sfn(prop) is not None:
+                                p_sub, raw_pfn = payload
+                                if raw_pfn is not None:
+                                    try:
+                                        if raw_pfn(p_val):
+                                            continue
+                                    except (
+                                        RecursionError,
+                                        ArithmeticError,
+                                        ValueError,
+                                        TypeError,
+                                    ):
+                                        pass
+                                failing.append(
+                                    (pidx, key_idx, prop, p_val, pat_str, p_sub)
+                                )
+            if _sg:
+                if nk and prop[-1] == "\n":
+                    k_nl = prop[:-1]
+                    nk_nl = nk - 1
+                    seen_sfx: set[int] = set()
+                    for slen, stbl in _sg:
+                        if nk >= slen:
+                            hits = stbl.get(prop[-slen:])
+                            if hits is not None:
+                                for pidx, pat_str, sfn, payload in hits:
+                                    seen_sfx.add(pidx)
+                                    if sfn(prop) is not None:
+                                        p_sub, raw_pfn = payload
+                                        if raw_pfn is not None:
+                                            try:
+                                                if raw_pfn(p_val):
+                                                    continue
+                                            except (
+                                                RecursionError,
+                                                ArithmeticError,
+                                                ValueError,
+                                                TypeError,
+                                            ):
+                                                pass
+                                        failing.append(
+                                            (pidx, key_idx, prop, p_val, pat_str, p_sub)
+                                        )
+                        if nk_nl >= slen:
+                            hits2 = stbl.get(k_nl[-slen:])
+                            if hits2 is not None:
+                                for pidx, pat_str, sfn, payload in hits2:
+                                    if pidx not in seen_sfx and sfn(prop) is not None:
+                                        p_sub, raw_pfn = payload
+                                        if raw_pfn is not None:
+                                            try:
+                                                if raw_pfn(p_val):
+                                                    continue
+                                            except (
+                                                RecursionError,
+                                                ArithmeticError,
+                                                ValueError,
+                                                TypeError,
+                                            ):
+                                                pass
+                                        failing.append(
+                                            (pidx, key_idx, prop, p_val, pat_str, p_sub)
+                                        )
+                else:
+                    for slen, stbl in _sg:
+                        if nk >= slen:
+                            hits = stbl.get(prop[-slen:])
+                            if hits is not None:
+                                for pidx, pat_str, sfn, payload in hits:
+                                    if sfn(prop) is not None:
+                                        p_sub, raw_pfn = payload
+                                        if raw_pfn is not None:
+                                            try:
+                                                if raw_pfn(p_val):
+                                                    continue
+                                            except (
+                                                RecursionError,
+                                                ArithmeticError,
+                                                ValueError,
+                                                TypeError,
+                                            ):
+                                                pass
+                                        failing.append(
+                                            (pidx, key_idx, prop, p_val, pat_str, p_sub)
+                                        )
+            if _pf and nk >= 4 and any(pfs(prop) is not None for pfs in _pf):
+                seen_gm: set[str] | None = set() if nk > 4 else None
+                for j in range(nk - 3):
+                    g = prop[j : j + 4]
+                    if seen_gm is not None:
+                        if g in seen_gm:
+                            continue
+                        seen_gm.add(g)
+                    hits = _gt.get(g)
+                    if hits is not None:
+                        for pidx, pat_str, sfn, payload in hits:
+                            if sfn(prop) is not None:
+                                p_sub, raw_pfn = payload
+                                if raw_pfn is not None:
+                                    try:
+                                        if raw_pfn(p_val):
+                                            continue
+                                    except (
+                                        RecursionError,
+                                        ArithmeticError,
+                                        ValueError,
+                                        TypeError,
+                                    ):
+                                        pass
+                                failing.append(
+                                    (pidx, key_idx, prop, p_val, pat_str, p_sub)
+                                )
+            for pidx, pat_str, sfn, payload in _fb:
+                if sfn(prop) is not None:
+                    p_sub, raw_pfn = payload
+                    if raw_pfn is not None:
+                        try:
+                            if raw_pfn(p_val):
+                                continue
+                        except (
+                            RecursionError,
+                            ArithmeticError,
+                            ValueError,
+                            TypeError,
+                        ):
+                            pass
+                    failing.append((pidx, key_idx, prop, p_val, pat_str, p_sub))
+        if len(failing) > 1:
+            failing.sort(key=lambda item: (item[0], item[1]))
+        return failing
+
+    return _collect_failing
 
 
 def _combine_check_list(checks: list):
@@ -8463,21 +9675,70 @@ def _compile_fast_draft202012(
                 return None
             min_c = int(node.get("minContains", 1))
             max_c = int(node["maxContains"]) if "maxContains" in node else None
+            if min_c == 0 and max_c is None:
+                pass
+            elif max_c is not None and max_c < min_c:
+                checks.append(lambda x: not isinstance(x, list))
+            elif max_c is None:
+                if min_c == 1:
 
-            def _contains_fn(x: object, _fn=cfn, _min=min_c, _max=max_c) -> bool:
-                if not isinstance(x, list):
-                    return True
-                cnt = 0
-                for el in x:
-                    if _fn(el):
-                        cnt += 1
-                        if _max is not None and cnt > _max:
-                            return False
-                        if _max is None and cnt >= _min:
+                    def _contains_one(x: object, _fn=cfn) -> bool:
+                        if not isinstance(x, list):
                             return True
-                return cnt >= _min and (_max is None or cnt <= _max)
+                        if not x:
+                            return False
+                        for el in x:
+                            if _fn(el):
+                                return True
+                        return False
 
-            checks.append(_contains_fn)
+                    checks.append(_contains_one)
+                else:
+
+                    def _contains_min(
+                        x: object, _fn=cfn, _min: int = min_c
+                    ) -> bool:
+                        if not isinstance(x, list):
+                            return True
+                        n = len(x)
+                        if n < _min:
+                            return False
+                        cnt = 0
+                        rem_needed = _min
+                        for idx, el in enumerate(x):
+                            if _fn(el):
+                                cnt += 1
+                                if cnt >= _min:
+                                    return True
+                                rem_needed = _min - cnt
+                            if n - 1 - idx < rem_needed:
+                                return False
+                        return False
+
+                    checks.append(_contains_min)
+            else:
+
+                def _contains_min_max(
+                    x: object, _fn=cfn, _min: int = min_c, _max: int = max_c
+                ) -> bool:
+                    if not isinstance(x, list):
+                        return True
+                    n = len(x)
+                    if n < _min:
+                        return False
+                    cnt = 0
+                    rem_needed = _min
+                    for idx, el in enumerate(x):
+                        if _fn(el):
+                            cnt += 1
+                            if cnt > _max:
+                                return False
+                            rem_needed = (_min - cnt) if cnt < _min else 0
+                        if rem_needed and (n - 1 - idx < rem_needed):
+                            return False
+                    return cnt >= _min
+
+                checks.append(_contains_min_max)
 
         if "minProperties" in node and int(node["minProperties"]) > 0:
             checks.append(
@@ -8523,18 +9784,54 @@ def _compile_fast_draft202012(
         if "dependentRequired" in node:
             dr = tuple((dk, tuple(dv)) for dk, dv in node["dependentRequired"].items() if dv)
             if dr:
+                if len(dr) >= 8:
+                    dr_map = dict(dr)
+                    dr_half = len(dr_map) >> 1
 
-                def _dep_req(x: object, _dr=dr) -> bool:
-                    if not isinstance(x, dict):
+                    def _dep_req_wide(
+                        x: object,
+                        _dr: tuple = dr,
+                        _dm: dict = dr_map,
+                        _half: int = dr_half,
+                    ) -> bool:
+                        if type(x) is dict:
+                            if len(x) < _half:
+                                for k in x:
+                                    deps = _dm.get(k)
+                                    if deps is not None:
+                                        for rk in deps:
+                                            if rk not in x:
+                                                return False
+                                return True
+                            for dk, deps in _dr:
+                                if dk in x:
+                                    for rk in deps:
+                                        if rk not in x:
+                                            return False
+                            return True
+                        if not isinstance(x, dict):
+                            return True
+                        for dk, deps in _dr:
+                            if dk in x:
+                                for rk in deps:
+                                    if rk not in x:
+                                        return False
                         return True
-                    for dk, deps in _dr:
-                        if dk in x:
-                            for rk in deps:
-                                if rk not in x:
-                                    return False
-                    return True
 
-                checks.append(_dep_req)
+                    checks.append(_dep_req_wide)
+                else:
+
+                    def _dep_req(x: object, _dr=dr) -> bool:
+                        if not isinstance(x, dict):
+                            return True
+                        for dk, deps in _dr:
+                            if dk in x:
+                                for rk in deps:
+                                    if rk not in x:
+                                        return False
+                        return True
+
+                    checks.append(_dep_req)
         if "dependentSchemas" in node:
             ds = []
             for dk, dv in node["dependentSchemas"].items():
@@ -8545,16 +9842,46 @@ def _compile_fast_draft202012(
                     ds.append((dk, dfn))
             if ds:
                 dst = tuple(ds)
+                if len(dst) >= 8:
+                    ds_map = dict(dst)
+                    ds_half = len(ds_map) >> 1
 
-                def _dep_sch(x: object, _ds=dst) -> bool:
-                    if not isinstance(x, dict):
+                    def _dep_sch_wide(
+                        x: object,
+                        _ds: tuple = dst,
+                        _dm: dict = ds_map,
+                        _half: int = ds_half,
+                    ) -> bool:
+                        if type(x) is dict:
+                            if len(x) < _half:
+                                for k in x:
+                                    fn = _dm.get(k)
+                                    if fn is not None and not fn(x):
+                                        return False
+                                return True
+                            for dk, fn in _ds:
+                                if dk in x and not fn(x):
+                                    return False
+                            return True
+                        if not isinstance(x, dict):
+                            return True
+                        for dk, fn in _ds:
+                            if dk in x and not fn(x):
+                                return False
                         return True
-                    for dk, fn in _ds:
-                        if dk in x and not fn(x):
-                            return False
-                    return True
 
-                checks.append(_dep_sch)
+                    checks.append(_dep_sch_wide)
+                else:
+
+                    def _dep_sch(x: object, _ds=dst) -> bool:
+                        if not isinstance(x, dict):
+                            return True
+                        for dk, fn in _ds:
+                            if dk in x and not fn(x):
+                                return False
+                        return True
+
+                    checks.append(_dep_sch)
         if "propertyNames" in node:
             pnf = _compile_node(node["propertyNames"], is_root=False)
             if pnf is None:
@@ -8627,40 +9954,78 @@ def _compile_fast_draft202012(
 
                         checks.append(_open_props)
             patm = node.get("patternProperties")
+            compiled_pat_all: list[tuple[int, str, re.Pattern[str], object]] = []
+            pat_check_fn = None
             if isinstance(patm, dict) and patm:
+                use_direct_rx = len(patm) > 64
                 patl = []
-                for pk, pv in patm.items():
-                    rx = _compile_cached_regex(pk)
+                pat_idx_entries_valid: list[tuple[int, str, object, object]] = []
+                for pidx, (pk, pv) in enumerate(patm.items()):
+                    rx = (
+                        _compile_regex_direct(pk)
+                        if use_direct_rx
+                        else _compile_cached_regex(pk)
+                    )
                     pf = _compile_node(pv, is_root=False)
                     if rx is None or pf is None:
                         return None
+                    compiled_pat_all.append((pidx, pk, rx, pf))
                     if pf is not _always_true:
                         patl.append((rx, pf))
+                        pat_idx_entries_valid.append((pidx, pk, rx.search, pf))
                 if patl:
-                    ppt = tuple(patl)
+                    if len(pat_idx_entries_valid) >= 8:
+                        pat_check_fn = _build_fast_pattern_props_validator(
+                            pat_idx_entries_valid
+                        )
+                    else:
+                        ppt = tuple(patl)
 
-                    def _pat_props(x: object, _pp=ppt) -> bool:
-                        if not isinstance(x, dict):
+                        def _pat_props(x: object, _pp=ppt) -> bool:
+                            if not isinstance(x, dict):
+                                return True
+                            for rx, fn in _pp:
+                                for k, v in x.items():
+                                    if rx.search(k) and not fn(v):
+                                        return False
                             return True
-                        for rx, fn in _pp:
-                            for k, v in x.items():
-                                if rx.search(k) and not fn(v):
-                                    return False
-                        return True
 
-                    checks.append(_pat_props)
+                        pat_check_fn = _pat_props
+            fused_pat_ap = False
             if "additionalProperties" in node:
                 ap = node["additionalProperties"]
                 kk = frozenset(pm.keys()) if isinstance(pm, dict) else frozenset()
-                comb_rx: re.Pattern[str] | None = None
+                comb_match_fn = None
+                can_fuse_pat_ap = False
                 if isinstance(patm, dict) and patm:
                     joined_pat = "|".join(patm)
                     if joined_pat:
-                        comb_rx = _compile_cached_regex(joined_pat)
+                        comb_rx = (
+                            _compile_regex_direct(joined_pat)
+                            if len(patm) > 16
+                            else _compile_cached_regex(joined_pat)
+                        )
                         if comb_rx is None:
                             return None
+                        if (
+                            len(compiled_pat_all) >= 8
+                            and "(?" not in joined_pat
+                            and not _PAT_BACKREF_RE.search(joined_pat)
+                        ):
+                            can_fuse_pat_ap = True
+                            ap_tables = _build_indexed_pattern_tables(
+                                [
+                                    (pidx, pk, rx.search, None)
+                                    for pidx, pk, rx, _ in compiled_pat_all
+                                ]
+                            )
+                            comb_match_fn = _build_pattern_key_matcher_from_tables(
+                                ap_tables
+                            )
+                        else:
+                            comb_match_fn = comb_rx.search
                 if ap is False:
-                    if comb_rx is None:
+                    if comb_match_fn is None:
 
                         def _ap_false(x: object, _kk: frozenset = kk) -> bool:
                             if type(x) is dict:
@@ -8672,46 +10037,94 @@ def _compile_fast_draft202012(
                         checks.append(_ap_false)
                     else:
 
-                        def _ap_false_pat(x: object, _kk=kk, _crx=comb_rx) -> bool:
+                        def _ap_false_pat(
+                            x: object, _kk=kk, _cm=comb_match_fn
+                        ) -> bool:
                             if not isinstance(x, dict):
                                 return True
                             for k in x:
-                                if k not in _kk and not _crx.search(k):
+                                if k not in _kk and not _cm(k):
                                     return False
                             return True
 
-                        checks.append(_ap_false_pat)
+                        if can_fuse_pat_ap and pat_check_fn is not None:
+                            checks.append(
+                                _build_fused_pattern_and_ap_validator(
+                                    [
+                                        (pidx, pk, rx.search, pf)
+                                        for pidx, pk, rx, pf in compiled_pat_all
+                                    ],
+                                    kk,
+                                    False,
+                                    (pat_check_fn, _ap_false_pat),
+                                )
+                            )
+                            fused_pat_ap = True
+                        else:
+                            checks.append(_ap_false_pat)
                 elif isinstance(ap, dict):
                     apf = _compile_node(ap, is_root=False)
                     if apf is None:
                         return None
                     if apf is not _always_true:
-                        if comb_rx is None:
+                        if comb_match_fn is None:
 
                             def _ap_schema(x: object, _kk=kk, _fn=apf) -> bool:
+                                if type(x) is dict:
+                                    for k, v in x.items():
+                                        if k not in _kk and not _fn(v):
+                                            return False
+                                    return True
                                 if not isinstance(x, dict):
                                     return True
-                                for k, v in x.items():
-                                    if k not in _kk and not _fn(v):
+                                for k in x:
+                                    if k not in _kk and not _fn(x[k]):
                                         return False
                                 return True
 
                             checks.append(_ap_schema)
                         else:
 
-                            def _ap_schema_pat(x: object, _kk=kk, _crx=comb_rx, _fn=apf) -> bool:
+                            def _ap_schema_pat(
+                                x: object, _kk=kk, _cm=comb_match_fn, _fn=apf
+                            ) -> bool:
+                                if type(x) is dict:
+                                    for k, v in x.items():
+                                        if (
+                                            k not in _kk
+                                            and not _cm(k)
+                                            and not _fn(v)
+                                        ):
+                                            return False
+                                    return True
                                 if not isinstance(x, dict):
                                     return True
-                                for k, v in x.items():
+                                for k in x:
                                     if (
                                         k not in _kk
-                                        and not _crx.search(k)
-                                        and not _fn(v)
+                                        and not _cm(k)
+                                        and not _fn(x[k])
                                     ):
                                         return False
                                 return True
 
-                            checks.append(_ap_schema_pat)
+                            if can_fuse_pat_ap and pat_check_fn is not None:
+                                checks.append(
+                                    _build_fused_pattern_and_ap_validator(
+                                        [
+                                            (pidx, pk, rx.search, pf)
+                                            for pidx, pk, rx, pf in compiled_pat_all
+                                        ],
+                                        kk,
+                                        apf,
+                                        (pat_check_fn, _ap_schema_pat),
+                                    )
+                                )
+                                fused_pat_ap = True
+                            else:
+                                checks.append(_ap_schema_pat)
+            if not fused_pat_ap and pat_check_fn is not None:
+                checks.append(pat_check_fn)
 
         if "allOf" in node:
             asubs = node["allOf"]
@@ -8719,6 +10132,7 @@ def _compile_fast_draft202012(
             if any(f is None for f in afns_raw):
                 return None
             disc_groups: dict[str, list[tuple[tuple[str, ...], object, object]]] = {}
+            req_if_entries: list[tuple[tuple[str, ...], bool, object, object]] = []
             other_afns = []
             for s, fn in zip(asubs, afns_raw):
                 if fn is _always_true:
@@ -8731,8 +10145,17 @@ def _compile_fast_draft202012(
                         return None
                     if tfn is not _always_true:
                         disc_groups.setdefault(dk, []).append((vals, tfn, fn))
-                else:
-                    other_afns.append(fn)
+                    continue
+                req_arm = _extract_allof_if_then_req_arm(s)
+                if req_arm is not None:
+                    req_keys, has_type_obj, then_sub_r = req_arm
+                    tfn_r = _compile_node(then_sub_r, is_root=False)
+                    if tfn_r is None:
+                        return None
+                    if tfn_r is not _always_true:
+                        req_if_entries.append((req_keys, has_type_obj, tfn_r, fn))
+                    continue
+                other_afns.append(fn)
             final_afns = []
             for dk, entries in disc_groups.items():
                 if len(entries) >= 2:
@@ -8765,6 +10188,66 @@ def _compile_fast_draft202012(
                     final_afns.append(_allof_disc)
                 else:
                     final_afns.append(entries[0][2])
+            if len(req_if_entries) >= 8:
+                rk_freq: dict[str, int] = {}
+                for rks, _, _, _ in req_if_entries:
+                    for rk in set(rks):
+                        rk_freq[rk] = rk_freq.get(rk, 0) + 1
+                by_sig: dict[str, list[tuple[tuple[str, ...], object, object]]] = {}
+                for rks, _, tfn_r, orig_fn_r in req_if_entries:
+                    sig_rk = min(rks, key=lambda rk: (rk_freq[rk], rk))
+                    by_sig.setdefault(sig_rk, []).append((rks, tfn_r, orig_fn_r))
+                if len(by_sig) >= 2:
+                    req_tbl_allof = {
+                        sig_rk: _combine_check_list(
+                            [
+                                (tfn_r if len(set(rks)) == 1 else orig_fn_r)
+                                for rks, tfn_r, orig_fn_r in g_list
+                            ]
+                        )
+                        for sig_rk, g_list in by_sig.items()
+                    }
+                    req_items_allof = tuple(req_tbl_allof.items())
+                    req_half_allof = len(req_tbl_allof) >> 1
+                    nd_tfns = tuple(
+                        tfn_r
+                        for _, has_to, tfn_r, _ in req_if_entries
+                        if not has_to
+                    )
+
+                    def _allof_req_if(
+                        x: object,
+                        _rt: dict = req_tbl_allof,
+                        _rti: tuple = req_items_allof,
+                        _half: int = req_half_allof,
+                        _nd: tuple = nd_tfns,
+                    ) -> bool:
+                        if type(x) is dict:
+                            if len(x) < _half:
+                                for k in x:
+                                    fn_r = _rt.get(k)
+                                    if fn_r is not None and not fn_r(x):
+                                        return False
+                                return True
+                            for k, fn_r in _rti:
+                                if k in x and not fn_r(x):
+                                    return False
+                            return True
+                        if not isinstance(x, dict):
+                            for fn_r in _nd:
+                                if not fn_r(x):
+                                    return False
+                            return True
+                        for k, fn_r in _rti:
+                            if k in x and not fn_r(x):
+                                return False
+                        return True
+
+                    final_afns.append(_allof_req_if)
+                else:
+                    final_afns.extend(orig_r for _, _, _, orig_r in req_if_entries)
+            else:
+                final_afns.extend(orig_r for _, _, _, orig_r in req_if_entries)
             final_afns.extend(other_afns)
             if len(final_afns) == 1:
                 checks.append(final_afns[0])
@@ -9067,6 +10550,11 @@ def _compile_schema_localizer(
     raw_defs = root_schema.get("$defs")
     root_defs: dict[str, object] = raw_defs if isinstance(raw_defs, dict) else {}
     prop_map_cache: dict[int, dict[str, tuple[int, str, object, object]]] = {}
+    dep_req_map_cache: dict[int, dict[str, tuple[int, str, tuple[object, ...]]]] = {}
+    dep_sch_map_cache: dict[int, dict[str, tuple[int, str, object, object]]] = {}
+    pat_router_cache: dict[int, tuple[bool, object]] = {}
+    ap_pat_cache: dict[int, object] = {}
+    allof_part_cache: dict[int, object] = {}
     enum_info_cache: dict[int, list[object]] = {}
     req_set_cache: dict[int, frozenset[str]] = {}
     union_disc_cache: dict[int, object] = {}
@@ -9139,12 +10627,158 @@ def _compile_schema_localizer(
         built_cands = _build_localizer_union_candidates_fn(
             arms, root_defs, loc_disc_memo
         )
-        res = False if built_cands is None else built_cands
+        if built_cands is not None:
+            res: object = (True, built_cands)
+        else:
+            sc_cands = _build_localizer_scalar_const_candidates_fn(
+                arms, root_defs
+            )
+            res = False if sc_cands is None else (False, sc_cands)
         union_disc_cache[aid] = res
         return res
 
+    def _get_pat_router(pat_dict: dict) -> tuple[bool, object]:
+        vid = id(pat_dict)
+        cached = pat_router_cache.get(vid)
+        if cached is not None:
+            return cached
+        use_raw = n_memo_cells == 0
+        use_direct = len(pat_dict) > 64
+        if len(pat_dict) >= 8:
+            raw_entries: list[tuple[int, str, object, object]] = []
+            for pidx, (pat, p_sub) in enumerate(pat_dict.items()):
+                rx = (
+                    _compile_regex_direct(pat)
+                    if use_direct
+                    else _compile_cached_regex(pat)
+                )
+                sfn = (
+                    rx.search
+                    if rx is not None
+                    else (lambda s, _p=pat: re.search(_p, s))
+                )
+                raw_pfn = (
+                    raw_fns.get(id(p_sub))
+                    if (use_raw and isinstance(p_sub, dict))
+                    else None
+                )
+                raw_entries.append((pidx, pat, sfn, (p_sub, raw_pfn)))
+            res_p: tuple[bool, object] = (
+                True,
+                _build_localizer_pattern_props_router(raw_entries),
+            )
+        else:
+            small_entries = []
+            for pat, p_sub in pat_dict.items():
+                rx = _compile_cached_regex(pat)
+                sfn = (
+                    rx.search
+                    if rx is not None
+                    else (lambda s, _p=pat: re.search(_p, s))
+                )
+                raw_pfn = (
+                    raw_fns.get(id(p_sub))
+                    if (use_raw and isinstance(p_sub, dict))
+                    else None
+                )
+                small_entries.append((pat, p_sub, sfn, raw_pfn))
+            res_p = (False, tuple(small_entries))
+        pat_router_cache[vid] = res_p
+        return res_p
+
+    def _get_ap_pat_matcher(pat_dict: dict) -> object:
+        """Return ``None`` (empty), ``False`` (invalid regex), or ``callable(str) -> bool``."""
+        pid = id(pat_dict)
+        cached = ap_pat_cache.get(pid, _UNCOMPILED)
+        if cached is not _UNCOMPILED:
+            return cached
+        joined_pat = "|".join(pat_dict)
+        if not joined_pat:
+            ap_pat_cache[pid] = None
+            return None
+        comb_rx = (
+            _compile_regex_direct(joined_pat)
+            if len(pat_dict) > 16
+            else _compile_cached_regex(joined_pat)
+        )
+        if comb_rx is None:
+            ap_pat_cache[pid] = False
+            return False
+        if (
+            len(pat_dict) >= 8
+            and "(?" not in joined_pat
+            and not _PAT_BACKREF_RE.search(joined_pat)
+        ):
+            use_direct = len(pat_dict) > 64
+            ap_entries: list[tuple[int, str, object, object]] = []
+            ok_all = True
+            for pidx, pat in enumerate(pat_dict):
+                rx = (
+                    _compile_regex_direct(pat)
+                    if use_direct
+                    else _compile_cached_regex(pat)
+                )
+                if rx is None:
+                    ok_all = False
+                    break
+                ap_entries.append((pidx, pat, rx.search, None))
+            if ok_all:
+                matcher: object = _build_pattern_key_matcher_from_tables(
+                    _build_indexed_pattern_tables(ap_entries)
+                )
+                ap_pat_cache[pid] = matcher
+                return matcher
+        matcher = comb_rx.search
+        ap_pat_cache[pid] = matcher
+        return matcher
+
+    def _get_allof_partition(arms: list) -> object:
+        aid = id(arms)
+        cached = allof_part_cache.get(aid, _UNCOMPILED)
+        if cached is not _UNCOMPILED:
+            return cached
+        if len(arms) < 8:
+            allof_part_cache[aid] = False
+            return False
+        req_entries: list[tuple[int, tuple[str, ...], object]] = []
+        other_arms: list[tuple[int, object]] = []
+        for idx, arm in enumerate(arms):
+            if isinstance(arm, dict) and id(arm) in node_fns:
+                r_arm = _extract_allof_if_then_req_arm(arm)
+                if r_arm is not None:
+                    req_entries.append((idx, r_arm[0], arm))
+                    continue
+            other_arms.append((idx, arm))
+        if len(req_entries) < 8:
+            allof_part_cache[aid] = False
+            return False
+        rk_freq: dict[str, int] = {}
+        for _, rks, _ in req_entries:
+            for rk in set(rks):
+                rk_freq[rk] = rk_freq.get(rk, 0) + 1
+        buckets_a: dict[str, list[tuple[int, object]]] = {}
+        for idx, rks, arm in req_entries:
+            sig_rk = min(rks, key=lambda rk: (rk_freq[rk], rk))
+            buckets_a.setdefault(sig_rk, []).append((idx, arm))
+        if len(buckets_a) < 2:
+            allof_part_cache[aid] = False
+            return False
+        frozen_a = {k: tuple(v) for k, v in buckets_a.items()}
+        res_a = (
+            frozen_a,
+            tuple(frozen_a.items()),
+            tuple(other_arms),
+            len(frozen_a) >> 1,
+        )
+        allof_part_cache[aid] = res_a
+        return res_a
+
     def _localize_errors(instance: object):
-        from jsonschema._utils import find_additional_properties, uniq as _stock_uniq
+        from jsonschema._utils import (
+            extras_msg as _stock_extras_msg,
+            find_additional_properties,
+            uniq as _stock_uniq,
+        )
         from jsonschema.exceptions import ValidationError
 
         validator_cls = _get_draft202012_validator()
@@ -9170,6 +10804,7 @@ def _compile_schema_localizer(
             subschema: object,
             path: str | int | None = None,
             schema_path: str | int | None = None,
+            skip_safe_check: bool = False,
         ):
             if subschema is True:
                 return
@@ -9182,7 +10817,12 @@ def _compile_schema_localizer(
                     schema=subschema,
                 )
                 return
-            if _safe_check(subschema, subinstance) is True:
+            chk_res = (
+                None
+                if skip_safe_check
+                else _safe_check(subschema, subinstance)
+            )
+            if chk_res is True:
                 return
             if not isinstance(subschema, dict) or (
                 subschema is not root_schema
@@ -9195,7 +10835,9 @@ def _compile_schema_localizer(
                     schema_path=schema_path,
                 )
                 return
-            for error in _iter_dict_errors(subinstance, subschema):
+            for error in _iter_dict_errors(
+                subinstance, subschema, checked_false=(chk_res is False)
+            ):
                 if path is not None:
                     error.path.appendleft(path)
                 if schema_path is not None:
@@ -9216,7 +10858,9 @@ def _compile_schema_localizer(
                 error.schema_path.appendleft(k)
             return error
 
-        def _iter_dict_errors(subinstance: object, subschema: dict):
+        def _iter_dict_errors(
+            subinstance: object, subschema: dict, checked_false: bool = False
+        ):
             evolved_box: list[object] = []
             for k, v in subschema.items():
                 vfn = validators_map.get(k)
@@ -9281,62 +10925,79 @@ def _compile_schema_localizer(
                                             err, k, v, subinstance, subschema
                                         )
                 elif k == "patternProperties":
-                    if isinstance(subinstance, dict):
-                        for pat, p_sub in v.items():
-                            rx = _compile_cached_regex(pat)
-                            sfn = (
-                                rx.search
-                                if rx is not None
-                                else (lambda s, _p=pat: re.search(_p, s))
-                            )
-                            for prop, p_val in subinstance.items():
-                                if sfn(prop):
-                                    for err in _descend(
-                                        p_val,
-                                        p_sub,
-                                        path=prop,
-                                        schema_path=pat,
-                                    ):
-                                        yield _finish_kw_error(
-                                            err, k, v, subinstance, subschema
-                                        )
+                    if isinstance(subinstance, dict) and v:
+                        is_indexed, router_obj = _get_pat_router(v)
+                        if is_indexed:
+                            failing_hits = router_obj(subinstance)  # type: ignore[operator]
+                            for _, _, prop, p_val, pat, p_sub in failing_hits:
+                                cur_val = (
+                                    subinstance[prop]
+                                    if (
+                                        type(subinstance) is dict
+                                        and prop in subinstance
+                                    )
+                                    else p_val
+                                )
+                                for err in _descend(
+                                    cur_val,
+                                    p_sub,
+                                    path=prop,
+                                    schema_path=pat,
+                                ):
+                                    yield _finish_kw_error(
+                                        err, k, v, subinstance, subschema
+                                    )
+                        else:
+                            for pat, p_sub, sfn, raw_pfn in router_obj:  # type: ignore[union-attr]
+                                for prop, p_val in subinstance.items():
+                                    if sfn(prop):
+                                        if raw_pfn is not None:
+                                            try:
+                                                if raw_pfn(p_val):
+                                                    continue
+                                            except (
+                                                RecursionError,
+                                                ArithmeticError,
+                                                ValueError,
+                                                TypeError,
+                                            ):
+                                                pass
+                                        for err in _descend(
+                                            p_val,
+                                            p_sub,
+                                            path=prop,
+                                            schema_path=pat,
+                                        ):
+                                            yield _finish_kw_error(
+                                                err, k, v, subinstance, subschema
+                                            )
                 elif k == "additionalProperties":
                     if isinstance(subinstance, dict):
-                        if v is True and (
-                            "patternProperties" not in subschema
-                            or _compile_cached_regex(
-                                "|".join(subschema["patternProperties"])
-                            )
-                            is not None
-                        ):
+                        pat_d = subschema.get("patternProperties")
+                        ap_matcher = (
+                            _get_ap_pat_matcher(pat_d)
+                            if isinstance(pat_d, dict) and pat_d
+                            else None
+                        )
+                        if v is True and ap_matcher is not False:
                             continue
                         props_d = subschema.get("properties", {})
-                        pat_d = subschema.get("patternProperties")
-                        if not pat_d:
+                        if ap_matcher is None:
                             extras_list = [
                                 prop for prop in subinstance if prop not in props_d
                             ]
+                        elif ap_matcher is not False:
+                            extras_list = [
+                                prop
+                                for prop in subinstance
+                                if prop not in props_d and not ap_matcher(prop)  # type: ignore[operator]
+                            ]
                         else:
-                            joined_pat = "|".join(pat_d)
-                            if not joined_pat:
-                                extras_list = [
-                                    prop for prop in subinstance if prop not in props_d
-                                ]
-                            else:
-                                comb_rx = _compile_cached_regex(joined_pat)
-                                if comb_rx is not None:
-                                    _cs = comb_rx.search
-                                    extras_list = [
-                                        prop
-                                        for prop in subinstance
-                                        if prop not in props_d and not _cs(prop)
-                                    ]
-                                else:
-                                    extras_list = list(
-                                        find_additional_properties(
-                                            subinstance, subschema
-                                        )
-                                    )
+                            extras_list = list(
+                                find_additional_properties(
+                                    subinstance, subschema
+                                )
+                            )
                         if isinstance(v, dict):
                             bad_keys = [
                                 ek
@@ -9359,6 +11020,52 @@ def _compile_schema_localizer(
                                             yield _finish_kw_error(
                                                 err, k, v, subinstance, subschema
                                             )
+                        elif v is False and extras_list:
+                            extras_set = set(extras_list)
+                            if "patternProperties" in subschema:
+                                verb = "does" if len(extras_set) == 1 else "do"
+                                joined_ex = ", ".join(
+                                    repr(each) for each in sorted(extras_set)
+                                )
+                                pats_ex = ", ".join(
+                                    repr(each)
+                                    for each in sorted(
+                                        subschema["patternProperties"]
+                                    )
+                                )
+                                yield _finish_kw_error(
+                                    ValidationError(
+                                        f"{joined_ex} {verb} not match any of the regexes: {pats_ex}"
+                                    ),
+                                    k,
+                                    v,
+                                    subinstance,
+                                    subschema,
+                                )
+                            elif len(extras_set) == 1:
+                                (only_ex,) = extras_set
+                                yield _finish_kw_error(
+                                    ValidationError(
+                                        f"Additional properties are not allowed ({only_ex!r} was unexpected)"
+                                    ),
+                                    k,
+                                    v,
+                                    subinstance,
+                                    subschema,
+                                )
+                            else:
+                                yield _finish_kw_error(
+                                    ValidationError(
+                                        "Additional properties are not allowed (%s %s unexpected)"
+                                        % _stock_extras_msg(
+                                            sorted(extras_set, key=str)
+                                        )
+                                    ),
+                                    k,
+                                    v,
+                                    subinstance,
+                                    subschema,
+                                )
                         elif not v and extras_list:
                             for err in vfn(direct_stub, v, subinstance, subschema) or ():
                                 yield _finish_kw_error(
@@ -9373,14 +11080,61 @@ def _compile_schema_localizer(
                                 )
                 elif k == "dependentSchemas":
                     if isinstance(subinstance, dict):
-                        for prop, d_sub in v.items():
-                            if prop in subinstance:
+                        if (
+                            type(subinstance) is dict
+                            and len(v) >= 8
+                            and len(subinstance) < (len(v) >> 1)
+                        ):
+                            vid = id(v)
+                            ds_map = dep_sch_map_cache.get(vid)
+                            if ds_map is None:
+                                use_raw = n_memo_cells == 0
+                                ds_map = {
+                                    prop: (
+                                        idx,
+                                        prop,
+                                        d_sub,
+                                        raw_fns.get(id(d_sub))
+                                        if (use_raw and isinstance(d_sub, dict))
+                                        else None,
+                                    )
+                                    for idx, (prop, d_sub) in enumerate(v.items())
+                                }
+                                dep_sch_map_cache[vid] = ds_map
+                            hits_ds = [
+                                ds_map[p] for p in subinstance if p in ds_map
+                            ]
+                            if len(hits_ds) > 1:
+                                hits_ds.sort(key=lambda item: item[0])
+                            for _, prop, d_sub, raw_dfn in hits_ds:
+                                if prop not in subinstance:
+                                    continue
+                                if raw_dfn is not None:
+                                    try:
+                                        if raw_dfn(subinstance):  # type: ignore[operator]
+                                            continue
+                                    except (
+                                        RecursionError,
+                                        ArithmeticError,
+                                        ValueError,
+                                        TypeError,
+                                    ):
+                                        pass
                                 for err in _descend(
                                     subinstance, d_sub, schema_path=prop
                                 ):
                                     yield _finish_kw_error(
                                         err, k, v, subinstance, subschema
                                     )
+                        else:
+                            for prop, d_sub in v.items():
+                                if prop in subinstance:
+                                    for err in _descend(
+                                        subinstance, d_sub, schema_path=prop
+                                    ):
+                                        yield _finish_kw_error(
+                                            err, k, v, subinstance, subschema
+                                        )
                 elif k == "prefixItems":
                     if isinstance(subinstance, list):
                         for (idx, item), p_sub in zip(enumerate(subinstance), v):
@@ -9471,35 +11225,178 @@ def _compile_schema_localizer(
                                             )
                 elif k == "contains":
                     if isinstance(subinstance, list):
-                        matches = 0
                         min_c = subschema.get("minContains", 1)
                         has_max_c = "maxContains" in subschema
-                        max_c = (
-                            subschema["maxContains"]
-                            if has_max_c
-                            else len(subinstance)
-                        )
+                        if min_c == 0 and not has_max_c:
+                            continue
+                        n_sub = len(subinstance)
+                        if n_sub == 0:
+                            if min_c > 0:
+                                yield _finish_kw_error(
+                                    ValidationError(
+                                        f"{subinstance!r} does not contain items "
+                                        "matching the given schema"
+                                    ),
+                                    k,
+                                    v,
+                                    subinstance,
+                                    subschema,
+                                )
+                            continue
+                        if (
+                            checked_false
+                            and not has_max_c
+                            and min_c == 1
+                            and subschema.get("type", "array") == "array"
+                            and all(
+                                sk in ("type", "contains", "minContains")
+                                or sk in _ANNOTATION_ONLY_KEYS
+                                or sk.startswith("x-")
+                                for sk in subschema
+                            )
+                        ):
+                            yield _finish_kw_error(
+                                ValidationError(
+                                    f"{subinstance!r} does not contain items "
+                                    "matching the given schema"
+                                ),
+                                k,
+                                v,
+                                subinstance,
+                                subschema,
+                            )
+                            continue
+                        max_c = subschema["maxContains"] if has_max_c else n_sub
+                        matches = 0
                         over_max = False
-                        for each in subinstance:
-                            if _eval_bool(v, each):
-                                matches += 1
-                                if matches > max_c:
-                                    yield _finish_kw_error(
-                                        ValidationError(
-                                            "Too many items match the given schema "
-                                            f"(expected at most {max_c})",
-                                            validator="maxContains",
-                                            validator_value=max_c,
-                                        ),
-                                        k,
-                                        v,
-                                        subinstance,
-                                        subschema,
+                        raw_cfn = (
+                            (_always_true if v else _always_false)
+                            if isinstance(v, bool)
+                            else (
+                                raw_fns.get(id(v))
+                                if (n_memo_cells == 0 and isinstance(v, dict))
+                                else None
+                            )
+                        )
+                        if raw_cfn is _always_true:
+                            if has_max_c and n_sub > max_c:
+                                yield _finish_kw_error(
+                                    ValidationError(
+                                        "Too many items match the given schema "
+                                        f"(expected at most {max_c})",
+                                        validator="maxContains",
+                                        validator_value=max_c,
+                                    ),
+                                    k,
+                                    v,
+                                    subinstance,
+                                    subschema,
+                                )
+                                over_max = True
+                            else:
+                                matches = n_sub
+                        elif raw_cfn is _always_false:
+                            matches = 0
+                        elif raw_cfn is not None:
+                            if not has_max_c and min_c == 1:
+                                try:
+                                    matches = (
+                                        1
+                                        if any(map(raw_cfn, subinstance))  # type: ignore[arg-type]
+                                        else 0
                                     )
-                                    over_max = True
-                                    break
-                                if not has_max_c and matches >= min_c:
-                                    break
+                                except (
+                                    RecursionError,
+                                    ArithmeticError,
+                                    ValueError,
+                                    TypeError,
+                                ):
+                                    matches = (
+                                        1
+                                        if any(
+                                            _eval_bool(v, el)
+                                            for el in subinstance
+                                        )
+                                        else 0
+                                    )
+                            else:
+                                c_idx = 0
+                                try:
+                                    if not has_max_c:
+                                        while c_idx < n_sub:
+                                            if raw_cfn(subinstance[c_idx]):  # type: ignore[operator]
+                                                matches += 1
+                                                if matches >= min_c:
+                                                    break
+                                            c_idx += 1
+                                    else:
+                                        while c_idx < n_sub:
+                                            if raw_cfn(subinstance[c_idx]):  # type: ignore[operator]
+                                                matches += 1
+                                                if matches > max_c:
+                                                    yield _finish_kw_error(
+                                                        ValidationError(
+                                                            "Too many items match the given schema "
+                                                            f"(expected at most {max_c})",
+                                                            validator="maxContains",
+                                                            validator_value=max_c,
+                                                        ),
+                                                        k,
+                                                        v,
+                                                        subinstance,
+                                                        subschema,
+                                                    )
+                                                    over_max = True
+                                                    break
+                                            c_idx += 1
+                                except (
+                                    RecursionError,
+                                    ArithmeticError,
+                                    ValueError,
+                                    TypeError,
+                                ):
+                                    while c_idx < n_sub:
+                                        if _eval_bool(v, subinstance[c_idx]):
+                                            matches += 1
+                                            if matches > max_c:
+                                                yield _finish_kw_error(
+                                                    ValidationError(
+                                                        "Too many items match the given schema "
+                                                        f"(expected at most {max_c})",
+                                                        validator="maxContains",
+                                                        validator_value=max_c,
+                                                    ),
+                                                    k,
+                                                    v,
+                                                    subinstance,
+                                                    subschema,
+                                                )
+                                                over_max = True
+                                                break
+                                            if not has_max_c and matches >= min_c:
+                                                break
+                                        c_idx += 1
+                        else:
+                            for each in subinstance:
+                                if _eval_bool(v, each):
+                                    matches += 1
+                                    if matches > max_c:
+                                        yield _finish_kw_error(
+                                            ValidationError(
+                                                "Too many items match the given schema "
+                                                f"(expected at most {max_c})",
+                                                validator="maxContains",
+                                                validator_value=max_c,
+                                            ),
+                                            k,
+                                            v,
+                                            subinstance,
+                                            subschema,
+                                        )
+                                        over_max = True
+                                        break
+                                    if not has_max_c and matches >= min_c:
+                                        break
                         if not over_max and matches < min_c:
                             if not matches:
                                 yield _finish_kw_error(
@@ -9539,34 +11436,69 @@ def _compile_schema_localizer(
                             subschema,
                         )
                 elif k == "allOf":
+                    if isinstance(subinstance, dict):
+                        apart = _get_allof_partition(v)
+                        if apart:
+                            a_tbl, a_items, a_other, a_half = apart  # type: ignore[misc]
+                            a_hits: list[tuple[int, object]] = (
+                                list(a_other) if a_other else []
+                            )
+                            if (
+                                type(subinstance) is dict
+                                and len(subinstance) < a_half
+                            ):
+                                for pk in subinstance:
+                                    ba = a_tbl.get(pk)
+                                    if ba is not None:
+                                        a_hits.extend(ba)
+                            else:
+                                for pk, ba in a_items:
+                                    if pk in subinstance:
+                                        a_hits.extend(ba)
+                            if len(a_hits) > 1:
+                                a_hits.sort(key=lambda item: item[0])
+                            for idx, arm in a_hits:
+                                for err in _descend(
+                                    subinstance, arm, schema_path=idx
+                                ):
+                                    yield _finish_kw_error(
+                                        err, k, v, subinstance, subschema
+                                    )
+                            continue
                     for idx, arm in enumerate(v):
                         for err in _descend(subinstance, arm, schema_path=idx):
                             yield _finish_kw_error(
                                 err, k, v, subinstance, subschema
                             )
                 elif k == "anyOf":
-                    if isinstance(subinstance, dict):
-                        cand_fn = _get_union_cand_fn(v)
-                        if cand_fn:
-                            cands = cand_fn(subinstance)  # type: ignore[operator]
-                            if any(_eval_bool(arm, subinstance) for _, arm in cands):
-                                continue
-                            all_errors = []
-                            for idx, arm in enumerate(v):
-                                all_errors.extend(
-                                    _descend(subinstance, arm, schema_path=idx)
-                                )
-                            yield _finish_kw_error(
-                                ValidationError(
-                                    f"{subinstance!r} is not valid under any of the given schemas",
-                                    context=all_errors,
-                                ),
-                                k,
-                                v,
-                                subinstance,
-                                subschema,
-                            )
+                    cand_info = _get_union_cand_fn(v)
+                    if cand_info and (
+                        not cand_info[0] or isinstance(subinstance, dict)  # type: ignore[index]
+                    ):
+                        cands = cand_info[1](subinstance)  # type: ignore[index]
+                        if any(_eval_bool(arm, subinstance) for _, arm in cands):
                             continue
+                        all_errors = []
+                        for idx, arm in enumerate(v):
+                            all_errors.extend(
+                                _descend(
+                                    subinstance,
+                                    arm,
+                                    schema_path=idx,
+                                    skip_safe_check=True,
+                                )
+                            )
+                        yield _finish_kw_error(
+                            ValidationError(
+                                f"{subinstance!r} is not valid under any of the given schemas",
+                                context=all_errors,
+                            ),
+                            k,
+                            v,
+                            subinstance,
+                            subschema,
+                        )
+                        continue
                     fast_matched = False
                     for arm in v:
                         chk = _safe_check(arm, subinstance)
@@ -9596,40 +11528,25 @@ def _compile_schema_localizer(
                                 subschema,
                             )
                 elif k == "oneOf":
-                    if isinstance(subinstance, dict):
-                        cand_fn = _get_union_cand_fn(v)
-                        if cand_fn:
-                            cands = cand_fn(subinstance)  # type: ignore[operator]
-                            matched = [
-                                (idx, arm)
-                                for idx, arm in cands
-                                if _eval_bool(arm, subinstance)
-                            ]
-                            if len(matched) == 1:
-                                continue
-                            if len(matched) >= 2:
-                                more_valid = [arm for _, arm in matched[1:]]
-                                more_valid.append(matched[0][1])
-                                reprs = ", ".join(repr(s) for s in more_valid)
-                                yield _finish_kw_error(
-                                    ValidationError(
-                                        f"{subinstance!r} is valid under each of {reprs}"
-                                    ),
-                                    k,
-                                    v,
-                                    subinstance,
-                                    subschema,
-                                )
-                                continue
-                            all_errors = []
-                            for idx, arm in enumerate(v):
-                                all_errors.extend(
-                                    _descend(subinstance, arm, schema_path=idx)
-                                )
+                    cand_info = _get_union_cand_fn(v)
+                    if cand_info and (
+                        not cand_info[0] or isinstance(subinstance, dict)  # type: ignore[index]
+                    ):
+                        cands = cand_info[1](subinstance)  # type: ignore[index]
+                        matched = [
+                            (idx, arm)
+                            for idx, arm in cands
+                            if _eval_bool(arm, subinstance)
+                        ]
+                        if len(matched) == 1:
+                            continue
+                        if len(matched) >= 2:
+                            more_valid = [arm for _, arm in matched[1:]]
+                            more_valid.append(matched[0][1])
+                            reprs = ", ".join(repr(s) for s in more_valid)
                             yield _finish_kw_error(
                                 ValidationError(
-                                    f"{subinstance!r} is not valid under any of the given schemas",
-                                    context=all_errors,
+                                    f"{subinstance!r} is valid under each of {reprs}"
                                 ),
                                 k,
                                 v,
@@ -9637,6 +11554,27 @@ def _compile_schema_localizer(
                                 subschema,
                             )
                             continue
+                        all_errors = []
+                        for idx, arm in enumerate(v):
+                            all_errors.extend(
+                                _descend(
+                                    subinstance,
+                                    arm,
+                                    schema_path=idx,
+                                    skip_safe_check=True,
+                                )
+                            )
+                        yield _finish_kw_error(
+                            ValidationError(
+                                f"{subinstance!r} is not valid under any of the given schemas",
+                                context=all_errors,
+                            ),
+                            k,
+                            v,
+                            subinstance,
+                            subschema,
+                        )
+                        continue
                     first_valid_idx: int | None = None
                     first_valid_sub: object = None
                     prefix_det = True
@@ -9844,6 +11782,83 @@ def _compile_schema_localizer(
                             yield _finish_kw_error(
                                 err, k, v, subinstance, subschema
                             )
+                elif k == "dependentRequired":
+                    if isinstance(subinstance, dict) and isinstance(v, dict):
+                        if (
+                            type(subinstance) is dict
+                            and len(v) >= 8
+                            and len(subinstance) < (len(v) >> 1)
+                        ):
+                            vid = id(v)
+                            dr_map = dep_req_map_cache.get(vid)
+                            if dr_map is None:
+                                dr_map = {
+                                    prop: (idx, prop, tuple(deps))
+                                    for idx, (prop, deps) in enumerate(
+                                        v.items()
+                                    )
+                                    if deps
+                                }
+                                dep_req_map_cache[vid] = dr_map
+                            hits_dr = [
+                                dr_map[p] for p in subinstance if p in dr_map
+                            ]
+                            if len(hits_dr) > 1:
+                                hits_dr.sort(key=lambda item: item[0])
+                            for _, prop, deps in hits_dr:
+                                if prop not in subinstance:
+                                    continue
+                                for each in deps:
+                                    if each not in subinstance:
+                                        yield _finish_kw_error(
+                                            ValidationError(
+                                                f"{each!r} is a dependency of {prop!r}"
+                                            ),
+                                            k,
+                                            v,
+                                            subinstance,
+                                            subschema,
+                                        )
+                        else:
+                            for prop, deps in v.items():
+                                if prop not in subinstance:
+                                    continue
+                                for each in deps:
+                                    if each not in subinstance:
+                                        yield _finish_kw_error(
+                                            ValidationError(
+                                                f"{each!r} is a dependency of {prop!r}"
+                                            ),
+                                            k,
+                                            v,
+                                            subinstance,
+                                            subschema,
+                                        )
+                    elif not isinstance(subinstance, dict):
+                        continue
+                    else:
+                        for err in vfn(direct_stub, v, subinstance, subschema) or ():
+                            yield _finish_kw_error(
+                                err, k, v, subinstance, subschema
+                            )
+                elif k == "type":
+                    if isinstance(v, str):
+                        tsub_t = type(subinstance)
+                        if (
+                            (v == "object" and isinstance(subinstance, dict))
+                            or (v == "string" and isinstance(subinstance, str))
+                            or (v == "array" and isinstance(subinstance, list))
+                            or (v == "integer" and tsub_t is int)
+                            or (
+                                v == "number"
+                                and (tsub_t is int or tsub_t is float)
+                            )
+                            or (v == "boolean" and tsub_t is bool)
+                            or (v == "null" and subinstance is None)
+                        ):
+                            continue
+                    for err in vfn(direct_stub, v, subinstance, subschema) or ():
+                        yield _finish_kw_error(err, k, v, subinstance, subschema)
                 elif k in _LOCALIZER_DIRECT_FALLBACK_KEYS:
                     for err in vfn(direct_stub, v, subinstance, subschema) or ():
                         yield _finish_kw_error(err, k, v, subinstance, subschema)

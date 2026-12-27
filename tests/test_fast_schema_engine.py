@@ -55,7 +55,10 @@ def _assert_validation_error_list_parity(
         assert list(fe.relative_schema_path) == list(se.relative_schema_path)
         assert list(fe.absolute_schema_path) == list(se.absolute_schema_path)
         assert fe.validator == se.validator
-        assert fe.validator_value == se.validator_value
+        assert (
+            fe.validator_value is se.validator_value
+            or fe.validator_value == se.validator_value
+        )
         assert fe.instance is se.instance
         assert fe.schema == se.schema
         assert (fe.parent is None) == (se.parent is None)
@@ -2635,5 +2638,643 @@ def test_multi_error_5000_prop_prune_check_schema_and_60_def_dag_cold_compile() 
     fv_deep = VALIDATOR._FastDraft202012Validator(deep_partial)
     sv_deep = Draft202012Validator(deep_partial)
     _assert_full_validator_parity(fv_deep, sv_deep, {"ok_24_0": -1})
+
+
+def test_wave7_unique_items_ordered_dict_tuple_decimal_nan_snan_and_perf() -> None:
+    from decimal import Decimal, InvalidOperation
+
+    class _HostileKeysDict(dict):
+        def keys(self):  # type: ignore[override]
+            return frozenset(("bogus_unrelated_key",))
+
+        def items(self):  # type: ignore[override]
+            return [("bogus_unrelated_key", "corrupt")]
+
+    s_uniq = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "array",
+        "uniqueItems": True,
+    }
+    fv = VALIDATOR._FastDraft202012Validator(s_uniq)
+    sv = Draft202012Validator(s_uniq)
+
+    nan1 = float("nan")
+    nan2 = float("nan")
+    qnan1 = Decimal("NaN")
+    qnan2 = Decimal("NaN")
+    snan = Decimal("sNaN")
+
+    parity_arrays = [
+        [],
+        [OrderedDict([("a", 1), ("b", (2, Decimal("3.0")))]), {"b": [2.0, 3], "a": Decimal("1.00")}],
+        [OrderedDict([("a", 1), ("b", (2, True))]), {"b": [2, 1], "a": 1}],
+        [(1, 2, Decimal("3.5")), [1.0, 2.0, 3.5]],
+        [(1, True), [1, 1]],
+        [0, False],
+        [-0.0, Decimal("-0.0")],
+        [1, Decimal("1.00")],
+        [Decimal("Infinity"), float("inf")],
+        [Decimal("0.1"), 0.1],
+        [_HostileKeysDict({"a": 1}), {"a": 1}],
+        [_HostileKeysDict({"a": 1}), _HostileKeysDict({"b": 2})],
+        [{"nested": _HostileKeysDict({"a": 1})}, {"nested": {"a": 1}}],
+        [{1: "a"}, {1.0: "a"}],
+        [{"x": nan1}, {"x": nan1}],
+        [{"x": nan1}, {"x": nan2}],
+        [OrderedDict([("x", nan1), ("y", 1)]), {"y": Decimal("1.0"), "x": nan1}],
+        [OrderedDict([("x", nan1), ("y", 1)]), {"y": Decimal("1.0"), "x": nan2}],
+        [{"x": qnan1}, {"x": qnan1}],
+        [{"x": qnan1}, {"x": qnan2}],
+        [{"x": nan1}, {"x": qnan1}],
+        [1, 2.0, nan1, 3],
+        [[nan1, 0], [1, 0], [2, 0]],
+        [1, nan1, 1],
+        [1, 1, nan1],
+        [[nan1, 0], [1, 0], [nan1, 0]],
+        [nan1, nan1],
+        [{"a": 1}, [nan1], {"a": 1}],
+        [{"a": snan}, {"b": 1}],
+        [{"a": snan}, {"a": snan}],
+        [{"a": 1}, {"a": 1}, {"a": snan}],
+        [{"a": snan}, {"a": 1}],
+        [qnan1, 1],
+        [1, 1, qnan1],
+        [1, 1, snan],
+    ]
+    for arr in parity_arrays:
+        _assert_full_validator_parity(fv, sv, arr)
+
+    # explicit InvalidOperation vs short-circuit checks
+    assert fv.is_valid([{"a": snan}, {"b": 1}]) is True
+    with pytest.raises(InvalidOperation):
+        fv.is_valid([{"a": snan}, {"a": 1}])
+    with pytest.raises(InvalidOperation):
+        list(fv.iter_errors([{"a": snan}, {"a": 1}]))
+
+    od_3001 = [
+        OrderedDict([("id", i), ("tup", (i, Decimal("1.5")))])
+        for i in range(3_000)
+    ] + [OrderedDict([("tup", (0, 1.5)), ("id", 0)])]
+    shared_nan = float("nan")
+    nan_dicts_3000 = [{"id": i, "v": float("nan")} for i in range(3_000)]
+    nan_dicts_dup = [{"id": 0, "v": shared_nan}] + [
+        {"id": i + 1, "v": float("nan")} for i in range(2_998)
+    ] + [{"v": shared_nan, "id": 0.0}]
+
+    assert fv.is_valid(od_3001) is False
+    assert len(list(fv.iter_errors(od_3001))) == 1
+    assert fv.is_valid(nan_dicts_3000) is True
+    assert fv.is_valid(nan_dicts_dup) is False
+    assert len(list(fv.iter_errors(nan_dicts_dup))) == 1
+
+    assert _best_of_ms(lambda: fv.is_valid(od_3001), repeats=3) < 2000.0
+    assert _best_of_ms(lambda: list(fv.iter_errors(od_3001)), repeats=3) < 2000.0
+    assert _best_of_ms(lambda: fv.is_valid(nan_dicts_3000), repeats=3) < 2000.0
+    assert _best_of_ms(lambda: list(fv.iter_errors(nan_dicts_dup)), repeats=3) < 2000.0
+
+
+def test_wave7_adaptive_sparse_dependent_required_and_schemas_parity_and_perf() -> None:
+    class _HostileKeysDict(dict):
+        def keys(self):  # type: ignore[override]
+            return frozenset(("bogus_unrelated_key",))
+
+        def items(self):  # type: ignore[override]
+            return [("bogus_unrelated_key", "corrupt")]
+
+    class _HostileIterDict(dict):
+        def __iter__(self):
+            return iter(())
+
+    s_dep = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "dependentRequired": {
+            f"dr_{i}": [f"req_a_{i}", f"req_b_{i}"] for i in range(1_500)
+        },
+        "dependentSchemas": {
+            f"ds_{i}": {
+                "properties": {
+                    f"ds_{i}": {"type": "integer", "minimum": 10},
+                },
+                "required": [f"companion_{i}"],
+            }
+            for i in range(1_500)
+        },
+    }
+    fv = VALIDATOR._FastDraft202012Validator(s_dep)
+    sv = Draft202012Validator(s_dep)
+
+    sparse_ok = {
+        "dr_1499": 1,
+        "req_a_1499": True,
+        "req_b_1499": True,
+        "ds_1499": 25,
+        "companion_1499": "ok",
+    }
+    # Reverse-inserted plain dict & OrderedDict: error order MUST match schema order (0 before 750 before 1499)!
+    rev_plain_bad = {
+        "ds_1499": 3,
+        "dr_1499": 1,
+        "ds_750": "not_int",
+        "dr_0": 1,
+        "ds_0": 5,
+    }
+    rev_od_bad = OrderedDict(list(rev_plain_bad.items()))
+    dense_ok = {f"unrelated_{i}": i for i in range(900)} | sparse_ok
+    dense_bad = {f"unrelated_{i}": i for i in range(900)} | {"dr_1499": 1, "ds_0": 2}
+
+    for inst in (
+        {},
+        sparse_ok,
+        rev_plain_bad,
+        rev_od_bad,
+        _HostileKeysDict(sparse_ok),
+        _HostileKeysDict(rev_plain_bad),
+        _HostileIterDict(sparse_ok),
+        _HostileIterDict(rev_plain_bad),
+        dense_ok,
+        dense_bad,
+        42,
+        ["not_obj"],
+        None,
+    ):
+        _assert_full_validator_parity(fv, sv, inst)
+
+    assert fv._fallback_validator is None
+    dr_msgs = [
+        e.message
+        for e in fv.iter_errors(rev_plain_bad)
+        if e.validator == "dependentRequired"
+    ]
+    assert dr_msgs == [
+        "'req_a_0' is a dependency of 'dr_0'",
+        "'req_b_0' is a dependency of 'dr_0'",
+        "'req_a_1499' is a dependency of 'dr_1499'",
+        "'req_b_1499' is a dependency of 'dr_1499'",
+    ]
+
+    assert (
+        _best_of_ms(
+            lambda: [fv.is_valid(sparse_ok) for _ in range(500)],
+            repeats=3,
+        )
+        < 2000.0
+    )
+    assert (
+        _best_of_ms(
+            lambda: [list(fv.iter_errors(rev_plain_bad)) for _ in range(200)],
+            repeats=3,
+        )
+        < 2000.0
+    )
+
+
+def test_wave7_indexed_pattern_properties_router_over_512_lru_and_newline_dollar_parity() -> None:
+    class _HostileKeysDict(dict):
+        def keys(self):  # type: ignore[override]
+            return frozenset(("pfx_000_x",))
+
+        def items(self):  # type: ignore[override]
+            return [("pfx_000_x", -99)]
+
+    def _make_pats(n_each: int) -> dict[str, object]:
+        out: dict[str, object] = {}
+        for i in range(n_each):
+            pad = "p" * ((i % 14) + 1)
+            out[f"^{pad}_{i:03d}_"] = {"type": "integer", "minimum": 0}
+        for i in range(n_each):
+            spad = "s" * ((i % 12) + 1)
+            out[f"_{i:03d}_{spad}$"] = {"type": "integer", "minimum": 0}
+        for i in range(n_each):
+            out[f"mid_tok_{i:03d}_tag"] = {"type": "integer", "minimum": 0}
+        out["bar$"] = {"type": "integer", "minimum": 10}
+        out[r"bar\Z"] = {"type": "integer", "maximum": 50}
+        out[r"lit\$"] = {"type": "string"}
+        out[r"bs\\$"] = {"type": "string"}
+        out["abcd_1"] = {"type": "integer", "multipleOf": 2}
+        out["bcd_12"] = {"type": "integer", "multipleOf": 3}
+        out["aaaa"] = {"type": "integer", "minimum": 5}
+        out["^(alt_a|alt_b)_"] = {"type": "boolean"}
+        out[r"^q_o*"] = {"type": "string"}
+        return out
+
+    pats_parity = _make_pats(16)
+    pats_large = _make_pats(220)
+    assert len(pats_parity) >= 50 and len(pats_large) > 640
+
+    s_closed = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {"fixed_prop": {"type": "string"}},
+        "patternProperties": pats_parity,
+        "additionalProperties": False,
+    }
+    s_ap_schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "patternProperties": pats_parity,
+        "additionalProperties": {"type": "boolean"},
+    }
+    s_large = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {"fixed_prop": {"type": "string"}},
+        "patternProperties": pats_large,
+        "additionalProperties": False,
+    }
+    fv_closed = VALIDATOR._FastDraft202012Validator(s_closed)
+    sv_closed = Draft202012Validator(s_closed)
+    fv_ap = VALIDATOR._FastDraft202012Validator(s_ap_schema)
+    sv_ap = Draft202012Validator(s_ap_schema)
+    fv_large = VALIDATOR._FastDraft202012Validator(s_large)
+    sv_large = Draft202012Validator(s_large)
+
+    valid_doc = {
+        "fixed_prop": "ok",
+        "p_000_x": 1,
+        "pp_001_x": 2,
+        "x_000_s": 3,
+        "x_015_ssss": 4,
+        "z_mid_tok_015_tag_z": 5,
+        "foo_bar": 20,  # matches both bar$ (>=10) and bar\Z (<=50)
+        "foo_bar\n": 15,  # matches bar$ (>=10), does NOT match bar\Z!
+        "xx_lit$_yy": "escaped_dollar",
+        "xx_bs\\": "escaped_backslash_at_end",
+        "xx_bs\\\n": "escaped_backslash_before_newline",
+        "zz_abcd_12_zz": 6,  # matches BOTH overlapping 4-gram patterns abcd_1 and bcd_12!
+        "aaaaa": 10,  # repeated 4-gram 'aaaa' at offsets 0 and 1 (must emit at most 1 error when invalid!)
+        "alt_b_flag": True,
+        "q_": "zero_os",
+    }
+    # Adversarial invalid cases including trailing newline, double newline, overlap multi-error, reverse key order
+    cases = [
+        valid_doc,
+        {**valid_doc, "foo_bar\n": 5},  # fails bar$ (<10) via trailing-\n dollar semantics!
+        {**valid_doc, "foo_bar\n": 100},  # passes bar$ (>=10) and skips bar\Z!
+        {"foo_bar\n\n": 20},  # double newline does NOT match bar$ -> fails additionalProperties!
+        {"aaaaa": 1},  # repeated 4-gram must yield exactly 1 error, not 2!
+        {"zz_abcd_12_zz": 5},  # fails BOTH overlapping patterns abcd_1 and bcd_12 in pattern order!
+        OrderedDict(
+            [
+                ("alt_a_flag", "not_bool"),
+                ("zz_abcd_12_zz", 5),
+                ("z_mid_tok_015_tag_z", -1),
+                ("x_000_s\n", -2),
+                ("p_000_x", -3),
+            ]
+        ),
+        {"unmatched_extra": True, "unmatched_bad": 123},
+        _HostileKeysDict({"p_000_x": 1}),
+        _HostileKeysDict({"unmatched": 1}),
+        "not_an_object",
+    ]
+    for sample in cases:
+        _assert_full_validator_parity(fv_closed, sv_closed, sample)
+        _assert_full_validator_parity(fv_ap, sv_ap, sample)
+
+    large_valid = {**valid_doc, "pp_201_x": 2, "z_mid_tok_219_tag_z": 9}
+    large_bad = {**large_valid, "z_mid_tok_219_tag_z": -1, "foo_bar\n": 3}
+    _assert_full_validator_parity(fv_large, sv_large, large_valid)
+    _assert_full_validator_parity(fv_large, sv_large, large_bad)
+
+    assert (
+        _best_of_ms(
+            lambda: [fv_large.is_valid(large_valid) for _ in range(100)],
+            repeats=3,
+        )
+        < 2000.0
+    )
+    assert (
+        _best_of_ms(
+            lambda: [list(fv_large.iter_errors(large_bad)) for _ in range(100)],
+            repeats=3,
+        )
+        < 2000.0
+    )
+
+
+def test_wave7_contains_min_max_short_circuits_and_localizer_hoisting_parity_and_perf(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import jsonschema.validators as jsv
+
+    def _forbidden_urlopen(req_or_url, *args, **kwargs):
+        raise AssertionError(f"unexpected network call: {req_or_url!r}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _forbidden_urlopen)
+    monkeypatch.setattr(jsv, "urlopen", _forbidden_urlopen, raising=False)
+
+    # Unbundled external $ref inside contains with minContains=0 MUST still bail out cleanly
+    s_ext_c0 = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://schemas.neatlogs.com/test/ext-c0.schema.json",
+        "type": "array",
+        "contains": {"$ref": "external.json"},
+        "minContains": 0,
+    }
+    assert VALIDATOR._compile_fast_draft202012(s_ext_c0) is None
+
+    contains_schemas = [
+        {"type": "array", "contains": {"const": 1}, "minContains": 0},
+        {"type": "array", "contains": {"const": 1}, "minContains": 0, "maxContains": 0},
+        {"type": "array", "contains": {"const": 1}, "minContains": 0, "maxContains": 2},
+        {"type": "array", "contains": {"const": 1}},
+        {"type": "array", "contains": {"const": 1}, "minContains": 3},
+        {"type": "array", "contains": {"const": 1}, "minContains": 2, "maxContains": 3},
+        {"type": "array", "contains": {"const": 1}, "minContains": 3, "maxContains": 1},
+        {"contains": True, "maxContains": 1},
+        {"contains": False, "minContains": 1},
+    ]
+    probe_instances = [
+        [],
+        [2, 3, 4],
+        [1],
+        [1, 2],
+        [1, 1],
+        [1, 2, 1, 3, 1],
+        [1, 1, 1, 1],
+        "not_array",
+        42,
+        None,
+    ]
+    for sc in contains_schemas:
+        fv = VALIDATOR._FastDraft202012Validator(sc)
+        sv = Draft202012Validator(sc)
+        for inst in probe_instances:
+            _assert_full_validator_parity(fv, sv, inst)
+
+    # Explicit check for minContains > 1 partial match message ("but only K matched")
+    fv_min3 = VALIDATOR._FastDraft202012Validator(
+        {"type": "array", "contains": {"const": 1}, "minContains": 3}
+    )
+    errs_partial = list(fv_min3.iter_errors([2, 1, 3, 1]))
+    assert len(errs_partial) == 1
+    assert errs_partial[0].validator == "minContains"
+    assert "expected at least 3 but only 2 matched" in errs_partial[0].message
+
+    fv_c0 = VALIDATOR._FastDraft202012Validator(
+        {"type": "array", "contains": {"type": "object", "required": ["needle"]}, "minContains": 0}
+    )
+    fv_imp = VALIDATOR._FastDraft202012Validator(
+        {"type": "array", "contains": {"const": "needle"}, "minContains": 5_000}
+    )
+    fv_loc = VALIDATOR._FastDraft202012Validator(
+        {
+            "type": "object",
+            "required": ["arr", "missing"],
+            "properties": {
+                "arr": {
+                    "type": "array",
+                    "contains": {"type": "integer", "minimum": 1_000_000},
+                }
+            },
+        }
+    )
+    arr_25k = list(range(25_000))
+    arr_4k = ["x"] * 4_000
+    doc_loc = {"arr": arr_25k}
+
+    assert fv_c0.is_valid(arr_25k) is True
+    assert fv_imp.is_valid(arr_4k) is False
+    assert len(list(fv_loc.iter_errors(doc_loc))) == 2
+
+    assert (
+        _best_of_ms(lambda: [fv_c0.is_valid(arr_25k) for _ in range(100)], repeats=3)
+        < 2000.0
+    )
+    assert (
+        _best_of_ms(lambda: [fv_imp.is_valid(arr_4k) for _ in range(200)], repeats=3)
+        < 2000.0
+    )
+    assert (
+        _best_of_ms(lambda: [list(fv_loc.iter_errors(doc_loc)) for _ in range(10)], repeats=3)
+        < 2000.0
+    )
+
+
+def test_wave7_required_partition_unions_documented_const_unions_and_allof_if_req() -> None:
+    from decimal import Decimal, InvalidOperation
+
+    class _HostileKeysDict(dict):
+        def keys(self):  # type: ignore[override]
+            return frozenset(("bogus_unrelated_key",))
+
+        def items(self):  # type: ignore[override]
+            return [("bogus_unrelated_key", "corrupt")]
+
+    class _HostileIterDict(dict):
+        def __iter__(self):
+            return iter(())
+
+    # 1. Documented scalar const oneOf & anyOf (>= 16 arms, bool vs int, -0.0, Decimal, NaN, sNaN, duplicates)
+    nan_shared = float("nan")
+    nan_unique = float("nan")
+    qnan_shared = Decimal("NaN")
+    qnan_unique = Decimal("NaN")
+    snan = Decimal("sNaN")
+
+    const_arms_mixed = [
+        *[{"const": f"status_{i}", "title": f"S{i}", "description": f"Desc {i}"} for i in range(32)],
+        {"const": 0, "description": "int zero"},
+        {"const": False, "description": "bool false"},
+        {"const": 1, "description": "int one"},
+        {"const": True, "description": "bool true"},
+        {"const": None, "description": "null val"},
+        {"const": "dup_tok", "description": "dup 1"},
+        {"const": "dup_tok", "description": "dup 2"},
+        {"const": nan_shared, "description": "shared nan 1"},
+        {"const": nan_shared, "description": "shared nan 2"},
+        {"const": nan_unique, "description": "unique nan"},
+        {"const": qnan_shared, "description": "shared qnan 1"},
+        {"const": qnan_shared, "description": "shared qnan 2"},
+        {"const": qnan_unique, "description": "unique qnan"},
+    ]
+    s_const_one = {"oneOf": const_arms_mixed}
+    s_const_any = {"anyOf": const_arms_mixed}
+    s_const_sib = {"minLength": 20, "oneOf": [{"const": f"status_{i}", "description": "d"} for i in range(300)]}
+
+    fv_cone = VALIDATOR._FastDraft202012Validator(s_const_one)
+    sv_cone = Draft202012Validator(s_const_one)
+    fv_cany = VALIDATOR._FastDraft202012Validator(s_const_any)
+    sv_cany = Draft202012Validator(s_const_any)
+    fv_csib = VALIDATOR._FastDraft202012Validator(s_const_sib)
+    sv_csib = Draft202012Validator(s_const_sib)
+
+    for probe in (
+        "status_0",
+        "status_31",
+        "dup_tok",
+        "__miss__",
+        0,
+        -0.0,
+        Decimal("-0.0"),
+        False,
+        1,
+        1.0,
+        Decimal("1.00"),
+        True,
+        None,
+        nan_shared,
+        nan_unique,
+        float("nan"),
+        qnan_shared,
+        qnan_unique,
+        Decimal("NaN"),
+        {"not": "scalar"},
+        [1],
+    ):
+        _assert_full_validator_parity(fv_cone, sv_cone, probe)
+        _assert_full_validator_parity(fv_cany, sv_cany, probe)
+
+    _assert_full_validator_parity(fv_csib, sv_csib, "status_299")
+    _assert_full_validator_parity(fv_csib, sv_csib, Decimal("sNaN"))  # string-only union -> False, no exc
+    assert fv_cone._fallback_validator is None
+    assert fv_cany._fallback_validator is None
+    assert fv_csib._fallback_validator is None
+    with pytest.raises(InvalidOperation):
+        fv_cone.is_valid(snan)
+    with pytest.raises(InvalidOperation):
+        list(fv_cone.iter_errors(snan))
+
+    # 2. Externally-tagged required-key partition oneOf & anyOf (rarest required key + catch-all + vacuous truth)
+    ext_defs = {
+        "CommonMeta": {"required": ["common_meta"]},
+    }
+    typed_ext_arms = [
+        *[
+            {
+                "allOf": [
+                    {"$ref": "#/$defs/CommonMeta"},
+                    {
+                        "type": "object",
+                        "required": [f"variant_{i}"],
+                        "additionalProperties": False,
+                        "properties": {
+                            "common_meta": {"type": "string"},
+                            f"variant_{i}": {"type": "integer", "minimum": 0},
+                        },
+                    },
+                ]
+            }
+            for i in range(48)
+        ],
+        {"type": "null"},
+    ]
+    untyped_ext_arms = [
+        {
+            "required": [f"variant_{i}"],
+            "properties": {f"variant_{i}": {"type": "integer", "minimum": 0}},
+        }
+        for i in range(24)
+    ] + [
+        {"type": "object", "required": ["fallback_tag"], "properties": {"fallback_tag": {"const": "fb"}}}
+    ]
+
+    for s_ext in (
+        {"oneOf": typed_ext_arms, "$defs": ext_defs},
+        {"anyOf": typed_ext_arms, "$defs": ext_defs},
+        {"oneOf": untyped_ext_arms},
+        {"anyOf": untyped_ext_arms},
+    ):
+        fv_e = VALIDATOR._FastDraft202012Validator(s_ext)
+        sv_e = Draft202012Validator(s_ext)
+        for doc in (
+            {"common_meta": "ok", "variant_47": 7},
+            {"common_meta": "ok", "variant_47": -5},  # 0-match .context parity
+            {"variant_23": 10},
+            {"variant_23": 10, "variant_0": 5},  # reverse-inserted 2-match oneOf error order parity!
+            OrderedDict([("variant_23", 10), ("variant_0", 5)]),
+            _HostileKeysDict({"common_meta": "ok", "variant_47": 7}),
+            _HostileIterDict({"common_meta": "ok", "variant_47": 7}),
+            _HostileIterDict({"variant_23": 10, "variant_0": 5}),
+            {},
+            None,
+            42,  # non-dict vacuous truth when "type": "object" is omitted!
+            "scalar_str",
+        ):
+            _assert_full_validator_parity(fv_e, sv_e, doc)
+        assert fv_e._fallback_validator is None
+
+    # 3. allOf `if: {"type"?: "object", "required": [dk]} / then` (typed vs untyped vacuous truth)
+    s_allof_untyped = {
+        "allOf": [
+            {
+                "if": {"required": [f"ext_{i}"]},
+                "then": {
+                    "type": "object",
+                    "properties": {f"ext_{i}": {"type": "integer", "minimum": 0}},
+                },
+            }
+            for i in range(48)
+        ]
+    }
+    s_allof_typed = {
+        "allOf": [
+            {
+                "if": {"type": "object", "required": [f"ext_{i}"]},
+                "then": {
+                    "properties": {f"ext_{i}": {"type": "integer", "minimum": 0}},
+                },
+            }
+            for i in range(250)
+        ]
+    }
+    for s_ao in (s_allof_untyped, s_allof_typed):
+        fv_a = VALIDATOR._FastDraft202012Validator(s_ao)
+        sv_a = Draft202012Validator(s_ao)
+        for doc in (
+            {},
+            {"ext_47": 12},
+            {"ext_47": -1},
+            {"ext_47": -1, "ext_0": "bad"},  # reverse-inserted multi-error order parity!
+            _HostileKeysDict({"ext_47": -1, "ext_0": "bad"}),
+            _HostileIterDict({"ext_47": -1, "ext_0": "bad"}),
+            42,  # fails s_allof_untyped (vacuous `if` -> `then` requires object), passes s_allof_typed!
+            None,
+        ):
+            _assert_full_validator_parity(fv_a, sv_a, doc)
+        assert fv_a._fallback_validator is None
+
+    typed_ext_300 = [
+        {
+            "type": "object",
+            "required": [f"variant_{i}"],
+            "additionalProperties": False,
+            "properties": {f"variant_{i}": {"type": "integer", "minimum": 0}},
+        }
+        for i in range(300)
+    ]
+    fv_ext_bench = VALIDATOR._FastDraft202012Validator({"oneOf": typed_ext_300})
+    fv_ao_bench = VALIDATOR._FastDraft202012Validator(s_allof_typed)
+    hit_ext = {"variant_299": 7}
+
+    assert (
+        _best_of_ms(
+            lambda: [
+                (
+                    fv_csib.is_valid("status_299"),
+                    fv_ext_bench.is_valid(hit_ext),
+                    fv_ao_bench.is_valid({"ext_249": 5}),
+                )
+                for _ in range(500)
+            ],
+            repeats=3,
+        )
+        < 2000.0
+    )
+    assert (
+        _best_of_ms(
+            lambda: [
+                (
+                    list(fv_csib.iter_errors("status_299")),
+                    list(fv_ao_bench.iter_errors({"ext_249": -1, "ext_0": -2})),
+                )
+                for _ in range(200)
+            ],
+            repeats=3,
+        )
+        < 2000.0
+    )
+
 
 
