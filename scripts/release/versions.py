@@ -299,37 +299,6 @@ def _has_noncanonical_spacing(buf: bytes) -> bool:
     )
 
 
-def _verify_top_level_metadata_lines(
-    target_buf: bytes,
-    data: dict,
-    skip_key: str,
-) -> bool:
-    """Verify scalar and small top-level metadata entries outside `skip_key` match `target_buf`."""
-    for key, val in data.items():
-        if type(key) is not str or not _is_plain_json_str(key):
-            return False
-        key_prefix = b'\n  "' + key.encode("utf-8") + b'": '
-        if key_prefix not in target_buf:
-            return False
-        if key == skip_key:
-            continue
-        if (
-            val is None
-            or isinstance(val, (bool, int, float))
-            or (type(val) is str and len(val) <= 4096)
-        ):
-            val_b = json.dumps(val, ensure_ascii=False).encode("utf-8")
-            if b"\\" in val_b:
-                return False
-            line_b = key_prefix + val_b
-            if (
-                line_b + b",\n" not in target_buf
-                and line_b + b"\n}" not in target_buf
-            ):
-                return False
-    return True
-
-
 def _try_surgical_splice(
     raw: bytes,
     data: dict,
@@ -362,12 +331,7 @@ def _try_surgical_splice(
         return None
 
     raw_len = len(raw)
-    if raw_len <= 65536:
-        if _has_noncanonical_spacing(raw):
-            return None
-    elif _has_noncanonical_spacing(raw[:4096]) or _has_noncanonical_spacing(
-        raw[-4096:]
-    ):
+    if _has_noncanonical_spacing(raw):
         return None
 
     n_keys = len(keys)
@@ -376,7 +340,6 @@ def _try_surgical_splice(
         return None
     leaf_key_b = leaf_key.encode("utf-8")
     leaf_indent = b"  " * n_keys
-    first_hdr = -1
 
     if n_keys == 1:
         sec_start = 1
@@ -387,7 +350,7 @@ def _try_surgical_splice(
         close_seq = b"\n  ]" if keys[1] == "*" else b"\n  }"
         hdr = b'\n  "' + k0_b + b'": ' + open_ch + b"\n"
         first_hdr = raw.find(hdr)
-        if first_hdr < 0 or raw.find(hdr, 0, first_hdr) >= 0:
+        if first_hdr < 0:
             return None
         sec_start = first_hdr + len(hdr) - 1
         cand_end = raw_len - 2 - len(close_seq)
@@ -402,7 +365,7 @@ def _try_surgical_splice(
             sec_end = raw.find(close_seq, sec_start + 1)
             if sec_end < 0:
                 return None
-        if raw.find(hdr, sec_end) >= 0:
+        if raw.find(hdr, sec_start, sec_end) >= 0 or raw.find(hdr, sec_end) >= 0:
             return None
     else:
         return None
@@ -461,57 +424,13 @@ def _try_surgical_splice(
     if len(spliced) != expected_spliced_len:
         return None
 
-    if raw_len <= 65536:
-        if verify_full_loads:
-            try:
-                if json.loads(spliced) != data:
-                    return None
-            except ValueError:
-                return None
-        return spliced
-
     if verify_full_loads:
-        if keys[0] == "*":
-            try:
-                if json.loads(spliced) != data:
-                    return None
-            except ValueError:
-                return None
-        elif n_keys == 1:
-            if len(data) == 1:
-                expected_single = (
-                    b'{\n  "'
-                    + leaf_key_b
-                    + b'": "'
-                    + new_ver.encode("utf-8")
-                    + b'"\n}\n'
-                )
-                if spliced != expected_single:
-                    return None
-            else:
-                if spliced.count(b'\n  "') != len(data):
-                    return None
-                if not _verify_top_level_metadata_lines(
-                    spliced, data, leaf_key
-                ):
-                    return None
-        else:
-            outside = spliced[:first_hdr] + spliced[sec_end:]
-            if outside.count(b'\n  "') != len(data) - 1:
-                return None
-            if len(outside) <= 65536:
-                meta_only = {k: v for k, v in data.items() if k != keys[0]}
-                meta_dumped = json.dumps(
-                    meta_only, indent=2, ensure_ascii=False
-                ).encode("utf-8")
-                if b"\\" in meta_dumped:
-                    return None
-                for line in meta_dumped.splitlines()[1:-1]:
-                    stripped = line.rstrip(b",")
-                    if stripped not in outside:
-                        return None
-            elif not _verify_top_level_metadata_lines(outside, data, keys[0]):
-                return None
+        try:
+            parsed_spliced = json.loads(spliced)
+        except ValueError:
+            return None
+        if parsed_spliced != data or tuple(parsed_spliced) != tuple(data):
+            return None
     return spliced
 
 
@@ -596,7 +515,7 @@ def set_group_version(
                     uniform_old,
                     version,
                     slot_count,
-                    verify_full_loads=(len(raw_disk) <= 65536),
+                    verify_full_loads=True,
                 )
             if out_bytes is None:
                 out_bytes = (

@@ -236,6 +236,42 @@ def _read_regular_file_no_follow(path: str) -> tuple[bytes, int]:
             pass
 
 
+def _crc32_regular_file_no_follow(
+    path: str, *, keep_bytes: bool = False
+) -> tuple[int, int, int, bytes | None]:
+    """Open ``path`` fail-closed without following symlinks and compute C ``zlib.crc32``."""
+    try:
+        fd = os.open(path, _OPEN_REGULAR_READ_FLAGS)
+    except (OSError, RuntimeError) as exc:
+        raise PackagingError(f"cannot open regular file {path}: {exc}") from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise PackagingError(f"non-regular file rejected: {path}")
+        if keep_bytes or fst.st_size <= 262144:
+            data = _read_all_fd(fd, fst.st_size)
+            crc = zlib.crc32(data) & 0xFFFFFFFF
+            return crc, len(data), fst.st_mode, (data if keep_bytes else None)
+        crc = 0
+        total = 0
+        while True:
+            chunk = os.read(fd, 262144)
+            if not chunk:
+                break
+            crc = zlib.crc32(chunk, crc)
+            total += len(chunk)
+        return crc & 0xFFFFFFFF, total, fst.st_mode, None
+    except PackagingError:
+        raise
+    except (OSError, RuntimeError) as exc:
+        raise PackagingError(f"cannot read regular file {path}: {exc}") from exc
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def _write_all_fd(fd: int, payload: bytes) -> None:
     total = len(payload)
     if not total:
@@ -1188,11 +1224,11 @@ def _verify_persisted_zip_bytes(
 
 def _zip_central_directory_matches_expected(
     disk_bytes: bytes,
-    expected_cd: list[tuple[str, int, int]],
+    expected_cd: list[tuple[str, int, int, int]],
     dos_date: int,
     dos_time: int,
 ) -> bool:
-    """Verify ``disk_bytes`` Central Directory matches ``(arc_name, st_size, ext_attr, dos_date, dos_time)``."""
+    """Verify ``disk_bytes`` Central Directory matches ``(arc_name, st_size, ext_attr, crc32, dos_date, dos_time)``."""
     total_len = len(disk_bytes)
     if total_len < 22:
         return False
@@ -1226,7 +1262,7 @@ def _zip_central_directory_matches_expected(
 
     unpack_central = _PKZIP_CENTRAL.unpack_from
     cd_pos = cd_offset
-    for exp_name, exp_size, exp_ext_attr in expected_cd:
+    for exp_name, exp_size, exp_ext_attr, exp_crc in expected_cd:
         if cd_pos + 46 > eocd_off:
             return False
         (
@@ -1237,7 +1273,7 @@ def _zip_central_directory_matches_expected(
             c_method,
             c_time,
             c_date,
-            _c_crc,
+            c_crc,
             c_comp_size,
             c_uncomp_size,
             c_name_len,
@@ -1263,6 +1299,7 @@ def _zip_central_directory_matches_expected(
             or c_method != exp_method
             or c_time != dos_time
             or c_date != dos_date
+            or c_crc != exp_crc
             or c_uncomp_size != exp_size
             or c_comp_size == _ZIP64_SIZE_LIMIT
             or c_local_offset == _ZIP64_SIZE_LIMIT
@@ -1299,7 +1336,7 @@ def _try_warm_cd_causality_skip(
     *,
     need_description: bool,
 ) -> tuple[bool, str]:
-    """Fail-closed metadata + CD + CRC-32 causality check skipping cold source reads/deflate."""
+    """Fail-closed metadata + source CRC-32 vs Central Directory check skipping deflate & writes."""
     if not skill_id.isascii():
         _encode_arcname_utf8(skill_id, skill_id)
 
@@ -1312,20 +1349,20 @@ def _try_warm_cd_causality_skip(
     zip_mtime_ns = zip_st.st_mtime_ns
     zip_ctime_ns = zip_st.st_ctime_ns
     manifest_rel = f"{skill_id}/SKILL.md"
-    skill_md_path: str | None = None
+    has_skill_md = False
+    skill_md_bytes: bytes | None = None
     root_arc = f"{skill_id}/"
     entry_names: list[str] = [root_arc]
-    expected_cd: list[tuple[str, int, int]] = [
-        (root_arc, 0, _ZIP_DIR_EXTERNAL_ATTR)
+    expected_cd: list[tuple[str, int, int, int]] = [
+        (root_arc, 0, _ZIP_DIR_EXTERNAL_ATTR, 0)
     ]
-    causality_ok = True
 
     def _walk_meta(
         abs_dir: str,
         arc_prefix: str,
         ancestors: frozenset[tuple[int, int]],
     ) -> None:
-        nonlocal skill_md_path, causality_ok
+        nonlocal has_skill_md, skill_md_bytes
         try:
             scandir_it = os.scandir(abs_dir)
         except (OSError, RuntimeError) as exc:
@@ -1384,41 +1421,25 @@ def _try_warm_cd_causality_skip(
                         f"directory cycle rejected in skill archive: {entry.path}"
                     )
                 dir_arc = f"{arc_prefix}{name}/"
-                expected_cd.append((dir_arc, 0, _ZIP_DIR_EXTERNAL_ATTR))
+                expected_cd.append((dir_arc, 0, _ZIP_DIR_EXTERNAL_ATTR, 0))
                 entry_names.append(dir_arc)
                 _walk_meta(entry.path, dir_arc, ancestors | {dir_key})
-                if not causality_ok:
-                    return
             elif is_file:
-                try:
-                    fst = entry.stat(follow_symlinks=False)
-                except (OSError, RuntimeError) as exc:
-                    raise PackagingError(
-                        f"cannot stat path {entry.path}: {exc}"
-                    ) from exc
-                if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
-                    raise PackagingError(
-                        f"non-regular file rejected: {entry.path}"
-                    )
-                if not (
-                    fst.st_mtime_ns < zip_mtime_ns
-                    and fst.st_ctime_ns < zip_ctime_ns
-                    and (
-                        (fst.st_ctime_ns % 1_000_000_000) != 0
-                        or fst.st_ctime_ns + 1_000_000_000 <= zip_ctime_ns
-                    )
-                ):
-                    causality_ok = False
-                    return
                 file_arc = f"{arc_prefix}{name}"
-                if file_arc == manifest_rel:
-                    skill_md_path = entry.path
+                is_manifest = file_arc == manifest_rel
+                file_crc, actual_size, fmode, maybe_raw = _crc32_regular_file_no_follow(
+                    entry.path,
+                    keep_bytes=(is_manifest and need_description),
+                )
+                if is_manifest:
+                    has_skill_md = True
+                    skill_md_bytes = maybe_raw
                 ext_attr = (
                     _ZIP_EXEC_EXTERNAL_ATTR
-                    if (fst.st_mode & 0o111)
+                    if (fmode & 0o111)
                     else _ZIP_FILE_EXTERNAL_ATTR
                 )
-                expected_cd.append((file_arc, fst.st_size, ext_attr))
+                expected_cd.append((file_arc, actual_size, ext_attr, file_crc))
                 entry_names.append(file_arc)
             else:
                 raise PackagingError(
@@ -1430,9 +1451,7 @@ def _try_warm_cd_causality_skip(
         root_arc,
         frozenset({(root_lst.st_dev, root_lst.st_ino)}),
     )
-    if not causality_ok:
-        return False, ""
-    if skill_md_path is None:
+    if not has_skill_md:
         raise PackagingError(f"missing regular SKILL.md in {skill_dir}")
 
     try:
@@ -1493,7 +1512,7 @@ def _try_warm_cd_causality_skip(
 
     description = ""
     if need_description:
-        skill_md_bytes, _ = _read_regular_file_no_follow(skill_md_path)
+        assert skill_md_bytes is not None
         description = extract_skill_description(skill_md_bytes, skill_id)
     return True, description
 
@@ -1850,7 +1869,7 @@ def package_skills(
         if (
             can_warm_cd_skip
             and existing_zst is not None
-            and abs(now_ns - existing_zst.st_mtime_ns) >= 1_000_000_000
+            and (now_ns - existing_zst.st_mtime_ns) >= 1_000_000_000
             and (existing_zst.st_ctime_ns % 1_000_000_000) != 0
         ):
             warm_ok, warm_desc = _try_warm_cd_causality_skip(
@@ -1877,6 +1896,7 @@ def package_skills(
         if (
             can_warm_skip
             and existing_zst is not None
+            and existing_zst.st_mtime_ns <= now_ns
             and existing_zst.st_size == len(zip_bytes)
             and _existing_zip_matches_verified(
                 final_zip_path, zip_bytes, entry_names

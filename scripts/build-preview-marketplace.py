@@ -1212,24 +1212,19 @@ def _warm_file_unchanged(
         or src_st.st_mode != dst_st.st_mode
     ):
         return False
-    if abs(now_ns - src_mtime_ns) < 1_000_000_000:
-        return _bytes_match_on_disk(src_path, dst_path, src_st.st_size)
-    if link_ctime_ns > 0:
-        dst_ctime_ns = dst_st.st_ctime_ns
-        if link_ctime_ns >= dst_ctime_ns or (dst_ctime_ns % 1_000_000_000) == 0:
-            return _bytes_match_on_disk(src_path, dst_path, src_st.st_size)
-    if (src_mtime_ns % 1_000_000_000) == 0:
-        dst_ctime_ns = dst_st.st_ctime_ns
-        eff_src_ctime_ns = (
-            link_ctime_ns if link_ctime_ns > src_st.st_ctime_ns else src_st.st_ctime_ns
-        )
-        if (
-            eff_src_ctime_ns < dst_ctime_ns
-            and (dst_ctime_ns % 1_000_000_000) != 0
-        ):
-            return True
-        return _bytes_match_on_disk(src_path, dst_path, src_st.st_size)
-    return True
+    dst_ctime_ns = dst_st.st_ctime_ns
+    eff_src_ctime_ns = (
+        link_ctime_ns
+        if link_ctime_ns > src_st.st_ctime_ns
+        else src_st.st_ctime_ns
+    )
+    if (
+        (now_ns - src_mtime_ns) >= 1_000_000_000
+        and eff_src_ctime_ns < dst_ctime_ns
+        and (dst_ctime_ns % 1_000_000_000) != 0
+    ):
+        return True
+    return _bytes_match_on_disk(src_path, dst_path, src_st.st_size)
 
 
 def _sync_file_entry_warm(
@@ -1322,6 +1317,7 @@ def _sync_plugin_dir_warm(
     *,
     parent_dev: int | None = None,
     ancestor_inos: frozenset[int] | None = None,
+    dir_link_ctime_ns: int = 0,
 ) -> None:
     sep = _SEP
     os_stat = os.stat
@@ -1336,7 +1332,7 @@ def _sync_plugin_dir_warm(
         if dst_bulk is not None and src_bulk is not None:
             pop_dst_bulk = dst_bulk.pop
             subdirs_warm_b: list[
-                tuple[str, str, frozenset[tuple[int, int]], int]
+                tuple[str, str, frozenset[tuple[int, int]], int, int]
             ] = []
             subdirs_new_b: list[
                 tuple[str, str, str, bool, frozenset[tuple[int, int]]]
@@ -1359,15 +1355,18 @@ def _sync_plugin_dir_warm(
                             and src_size == dst_info[4]
                             and src_mode == dst_info[1]
                         ):
-                            if abs(now_ns - src_mtime_ns) >= 1_000_000_000:
-                                if (src_mtime_ns % 1_000_000_000) != 0:
-                                    continue
-                                dst_ctime_ns = dst_info[6]
-                                if (
-                                    src_ctime_ns < dst_ctime_ns
-                                    and (dst_ctime_ns % 1_000_000_000) != 0
-                                ):
-                                    continue
+                            dst_ctime_ns = dst_info[6]
+                            eff_src_ctime_ns = (
+                                dir_link_ctime_ns
+                                if dir_link_ctime_ns > src_ctime_ns
+                                else src_ctime_ns
+                            )
+                            if (
+                                (now_ns - src_mtime_ns) >= 1_000_000_000
+                                and eff_src_ctime_ns < dst_ctime_ns
+                                and (dst_ctime_ns % 1_000_000_000) != 0
+                            ):
+                                continue
                             if _bytes_match_on_disk(
                                 f"{src_dir}{sep}{name}",
                                 f"{dst_dir}{sep}{name}",
@@ -1405,6 +1404,7 @@ def _sync_plugin_dir_warm(
                                 f"{dst_dir}{sep}{name}",
                                 next_ancestors,
                                 src_info[2],
+                                dir_link_ctime_ns,
                             )
                         )
                     else:
@@ -1421,6 +1421,11 @@ def _sync_plugin_dir_warm(
                     src_path = f"{src_dir}{sep}{name}"
                     src_st = os_stat(src_path)
                     mode = src_st.st_mode
+                    entry_link_ctime_ns = (
+                        dir_link_ctime_ns
+                        if dir_link_ctime_ns > src_info[6]
+                        else src_info[6]
+                    )
                     if s_isdir(mode):
                         key = (src_st.st_dev, src_st.st_ino)
                         if key in ancestors:
@@ -1435,6 +1440,7 @@ def _sync_plugin_dir_warm(
                                     f"{dst_dir}{sep}{name}",
                                     next_ancestors,
                                     src_st.st_dev,
+                                    entry_link_ctime_ns,
                                 )
                             )
                         else:
@@ -1456,15 +1462,15 @@ def _sync_plugin_dir_warm(
                                 and mode == dst_info[1]
                             ):
                                 dst_ctime_ns = dst_info[6]
-                                link_ctime_ns = src_info[6]
+                                eff_src_ctime_ns = (
+                                    entry_link_ctime_ns
+                                    if entry_link_ctime_ns > src_st.st_ctime_ns
+                                    else src_st.st_ctime_ns
+                                )
                                 if (
-                                    abs(now_ns - src_mtime_ns) >= 1_000_000_000
-                                    and link_ctime_ns < dst_ctime_ns
+                                    (now_ns - src_mtime_ns) >= 1_000_000_000
+                                    and eff_src_ctime_ns < dst_ctime_ns
                                     and (dst_ctime_ns % 1_000_000_000) != 0
-                                    and (
-                                        (src_mtime_ns % 1_000_000_000) != 0
-                                        or src_st.st_ctime_ns < dst_ctime_ns
-                                    )
                                 ):
                                     continue
                                 if _bytes_match_on_disk(
@@ -1496,6 +1502,7 @@ def _sync_plugin_dir_warm(
                 child_dst,
                 next_ancestors,
                 child_dev,
+                child_link_ctime_ns,
             ) in subdirs_warm_b:
                 _sync_plugin_dir_warm(
                     child_src,
@@ -1506,6 +1513,7 @@ def _sync_plugin_dir_warm(
                     clone_disabled,
                     cfr_disabled,
                     parent_dev=child_dev,
+                    dir_link_ctime_ns=child_link_ctime_ns,
                 )
 
             for (
@@ -1551,7 +1559,14 @@ def _sync_plugin_dir_warm(
     pop_dst = dst_entries.pop
 
     subdirs_warm: list[
-        tuple[str, str, frozenset[tuple[int, int]], int | None, frozenset[int]]
+        tuple[
+            str,
+            str,
+            frozenset[tuple[int, int]],
+            int | None,
+            frozenset[int],
+            int,
+        ]
     ] = []
     subdirs_new: list[
         tuple[
@@ -1577,7 +1592,12 @@ def _sync_plugin_dir_warm(
                 ):
                     dst_st = dst_entry.stat(follow_symlinks=False)
                     if _warm_file_unchanged(
-                        src_entry.path, src_st, dst_entry.path, dst_st, now_ns
+                        src_entry.path,
+                        src_st,
+                        dst_entry.path,
+                        dst_st,
+                        now_ns,
+                        dir_link_ctime_ns,
                     ):
                         continue
                 _atomic_replace_regular(
@@ -1625,6 +1645,7 @@ def _sync_plugin_dir_warm(
                             next_ancestors,
                             child_dev,
                             next_inos,
+                            dir_link_ctime_ns,
                         )
                     )
                 else:
@@ -1640,6 +1661,12 @@ def _sync_plugin_dir_warm(
             elif src_entry.is_symlink():
                 src_st = os_stat(src_entry.path)
                 mode = src_st.st_mode
+                raw_link_ctime = src_entry.stat(follow_symlinks=False).st_ctime_ns
+                eff_link_ctime = (
+                    dir_link_ctime_ns
+                    if dir_link_ctime_ns > raw_link_ctime
+                    else raw_link_ctime
+                )
                 if s_isdir(mode):
                     key = (src_st.st_dev, src_st.st_ino)
                     if key in ancestors:
@@ -1658,6 +1685,7 @@ def _sync_plugin_dir_warm(
                                 next_ancestors,
                                 src_st.st_dev,
                                 next_inos,
+                                eff_link_ctime,
                             )
                         )
                     else:
@@ -1675,16 +1703,13 @@ def _sync_plugin_dir_warm(
                         follow_symlinks=False
                     ):
                         dst_st = dst_entry.stat(follow_symlinks=False)
-                        link_ctime = src_entry.stat(
-                            follow_symlinks=False
-                        ).st_ctime_ns
                         if _warm_file_unchanged(
                             src_entry.path,
                             src_st,
                             dst_entry.path,
                             dst_st,
                             now_ns,
-                            link_ctime,
+                            eff_link_ctime,
                         ):
                             continue
                     _atomic_replace_regular(
@@ -1722,6 +1747,7 @@ def _sync_plugin_dir_warm(
                                 next_ancestors,
                                 src_st.st_dev,
                                 next_inos,
+                                dir_link_ctime_ns,
                             )
                         )
                     else:
@@ -1743,6 +1769,7 @@ def _sync_plugin_dir_warm(
                         dst_entry,
                         unmasked,
                         now_ns,
+                        dir_link_ctime_ns,
                     )
                 else:
                     raise SystemExit(
@@ -1755,6 +1782,7 @@ def _sync_plugin_dir_warm(
         next_ancestors,
         child_dev,
         next_inos,
+        child_link_ctime_ns,
     ) in subdirs_warm:
         _sync_plugin_dir_warm(
             child_src,
@@ -1766,6 +1794,7 @@ def _sync_plugin_dir_warm(
             cfr_disabled,
             parent_dev=child_dev,
             ancestor_inos=next_inos,
+            dir_link_ctime_ns=child_link_ctime_ns,
         )
 
     for child_src, child_dst, name, prev_dst_entry, next_ancestors in subdirs_new:
@@ -1864,7 +1893,13 @@ def build(out: Path) -> Path:
                 )
             warm_rebuild = True
 
-    plugin_st = os.stat(plugin_str)
+    plugin_lst = os.lstat(plugin_str)
+    if stat.S_ISLNK(plugin_lst.st_mode):
+        plugin_link_ctime_ns = plugin_lst.st_ctime_ns
+        plugin_st = os.stat(plugin_str)
+    else:
+        plugin_link_ctime_ns = 0
+        plugin_st = plugin_lst
     if not stat.S_ISDIR(plugin_st.st_mode):
         raise SystemExit(f"preview plugin source is not a directory: {PLUGIN}")
     initial_ancestors = frozenset({(plugin_st.st_dev, plugin_st.st_ino)})
@@ -2007,6 +2042,7 @@ def build(out: Path) -> Path:
             cfr_disabled,
             parent_dev=plugin_st.st_dev,
             ancestor_inos=initial_inos,
+            dir_link_ctime_ns=plugin_link_ctime_ns,
         )
     else:
         tmp_nl = _mkdir_exclusive_tmp(out_str, ".neatlogs-tmp-", "neatlogs")

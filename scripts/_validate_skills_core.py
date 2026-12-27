@@ -295,7 +295,10 @@ def _try_fast_split_inline_links(out: str) -> tuple[str, ...] | None:
         if "\n" in seg_str[lbl_start:] or "]" in seg_str[lbl_start:]:
             return False
         if "`" in seg_str[p_start:]:
-            if seg_str.count("`", p_start, lb) & 1:
+            if (
+                (seg_str.count("`", p_start, lb) & 1)
+                or _MD_PARA_BREAK_RE.search(seg_str, p_start, lb) is not None
+            ):
                 return False
             lbl = seg_str[lbl_start:]
             if "`" in lbl and not (
@@ -3492,8 +3495,9 @@ def _lexical_intra_skill_norm(
     rel_dir: str,
     clean: str,
     symlink_rel_paths: set[str] | frozenset[str],
+    symlink_rel_paths_cf: set[str] | frozenset[str] | None = None,
 ) -> str | None:
-    """Normalize an intra-skill relative link step-by-step, returning None if any traversed prefix is a symlink or pops above root."""
+    """Normalize an intra-skill relative link step-by-step, returning None if any traversed prefix is a symlink (case-insensitively) or pops above root."""
     if _is_abs_link_target(clean):
         return None
     clean_posix = clean.replace("\\", "/") if "\\" in clean else clean
@@ -3503,13 +3507,18 @@ def _lexical_intra_skill_norm(
         if rel_norm == ".." or rel_norm.startswith("../"):
             return None
         return rel_norm
+    sym_cf = (
+        symlink_rel_paths_cf
+        if symlink_rel_paths_cf is not None
+        else {p.casefold() for p in symlink_rel_paths}
+    )
     parts: list[str] = []
     if rel_dir:
         for seg in rel_dir.split("/"):
             if not seg or seg == ".":
                 continue
             parts.append(seg)
-            if "/".join(parts) in symlink_rel_paths:
+            if "/".join(parts).casefold() in sym_cf:
                 return None
     for seg in clean_posix.split("/"):
         if not seg or seg == ".":
@@ -3520,7 +3529,7 @@ def _lexical_intra_skill_norm(
             parts.pop()
         else:
             parts.append(seg)
-            if "/".join(parts) in symlink_rel_paths:
+            if "/".join(parts).casefold() in sym_cf:
                 return None
     return "/".join(parts) if parts else "."
 
@@ -3628,6 +3637,7 @@ class _SkillVFS:
         "existing_rel_paths",
         "dir_rel_paths",
         "symlink_rel_paths",
+        "symlink_rel_paths_cf",
         "file_bytes",
         "file_sizes",
         "file_sha16",
@@ -3649,6 +3659,7 @@ class _SkillVFS:
         self.existing_rel_paths: set[str] = {"", "."}
         self.dir_rel_paths: set[str] = {"", "."}
         self.symlink_rel_paths: set[str] = set()
+        self.symlink_rel_paths_cf: set[str] = set()
         self.file_bytes: dict[str, bytes] = {}
         self.file_sizes: dict[str, int] = {}
         self.file_sha16: dict[str, bytes] = {}
@@ -3801,6 +3812,7 @@ def _walk_skill_vfs(scan_dir: Path, skill_root: Path | None = None) -> _SkillVFS
             if is_sym:
                 vfs.has_internal_symlinks = True
                 vfs.symlink_rel_paths.add(rel_posix)
+                vfs.symlink_rel_paths_cf.add(rel_posix.casefold())
                 is_f = _direntry_is_file_following(entry)
                 is_d_no_follow = False
                 if is_f or _direntry_is_dir_following(entry):
@@ -4354,7 +4366,7 @@ def validate_shared_references(errors: list[str]) -> None:
                     if (
                         candidate_vfs is not None
                         and candidate_vfs.frontmatter_error is None
-                        and "references" not in candidate_vfs.symlink_rel_paths
+                        and "references" not in candidate_vfs.symlink_rel_paths_cf
                     ):
                         idx_map[skill_name] = ("vfs", candidate_vfs)
                         continue
@@ -5270,6 +5282,7 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
     outside_md_links: set[str] = set()
     existing_rel_paths = vfs.existing_rel_paths
     symlink_rel_paths = vfs.symlink_rel_paths
+    symlink_rel_paths_cf = vfs.symlink_rel_paths_cf
     resolved_memo: dict[tuple[str, str], tuple[Path, bool]] = {}
 
     for rel_posix, is_sym, is_f in vfs.entries:
@@ -5368,7 +5381,7 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
                 continue
 
             rel_norm = _lexical_intra_skill_norm(
-                rel_dir, clean_target, symlink_rel_paths
+                rel_dir, clean_target, symlink_rel_paths, symlink_rel_paths_cf
             )
             if rel_norm is not None:
                 if rel_norm in existing_rel_paths:
@@ -11008,11 +11021,16 @@ _POTENTIAL_OUTSIDE_LINK_BYTES_RE = re.compile(
 
 
 def _raw_md_may_have_outside_link(
-    raw: bytes, sym_basenames_bytes: tuple[bytes, ...]
+    raw: bytes,
+    sym_basenames_bytes: tuple[bytes, ...],
+    sym_has_non_ascii: bool = False,
 ) -> bool:
     if sym_basenames_bytes:
+        if sym_has_non_ascii or not raw.isascii():
+            return True
+        raw_low = raw.lower()
         for bname in sym_basenames_bytes:
-            if bname in raw:
+            if bname in raw_low:
                 return True
     if b".." in raw or b"]:" in raw or b"\\" in raw or b"%" in raw:
         return True
@@ -11079,10 +11097,16 @@ def _links_outside_from_dir(
         and _strip_fenced_code_blocks is _DEFAULT_STRIP_FENCED_CODE_BLOCKS
         and "unquote" not in _DELETED_LAZY_ATTRS
     )
+    symlink_rel_paths_cf: set[str] = (
+        {sp.casefold() for sp in symlink_rel_paths}
+        if symlink_rel_paths
+        else set()
+    )
+    sym_has_non_ascii = any(not sp.isascii() for sp in symlink_rel_paths)
     sym_basenames_bytes: tuple[bytes, ...] = (
         tuple(
             {
-                posixpath.basename(sp).encode("utf-8", "surrogatepass")
+                posixpath.basename(sp).casefold().encode("utf-8", "surrogatepass")
                 for sp in symlink_rel_paths
             }
         )
@@ -11095,8 +11119,12 @@ def _links_outside_from_dir(
         raw = _read_raw_file_bytes(abs_path)
         if b"](" not in raw and b"]:" not in raw:
             continue
-        if can_byte_prefilter and not _raw_md_may_have_outside_link(
-            raw, sym_basenames_bytes
+        if (
+            can_byte_prefilter
+            and rel_posix not in symlink_rel_paths
+            and not _raw_md_may_have_outside_link(
+                raw, sym_basenames_bytes, sym_has_non_ascii
+            )
         ):
             continue
         text = raw.decode("utf-8")
@@ -11114,7 +11142,12 @@ def _links_outside_from_dir(
             clean = _clean_local_link_path(target)
             if clean is None:
                 continue
-            if _lexical_intra_skill_norm(rel_dir, clean, symlink_rel_paths) is not None:
+            if (
+                _lexical_intra_skill_norm(
+                    rel_dir, clean, symlink_rel_paths, symlink_rel_paths_cf
+                )
+                is not None
+            ):
                 continue
             if repo_root is None:
                 if _lazy_roots is not None:
