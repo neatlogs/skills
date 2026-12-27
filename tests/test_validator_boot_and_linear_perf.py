@@ -4170,3 +4170,102 @@ def test_wave9a4_depth_aware_links_outside_prefilter_and_qrf5_standalone_symlink
             assert errs_with_ctx == errs_no_ctx
         finally:
             VALIDATOR._set_active_vfs_ctx(None)
+
+
+def test_wave9_blind_review_w9_f1_to_f5_hardening_regressions() -> None:
+    from jsonschema import Draft202012Validator
+
+    # 1. W9-F1: Inline backtick slash-shorthand with leading list markers, labels, or escaped quotes.
+    for w9f1_doc in (
+        "Run `1. alerts list/bogus` here.\n",
+        "Run `- alerts list/bogus` here.\n",
+        "Run `> alerts list/bogus` here.\n",
+        "Run `CLI: alerts list/bogus` here.\n",
+        'Run `FOO="a\\"b" alerts list/bogus` here.\n',
+        "Using `neatlogs traces list` or `CLI: alerts list/bogus`.\n",
+    ):
+        assert VALIDATOR.find_disallowed_cli_040_commands(w9f1_doc) == [
+            "alerts bogus"
+        ], w9f1_doc
+
+    # 2. W9-F2: Conflicting `"type"` alongside string `"const"` / `"enum"` in lean `allOf` `if`/`then` and `contains`.
+    core_mod = sys.modules["_validate_skills_core"]
+    s_if = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "allOf": [
+            {
+                "if": {
+                    "properties": {"k": {"type": "integer", "const": "a"}},
+                    "required": ["k"],
+                },
+                "then": {"properties": {"x": {"const": "impossible"}}},
+            }
+        ],
+    }
+    s_cont = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "array",
+        "contains": {
+            "properties": {"k": {"type": "integer", "const": "a"}},
+            "required": ["k"],
+        },
+    }
+    lean_if = core_mod._try_compile_lean_core_schema(s_if)
+    lean_cont = core_mod._try_compile_lean_core_schema(s_cont)
+    assert callable(lean_if) and callable(lean_cont)
+    assert lean_if({"k": "a", "x": "ok"}) is Draft202012Validator(s_if).is_valid(
+        {"k": "a", "x": "ok"}
+    )
+    assert lean_cont([{"k": "a"}]) is Draft202012Validator(s_cont).is_valid(
+        [{"k": "a"}]
+    )
+
+    # 3. W9-F3 & W9-F5: 64-item lean loop-JIT parity on non-string `propertyNames` keys & unhashable `list` pattern values.
+    s_pn = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "array",
+        "items": {
+            "type": "object",
+            "maxProperties": 5,
+            "propertyNames": {"pattern": "^a"},
+            "additionalProperties": {"type": "integer"},
+        },
+    }
+    lean_pn = core_mod._try_compile_lean_core_schema(s_pn)
+    sv_pn = Draft202012Validator(s_pn)
+    assert callable(lean_pn)
+    for arr_pn in ([{1: 1}] * 63, [{"a": 1}] * 63 + [{1: 1}], [{"a": 1}] * 64 + [{"b": 1}]):
+        assert bool(lean_pn(arr_pn)) is sv_pn.is_valid(arr_pn)
+
+    s_pat = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {"p": {"type": "string", "pattern": "^a"}},
+        },
+    }
+    lean_pat = core_mod._try_compile_lean_core_schema(s_pat)
+    assert callable(lean_pat)
+    assert lean_pat([{"p": "a"}] * 63 + [{"p": []}]) is False
+    assert lean_pat([{"p": "a"}] * 63 + [{"p": {}}]) is False
+
+    # 4. W9-F4: CommonMark §4.4 4-space indented code blocks after Setext underlines (`===`, `--`) & link ref defs.
+    filler_140k = "Filler.\n\n" * 16000
+    for doc_f4, expected_f4 in (
+        (
+            "Heading\n===\n    [in_code](./not_a_link.md)\n\nSee [real](./after.md)\n",
+            ["./after.md"],
+        ),
+        (
+            "Heading\n--\n    [in_code](./not_a_link.md)\n\nSee [real](./after.md)\n",
+            ["./after.md"],
+        ),
+        (
+            "[ref]: ./def.md\n    [in_code](./not_a_link.md)\n\nSee [real](./after.md)\n",
+            ["./after.md", "./def.md"],
+        ),
+    ):
+        assert VALIDATOR.extract_markdown_links(doc_f4) == expected_f4
+        assert VALIDATOR.extract_markdown_links(filler_140k + doc_f4) == expected_f4

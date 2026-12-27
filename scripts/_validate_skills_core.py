@@ -1719,24 +1719,10 @@ def _compile_raw_bt_shorthand_cand_re(
     if not sorted_groups:
         return None
     trie_pat = _build_char_trie_pattern(sorted_groups)
-    if not _are_cli_groups_pure_words(groups):
-        return re.compile(
-            rf"`[^`\n]*?(?<![a-z])(?:{trie_pat})(?![a-z0-9-]|/[a-z][a-z0-9-])"
-            rf"[^a-z`\n]+(?:[a-z][a-z0-9-]*(?![a-z0-9-]|/[a-z][a-z0-9-])[^a-z`\n]+)?"
-            rf"[a-z][a-z0-9-]*/[a-z][a-z0-9-]+(?=[^`\n]*`)"
-        )
-    first_chars = re.escape(
-        "".join(sorted({g[0] for g in sorted_groups} | {"e"}))
-    )
     return re.compile(
-        rf"`(?=[{first_chars}A-Z_0-9 \t\$\"\x27(\[])"
-        rf"(?:(?=[{first_chars}])"
-        rf"|(?:[ \t]*+\$[ \t]++)?(?:env[ \t]++(?:-u[ \t]++[^ \t`\n]++[ \t]++)*+|[A-Z_][A-Z0-9_]*+=(?:\"[^\"`\n]*+\"|\x27[^\x27`\n]*+\x27|[^ \t`\n\"\x27]*+)[ \t]++)++[ \t\"\x27(\[]*+"
-        rf"|[ \t\$\"\x27(\[0-9]++)"
-        rf"(?:{trie_pat})(?![a-z0-9-]|/[a-z][a-z0-9-])"
-        rf"[^a-z`\n]++"
-        rf"(?:[a-z][a-z0-9-]*+(?![a-z0-9-]|/[a-z][a-z0-9-])[^a-z`\n]++)?"
-        rf"[a-z][a-z0-9-]*+/[a-z][a-z0-9-]++(?=[^`\n]*+`)"
+        rf"`[^`\n]*?(?<![a-z])(?:{trie_pat})(?![a-z0-9-]|/[a-z][a-z0-9-])"
+        rf"[^a-z`\n]+(?:[a-z][a-z0-9-]*(?![a-z0-9-]|/[a-z][a-z0-9-])[^a-z`\n]+)?"
+        rf"[a-z][a-z0-9-]*/[a-z][a-z0-9-]+(?=[^`\n]*`)"
     )
 
 
@@ -2862,7 +2848,29 @@ def _strip_fenced_code_blocks_linewise(text: str) -> str:
             out.append(line)
             continue
 
+        if (
+            in_paragraph
+            and col <= base_col + 3
+            and stripped_body[0] in ("=", "-")
+        ):
+            sb_r = stripped_body.rstrip(" \t")
+            if sb_r == stripped_body[0] * len(sb_r):
+                in_paragraph = False
+                out.append(line)
+                continue
+
         if _CM_BLOCK_BREAK_RE.match(stripped_body):
+            in_paragraph = False
+            out.append(line)
+            continue
+
+        if (
+            not in_paragraph
+            and col <= base_col + 3
+            and stripped_body[0] == "["
+            and "]:" in stripped_body
+            and _CM_SINGLE_LINE_REF_DEF_RE.match(stripped_body)
+        ):
             in_paragraph = False
             out.append(line)
             continue
@@ -2872,6 +2880,9 @@ def _strip_fenced_code_blocks_linewise(text: str) -> str:
     return "".join(out)
 
 
+_CM_SINGLE_LINE_REF_DEF_RE = _LazyRegex(
+    r'^\[(?:[^\[\]\\]|\\.)+\]:[ \t]*(?:<[^<>\r\n]*>|\S+)(?:[ \t]+(?:"[^"\r\n]*"|\'[^\'\r\n]*\'|\([^()\r\n]*\)))?[ \t]*$'
+)
 _EXOTIC_FENCE_CHARS: frozenset[str] = frozenset(
     ("\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
 )
@@ -2882,7 +2893,7 @@ def _prev_line_guarantees_in_paragraph(prev_line: str) -> bool:
     if not s:
         return False
     c0 = s[0]
-    if c0 in ("#", ">", "<", "`", "~"):
+    if c0 in ("#", ">", "<", "`", "~", "[", "="):
         return False
     if c0 == "_":
         return not (s.count("_") >= 3 and s.strip("_ ") == "")
@@ -8614,9 +8625,9 @@ def _emit_lean_jit_check(
         env[mn] = set()
         env[rsn] = re.compile(active["pattern"]).search
         return [
+            f"{ind}if type({var}) is not _str:",
+            f"{ind}    return _fail({var})",
             f"{ind}if {var} not in {mn}:",
-            f"{ind}    if type({var}) is not _str:",
-            f"{ind}        return _fail({var})",
             f"{ind}    if {rsn}({var}) is None:",
             f"{ind}        return False",
             f"{ind}    if _len({mn}) >= 512:",
@@ -8709,10 +8720,12 @@ def _emit_lean_jit_check(
         mp_n = f"_mp{uid}"
         km_n = f"_km{uid}"
         krs_n = f"_krs{uid}"
+        ok_n = "_ok_unsup"
         ap_s = active["additionalProperties"]
         env[mp_n] = active["maxProperties"]
         env[km_n] = set()
         env[krs_n] = re.compile(active["propertyNames"]["pattern"]).search
+        env[ok_n] = _lean_true_or_unsupported
         v_lines = _emit_lean_jit_check(
             ap_s,
             root_defs,
@@ -8728,14 +8741,15 @@ def _emit_lean_jit_check(
             f"{ind}if _len({var}) > {mp_n}:",
             f"{ind}    return False",
             f"{ind}for _dk, _dv in {var}.items():",
-            f"{ind}    if _dk not in {km_n}:",
-            f"{ind}        if type(_dk) is not _str:",
-            f"{ind}            return _fail(_dk)",
-            f"{ind}        if {krs_n}(_dk) is None:",
-            f"{ind}            return False",
-            f"{ind}        if _len({km_n}) >= 512:",
-            f"{ind}            {km_n}.clear()",
-            f"{ind}        {km_n}.add(_dk)",
+            f"{ind}    if type(_dk) is _str:",
+            f"{ind}        if _dk not in {km_n}:",
+            f"{ind}            if {krs_n}(_dk) is None:",
+            f"{ind}                return False",
+            f"{ind}            if _len({km_n}) >= 512:",
+            f"{ind}                {km_n}.clear()",
+            f"{ind}            {km_n}.add(_dk)",
+            f"{ind}    else:",
+            f"{ind}        {ok_n}(_dk)",
             *v_lines,
         ]
     if akeys == {"oneOf"}:
@@ -8842,6 +8856,11 @@ def _emit_lean_jit_check(
     return [f"{ind}if not {fnn}({var}):", f"{ind}    return False"]
 
 
+def _lean_type_permits_string(node: dict) -> bool:
+    tv = node.get("type", "string")
+    return tv == "string" or (type(tv) is list and "string" in tv)
+
+
 def _compile_lean_allof_rules(
     rules: list[dict],
     compile_sub_fn,
@@ -8868,12 +8887,14 @@ def _compile_lean_allof_rules(
                         set(rdpv.keys()) <= {"type", "const"}
                         and "const" in rdpv
                         and type(rdpv["const"]) is str
+                        and _lean_type_permits_string(rdpv)
                     ):
                         tags = frozenset((rdpv["const"],))
                     elif (
                         set(rdpv.keys()) <= {"type", "enum"}
                         and "enum" in rdpv
                         and all(type(e) is str for e in rdpv["enum"])
+                        and _lean_type_permits_string(rdpv)
                     ):
                         tags = frozenset(rdpv["enum"])
                     if tags is not None:
@@ -9698,16 +9719,20 @@ def _compile_lean_core_body(schema: dict, *, allow_specialize: bool):
                 and c_req == list(c_props.keys())
             ):
                 ck, cpv = next(iter(c_props.items()))
-                if type(cpv) is dict and (
-                    (
-                        "const" in cpv
-                        and type(cpv["const"]) is str
-                        and set(cpv.keys()) <= {"type", "const"}
-                    )
-                    or (
-                        "enum" in cpv
-                        and all(type(e) is str for e in cpv["enum"])
-                        and set(cpv.keys()) <= {"type", "enum"}
+                if (
+                    type(cpv) is dict
+                    and _lean_type_permits_string(cpv)
+                    and (
+                        (
+                            "const" in cpv
+                            and type(cpv["const"]) is str
+                            and set(cpv.keys()) <= {"type", "const"}
+                        )
+                        or (
+                            "enum" in cpv
+                            and all(type(e) is str for e in cpv["enum"])
+                            and set(cpv.keys()) <= {"type", "enum"}
+                        )
                     )
                 ):
                     c_set = (
