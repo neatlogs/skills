@@ -4409,3 +4409,565 @@ def test_pre_wave10_cl9_f1_cl9_f2_rr9_f2_and_qr9_f7_hardening(
         )
     finally:
         VALIDATOR._set_active_vfs_ctx(None)
+
+
+def test_wave10a_linear_prose_cli_batched_sieve_x01_code_links_and_byte_prefilter(
+    tmp_path: Path,
+) -> None:
+    core_mod = sys.modules["_validate_skills_core"]
+
+    # 1. Win 10A-1: Linearized `_scan_standalone_cli_lines_in_prose` on 9,000 mid-line punctuation hits.
+    prose_9k = (
+        "2026-03-01T12:00:00Z info: neatlogs span, neatlogs trace. neatlogs ok "
+        * 3000
+    ) + "\n"
+    rec_clean: list[str] = []
+    assert (
+        _best_of_ms(
+            lambda: core_mod._scan_standalone_cli_lines_in_prose(
+                prose_9k, rec_clean.append, None
+            ),
+            repeats=3,
+        )
+        < 2000.0
+    )
+    assert rec_clean == []
+
+    # Same-line shell separator (`;`, `|`, `&&`), POSIX env `=`, and `env -u` MUST still be caught!
+    for line_bad, expected_bad in (
+        (
+            "info: neatlogs span, neatlogs trace; neatlogs fixes delete fx_1\n",
+            ["neatlogs fixes delete"],
+        ),
+        (
+            "info: neatlogs span | neatlogs fixes delete fx_2\n",
+            ["neatlogs fixes delete"],
+        ),
+        (
+            "info: neatlogs span && neatlogs fixes delete fx_3\n",
+            ["neatlogs fixes delete"],
+        ),
+        (
+            "info: neatlogs span; PATH=/usr/local/bin: neatlogs fixes delete fx_4\n",
+            ["neatlogs fixes delete"],
+        ),
+        (
+            "info: neatlogs span; env -u OLD_KEY: neatlogs fixes delete fx_5\n",
+            ["neatlogs fixes delete"],
+        ),
+    ):
+        assert VALIDATOR.find_disallowed_cli_040_commands(line_bad) == expected_bad
+
+    # 2. Win 10A-2: Backtrack-free inline code scanner + O(1) 3-token `_may_have_slash_shorthand`
+    #    + batched multi-block CLI sieve + `_fast_is_valid_cli_rest` policy invalidation.
+    bt_paths_doc = "# Paths\n\n" + "".join(
+        f"Check `skills/neatlogs-py/references/guide-{i}.md` and "
+        f"`https://schemas.neatlogs.com/v2/item-{i}.json`.\n"
+        for i in range(2500)
+    )
+    assert (
+        _best_of_ms(
+            lambda: core_mod._find_disallowed_cli_040_commands_uncached(bt_paths_doc),
+            repeats=3,
+        )
+        < 2000.0
+    )
+    assert core_mod._find_disallowed_cli_040_commands_uncached(bt_paths_doc) == ()
+
+    small_blocks = [
+        "Turn {b}:\n```bash\n{body}```\n".format(
+            b=b,
+            body="".join(
+                f"neatlogs traces get --trace-id tr_{b * 20 + k:05d} --json\n"
+                if (k & 1) == 0
+                else f"neatlogs evals list --project pr_{b * 20 + k:05d} --limit 10 --json\n"
+                for k in range(20)
+            ),
+        )
+        for b in range(250)
+    ]
+    cli_5k_doc = "# Session Log\n\n" + "".join(small_blocks)
+
+    def _run_batched_sieve() -> None:
+        with core_mod._CLI_MEMO_LOCK:
+            core_mod._CLI_LINE_MEMO.clear()
+            core_mod._CLI_BODY_MEMO.clear()
+            core_mod._CLI_SPAN_MEMO.clear()
+        assert core_mod._find_disallowed_cli_040_commands_uncached(cli_5k_doc) == ()
+
+    assert _best_of_ms(_run_batched_sieve, repeats=3) < 2000.0
+
+    # Mixed valid + 1 invalid block in batched multi-block sieve preserves document-order error parity!
+    mixed_batched_doc = (
+        cli_5k_doc
+        + "Turn bad1:\n```bash\nneatlogs auth status --dry-run\n```\n"
+        + "Turn bad2:\n```bash\nneatlogs agent guide windsurf\n```\n"
+    )
+    assert VALIDATOR.find_disallowed_cli_040_commands(mixed_batched_doc) == [
+        "neatlogs auth status --dry-run",
+        "neatlogs agent guide windsurf",
+    ]
+
+    # `_fast_is_valid_cli_rest` invalidates on `SHIPPED_CLI_040_COMMANDS` / `SHIPPED_CLI_040_FLAGS` mutation!
+    assert core_mod._fast_is_valid_cli_rest("traces get --trace-id tr_1 --json") is True
+    assert core_mod._fast_is_valid_cli_rest("auth status --dry-run") is False
+    assert core_mod._fast_is_valid_cli_rest("evals run --dry-run") is False
+    assert core_mod._fast_is_valid_cli_rest("traces list --allow-file-credentials") is False
+    assert core_mod._fast_is_valid_cli_rest("agent install cursor") is False
+    with pytest.MonkeyPatch.context() as mp_leaf:
+        mp_leaf.setattr(
+            VALIDATOR,
+            "SHIPPED_CLI_040_COMMANDS",
+            frozenset(VALIDATOR.SHIPPED_CLI_040_COMMANDS - {"traces get"}),
+        )
+        assert core_mod._fast_is_valid_cli_rest("traces get --json") is False
+    with pytest.MonkeyPatch.context() as mp_flag:
+        mp_flag.setattr(
+            VALIDATOR,
+            "SHIPPED_CLI_040_FLAGS",
+            frozenset(VALIDATOR.SHIPPED_CLI_040_FLAGS - {"--json"}),
+        )
+        assert core_mod._fast_is_valid_cli_rest("traces get --json") is False
+
+    # 3. Win 10A-3: `\x01` single-line code-span collapse + 0..3-space indented closed fences
+    #    + inline HTML attribute backtick parity.
+    prose_with_bracket_code = (
+        "Inspect `items[0]` and `payload['trace_id']` in [guide](references/g.md) "
+        "and [`arr[1]`](references/arr.md).\n"
+    )
+    assert core_mod._try_fast_anchor_conserving_inline_links(
+        prose_with_bracket_code
+    ) == ("references/g.md", "references/arr.md")
+    # Backtick inside link destination MUST return None from `\x01` fastpath and extract full raw destination!
+    bt_in_dest = "See [a](docs/foo`bar`baz.md) here.\n"
+    assert core_mod._try_fast_anchor_conserving_inline_links(bt_in_dest) is None
+    assert VALIDATOR.extract_markdown_links(bt_in_dest) == ["docs/foo`bar`baz.md"]
+    # Inline HTML attribute containing a backtick must NOT pair with a later prose backtick!
+    html_attr_bt = '<span title="`"> [html-real](docs/html.md) `</span>\n'
+    assert VALIDATOR.extract_markdown_links(html_attr_bt) == ["docs/html.md"]
+    assert VALIDATOR.MARKDOWN_LINK.findall("~~~sh\necho 1\n~~~\n" + html_attr_bt) == [
+        "docs/html.md"
+    ]
+
+    # 0..3-space indented closed fences with horizontal trailing whitespace on closing fence hit fast parts,
+    # while dedented interior lines inside list-indented fences fall back to linewise CommonMark!
+    indented_closed = (
+        "## Step\n\n"
+        "- Inspect `items[0]` in [Python](references/py.md):\n"
+        "  ```python\n"
+        "  def f(items):\n"
+        "      # [masked](../../SECRET.md)\n"
+        "      return items[0]\n"
+        "  ```   \t\n\n"
+        "See [after](references/after.md).\n"
+    )
+    assert core_mod._try_fast_lf_fence_parts(indented_closed) is not None
+    assert VALIDATOR.extract_markdown_links(indented_closed) == [
+        "references/py.md",
+        "references/after.md",
+    ]
+    list_dedent_fence = (
+        "- item\n"
+        "  ```bash\n"
+        "  echo ok\n"
+        "dedented [real-outside-list](references/real.md)\n"
+        "  ```\n"
+    )
+    assert core_mod._try_fast_lf_fence_parts(list_dedent_fence) is None
+    assert VALIDATOR.extract_markdown_links(list_dedent_fence) == [
+        "references/real.md"
+    ]
+
+    # 4. Win 10A-4: `99.9%` and `<placeholder>` in pure-ASCII skill docs skip UTF-8 decoding in `links_outside`!
+    repo_pct = tmp_path / "repo_10a4"
+    sk_pct = repo_pct / "skills" / "neatlogs-pct"
+    (sk_pct / "references").mkdir(parents=True)
+    for i in range(25):
+        (sk_pct / "references" / f"doc_{i}.md").write_text(
+            f"# Doc {i}\n\n"
+            + (
+                "Target 99.9% SLA for `<trace_id>` and `<project_slug>`: "
+                "see [doc](doc_0.md) and [top](../SKILL.md).\n"
+                * 30
+            ),
+            encoding="utf-8",
+        )
+    (sk_pct / "SKILL.md").write_text(
+        "---\nname: neatlogs-pct\ndescription: Pct.\n---\n\n# Pct\n\n"
+        "100% coverage for `<span_id>` via [doc](references/doc_0.md).\n",
+        encoding="utf-8",
+    )
+    dec_spy: list[str] = []
+    orig_ext = VALIDATOR._extract_markdown_links_with_key
+
+    def _record_ext(txt: str, dkey):
+        dec_spy.append(txt[:16])
+        return orig_ext(txt, dkey)
+
+    with pytest.MonkeyPatch.context() as mp_p:
+        mp_p.setattr(VALIDATOR, "ROOT", repo_pct)
+        mp_p.setattr(VALIDATOR, "SKILLS_DIR", repo_pct / "skills")
+        mp_p.setattr(VALIDATOR, "_extract_markdown_links_with_key", _record_ext)
+        assert VALIDATOR.links_outside(sk_pct) == set()
+        assert dec_spy == []
+        assert _best_of_ms(lambda: VALIDATOR.links_outside(sk_pct), repeats=3) < 2000.0
+
+
+def test_wave10a_audit_cl10_f1_qr10_f2_qr10_f3_and_lean_lazy_boot_invariants(
+    tmp_path: Path,
+) -> None:
+    import random
+    import shutil
+
+    core_mod = sys.modules["_validate_skills_core"]
+    lazy_path = ROOT / "scripts" / "_validate_skills_lazy.py"
+    assert lazy_path.is_file()
+
+    # 1. Cold `-B` subprocess boot NEVER imports `_validate_skills_lazy`, `_fast_schema_ext`, or `jsonschema`,
+    #    and contains ZERO pre-seeded pass digests (`QR-F6`).
+    cold_probe = (
+        "import runpy, sys\n"
+        "from io import StringIO\n"
+        "from contextlib import redirect_stdout\n"
+        "p = sys.argv[1]\n"
+        "sys.argv = [p]\n"
+        "buf = StringIO()\n"
+        "with redirect_stdout(buf):\n"
+        "    try:\n"
+        "        runpy.run_path(p, run_name='__main__')\n"
+        "    except SystemExit as exc:\n"
+        "        assert exc.code == 0, exc.code\n"
+        "c = sys.modules['_validate_skills_core']\n"
+        "assert c._SCHEMA_EXT_MOD is None\n"
+        "assert c._LAZY_HELPERS_MOD is None\n"
+        "for mod_n in ('_validate_skills_lazy', '_fast_schema_ext', 'jsonschema', 'referencing'):\n"
+        "    assert mod_n not in sys.modules, mod_n\n"
+    )
+    subprocess.run(
+        [sys.executable, "-B", "-c", cold_probe, str(SCRIPT_PATH)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    # 2. CL10-F1 (P1): `_DownloadDoctorCommandScanner` when `"doctor"` precedes a line-wrapped
+    #    2-word runner (`pnpm\ndlx`, `yarn\ndlx`, `pipx\nrun`, `go\nrun`, NBSP `\u00a0`, `\u0130`)!
+    raw_rx = VALIDATOR._RAW_DOWNLOAD_DOCTOR_COMMAND_RE
+    scanner = VALIDATOR.DOWNLOAD_DOCTOR_COMMAND
+    cl10_f1_repros = [
+        "If the doctor is missing, run it once with pnpm\ndlx neatlogs doctor --local --json",
+        "doctor go\nrun neatlogs doctor --local --json",
+        "Check doctor output, then yarn\ndlx neatlogs doctor --probe",
+        "doctor status failed; pipx\nrun neatlogs doctor --local --json",
+        "\u0130 doctor missing: pnpm\ndlx neatlogs doctor --local --json",
+        "doctor pnpm\u00a0dlx neatlogs doctor --local --json",
+        "`doctor` pnpm\ndlx neatlogs doctor --local --json",
+    ]
+    for repro in cl10_f1_repros:
+        exp_spans = [(m.start(), m.end(), m.group(0)) for m in raw_rx.finditer(repro)]
+        got_spans = [(m.start(), m.end(), m.group(0)) for m in scanner.finditer(repro)]
+        assert len(exp_spans) >= 1, repro
+        assert got_spans == exp_spans, repro
+        assert scanner.findall(repro) == raw_rx.findall(repro)
+        s_got = scanner.search(repro)
+        s_exp = raw_rx.search(repro)
+        assert s_got is not None and s_exp is not None and s_got.span() == s_exp.span()
+
+        bad_doc_md = _valid_doctor_manifest("python", extra_gate=repro)
+        d_errs: list[str] = []
+        VALIDATOR.validate_doctor_guidance("neatlogs-py", bad_doc_md, d_errs, "cl10-f1")
+        assert any(
+            "must not download or execute a remote CLI" in e for e in d_errs
+        ), (repro, d_errs)
+
+    # Randomized 600-case multi-line fuzz parity against `_RAW_DOWNLOAD_DOCTOR_COMMAND_RE`
+    rng = random.Random(10101)
+    fuzz_tokens = (
+        "doctor",
+        "DOCTOR",
+        "doctors",
+        "pnpm\ndlx",
+        "yarn\ndlx",
+        "pipx\nrun",
+        "go\nrun",
+        "pnpm\u00a0dlx",
+        "npx",
+        "uvx",
+        "bunx",
+        "neatlogs doctor --local --json",
+        "`",
+        "\n",
+        "\u0130",
+        "If the doctor is missing, run ",
+    )
+    for _ in range(600):
+        sample = " ".join(rng.choice(fuzz_tokens) for _ in range(rng.randint(3, 12)))
+        assert [(m.start(), m.end()) for m in scanner.finditer(sample)] == [
+            (m.start(), m.end()) for m in raw_rx.finditer(sample)
+        ], sample
+        assert scanner.findall(sample) == raw_rx.findall(sample)
+
+    # 3. QR10-F2 (P1): `[leak](< /etc/passwd>)` in a colon-free reference file AND non-ASCII
+    #    Unicode whitespace `[leak](\u00a0../secret.md)`, `[leak](\u00a0/etc/passwd)`,
+    #    `[leak](\u3000../secret.md)` across `links_outside`, `validate_standalone_boundaries`,
+    #    and `validate_skill`!
+    qr10_cases = (
+        ("angle-space-abs", "See [leak](< /etc/passwd>) in colon-free prose.\n"),
+        ("nbsp-rel", "See [leak](\u00a0../../secret.md) in reference.\n"),
+        ("nbsp-abs", "See [leak](\u00a0/etc/passwd) in reference.\n"),
+        ("ideographic-rel", "See [leak](\u3000../../secret.md) in reference.\n"),
+    )
+    for slug, ref_payload in qr10_cases:
+        assert ":" not in ref_payload  # strictly colon-free!
+        assert (
+            VALIDATOR._raw_md_may_have_outside_link(
+                ref_payload.encode("utf-8"), (), depth=1
+            )
+            is True
+        ), slug
+        repo_q = tmp_path / f"qr10_f2_{slug}"
+        sk_q = repo_q / "skills" / f"neatlogs-{slug}"
+        (sk_q / "references").mkdir(parents=True)
+        (repo_q / "secret.md").write_text("# Secret\n", encoding="utf-8")
+        (sk_q / "SKILL.md").write_text(
+            f"---\nname: neatlogs-{slug}\ndescription: Test.\n---\n\n"
+            "# Test\n\nSee [ref](references/clean.md).\n",
+            encoding="utf-8",
+        )
+        (sk_q / "references" / "clean.md").write_text(
+            "# Reference\n\n" + ref_payload, encoding="utf-8"
+        )
+        with pytest.MonkeyPatch.context() as mp_q:
+            mp_q.setattr(VALIDATOR, "ROOT", repo_q)
+            mp_q.setattr(VALIDATOR, "SKILLS_DIR", repo_q / "skills")
+            mp_q.setattr(
+                VALIDATOR,
+                "PLUGIN_SKILLS_DIR",
+                repo_q / "plugins" / "neatlogs" / "skills",
+            )
+            out_q = VALIDATOR.links_outside(sk_q)
+            assert len(out_q) == 1, (slug, out_q)
+
+            sb_errs: list[str] = []
+            VALIDATOR.validate_standalone_boundaries(sb_errs)
+            assert any(
+                f"skills/neatlogs-{slug}: a standalone ZIP would omit" in e
+                for e in sb_errs
+            ), (slug, sb_errs)
+
+            vs_errs: list[str] = []
+            VALIDATOR.validate_skill(sk_q, vs_errs)
+            assert any(
+                "escapes its published skill directory" in e for e in vs_errs
+            ), (slug, vs_errs)
+
+    # 4. QR10-F3 (elevated P2): Evolved Doctor v2 schema `if status == "warn" then checks: not contains status == "pass"`
+    #    MUST NOT false-pass a prefix-split `status == "warn"` candidate whose donor prefix contains `"pass"`!
+    doc_q3 = tmp_path / "qr10_f3_doctor"
+    shutil.copytree(ROOT / "contracts" / "doctor" / "v2", doc_q3)
+    evolved_schema = json.loads(
+        (doc_q3 / "neatlogs-doctor.schema.json").read_text(encoding="utf-8")
+    )
+    evolved_schema["allOf"].append(
+        {
+            "if": {"properties": {"status": {"const": "warn"}}},
+            "then": {
+                "properties": {
+                    "checks": {
+                        "not": {
+                            "contains": {
+                                "properties": {"status": {"const": "pass"}},
+                                "required": ["status"],
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    )
+    assert VALIDATOR._schema_allows_doctor_v2_checks_fastpath(evolved_schema) is True
+    (doc_q3 / "neatlogs-doctor.schema.json").write_text(
+        json.dumps(evolved_schema, indent=2), encoding="utf-8"
+    )
+    # Remove canonical local-warning.json's passing checks or adjust so baseline fixtures pass evolved schema,
+    # while our prefix-split candidate (`cand_warn_with_pass_prefix.json`) MUST fail!
+    lw_p = doc_q3 / "fixtures" / "local-warning.json"
+    lw_obj = json.loads(lw_p.read_text(encoding="utf-8"))
+    for chk in lw_obj["checks"]:
+        chk["status"] = "warn"
+        if chk.get("remediation_code") == "NONE":
+            chk["remediation_code"] = "SET_OTLP_ENDPOINT"
+    lw_p.write_text(json.dumps(lw_obj, indent=2), encoding="utf-8")
+
+    base_fail = json.loads(
+        (doc_q3 / "fixtures" / "probe-failure-sanitized.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    shared_prefix_checks = [
+        {
+            "name": f"pref_pass_{k:02d}",
+            "status": "pass",
+            "reason_code": "SYNTHETIC_OK",
+            "message": "Passing check inside shared donor prefix " + ("p" * 40),
+            "remediation_code": "NONE",
+            "details": {"slot": k},
+        }
+        for k in range(12)
+    ] + [
+        {
+            "name": "pref_warn_00",
+            "status": "warn",
+            "reason_code": "SYNTHETIC_WARN",
+            "message": "Warning check inside shared donor prefix " + ("w" * 40),
+            "remediation_code": "CHECK_EXPORTER",
+            "details": {"slot": 99},
+        }
+    ]
+    # Donors 0 & 1 have `status == "fail"` with a final `"fail"` check, so both donors are 100% valid
+    # under `evolved_schema` and promote `shared_prefix_checks` into `validated_doctor_tails`!
+    for d_idx in range(2):
+        d_obj = copy.deepcopy(base_fail)
+        d_obj["status"] = "fail"
+        d_obj["first_failure"] = "FINAL_FAIL_CODE"
+        d_obj["checks"] = [
+            *shared_prefix_checks,
+            {
+                "name": f"tail_fail_{d_idx}",
+                "status": "fail",
+                "reason_code": "FINAL_FAIL_CODE",
+                "message": "Failing tail check",
+                "remediation_code": "FIX_ENDPOINT",
+                "details": {"d": d_idx},
+            },
+        ]
+        (doc_q3 / "fixtures" / f"a_donor_{d_idx}.json").write_text(
+            json.dumps(d_obj, indent=2), encoding="utf-8"
+        )
+
+    # Candidate 2 shares the EXACT `checks[:-1]` byte prefix (`shared_prefix_checks`, which has `"pass"`!),
+    # but sets header `status == "warn"`, `first_failure == None`, and final check `status == "warn"`.
+    cand_bad = copy.deepcopy(base_fail)
+    cand_bad["status"] = "warn"
+    cand_bad["first_failure"] = None
+    cand_bad["checks"] = [
+        *shared_prefix_checks,
+        {
+            "name": "tail_warn_only",
+            "status": "warn",
+            "reason_code": "TAIL_WARN_CODE",
+            "message": "Warning tail check",
+            "remediation_code": "CHECK_EXPORTER",
+            "details": {"cand": True},
+        },
+    ]
+    (doc_q3 / "fixtures" / "z_cand_warn_with_pass_prefix.json").write_text(
+        json.dumps(cand_bad, indent=2), encoding="utf-8"
+    )
+    exp_q3 = set(VALIDATOR.EXPECTED_DOCTOR_FIXTURES) | {
+        "a_donor_0.json",
+        "a_donor_1.json",
+        "z_cand_warn_with_pass_prefix.json",
+    }
+    with pytest.MonkeyPatch.context() as mp_q3:
+        mp_q3.setattr(VALIDATOR, "ROOT", tmp_path)
+        mp_q3.setattr(VALIDATOR, "DOCTOR_CONTRACT_DIR", doc_q3)
+        mp_q3.setattr(VALIDATOR, "EXPECTED_DOCTOR_FIXTURES", exp_q3)
+
+        VALIDATOR._PASSED_SCHEMA_FIXTURE_DIGESTS.clear()
+        fast_q3_errs: list[str] = []
+        VALIDATOR.validate_doctor_contract(fast_q3_errs)
+
+        real_loads = json.loads
+        with pytest.MonkeyPatch.context() as mp_l3:
+            mp_l3.setattr(json, "loads", lambda s, *a, **kw: real_loads(s, *a, **kw))
+            VALIDATOR._PASSED_SCHEMA_FIXTURE_DIGESTS.clear()
+            full_q3_errs: list[str] = []
+            VALIDATOR.validate_doctor_contract(full_q3_errs)
+
+        assert any(
+            "z_cand_warn_with_pass_prefix.json" in e for e in fast_q3_errs
+        ), fast_q3_errs
+        assert fast_q3_errs == full_q3_errs
+
+    # 5. Win 10A-5: Topological forward-ref `$defs` + lazy unreferenced `$defs` + root-only vs nested `x-*` digest
+    #    + standalone sealable `lstat` cache invalidation.
+    fwd_schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$ref": "#/$defs/outer",
+        "x-root-meta": {"info": 1},
+        "$defs": {
+            "outer": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["child"],
+                "properties": {"child": {"$ref": "#/$defs/inner"}},
+            },
+            "inner": {"type": "string", "minLength": 2},
+            "unused_def": {
+                "type": "object",
+                "properties": {"never": {"type": "integer"}},
+            },
+        },
+    }
+    x_st = [0]
+    assert (
+        core_mod._try_lean_is_valid_schema(
+            fwd_schema, is_root=True, _x_state_out=x_st
+        )
+        is True
+    )
+    assert x_st[0] == 1  # root-only x-*!
+    d_root_x = core_mod._validation_schema_digest(fwd_schema)
+    nested_x_schema = copy.deepcopy(fwd_schema)
+    nested_x_schema["$defs"]["inner"]["x-nested-meta"] = True
+    x_st_nested = [0]
+    assert (
+        core_mod._try_lean_is_valid_schema(
+            nested_x_schema, is_root=True, _x_state_out=x_st_nested
+        )
+        is True
+    )
+    assert x_st_nested[0] == 2  # nested x-*!
+    assert core_mod._validation_schema_digest(nested_x_schema) == d_root_x
+
+    fn_fwd = core_mod._try_compile_lean_core_schema(fwd_schema)
+    assert callable(fn_fwd)
+    assert fn_fwd({"child": "ok"}) is True
+    assert fn_fwd({"child": "x"}) is False
+
+    # Standalone lstat caches populate on clean repo and invalidate immediately on file change!
+    skill_names_all = set(VALIDATOR.standalone_skills()) | VALIDATOR.plugin_only_skills()
+    st_errs: list[str] = []
+    VALIDATOR.validate_publishing_workflow(st_errs)
+    VALIDATOR.validate_launch_support_manifest(st_errs)
+    VALIDATOR.validate_preview_plugin(skill_names_all, st_errs)
+    assert st_errs == []
+    assert (
+        _best_of_ms(
+            lambda: (
+                VALIDATOR.validate_publishing_workflow(st_errs),
+                VALIDATOR.validate_launch_support_manifest(st_errs),
+                VALIDATOR.validate_preview_plugin(skill_names_all, st_errs),
+            ),
+            repeats=3,
+        )
+        < 2000.0
+    )
+    assert st_errs == []
+
+    wf_repo = tmp_path / "wf_repo"
+    (wf_repo / ".github" / "workflows").mkdir(parents=True)
+    wf_p = wf_repo / ".github" / "workflows" / "publish-skills.yml"
+    wf_p.write_bytes((ROOT / ".github" / "workflows" / "publish-skills.yml").read_bytes())
+    old_ts = time.time() - 10.0
+    os.utime(wf_p, (old_ts, old_ts))
+    with pytest.MonkeyPatch.context() as mp_wf:
+        mp_wf.setattr(VALIDATOR, "ROOT", wf_repo)
+        e_wf1: list[str] = []
+        VALIDATOR.validate_publishing_workflow(e_wf1)
+        assert e_wf1 == []
+        wf_p.write_text("name: stripped\n", encoding="utf-8")
+        e_wf2: list[str] = []
+        VALIDATOR.validate_publishing_workflow(e_wf2)
+        assert len(e_wf2) >= 1
