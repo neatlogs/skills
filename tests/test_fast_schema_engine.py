@@ -3325,5 +3325,80 @@ def test_wave7_nested_list_decimal_nan_after_dup_and_check_schema_bailout_safety
             assert fast_exc.value.message == stock_err.message
 
 
+def test_qr_f1_multichar_regex_escapes_in_pattern_properties_router_parity() -> None:
+    # Differential parity across all 6 multi-character Python `re` escape classes:
+    # \xHH, \uHHHH, \UHHHHHHHH, \N{...}, octal \041/\101, and multi-digit backrefs \10
+    # in >= 8-rule `patternProperties` tables (both with and without `additionalProperties: false`,
+    # and with quantifiers like `^\u0041+`).
+    ten_groups = "".join(f"(g{i})" for i in range(1, 11))
+    escape_rules = {
+        r"^\x41hex_key$": {"type": "integer"},
+        r"^\u0041bcde": {"type": "integer"},
+        r"^\u0041+$": {"type": "integer"},
+        r"^\U00000042long_u$": {"type": "integer"},
+        r"^\N{LATIN CAPITAL LETTER C}_named$": {"type": "integer"},
+        r"^\101octal_a$": {"type": "integer"},
+        r"^\041bang_oct$": {"type": "integer"},
+        rf"^{ten_groups}\10_backref$": {"type": "integer"},
+        r"prefix_\x42_substr": {"type": "integer"},
+        r"suffix_\u005a$": {"type": "integer"},
+    }
+    for pat_key in escape_rules:
+        assert VALIDATOR._classify_pattern_for_router(pat_key) == ("fallback", None, False), pat_key
+
+    filler_rules = {rf"^normal_rule_{i}_": {"type": "string"} for i in range(10)}
+    all_pat_props = {**escape_rules, **filler_rules}
+
+    for addl in (True, False):
+        schema = {
+            "type": "object",
+            "patternProperties": all_pat_props,
+            "additionalProperties": addl,
+        }
+        fv = VALIDATOR._FastDraft202012Validator(schema)
+        sv = Draft202012Validator(schema)
+        assert fv._fallback_validator is None
+
+        backref_hit = "".join(f"g{i}" for i in range(1, 11)) + "g10_backref"
+        probes = [
+            {},
+            {"normal_rule_3_ok": "fine"},
+            {"normal_rule_3_ok": 999},
+            {"Ahex_key": 42},
+            {"Ahex_key": "bad"},
+            {"Abcde": 42},
+            {"Abcde": "bad"},
+            {"Abcde_extra": 7},
+            {"Abcde_extra": "bad"},
+            {"AAAA": 1},
+            {"AAAA": "bad"},
+            {"Blong_u": 10},
+            {"Blong_u": "bad"},
+            {"C_named": 11},
+            {"C_named": "bad"},
+            {"Aoctal_a": 12},
+            {"Aoctal_a": "bad"},
+            {"!bang_oct": 13},
+            {"!bang_oct": "bad"},
+            {backref_hit: 14},
+            {backref_hit: "bad"},
+            {"xx_prefix_B_substr_yy": 15},
+            {"xx_prefix_B_substr_yy": "bad"},
+            {"any_suffix_Z": 16},
+            {"any_suffix_Z": "bad"},
+            {"unmatched_plain_key": "str"},
+            {
+                "Abcde": "bad",
+                "Ahex_key": "bad",
+                "!bang_oct": "bad",
+                backref_hit: "bad",
+                "normal_rule_0_x": 123,
+            },
+        ]
+        for doc in probes:
+            _assert_full_validator_parity(fv, sv, doc)
+
+
+
 
 

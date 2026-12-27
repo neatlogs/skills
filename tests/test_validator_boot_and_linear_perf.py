@@ -2612,6 +2612,61 @@ def test_wave7_short_read_eof_loop_unquoted_var_env_cli_and_lstat_root_cache_inv
     assert errs_b == []
 
 
+def test_qr_f2_doctor_v2_checks_fastpath_rejects_if_checks_and_if_required_guards() -> None:
+    import copy
+
+    canonical_schema = json.loads(
+        (VALIDATOR.DOCTOR_CONTRACT_DIR / "neatlogs-doctor.schema.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert VALIDATOR._schema_allows_doctor_v2_checks_fastpath(canonical_schema) is True
+
+    # Shape 1: `allOf[*].if.properties` inspects `"checks"` (e.g. `minItems: 2`).
+    s_if_checks = copy.deepcopy(canonical_schema)
+    s_if_checks["allOf"].append(
+        {
+            "if": {"properties": {"checks": {"minItems": 2}}},
+            "then": {"properties": {"mode": {"const": "probe"}}},
+        }
+    )
+    assert VALIDATOR._schema_allows_doctor_v2_checks_fastpath(s_if_checks) is False
+
+    # Shape 2: `allOf[*].then.properties` constrains `"checks"` while `if` carries `"required"`.
+    s_if_req_then_checks = copy.deepcopy(canonical_schema)
+    s_if_req_then_checks["allOf"].append(
+        {
+            "if": {
+                "properties": {"status": {"const": "pass"}},
+                "required": ["capture"],
+            },
+            "then": {
+                "properties": {
+                    "checks": {"maxItems": 1},
+                }
+            },
+        }
+    )
+    assert (
+        VALIDATOR._schema_allows_doctor_v2_checks_fastpath(s_if_req_then_checks)
+        is False
+    )
+
+    # Shape 3: `allOf[*].if.required` directly lists `"checks"`.
+    s_if_req_checks = copy.deepcopy(canonical_schema)
+    s_if_req_checks["allOf"].append(
+        {
+            "if": {
+                "properties": {"status": {"const": "pass"}},
+                "required": ["checks"],
+            },
+            "then": {"required": ["probe"]},
+        }
+    )
+    assert VALIDATOR._schema_allows_doctor_v2_checks_fastpath(s_if_req_checks) is False
+
+
+
 
 
 

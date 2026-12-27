@@ -8755,12 +8755,14 @@ def _classify_pattern_for_router(pat: str) -> tuple[str, object, bool]:
             nxt = pat[i + 1]
             if nxt == "A" and i == 0 and not (i + 2 < n and pat[i + 2] in "*+?{"):
                 tokens.append(("anchor_start", ""))
-            elif nxt == "Z" and i + 2 == n:
-                tokens.append(("anchor_end", "Z"))
+            elif nxt in ("Z", "z") and i + 2 == n:
+                tokens.append(("anchor_end", nxt))
+            elif nxt in "AbBdDsSwWZzafnrtv":
+                tokens.append(("wild", ""))
             elif "!" <= nxt <= "~" and not nxt.isalnum():
                 tokens.append(("lit", nxt))
             else:
-                tokens.append(("wild", ""))
+                return ("fallback", None, False)
             i += 2
             continue
         if ch in "\n\r)":
@@ -12665,6 +12667,13 @@ def _schema_allows_doctor_v2_checks_fastpath(schema: dict) -> bool:
         or schema.get("additionalProperties") is not False
     ):
         return False
+    top_req = schema.get("required")
+    if (
+        not isinstance(top_req, list)
+        or "status" not in top_req
+        or "checks" not in top_req
+    ):
+        return False
     props = schema.get("properties")
     if not isinstance(props, dict) or props.get("checks") != {
         "type": "array",
@@ -12685,13 +12694,22 @@ def _schema_allows_doctor_v2_checks_fastpath(schema: dict) -> bool:
                 not isinstance(if_sub, dict)
                 or not (set(if_sub.keys()) <= {"properties", "required"})
                 or not isinstance(if_sub.get("properties"), dict)
+                or "checks" in if_sub["properties"]
                 or not isinstance(then_sub, dict)
                 or not (set(then_sub.keys()) <= {"properties", "required"})
             ):
                 return False
+            if_req = if_sub.get("required")
+            if if_req is not None and (
+                not isinstance(if_req, list) or "checks" in if_req
+            ):
+                return False
             then_props = then_sub.get("properties")
             if isinstance(then_props, dict) and "checks" in then_props:
-                if set(if_sub["properties"].keys()) != {"status"}:
+                if (
+                    set(if_sub.keys()) != {"properties"}
+                    or set(if_sub["properties"].keys()) != {"status"}
+                ):
                     return False
     return True
 
