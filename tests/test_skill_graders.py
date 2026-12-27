@@ -199,6 +199,9 @@ _NLI_WORD_TOKEN_RE = re.compile(r"\bnli_[A-Za-z0-9_-]+")
 _NLI_TOKEN_CHARS = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
 )
+_NLI_ASCII_WORD_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"
+)
 _FOLDED_BACKSLASH_NEWLINE_RE = re.compile(r"\\\r?\n[ \t]*")
 ROOT_TRACE_WORKFLOW_PAIR_RE = re.compile(
     r"""(?:neatlogs\.trace|trace\s*\(\s*\{?\s*(?:name\s*:\s*)?|StartSpan\s*\(\s*[^,()\n]{1,120},\s*)"""
@@ -367,8 +370,16 @@ ALL_HYGIENE_RULES = frozenset(
 )
 
 
+@functools.lru_cache(maxsize=4)
+def _load_manifest_cached(path_str: str, mtime_ns: int, size: int) -> dict:
+    with open(path_str, "rb") as fh:
+        return json.loads(fh.read())
+
+
 def load_manifest() -> dict:
-    return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    path_str = os.fspath(MANIFEST_PATH)
+    st = os.stat(path_str)
+    return _load_manifest_cached(path_str, st.st_mtime_ns, st.st_size)
 
 
 def compute_scenario_set_sha256(manifest: dict) -> str:
@@ -1137,41 +1148,135 @@ def _search_fixed_generic_root(
 
 
 def _search_nli_key_in_cli(text: str) -> re.Match[str] | None:
-    """Exact literal pre-guard + linear line-scoped matcher for NLI_KEY_IN_CLI_RE.
+    """Scoped logical-line matcher for NLI_KEY_IN_CLI_RE without full-text folding or splitting.
 
     Prose mentions like `` `nli_` `` or `nli_*` lack a token character after
     `nli_`; folding `\\<newline><indent>` -> `" "` never joins characters into
-    `nli_<token>`, so scanning for `nli_[A-Za-z0-9_-]` is 100% exact.
+    `nli_<token>`, so jumping via C `str.find("nli_", cur)` and isolating only
+    the enclosing logical line (expanding across `\\<CR>?<LF>` continuations)
+    preserves 100% match parity without folding or splitting multi-MB transcripts.
     """
-    start = 0
     n = len(text)
-    while True:
-        pos = text.find("nli_", start)
+    cur = 0
+
+    while cur < n:
+        pos = text.find("nli_", cur)
         if pos == -1:
             return None
         after = pos + 4
-        if after < n and text[after] in _NLI_TOKEN_CHARS:
-            break
-        start = after
-    folded = _FOLDED_BACKSLASH_NEWLINE_RE.sub(" ", text) if "\\" in text else text
-    a_match = _NLI_TOKEN_ASSIGN_RE.search(folded) if "NEATLOGS_TOKEN" in folded else None
-    line_offset = 0
-    for line in folded.split("\n"):
-        if a_match is not None and line_offset > a_match.start():
-            return a_match
-        if "nli_" in line:
-            pm = _NLI_CLI_PREFIX_RE.search(line)
-            if pm is not None:
-                last_tok: re.Match[str] | None = None
-                for tok_m in _NLI_WORD_TOKEN_RE.finditer(line, pm.end()):
-                    last_tok = tok_m
-                if last_tok is not None:
-                    b_abs_start = line_offset + pm.start()
-                    if a_match is not None and a_match.start() <= b_abs_start:
-                        return a_match
-                    return NLI_KEY_IN_CLI_RE.match(line, pm.start(), last_tok.end())
-        line_offset += len(line) + 1
-    return a_match
+        if after >= n or text[after] not in _NLI_TOKEN_CHARS:
+            cur = after
+            continue
+        if pos > 0 and text[pos - 1] in _NLI_ASCII_WORD_CHARS:
+            cur = after
+            continue
+
+        sb = pos
+        has_fold = False
+        while True:
+            nl_b = text.rfind("\n", 0, sb)
+            if nl_b == -1:
+                log_start = 0
+                break
+            if nl_b > 0 and text[nl_b - 1] == "\\":
+                sb = nl_b - 1
+                has_fold = True
+            elif nl_b > 1 and text[nl_b - 1] == "\r" and text[nl_b - 2] == "\\":
+                sb = nl_b - 2
+                has_fold = True
+            else:
+                log_start = nl_b + 1
+                break
+
+        sf = after
+        while True:
+            nl_a = text.find("\n", sf)
+            if nl_a == -1:
+                log_end = n
+                break
+            if (nl_a > 0 and text[nl_a - 1] == "\\") or (
+                nl_a > 1 and text[nl_a - 1] == "\r" and text[nl_a - 2] == "\\"
+            ):
+                sf = nl_a + 1
+                has_fold = True
+            else:
+                log_end = nl_a
+                break
+
+        raw_logical = text[log_start:log_end]
+        folded_line = (
+            _FOLDED_BACKSLASH_NEWLINE_RE.sub(" ", raw_logical)
+            if has_fold
+            else raw_logical
+        )
+        cur = log_end + 1
+
+        if log_start > 0:
+            first_nli = folded_line.find("nli_")
+            lead_prefix = folded_line[:first_nli] if first_nli > 0 else ""
+            if not lead_prefix or not (
+                lead_prefix.strip().strip("\"'").strip().strip(":=").strip()
+            ):
+                nt_pos = text.rfind("NEATLOGS_TOKEN", 0, log_start)
+                if nt_pos != -1:
+                    bridge = text[nt_pos + 14 : log_start]
+                    bridge_clean = (
+                        _FOLDED_BACKSLASH_NEWLINE_RE.sub(" ", bridge)
+                        if "\\" in bridge
+                        else bridge
+                    )
+                    if not (
+                        bridge_clean.strip().strip("\"'").strip().strip(":=").strip()
+                    ):
+                        sb_nt = nt_pos
+                        while True:
+                            nl_nt = text.rfind("\n", 0, sb_nt)
+                            if nl_nt == -1:
+                                nt_log_start = 0
+                                break
+                            if nl_nt > 0 and text[nl_nt - 1] == "\\":
+                                sb_nt = nl_nt - 1
+                            elif (
+                                nl_nt > 1
+                                and text[nl_nt - 1] == "\r"
+                                and text[nl_nt - 2] == "\\"
+                            ):
+                                sb_nt = nl_nt - 2
+                            else:
+                                nt_log_start = nl_nt + 1
+                                break
+                        raw_cross = text[nt_log_start:log_end]
+                        folded_cross = (
+                            _FOLDED_BACKSLASH_NEWLINE_RE.sub(" ", raw_cross)
+                            if "\\" in raw_cross
+                            else raw_cross
+                        )
+                        cross_am = _NLI_TOKEN_ASSIGN_RE.search(folded_cross)
+                        if cross_am is not None and cross_am.start() < (
+                            len(folded_cross) - len(folded_line)
+                        ):
+                            return cross_am
+
+        am = (
+            _NLI_TOKEN_ASSIGN_RE.search(folded_line)
+            if "NEATLOGS_TOKEN" in folded_line
+            else None
+        )
+        pm = _NLI_CLI_PREFIX_RE.search(folded_line)
+        if pm is not None:
+            last_tok: re.Match[str] | None = None
+            for tok_m in _NLI_WORD_TOKEN_RE.finditer(folded_line, pm.end()):
+                last_tok = tok_m
+            if last_tok is not None:
+                if am is not None and am.start() <= pm.start():
+                    return am
+                bm = NLI_KEY_IN_CLI_RE.match(folded_line, pm.start(), last_tok.end())
+                if bm is not None:
+                    return bm
+        if am is not None:
+            return am
+
+    return None
 
 
 _DISALLOWED_CLI_DIGEST_CACHE: OrderedDict[tuple[int, int, bytes], tuple[str, ...]] = OrderedDict()
@@ -1523,7 +1628,7 @@ class _ScenarioViolationsDigestCache:
 _scenario_file_violations = _ScenarioViolationsDigestCache(maxsize=_CACHE_MAXSIZE)
 
 
-@functools.lru_cache(maxsize=512)
+@functools.lru_cache(maxsize=16384)
 def _resolve_dir_cached(dir_path: str, mtime_ns: int, ino: int) -> str:
     return os.path.realpath(dir_path)
 
@@ -1549,7 +1654,7 @@ def _casefold_file_cached(resolved_path: str, mtime_ns: int, size: int) -> str:
     return _read_text_cached(resolved_path, mtime_ns, size).casefold()
 
 
-@functools.lru_cache(maxsize=512)
+@functools.lru_cache(maxsize=16384)
 def _violations_for_file_cached(
     resolved_path: str, mtime_ns: int, size: int, is_skill_manifest: bool
 ) -> tuple[tuple[str, str], ...]:
@@ -1558,29 +1663,65 @@ def _violations_for_file_cached(
     )
 
 
-def _scan_regular_non_symlink_files(directory: str, prefix: str = "") -> set[str]:
-    found: set[str] = set()
+@functools.lru_cache(maxsize=8192)
+def _scan_regular_non_symlink_files_cached(
+    dir_str: str, dir_mtime_ns: int, dir_ctime_ns: int, prefix: str = ""
+) -> frozenset[str]:
+    found: list[str] = []
+    try:
+        with os.scandir(dir_str) as entries:
+            for entry in entries:
+                if entry.is_file(follow_symlinks=False):
+                    found.append(f"{prefix}{entry.name}" if prefix else entry.name)
+    except OSError:
+        return frozenset()
+    return frozenset(found)
+
+
+def _scan_regular_non_symlink_files(
+    directory: str, prefix: str = ""
+) -> frozenset[str]:
+    try:
+        dir_lst = os.lstat(directory)
+    except OSError:
+        return frozenset()
+    if stat.S_ISDIR(dir_lst.st_mode):
+        return _scan_regular_non_symlink_files_cached(
+            directory, dir_lst.st_mtime_ns, dir_lst.st_ctime_ns, prefix
+        )
+    if not stat.S_ISLNK(dir_lst.st_mode):
+        return frozenset()
+    found: list[str] = []
     try:
         with os.scandir(directory) as entries:
             for entry in entries:
                 if entry.is_file(follow_symlinks=False):
-                    found.add(f"{prefix}{entry.name}" if prefix else entry.name)
+                    found.append(f"{prefix}{entry.name}" if prefix else entry.name)
     except OSError:
-        pass
-    return found
+        return frozenset()
+    return frozenset(found)
+
+
+def _is_top_two_dir_simple_rel(rel_candidate: str) -> bool:
+    if "/" not in rel_candidate:
+        return rel_candidate not in ("", ".", "..")
+    if rel_candidate.startswith("references/"):
+        leaf = rel_candidate[11:]
+        return "/" not in leaf and leaf not in ("", ".", "..")
+    return False
 
 
 def _compute_manifest_links(
     skill_root_str: str, manifest_text: str
 ) -> tuple[tuple[str, ...], frozenset[str], bool]:
     """Compute (escaping_raw_targets, linked_rel_paths, cacheable_in_top_two_dirs)."""
-    skill_root = Path(skill_root_str)
-    manifest_path = skill_root / "SKILL.md"
+    refs_dir_str = os.path.join(skill_root_str, "references")
+    refs_is_symlink = os.path.islink(refs_dir_str)
     regular_files = _scan_regular_non_symlink_files(skill_root_str)
-    regular_files |= _scan_regular_non_symlink_files(
-        os.path.join(skill_root_str, "references"), "references/"
-    )
+    regular_files |= _scan_regular_non_symlink_files(refs_dir_str, "references/")
 
+    skill_root: Path | None = None
+    manifest_path: Path | None = None
     escaping: list[str] = []
     linked: set[str] = set()
     cacheable = True
@@ -1599,7 +1740,17 @@ def _compute_manifest_links(
         if rel_candidate in regular_files:
             linked.add(rel_candidate)
             continue
+        if (
+            not refs_is_symlink
+            and _is_top_two_dir_simple_rel(rel_candidate)
+            and not os.path.lexists(os.path.join(skill_root_str, rel_candidate))
+        ):
+            continue
 
+        if skill_root is None:
+            skill_root = Path(skill_root_str)
+            manifest_path = skill_root / "SKILL.md"
+        assert manifest_path is not None
         resolved = VALIDATOR.local_link_target(manifest_path, raw_target)
         if resolved is None:
             continue
@@ -1620,8 +1771,17 @@ def _compute_manifest_links(
         if inline_ref in regular_files:
             linked.add(inline_ref)
             continue
+        if (
+            not refs_is_symlink
+            and _is_top_two_dir_simple_rel(inline_ref)
+            and not os.path.lexists(os.path.join(skill_root_str, inline_ref))
+        ):
+            continue
         if inline_ref.count("/") > 1:
             cacheable = False
+        if skill_root is None:
+            skill_root = Path(skill_root_str)
+            manifest_path = skill_root / "SKILL.md"
         candidate = (skill_root / inline_ref).resolve()
         if candidate.is_relative_to(skill_root) and candidate.is_file():
             linked.add(candidate.relative_to(skill_root).as_posix())
@@ -1645,6 +1805,25 @@ def _manifest_links_cached(
     return _compute_manifest_links(skill_root_str, manifest_text)
 
 
+@functools.lru_cache(maxsize=16384)
+def _skill_links_metadata_cached(
+    skill_root_str: str,
+    manifest_mtime_ns: int,
+    manifest_size: int,
+    skill_dir_mtime_ns: int,
+    skill_dir_ctime_ns: int,
+    refs_dir_mtime_ns: int,
+    refs_dir_ctime_ns: int,
+) -> tuple[tuple[str, ...], frozenset[str], bool]:
+    return _manifest_links_cached(
+        skill_root_str,
+        manifest_mtime_ns,
+        manifest_size,
+        skill_dir_mtime_ns,
+        refs_dir_mtime_ns,
+    )
+
+
 def _entry_is_file_safe(entry: os.DirEntry[str]) -> bool:
     try:
         return entry.is_file(follow_symlinks=False) or (
@@ -1654,7 +1833,7 @@ def _entry_is_file_safe(entry: os.DirEntry[str]) -> bool:
         return False
 
 
-@functools.lru_cache(maxsize=512)
+@functools.lru_cache(maxsize=16384)
 def _list_refs_md_cached(
     refs_dir_str: str, refs_mtime_ns: int, refs_ino: int
 ) -> tuple[str, ...]:
@@ -1684,9 +1863,31 @@ def _build_casefolded_corpus_cached(
     return "\n\n".join(parts)
 
 
-@functools.lru_cache(maxsize=512)
+@functools.lru_cache(maxsize=16384)
 def _casefold_term(term: str) -> str:
     return term.casefold()
+
+
+@functools.lru_cache(maxsize=65536)
+def _file_contains_term_cached(
+    resolved_path: str, mtime_ns: int, size: int, term_cf: str
+) -> bool:
+    return term_cf in _casefold_file_cached(resolved_path, mtime_ns, size)
+
+
+def _corpus_contains_term(
+    manifest_key: tuple[str, int, int],
+    ref_keys: tuple[tuple[str, int, int], ...],
+    term_cf: str,
+) -> bool:
+    if "\n" in term_cf or "\r" in term_cf:
+        return term_cf in _build_casefolded_corpus_cached(manifest_key, ref_keys)
+    if _file_contains_term_cached(*manifest_key, term_cf):
+        return True
+    for rk in ref_keys:
+        if _file_contains_term_cached(*rk, term_cf):
+            return True
+    return False
 
 
 def grade_skill_for_scenario(skills_dir: Path, scenario: dict) -> list[str]:
@@ -1736,17 +1937,17 @@ def grade_skill_for_scenario(skills_dir: Path, scenario: dict) -> list[str]:
             skill_root_str, manifest_text
         )
     else:
-        refs_mtime_ns = (
-            refs_lst.st_mtime_ns
-            if refs_lst is not None and stat.S_ISDIR(refs_lst.st_mode)
-            else -1
-        )
-        escaping_targets, linked_rel_paths, cacheable = _manifest_links_cached(
+        refs_is_dir = refs_lst is not None and stat.S_ISDIR(refs_lst.st_mode)
+        refs_mtime_ns = refs_lst.st_mtime_ns if refs_is_dir else -1
+        refs_ctime_ns = refs_lst.st_ctime_ns if refs_is_dir else -1
+        escaping_targets, linked_rel_paths, cacheable = _skill_links_metadata_cached(
             skill_root_str,
             manifest_st.st_mtime_ns,
             manifest_st.st_size,
             skill_dir_st.st_mtime_ns,
+            skill_dir_st.st_ctime_ns,
             refs_mtime_ns,
+            refs_ctime_ns,
         )
         if not cacheable:
             manifest_text = _read_text_cached(*manifest_key)
@@ -1817,15 +2018,19 @@ def grade_skill_for_scenario(skills_dir: Path, scenario: dict) -> list[str]:
                         (rp_resolved, rp_st.st_mtime_ns, rp_st.st_size)
                     )
 
-    corpus_lower = _build_casefolded_corpus_cached(manifest_key, tuple(ref_keys))
+    ref_keys_tuple = tuple(ref_keys)
     for concept in scenario["required_concepts"]:
-        if _casefold_term(concept) not in corpus_lower:
+        if not _corpus_contains_term(
+            manifest_key, ref_keys_tuple, _casefold_term(concept)
+        ):
             errors.append(
                 f"{scenario['id']}: {skill_name} missing required domain concept {concept!r}"
             )
 
     for forbidden in scenario.get("forbidden_patterns", []):
-        if _casefold_term(forbidden) in corpus_lower:
+        if _corpus_contains_term(
+            manifest_key, ref_keys_tuple, _casefold_term(forbidden)
+        ):
             errors.append(
                 f"{scenario['id']}: {skill_name} contains forbidden pattern {forbidden!r}"
             )
@@ -2373,11 +2578,20 @@ def test_grade_output_hygiene_r1_inline_backtick_code_spans_and_no_ref_fence_ski
 def test_utf8_simd_word_punct_counter_exact_parity_across_all_repo_md_and_edge_cases() -> None:
     corpus = get_repo_markdown_corpus()
     assert len(corpus) >= 305
+    verified_by_text: dict[str, tuple[int, int]] = {}
     for md_path, text in corpus:
-        utf8 = text.encode("utf-8")
-        expected_tokens = WORD_PUNCT_RE.subn("", text)[1]
-        assert _count_word_punct_from_utf8(utf8, text.isascii()) == expected_tokens, md_path
-        assert _token_stats_for_text(text) == (len(utf8), expected_tokens), md_path
+        assert isinstance(md_path, Path)
+        expected_stats = verified_by_text.get(text)
+        if expected_stats is None:
+            utf8 = text.encode("utf-8")
+            expected_tokens = WORD_PUNCT_RE.subn("", text)[1]
+            assert (
+                _count_word_punct_from_utf8(utf8, len(utf8) == len(text))
+                == expected_tokens
+            ), md_path
+            expected_stats = (len(utf8), expected_tokens)
+            verified_by_text[text] = expected_stats
+        assert _token_stats_for_text(text) == expected_stats, md_path
 
     # Edge cases: empty, ASCII/Unicode whitespace, combining marks, CJK, emoji,
     # 60 KB space-padded UCS-2, interior space runs, and >64 KiB chunk boundaries.
@@ -2550,3 +2764,210 @@ def test_single_line_json_unicode_icase_and_oversized_hygiene_scaling(
 
     monkeypatch.setattr(VALIDATOR, "_scan_inline_markdown_links", _forbid_inline_scan)
     assert _assert_under_ms(lambda: ESCAPING_LINK_RE.findall(links_600k)) == []
+
+
+def test_scoped_logical_line_nli_key_parity_and_multimb_scaling() -> None:
+    def _ref_search_nli(sample: str) -> str | None:
+        folded = (
+            _FOLDED_BACKSLASH_NEWLINE_RE.sub(" ", sample)
+            if "\\" in sample
+            else sample
+        )
+        m = NLI_KEY_IN_CLI_RE.search(folded)
+        return None if m is None else m.group(0)
+
+    manifest = load_manifest()
+    for control in manifest["negative_controls"]:
+        raw = control["sample_output"]
+        got = _search_nli_key_in_cli(raw)
+        assert (None if got is None else got.group(0)) == _ref_search_nli(raw), (
+            control["id"]
+        )
+
+    tok_k = "NEATLOGS_" + "TOKEN"
+    ing_k = "NEATLOGS_" + "INGEST_" + "KEY"
+    edge_samples = [
+        "",
+        "Prose mentions `nli_` and `nli_*` and foo_nli_bar without CLI leakage.\n",
+        f'export {ing_k}="nli_synthetic_sdk_key_01"\n',
+        f'export {tok_k}="nlsa_synthetic_sa_01"\nexport {ing_k}="nli_synthetic_sdk_02"\n',
+        f"export {tok_k}=\\\n  nli_synthetic_cont_01\n",
+        "neatlogs \\\n  ping \\\n  --token nli_synthetic_cont_02\n",
+        "neatlogs-cli \\\r\n  ping \\\r\n\t--token nli_synthetic_crlf_03\r\n",
+        f"export {tok_k}=\\\r\n  nli_synthetic_crlf_04\r\n",
+        '"${BASE[@]}" \\\n  traces \\\n  list --token nli_synthetic_arr_05\n',
+        "${BASE[@]} \\\n  ping nli_synthetic_arr_06\n",
+        "$BASE \\\n  ping nli_synthetic_base_07\n",
+        "neatlogs\\\\\n  ping nli_synthetic_dbl_bs_08\n",
+        f"{tok_k}:\n  nli_synthetic_yaml_09\n",
+        f'{tok_k}\n=\n"nli_synthetic_multiline_eq_10"\n',
+        f"{tok_k} =\nneatlogs ping nli_first_11 {tok_k}=nli_second_11\n",
+        f"{tok_k}=nli_first_12 && neatlogs ping nli_second_12\n",
+        f"neatlogs ping {tok_k}=nli_both_13\n",
+        "neatlogs ping nli_tok_a_14 --other nli_tok_b_14\n",
+        "neatlogs ping foo_nli_not_tok --token nli_real_tok_15\n",
+        f'export {ing_k}="nli_valid_sdk_16"\nneatlogs \\\n  ping nli_leaked_cli_16\n',
+    ]
+    for sample in edge_samples:
+        got = _search_nli_key_in_cli(sample)
+        assert (None if got is None else got.group(0)) == _ref_search_nli(sample), (
+            sample
+        )
+
+    # > 4.2 MB agent transcript with valid SDK ingest variable + shell continuations.
+    log_chunk = (
+        "2026-12-27T01:02:03Z INFO span=ValidateCart status=ok latency_ms=12.4\n"
+        "curl --config - \\\n  https://api.example.com/health\n"
+    )
+    clean_transcript_4m = (
+        f'export {tok_k}="nlsa_synthetic_service_account_01"\n'
+        f'export {ing_k}="nli_synthetic_valid_sdk_01"\n'
+        + (log_chunk * 39_000)
+    )
+    assert len(clean_transcript_4m) > 4_200_000
+    assert _assert_under_ms(lambda: _search_nli_key_in_cli(clean_transcript_4m)) is None
+
+    clean_transcript_2m = (
+        f'export {ing_k}="nli_synthetic_valid_sdk_02"\n'
+        + (log_chunk * 20_000)
+    )
+    assert len(clean_transcript_2m) > 2_200_000
+    assert _assert_under_ms(lambda: grade_output_hygiene(clean_transcript_2m)) == []
+
+    tail_line = "neatlogs \\\r\n  ping --token nli_synthetic_tail_leak_99\r\n"
+    failing_transcript_4m = clean_transcript_4m + tail_line
+    tail_hit = _assert_under_ms(lambda: _search_nli_key_in_cli(failing_transcript_4m))
+    assert (
+        tail_hit is not None
+        and tail_hit.group(0) == _ref_search_nli(tail_line)
+        and tail_hit.group(0) == "neatlogs  ping --token nli_synthetic_tail_leak_99"
+    )
+
+
+def test_stratified_600_skill_scenario_grading_and_metadata_cache_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Raw-string caches stay strictly bounded at 512; metadata/tuple stat-keyed caches scale cleanly.
+    assert _scenario_file_violations.cache_info().maxsize == 512
+    assert _read_text_cached.cache_info().maxsize == 512
+    assert _manifest_links_cached.cache_info().maxsize == 512
+    assert _build_casefolded_corpus_cached.cache_info().maxsize == 512
+    assert _casefold_file_cached.cache_info().maxsize == 512
+    assert _violations_for_file_cached.cache_info().maxsize == 16384
+    assert _list_refs_md_cached.cache_info().maxsize == 16384
+    assert _resolve_dir_cached.cache_info().maxsize == 16384
+    assert _casefold_term.cache_info().maxsize == 16384
+    assert _scan_regular_non_symlink_files_cached.cache_info().maxsize == 8192
+
+    # load_manifest() memoizes by (path, mtime_ns, size) and reloads on file change.
+    m1 = load_manifest()
+    m2 = load_manifest()
+    assert m1 is m2
+    temp_manifest = tmp_path / "manifest.synthetic.json"
+    temp_manifest.write_text('{"schema_version":"2.0.0","tag":"v1"}', encoding="utf-8")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sys.modules[__name__], "MANIFEST_PATH", temp_manifest)
+        assert load_manifest()["tag"] == "v1"
+        temp_manifest.write_text(
+            '{"schema_version":"2.0.0","tag":"v2_updated"}', encoding="utf-8"
+        )
+        assert load_manifest()["tag"] == "v2_updated"
+
+    # 600-skill stratified scenario sweep (1,200 interleaved scenarios across 1,800 files).
+    synth_skills = tmp_path / "skills_600"
+    synth_skills.mkdir()
+    manifest_body = (
+        "---\nname: neatlogs-synth\ndescription: Clean synthetic skill.\n---\n\n"
+        "# Clean Skill\n\n"
+        "Follow [guide A](references/guide-a.md) and [guide B](references/guide-b.md) "
+        "for Safety gate workflow rules.\n"
+    )
+    ref_a_body = "# Guide A\n\nDomain concept alpha and trace verification.\n"
+    ref_b_body = "# Guide B\n\nDomain concept beta and span hierarchy.\n"
+    stratified_round1: list[dict] = []
+    stratified_round2: list[dict] = []
+    for idx in range(600):
+        sname = f"neatlogs-synth-{idx:04d}"
+        sdir = synth_skills / sname
+        rdir = sdir / "references"
+        rdir.mkdir(parents=True)
+        (sdir / "SKILL.md").write_text(manifest_body, encoding="utf-8")
+        (rdir / "guide-a.md").write_text(ref_a_body, encoding="utf-8")
+        (rdir / "guide-b.md").write_text(ref_b_body, encoding="utf-8")
+        stratified_round1.append(
+            {
+                "id": f"STRAT-A-{idx:04d}",
+                "target_skill": sname,
+                "required_references": ["guide-a.md"],
+                "required_concepts": ["Safety gate", "concept alpha"],
+                "forbidden_patterns": ["session_custom_fields"],
+            }
+        )
+        stratified_round2.append(
+            {
+                "id": f"STRAT-ALL-{idx:04d}",
+                "target_skill": sname,
+                "required_references": [],
+                "required_concepts": ["concept alpha", "concept beta"],
+                "forbidden_patterns": ["session_custom_fields"],
+            }
+        )
+    stratified_scenarios = stratified_round1 + stratified_round2
+
+    # Warm once, then assert full 1,200-scenario stratified sweep runs well under 2,000 ms CPU.
+    for sc in stratified_scenarios:
+        assert grade_skill_for_scenario(synth_skills, sc) == []
+
+    v_hits_before = _violations_for_file_cached.cache_info().hits
+    links_hits_before = _skill_links_metadata_cached.cache_info().hits
+    term_hits_before = _file_contains_term_cached.cache_info().hits
+
+    def _grade_all_1200() -> int:
+        total_errs = 0
+        for sc in stratified_scenarios:
+            total_errs += len(grade_skill_for_scenario(synth_skills, sc))
+        return total_errs
+
+    assert _assert_under_ms(_grade_all_1200) == 0
+    assert _violations_for_file_cached.cache_info().hits >= v_hits_before + 1800
+    assert _skill_links_metadata_cached.cache_info().hits >= links_hits_before + 1200
+    assert _file_contains_term_cached.cache_info().hits > term_hits_before
+
+    # Multiline concept fallback parity (`\n` inside required_concepts / forbidden_patterns).
+    multiline_scen = {
+        "id": "STRAT-MULTILINE-0001",
+        "target_skill": "neatlogs-synth-0001",
+        "required_references": ["guide-a.md"],
+        "required_concepts": ["# Guide A\n\nDomain concept alpha"],
+        "forbidden_patterns": ["# Guide A\n\nNonexistent multiline"],
+    }
+    assert grade_skill_for_scenario(synth_skills, multiline_scen) == []
+
+    # In-place SKILL.md edit hits _scan_regular_non_symlink_files_cached (dirs unchanged),
+    # while directory entry additions and file mutations invalidate live os.stat / os.lstat.
+    mut_dir = synth_skills / "neatlogs-synth-0042"
+    scan_hits_before = _scan_regular_non_symlink_files_cached.cache_info().hits
+    (mut_dir / "SKILL.md").write_text(
+        manifest_body + "\nAdditional clean manifest note.\n",
+        encoding="utf-8",
+    )
+    assert grade_skill_for_scenario(synth_skills, stratified_round1[42]) == []
+    assert _scan_regular_non_symlink_files_cached.cache_info().hits >= scan_hits_before + 2
+
+    (mut_dir / "references" / "guide-a.md").write_text(
+        "# Broken Guide A\nNEATLOGS_TOKEN=nli_synthetic_mutated_leak\n",
+        encoding="utf-8",
+    )
+    (mut_dir / "references" / "unlinked.md").write_text("# Unlinked\n", encoding="utf-8")
+    mut_errs = grade_skill_for_scenario(synth_skills, stratified_round1[42])
+    assert any("nli_ingest_key_in_cli" in e for e in mut_errs)
+    assert any("missing required domain concept 'concept alpha'" in e for e in mut_errs)
+    unlinked_scen = {
+        "id": "STRAT-UNLINKED-0042",
+        "target_skill": "neatlogs-synth-0042",
+        "required_references": ["unlinked.md"],
+        "required_concepts": ["Safety gate"],
+        "forbidden_patterns": [],
+    }
+    unlinked_errs = grade_skill_for_scenario(synth_skills, unlinked_scen)
+    assert any("does not link references/unlinked.md" in e for e in unlinked_errs)

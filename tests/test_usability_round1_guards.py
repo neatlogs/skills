@@ -375,38 +375,51 @@ def _find_unshipped_plugin_cli_usage(text: str) -> list[str]:
         _PLUGIN_SPAN_MEMO_STATE = memo_state
 
     bad_spans: dict[str, tuple[str, ...]] = {}
-    for raw_span in dict.fromkeys(INLINE_SPAN_RE.findall(stripped_text)):
+    for raw_span in set(INLINE_SPAN_RE.findall(stripped_text)):
         details = _classify_plugin_inline_span(raw_span)
         if details:
             bad_spans[raw_span] = details
     if not bad_spans:
         return findings
 
-    line_start = 0
-    prev_end = 0
-    prev_prev_end = 0
-    last_pos = 0
-    for match in INLINE_SPAN_RE.finditer(stripped_text):
-        m_start = match.start()
-        m_end = match.end()
-        nl = stripped_text.rfind("\n", last_pos, m_start)
-        if nl != -1:
-            line_start = nl + 1
-            prev_end = line_start
-            prev_prev_end = line_start
-        window_start = max(line_start, prev_prev_end - 32)
-        prev_prev_end = prev_end
-        prev_end = m_end
-        last_pos = m_end
+    candidate_lines: dict[int, int] = {}
+    n_stripped = len(stripped_text)
+    for bad_raw in bad_spans:
+        needle = f"`{bad_raw}`"
+        needle_len = len(needle)
+        search_pos = 0
+        while search_pos < n_stripped:
+            hit = stripped_text.find(needle, search_pos)
+            if hit == -1:
+                break
+            nl_b = stripped_text.rfind("\n", 0, hit)
+            l_start = 0 if nl_b == -1 else nl_b + 1
+            nl_a = stripped_text.find("\n", hit + needle_len)
+            l_end = n_stripped if nl_a == -1 else nl_a
+            candidate_lines[l_start] = l_end
+            search_pos = l_end + 1
 
-        details = bad_spans.get(match.group(1))
-        if details is None:
-            continue
-        eff_start = _bound_negation_window_start(stripped_text, window_start, m_start)
-        if INLINE_NEGATION_RE.search(stripped_text, eff_start, m_start):
-            continue
-        for detail in details:
-            _record(detail)
+    for line_start in sorted(candidate_lines):
+        line_end = candidate_lines[line_start]
+        prev_end = line_start
+        prev_prev_end = line_start
+        for match in INLINE_SPAN_RE.finditer(stripped_text, line_start, line_end):
+            m_start = match.start()
+            m_end = match.end()
+            window_start = max(line_start, prev_prev_end - 32)
+            prev_prev_end = prev_end
+            prev_end = m_end
+
+            details = bad_spans.get(match.group(1))
+            if details is None:
+                continue
+            eff_start = _bound_negation_window_start(
+                stripped_text, window_start, m_start
+            )
+            if INLINE_NEGATION_RE.search(stripped_text, eff_start, m_start):
+                continue
+            for detail in details:
+                _record(detail)
 
     return findings
 
@@ -1019,4 +1032,78 @@ def test_secret_header_and_plugin_cli_span_memo_scaling_and_parity() -> None:
         ALLOWED_PLUGIN_CLI_FLAGS.remove("--temp-allowed-flag")
     assert _find_unshipped_plugin_cli_usage("Pass `--temp-allowed-flag`.") == [
         "unshipped flag '--temp-allowed-flag' in `--temp-allowed-flag`"
+    ]
+
+
+def test_targeted_negation_line_lookup_parity_and_multimb_scaling() -> None:
+    def _ref_inline_violations(sample: str) -> list[str]:
+        stripped = VALIDATOR._strip_fenced_code_blocks(sample)
+        bad: dict[str, tuple[str, ...]] = {}
+        for raw_span in dict.fromkeys(INLINE_SPAN_RE.findall(stripped)):
+            details = _classify_plugin_inline_span(raw_span)
+            if details:
+                bad[raw_span] = details
+        out: list[str] = []
+        seen_local: set[str] = set()
+        l_start = 0
+        p_end = 0
+        pp_end = 0
+        l_pos = 0
+        for m in INLINE_SPAN_RE.finditer(stripped):
+            ms, me = m.start(), m.end()
+            nl = stripped.rfind("\n", l_pos, ms)
+            if nl != -1:
+                l_start = p_end = pp_end = nl + 1
+            w_start = max(l_start, pp_end - 32)
+            pp_end = p_end
+            p_end = l_pos = me
+            dets = bad.get(m.group(1))
+            if dets is None:
+                continue
+            e_start = _bound_negation_window_start(stripped, w_start, ms)
+            if INLINE_NEGATION_RE.search(stripped, e_start, ms):
+                continue
+            for d in dets:
+                if d not in seen_local:
+                    seen_local.add(d)
+                    out.append(d)
+        return out
+
+    parity_docs = [
+        "Start with `traces diagnostics` (not `traces inspect` or `traces explain`).\n",
+        "Double backticks ``traces explain`` vs negated (not ``traces explain``).\n",
+        "Adjacent spans `ping`traces explain`--json` plus negated (not `traces explain`).\n",
+        "Line 1 negated (not `traces explain`).\n"
+        "Line 2 violation `traces summarize <id>`.\n"
+        "Line 3 violation `--bogus-alpha` and `--bogus-beta`.\n"
+        "Line 4 negated (never `--bogus-alpha` or bare `--bogus-gamma`).\n"
+        "Line 5 unnegated `traces explain <id>`.\n",
+        "Same line mixed: not `traces explain`, instead use `traces explain`.\n",
+        "Same line leading violation: `traces explain` (not `traces explain`).\n",
+    ]
+    for doc in parity_docs:
+        assert _find_unshipped_plugin_cli_usage(doc) == _ref_inline_violations(doc), doc
+
+    # > 2.5 MB plugin doc with > 100,000 valid inline code spans + negated disambiguation cues.
+    valid_row = (
+        "Run `traces list --json`, `traces diagnostics <id>`, "
+        "`--credential-source profile`, and `evaluators preview --request-stdin`.\n"
+    )
+    negated_doc_25m = (
+        "Start with `traces diagnostics` (not `traces inspect` or `traces explain`) "
+        "and `alerts test <id> --mode dry-run` (not `--mode dry_run` or bare `--dry-run`).\n"
+        + (valid_row * 26_000)
+    )
+    assert len(negated_doc_25m) > 2_500_000
+    assert _assert_under_ms(lambda: _find_unshipped_plugin_cli_usage(negated_doc_25m)) == []
+
+    bad_tail_doc_25m = (
+        negated_doc_25m
+        + "Fallback: run `traces explain <id>` with `--unshipped-tail-flag`.\n"
+    )
+    assert _assert_under_ms(
+        lambda: _find_unshipped_plugin_cli_usage(bad_tail_doc_25m)
+    ) == [
+        "unshipped CLI command 'traces explain' in `traces explain <id>`",
+        "unshipped flag '--unshipped-tail-flag' in `--unshipped-tail-flag`",
     ]
