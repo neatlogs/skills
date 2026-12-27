@@ -1783,4 +1783,122 @@ def test_io_short_read_post_stat_growth_and_zero_write_eio_guards(
         os.close(fd_w)
 
 
+def test_staged_premasked_template_dir_clonefile_umask077_and_immutable_ctime_check_memo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import time
+
+    SYNCER._DEST_VERIFIED_MEMO.clear()
+
+    # 1. Staged pre-masked template-directory clonefile under strict `umask 0o077` across 16 skills (>= 4):
+    repo = tmp_path / "tpl_clone_repo"
+    (repo / "shared").mkdir(parents=True)
+    for idx, fname in enumerate(SYNCER.REQUIRED_SHARED_FILES):
+        p = repo / "shared" / fname
+        p.write_text(
+            f"# Canonical {fname} v{idx}\nShared reference body.\n",
+            encoding="utf-8",
+        )
+        os.chmod(p, 0o644)
+
+    many_skills = tuple(f"consuming-skill-{idx:02d}" for idx in range(16))
+    for sk in many_skills:
+        (repo / "skills" / sk).mkdir(parents=True)
+
+    dir_clone_calls: list[tuple[str, str]] = []
+    observed_tpl_modes: list[int] = []
+    native_fn = SYNCER._get_darwin_clonefile()
+
+    def dir_capable_clone_spy(src_b: bytes, dst_b: bytes, flags: int) -> int:
+        src_s = os.fsdecode(src_b)
+        dst_s = os.fsdecode(dst_b)
+        dir_clone_calls.append((os.path.basename(src_s), dst_s))
+        if os.path.isdir(src_s):
+            for child in os.scandir(src_s):
+                observed_tpl_modes.append(
+                    stat.S_IMODE(child.stat(follow_symlinks=False).st_mode)
+                )
+        if native_fn is not None:
+            return native_fn(src_b, dst_b, flags)
+        if os.path.lexists(dst_s):
+            return -1
+        shutil.copytree(src_s, dst_s)
+        return 0
+
+    dir_capable_clone_spy._supports_dir_clone = True  # type: ignore[attr-defined]
+
+    old_umask = os.umask(0o077)
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(SYNCER, "CONSUMING_SKILLS", many_skills)
+            mp.setattr(SYNCER, "_DARWIN_CLONEFILE", dir_capable_clone_spy)
+            cnt, errs = SYNCER.sync_shared_references(repo, check=False)
+    finally:
+        os.umask(old_umask)
+
+    assert errs == []
+    assert cnt == 16 * len(SYNCER.REQUIRED_SHARED_FILES)
+    # Cloned in 1 directory clonefile call per missing skill (16 calls, NOT 16 * 3 = 48 per-file calls!)
+    assert len(dir_clone_calls) == 16
+    assert all(
+        src_base.startswith(".neatlogs-sync-tpl-")
+        for src_base, _ in dir_clone_calls
+    )
+    # Every file inside the private template directory was already masked to 0o600 before cloning (F3)!
+    assert set(observed_tpl_modes) == {0o600}
+    # Template directory is 100% cleaned up in finally!
+    assert [
+        p.name
+        for p in (repo / "shared").iterdir()
+        if p.name.startswith(".neatlogs-sync-tpl-")
+    ] == []
+    for sk in many_skills:
+        for fname in SYNCER.REQUIRED_SHARED_FILES:
+            dst_f = repo / "skills" / sk / "references" / fname
+            assert dst_f.read_bytes() == (repo / "shared" / fname).read_bytes()
+            assert stat.S_IMODE(os.lstat(dst_f).st_mode) == 0o600
+
+    # 2. Immutable-ctime_ns `--check` verification memo (`>= 1s` old + non-zero subsecond `ctime_ns`):
+    time.sleep(1.05)
+    with pytest.MonkeyPatch.context() as mp_memo:
+        mp_memo.setattr(SYNCER, "CONSUMING_SKILLS", many_skills)
+        chk1_cnt, chk1_errs = SYNCER.sync_shared_references(repo, check=True)
+        assert chk1_errs == [] and chk1_cnt == 16 * len(SYNCER.REQUIRED_SHARED_FILES)
+        assert len(SYNCER._DEST_VERIFIED_MEMO) >= 16 * len(SYNCER.REQUIRED_SHARED_FILES)
+
+        warm_ms = _best_of_ms(
+            lambda: SYNCER.sync_shared_references(repo, check=True), repeats=5
+        )
+        assert warm_ms < 2000.0
+
+        # Negative Control A: Same-size edit on canonical `shared/*.md` while destination stays memoized
+        # MUST detect drift (`cached_bytes != new_src_bytes`)!
+        src_p0 = repo / "shared" / SYNCER.REQUIRED_SHARED_FILES[0]
+        orig_p0 = src_p0.read_bytes()
+        edited_p0 = b"# CANONICAL" + orig_p0[11:]
+        assert len(edited_p0) == len(orig_p0) and edited_p0 != orig_p0
+        src_p0.write_bytes(edited_p0)
+        _, src_drift_errs = SYNCER.sync_shared_references(repo, check=True)
+        assert len(src_drift_errs) == 16
+        src_p0.write_bytes(orig_p0)
+        assert SYNCER.sync_shared_references(repo, check=True)[1] == []
+
+        # Negative Control B: Same-size edit on 1 synced destination + backdated utime advances st_ctime_ns
+        # -> memo miss -> `--check` immediately detects drift!
+        dst_one = (
+            repo
+            / "skills"
+            / many_skills[0]
+            / "references"
+            / SYNCER.REQUIRED_SHARED_FILES[0]
+        )
+        past_ns = time.time_ns() - 25_000_000_000 + 333_444
+        dst_one.write_bytes(edited_p0)
+        os.utime(dst_one, ns=(past_ns, past_ns))
+        _, dst_drift_errs = SYNCER.sync_shared_references(repo, check=True)
+        assert len(dst_drift_errs) == 1 and many_skills[0] in dst_drift_errs[0]
+
+
+
 

@@ -71,23 +71,36 @@ _MAX_TAG_PEEL_HOPS = 8
 _MAX_ANCESTOR_BFS_COMMITS = 128
 _MAX_PACKED_ANCESTOR_COMMITS = 32768
 _MAX_PACK_OBJECT_BYTES = 262144
+_MAX_TREE_OBJECT_BYTES = 4_194_304
 _MAX_DELTA_CHAIN_DEPTH = 64
+_PACK_OBJ_CACHE_GEN_MAX_ENTRIES = 256
+_PACK_OBJ_CACHE_GEN_MAX_BYTES = 8_388_608
 _IDX_IN_MEMORY_MAX_BYTES = 16777216
 _CGPH_MAGIC = b"CGPH"
 _CG_PARENT_NONE = 0x70000000
 _CG_EXTRA_EDGE_MASK = 0x80000000
 _CG_PARENT_VALUE_MASK = 0x7FFFFFFF
 _COMMIT_GRAPH_MAX_BYTES = 67108864
+_COMMIT_GRAPH_MAX_CHAIN_LAYERS = 64
+_UNPACK_1I = struct.Struct(">I").unpack_from
+_UNPACK_2I = struct.Struct(">2I").unpack_from
+_UNPACK_3I = struct.Struct(">3I").unpack_from
 _ANC_HEAD_QUEUED = 1
 _ANC_FROM_TAG = 2
 _ANC_HEAD_EXPANDED = 4
-_PACK_READAHEAD_WINDOW_BYTES = 32768
+_PACK_READAHEAD_WINDOW_BYTES = 131072
 _PACK_COMMIT_HEADER_PROBE_BYTES = 512
 _COMMIT_STREAM_CHUNK_BYTES = 4096
 _MAX_COMMIT_HEADER_STREAM_BYTES = 65536
 _LOOSE_HEADER_READ_BYTES = 1024
 _MAX_LOOSE_TREE_DECOMPRESSED_BYTES = 65536
 _MAX_LOOSE_TREE_COMPRESSED_BYTES = 66560
+_TREE_BSEARCH_MIN_BYTES = 2048
+_TREE_BSEARCH_MAX_WANTED = 32
+_TREE_BSEARCH_LEAF_BYTES = 512
+_VALID_GIT_TREE_MODES = frozenset(
+    {b"40000", b"040000", b"100644", b"100664", b"100755", b"120000", b"160000"}
+)
 _PACKED_REFS_BSEARCH_MIN_BYTES = 65536
 _PACKED_REFS_HEADER_PROBE_BYTES = 256
 _PACKED_REFS_PROBE_HALF_WINDOW = 128
@@ -1098,21 +1111,26 @@ def _read_loose_commit_meta(common_dir: str, oid: str) -> tuple[str, tuple[str, 
                 pass
 
 
-def _read_loose_typed_object(common_dir: str, oid: str) -> tuple[int, bytes] | None:
-    """Read a full loose Git object (`<= 256 KiB`) into `(obj_type_int, body_bytes)`."""
+def _read_loose_typed_object(
+    common_dir: str,
+    oid: str,
+    max_obj_bytes: int = _MAX_PACK_OBJECT_BYTES,
+) -> tuple[int, bytes] | None:
+    """Read a full loose Git object (`<= max_obj_bytes`) into `(obj_type_int, body_bytes)`."""
     if _SHA1_HEX_RE.fullmatch(oid) is None:
         return None
     obj_path = os.path.join(common_dir, "objects", oid[:2], oid[2:])
+    max_comp_slack = 4096 if max_obj_bytes <= _MAX_PACK_OBJECT_BYTES else 65536
     try:
         with open(obj_path, "rb") as fh:
-            raw = fh.read(_MAX_PACK_OBJECT_BYTES + 4097)
+            raw = fh.read(max_obj_bytes + max_comp_slack + 1)
     except OSError:
         return None
-    if not raw or len(raw) > _MAX_PACK_OBJECT_BYTES + 4096:
+    if not raw or len(raw) > max_obj_bytes + max_comp_slack:
         return None
     try:
         dobj = zlib.decompressobj()
-        data = dobj.decompress(raw, _MAX_PACK_OBJECT_BYTES + 64)
+        data = dobj.decompress(raw, max_obj_bytes + 64)
     except zlib.error:
         return None
     if dobj.unconsumed_tail or not dobj.eof:
@@ -1127,7 +1145,7 @@ def _read_loose_typed_object(common_dir: str, oid: str) -> tuple[int, bytes] | N
     type_name = hdr[:sp]
     expected_len = int(hdr[sp + 1 :])
     body = data[nul + 1 :]
-    if expected_len > _MAX_PACK_OBJECT_BYTES or len(body) != expected_len:
+    if expected_len > max_obj_bytes or len(body) != expected_len:
         return None
     if type_name == b"commit":
         return _OBJ_COMMIT, body
@@ -1140,7 +1158,11 @@ def _read_loose_typed_object(common_dir: str, oid: str) -> tuple[int, bytes] | N
     return None
 
 
-def _apply_git_delta(base: bytes, delta: bytes) -> bytes | None:
+def _apply_git_delta(
+    base: bytes,
+    delta: bytes,
+    max_res_bytes: int = _MAX_PACK_OBJECT_BYTES,
+) -> bytes | None:
     """Apply a Git packfile binary delta stream with strict base & result varint size checks."""
     pos = 0
     n = len(delta)
@@ -1169,9 +1191,11 @@ def _apply_git_delta(base: bytes, delta: bytes) -> bytes | None:
         if not (b & 0x80):
             break
         shift += 7
-    if res_size > _MAX_PACK_OBJECT_BYTES:
+    if res_size > max_res_bytes:
         return None
 
+    mv_base = memoryview(base)
+    mv_delta = memoryview(delta)
     out = bytearray()
     while pos < n:
         cmd = delta[pos]
@@ -1217,14 +1241,16 @@ def _apply_git_delta(base: bytes, delta: bytes) -> bytes | None:
                 pos += 1
             if cp_size == 0:
                 cp_size = 0x10000
-            if cp_off + cp_size > base_size or len(out) + cp_size > res_size:
+            end_cp = cp_off + cp_size
+            if end_cp > base_size or len(out) + cp_size > res_size:
                 return None
-            out.extend(base[cp_off : cp_off + cp_size])
+            out.extend(mv_base[cp_off:end_cp])
         elif cmd > 0:
-            if pos + cmd > n or len(out) + cmd > res_size:
+            end_ins = pos + cmd
+            if end_ins > n or len(out) + cmd > res_size:
                 return None
-            out.extend(delta[pos : pos + cmd])
-            pos += cmd
+            out.extend(mv_delta[pos:end_ins])
+            pos = end_ins
         else:
             # Reserved delta opcode 0 is invalid in Git patch-delta.c.
             return None
@@ -1573,6 +1599,8 @@ class _FastPackStore:
         "_valid",
         "_initialized",
         "_obj_cache",
+        "_obj_cache_old",
+        "_obj_cache_bytes",
     )
 
     def __init__(self, common_dir: str) -> None:
@@ -1582,6 +1610,8 @@ class _FastPackStore:
         self._valid = True
         self._initialized = False
         self._obj_cache: dict[tuple[int, int], tuple[int, bytes]] = {}
+        self._obj_cache_old: dict[tuple[int, int], tuple[int, bytes]] = {}
+        self._obj_cache_bytes = 0
 
     def __enter__(self) -> _FastPackStore:
         return self
@@ -1594,7 +1624,35 @@ class _FastPackStore:
             pack.close()
         self._packs.clear()
         self._obj_cache.clear()
+        self._obj_cache_old.clear()
+        self._obj_cache_bytes = 0
         self._mru_slot = 0
+
+    def _cache_get(self, loc: tuple[int, int]) -> tuple[int, bytes] | None:
+        hit = self._obj_cache.get(loc)
+        if hit is not None:
+            return hit
+        hit = self._obj_cache_old.get(loc)
+        if hit is not None:
+            self._cache_put(loc, hit)
+            return hit
+        return None
+
+    def _cache_put(self, loc: tuple[int, int], val: tuple[int, bytes]) -> None:
+        if loc in self._obj_cache:
+            return
+        val_len = len(val[1])
+        if val_len > _PACK_OBJ_CACHE_GEN_MAX_BYTES:
+            return
+        if (
+            len(self._obj_cache) >= _PACK_OBJ_CACHE_GEN_MAX_ENTRIES
+            or self._obj_cache_bytes + val_len > _PACK_OBJ_CACHE_GEN_MAX_BYTES
+        ):
+            self._obj_cache_old = self._obj_cache
+            self._obj_cache = {}
+            self._obj_cache_bytes = 0
+        self._obj_cache[loc] = val
+        self._obj_cache_bytes += val_len
 
     def _ensure_loaded(self) -> bool:
         if self._initialized:
@@ -1699,8 +1757,9 @@ class _FastPackStore:
         z_off: int,
         initial_tail: bytes,
         expected_size: int,
+        max_obj_bytes: int = _MAX_PACK_OBJECT_BYTES,
     ) -> bytes | None:
-        if expected_size > _MAX_PACK_OBJECT_BYTES or z_off > pack_data_end:
+        if expected_size > max_obj_bytes or z_off > pack_data_end:
             return None
         dobj = zlib.decompressobj()
         try:
@@ -1720,7 +1779,7 @@ class _FastPackStore:
                 return None
             want = min(
                 pack_data_end - cur_off,
-                max(4096, min((expected_size - got) + 256, 32768)),
+                max(4096, min((expected_size - got) + 256, _PACK_READAHEAD_WINDOW_BYTES)),
             )
             more = pack.read_slice(cur_off, want)
             if not more:
@@ -1801,11 +1860,12 @@ class _FastPackStore:
         start_off: int,
         *,
         initial_depth: int = 0,
+        max_obj_bytes: int = _MAX_PACK_OBJECT_BYTES,
     ) -> tuple[int, bytes] | None:
-        """Resolve a packed base or delta chain (`<= 64` deep, `<= 256 KiB`) to `(obj_type, body)`."""
-        cached = self._obj_cache.get((start_slot, start_off))
+        """Resolve a packed base or delta chain (`<= 64` deep, `<= max_obj_bytes`) to `(obj_type, body)`."""
+        cached = self._cache_get((start_slot, start_off))
         if cached is not None:
-            return cached
+            return cached if len(cached[1]) <= max_obj_bytes else None
 
         cur_slot = start_slot
         cur_off = start_off
@@ -1820,8 +1880,10 @@ class _FastPackStore:
                 return None
             seen_locs.add(loc)
 
-            hit = self._obj_cache.get(loc)
+            hit = self._cache_get(loc)
             if hit is not None:
+                if len(hit[1]) > max_obj_bytes:
+                    return None
                 base_result = hit
                 break
 
@@ -1845,7 +1907,7 @@ class _FastPackStore:
             if parsed is None:
                 return None
             obj_type, size, pos = parsed
-            if size > _MAX_PACK_OBJECT_BYTES:
+            if size > max_obj_bytes:
                 return None
 
             if obj_type in (_OBJ_COMMIT, _OBJ_TREE, _OBJ_BLOB, _OBJ_TAG):
@@ -1855,12 +1917,12 @@ class _FastPackStore:
                     cur_off + pos,
                     probe[pos:],
                     size,
+                    max_obj_bytes,
                 )
                 if raw_body is None:
                     return None
                 base_result = (obj_type, raw_body)
-                if len(self._obj_cache) < 64:
-                    self._obj_cache[loc] = base_result
+                self._cache_put(loc, base_result)
                 break
 
             depth += 1
@@ -1889,6 +1951,7 @@ class _FastPackStore:
                     cur_off + pos,
                     probe[pos:],
                     size,
+                    max_obj_bytes,
                 )
                 if delta_stream is None:
                     return None
@@ -1907,6 +1970,7 @@ class _FastPackStore:
                 cur_off + pos,
                 probe[pos:],
                 size,
+                max_obj_bytes,
             )
             if delta_stream is None:
                 return None
@@ -1921,7 +1985,11 @@ class _FastPackStore:
                 continue
 
             # Base of thin/multi-source REF_DELTA lives loose in `.git/objects/xx/...`.
-            loose_base = _read_loose_typed_object(self._common_dir, base_raw_oid.hex())
+            loose_base = _read_loose_typed_object(
+                self._common_dir,
+                base_raw_oid.hex(),
+                max_obj_bytes=max_obj_bytes,
+            )
             if loose_base is None:
                 return None
             base_result = loose_base
@@ -1932,12 +2000,11 @@ class _FastPackStore:
         res_type, cur_bytes = base_result
         while deltas:
             delta_loc, delta_bytes = deltas.pop()
-            patched = _apply_git_delta(cur_bytes, delta_bytes)
+            patched = _apply_git_delta(cur_bytes, delta_bytes, max_obj_bytes)
             if patched is None:
                 return None
             cur_bytes = patched
-            if len(self._obj_cache) < 64:
-                self._obj_cache[delta_loc] = (res_type, cur_bytes)
+            self._cache_put(delta_loc, (res_type, cur_bytes))
         return res_type, cur_bytes
 
     def _read_commit_meta_at(
@@ -1946,7 +2013,7 @@ class _FastPackStore:
         pack_off: int,
     ) -> tuple[str, tuple[str, ...]] | None:
         """Stream 4 KiB header chunks for non-delta `OBJ_COMMIT`; delta fallback otherwise."""
-        cached = self._obj_cache.get((slot, pack_off))
+        cached = self._cache_get((slot, pack_off))
         if cached is not None:
             if cached[0] != _OBJ_COMMIT:
                 return None
@@ -2016,7 +2083,7 @@ class _FastPackStore:
         if not ok or slot < 0:
             return None
 
-        cached = self._obj_cache.get((slot, pack_off))
+        cached = self._cache_get((slot, pack_off))
         if cached is not None:
             if cached[0] == _OBJ_COMMIT:
                 meta = _parse_commit_body_meta(cached[1], True)
@@ -2071,7 +2138,7 @@ class _FastPackStore:
         ok, slot, pack_off = self._locate_oid(bytes.fromhex(tree_oid))
         if not ok or slot < 0:
             return None
-        full = self._read_entry_at(slot, pack_off)
+        full = self._read_entry_at(slot, pack_off, max_obj_bytes=_MAX_TREE_OBJECT_BYTES)
         if full is None or full[0] != _OBJ_TREE:
             return None
         return full[1]
@@ -2198,7 +2265,7 @@ def _verify_packed_commit_oid(
             if _pread_exact(pack_fd, 8, 0) != _PACK_V2_MAGIC:
                 return False
             cur_off = pack_off
-            for _ in range(16):
+            for _ in range(_MAX_DELTA_CHAIN_DEPTH + 1):
                 entry_hdr = _os_pread(pack_fd, 32, cur_off)
                 if not entry_hdr:
                     return False
@@ -2243,12 +2310,12 @@ def _verify_packed_commit_oid(
     return False
 
 
-class _CommitGraphV1:
-    """Zero-spawn verified Git `CGPH` v1 (`SHA-1`, `base_graphs == 0`) commit-graph reader."""
-
+class _CommitGraphLayer:
     __slots__ = (
         "buf",
-        "total",
+        "base_start_idx",
+        "local_total",
+        "end_idx",
         "fanout",
         "oidl_start",
         "cdat_start",
@@ -2259,7 +2326,8 @@ class _CommitGraphV1:
     def __init__(
         self,
         buf: bytes,
-        total: int,
+        base_start_idx: int,
+        local_total: int,
         fanout: tuple[int, ...],
         oidl_start: int,
         cdat_start: int,
@@ -2267,30 +2335,85 @@ class _CommitGraphV1:
         edge_end: int,
     ) -> None:
         self.buf = buf
-        self.total = total
+        self.base_start_idx = base_start_idx
+        self.local_total = local_total
+        self.end_idx = base_start_idx + local_total
         self.fanout = fanout
         self.oidl_start = oidl_start
         self.cdat_start = cdat_start
         self.edge_start = edge_start
         self.edge_end = edge_end
 
+
+class _CommitGraphV1:
+    """Zero-spawn verified Git `CGPH` v1 (`SHA-1`) monolithic & split `commit-graph-chain` reader."""
+
+    __slots__ = (
+        "_layers",
+        "_end_indices",
+        "buf",
+        "total",
+        "fanout",
+        "oidl_start",
+        "cdat_start",
+        "edge_start",
+        "edge_end",
+    )
+
+    def __init__(self, layers: tuple[_CommitGraphLayer, ...]) -> None:
+        self._layers = layers
+        self._end_indices = tuple(layer.end_idx for layer in layers)
+        tip = layers[-1]
+        self.total = tip.end_idx
+        self.buf = tip.buf
+        self.fanout = tip.fanout
+        self.oidl_start = tip.oidl_start
+        self.cdat_start = tip.cdat_start
+        if len(layers) == 1:
+            self.edge_start = tip.edge_start
+            self.edge_end = tip.edge_end
+        else:
+            self.edge_start = 0
+            self.edge_end = sum(
+                layer.edge_end - layer.edge_start for layer in layers
+            )
+
+    def _layer_for_idx(self, g_idx: int) -> _CommitGraphLayer:
+        layers = self._layers
+        if len(layers) == 1:
+            return layers[0]
+        ends = self._end_indices
+        lo = 0
+        hi = len(layers) - 1
+        while lo < hi:
+            mid = (lo + hi) >> 1
+            if g_idx < ends[mid]:
+                hi = mid
+            else:
+                lo = mid + 1
+        return layers[lo]
+
     def find_oid_index(self, raw_oid: bytes) -> int:
         first = raw_oid[0]
-        lo = 0 if first == 0 else self.fanout[first - 1]
-        hi = self.fanout[first]
-        left, right = lo, hi - 1
-        oidl_off = self.oidl_start
-        buf = self.buf
-        while left <= right:
-            mid = (left + right) >> 1
-            pos = oidl_off + mid * 20
-            cand = buf[pos : pos + 20]
-            if cand == raw_oid:
-                return mid
-            if cand < raw_oid:
-                left = mid + 1
-            else:
-                right = mid - 1
+        layers = self._layers
+        for l_idx in range(len(layers) - 1, -1, -1):
+            layer = layers[l_idx]
+            fanout = layer.fanout
+            lo = 0 if first == 0 else fanout[first - 1]
+            hi = fanout[first]
+            left, right = lo, hi - 1
+            oidl_off = layer.oidl_start
+            buf = layer.buf
+            while left <= right:
+                mid = (left + right) >> 1
+                pos = oidl_off + mid * 20
+                cand = buf[pos : pos + 20]
+                if cand == raw_oid:
+                    return layer.base_start_idx + mid
+                if cand < raw_oid:
+                    left = mid + 1
+                else:
+                    right = mid - 1
         return -1
 
     def lookup_oid(self, oid_hex: str) -> int:
@@ -2302,34 +2425,42 @@ class _CommitGraphV1:
             return -1
         return self.find_oid_index(raw_oid)
 
+    def _oid_hex_at(self, g_idx: int) -> str:
+        layer = self._layer_for_idx(g_idx)
+        pos = layer.oidl_start + (g_idx - layer.base_start_idx) * 20
+        return layer.buf[pos : pos + 20].hex()
+
     def parent_indices(self, idx: int) -> tuple[int, ...] | None:
-        total = self.total
-        if idx < 0 or idx >= total:
+        if idx < 0 or idx >= self.total:
             return None
-        p1, p2 = struct.unpack_from(">2I", self.buf, self.cdat_start + idx * 36 + 20)
+        layer = self._layer_for_idx(idx)
+        local_idx = idx - layer.base_start_idx
+        layer_end = layer.end_idx
+        buf = layer.buf
+        p1, p2 = _UNPACK_2I(buf, layer.cdat_start + local_idx * 36 + 20)
         if p1 == _CG_PARENT_NONE:
             return () if p2 == _CG_PARENT_NONE else None
-        if p1 >= total:
+        if p1 >= layer_end:
             return None
         if p2 == _CG_PARENT_NONE:
             return (p1,)
         if (p2 & _CG_EXTRA_EDGE_MASK) == 0:
-            return (p1, p2) if p2 < total else None
+            return (p1, p2) if p2 < layer_end else None
 
-        edge_start = self.edge_start
-        edge_end = self.edge_end
+        edge_start = layer.edge_start
+        edge_end = layer.edge_end
         if edge_end <= edge_start:
             return None
         pos = edge_start + (p2 & _CG_PARENT_VALUE_MASK) * 4
         if pos < edge_start or pos + 4 > edge_end:
             return None
         parents = [p1]
-        buf = self.buf
+        unpack_1i = _UNPACK_1I
         while pos + 4 <= edge_end:
-            word = struct.unpack_from(">I", buf, pos)[0]
+            word = unpack_1i(buf, pos)[0]
             pos += 4
             ep = word & _CG_PARENT_VALUE_MASK
-            if ep >= total:
+            if ep >= layer_end:
                 return None
             parents.append(ep)
             if word & _CG_EXTRA_EDGE_MASK:
@@ -2343,13 +2474,18 @@ class _CommitGraphV1:
         p_idxs = self.parent_indices(idx)
         if p_idxs is None:
             return None
-        rec_off = self.cdat_start + idx * 36
-        buf = self.buf
-        tree_hex = buf[rec_off : rec_off + 20].hex()
-        oidl_off = self.oidl_start
-        parents = tuple(
-            buf[oidl_off + p * 20 : oidl_off + (p + 1) * 20].hex() for p in p_idxs
-        )
+        layer = self._layer_for_idx(idx)
+        rec_off = layer.cdat_start + (idx - layer.base_start_idx) * 36
+        tree_hex = layer.buf[rec_off : rec_off + 20].hex()
+        if len(self._layers) == 1:
+            buf = layer.buf
+            oidl_off = layer.oidl_start
+            parents = tuple(
+                buf[oidl_off + p * 20 : oidl_off + (p + 1) * 20].hex()
+                for p in p_idxs
+            )
+        else:
+            parents = tuple(self._oid_hex_at(p) for p in p_idxs)
         return tree_hex, parents
 
     def is_ancestor_idx(self, tag_idx: int, head_idx: int) -> bool | None:
@@ -2358,35 +2494,121 @@ class _CommitGraphV1:
             return None
         if tag_idx == head_idx:
             return True
-        buf = self.buf
-        cdat_off = self.cdat_start
-        t_gen = struct.unpack_from(">I", buf, cdat_off + tag_idx * 36 + 28)[0] >> 2
-        h_gen = struct.unpack_from(">I", buf, cdat_off + head_idx * 36 + 28)[0] >> 2
+
+        unpack_1i = _UNPACK_1I
+        unpack_3i = _UNPACK_3I
+        t_layer = self._layer_for_idx(tag_idx)
+        h_layer = self._layer_for_idx(head_idx)
+        t_gen = (
+            unpack_1i(
+                t_layer.buf,
+                t_layer.cdat_start + (tag_idx - t_layer.base_start_idx) * 36 + 28,
+            )[0]
+            >> 2
+        )
+        h_gen = (
+            unpack_1i(
+                h_layer.buf,
+                h_layer.cdat_start + (head_idx - h_layer.base_start_idx) * 36 + 28,
+            )[0]
+            >> 2
+        )
         if t_gen > 0 and h_gen > 0 and h_gen < t_gen:
             return False
 
-        visited: set[int] = {head_idx}
-        stack: list[int] = [head_idx]
-        while stack:
-            cur = stack.pop()
-            p_idxs = self.parent_indices(cur)
-            if p_idxs is None:
-                return None
-            for p in p_idxs:
-                if p == tag_idx:
+        visited = bytearray(total)
+        visited[head_idx] = 1
+        stack: list[int] = []
+        cur = head_idx
+        cur_layer = h_layer
+        cur_buf = cur_layer.buf
+        cur_cdat = cur_layer.cdat_start
+        cur_base = cur_layer.base_start_idx
+        cur_end = cur_layer.end_idx
+        layer_for_idx = self._layer_for_idx
+
+        while True:
+            while True:
+                if not (cur_base <= cur < cur_end):
+                    cur_layer = layer_for_idx(cur)
+                    cur_buf = cur_layer.buf
+                    cur_cdat = cur_layer.cdat_start
+                    cur_base = cur_layer.base_start_idx
+                    cur_end = cur_layer.end_idx
+
+                p1, p2, gen_word = unpack_3i(
+                    cur_buf, cur_cdat + (cur - cur_base) * 36 + 20
+                )
+                if t_gen > 0 and 0 < (gen_word >> 2) < t_gen:
+                    break
+                if p1 == _CG_PARENT_NONE:
+                    if p2 != _CG_PARENT_NONE:
+                        return None
+                    break
+                if p1 >= cur_end:
+                    return None
+                if p1 == tag_idx:
                     return True
-            for p in reversed(p_idxs):
-                if p in visited:
+
+                if p2 == _CG_PARENT_NONE:
+                    if visited[p1]:
+                        break
+                    visited[p1] = 1
+                    cur = p1
                     continue
-                visited.add(p)
-                if t_gen > 0:
-                    p_gen = (
-                        struct.unpack_from(">I", buf, cdat_off + p * 36 + 28)[0] >> 2
-                    )
-                    if p_gen > 0 and p_gen < t_gen:
-                        continue
-                stack.append(p)
-        return False
+
+                if (p2 & _CG_EXTRA_EDGE_MASK) == 0:
+                    if p2 >= cur_end:
+                        return None
+                    if p2 == tag_idx:
+                        return True
+                    if not visited[p2]:
+                        visited[p2] = 1
+                        stack.append(p2)
+                    if visited[p1]:
+                        break
+                    visited[p1] = 1
+                    cur = p1
+                    continue
+
+                edge_start = cur_layer.edge_start
+                edge_end = cur_layer.edge_end
+                if edge_end <= edge_start:
+                    return None
+                pos = edge_start + (p2 & _CG_PARENT_VALUE_MASK) * 4
+                if pos < edge_start or pos + 4 > edge_end:
+                    return None
+                octo_start = len(stack)
+                terminated = False
+                found_tag = False
+                while pos + 4 <= edge_end:
+                    word = unpack_1i(cur_buf, pos)[0]
+                    pos += 4
+                    ep = word & _CG_PARENT_VALUE_MASK
+                    if ep >= cur_end:
+                        return None
+                    if ep == tag_idx:
+                        found_tag = True
+                    elif not visited[ep]:
+                        visited[ep] = 1
+                        stack.append(ep)
+                    if word & _CG_EXTRA_EDGE_MASK:
+                        terminated = True
+                        break
+                if not terminated:
+                    return None
+                if found_tag:
+                    return True
+                if len(stack) - octo_start > 1:
+                    stack[octo_start:] = stack[octo_start:][::-1]
+                if visited[p1]:
+                    break
+                visited[p1] = 1
+                cur = p1
+
+            if not stack:
+                return False
+            cur = stack.pop()
 
     def is_ancestor(self, tag_commit: str, head_commit: str) -> bool | None:
         t_idx = self.lookup_oid(tag_commit)
@@ -2398,14 +2620,23 @@ class _CommitGraphV1:
         return self.is_ancestor_idx(t_idx, h_idx)
 
 
-def _load_commit_graph_v1(common_dir: str) -> _CommitGraphV1 | None:
-    """Parse & SHA-1-verify `.git/objects/info/commit-graph` (`CGPH` v1); return `None` fail-closed."""
-    cg_path = os.path.join(common_dir, "objects", "info", "commit-graph")
+def _parse_commit_graph_layer(
+    cg_path: str,
+    expected_base_graphs: int,
+    expected_base_oids: bytes,
+    expected_trailer_oid: bytes | None,
+    base_start_idx: int,
+) -> tuple[_CommitGraphLayer, bytes] | None:
+    """Read, validate, and SHA-1-verify one monolithic or split `CGPH` v1 layer."""
     fd = -1
     try:
         fd = os.open(cg_path, os.O_RDONLY | _O_BINARY)
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size < 64 or st.st_size > _COMMIT_GRAPH_MAX_BYTES:
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_size < 64
+            or st.st_size > _COMMIT_GRAPH_MAX_BYTES
+        ):
             return None
         buf = _pread_exact(fd, st.st_size, 0)
     except OSError:
@@ -2423,7 +2654,12 @@ def _load_commit_graph_v1(common_dir: str) -> _CommitGraphV1 | None:
     hash_version = buf[5]
     num_chunks = buf[6]
     base_graphs = buf[7]
-    if version != 1 or hash_version != 1 or num_chunks < 3 or base_graphs != 0:
+    if (
+        version != 1
+        or hash_version != 1
+        or num_chunks < 3
+        or base_graphs != expected_base_graphs
+    ):
         return None
 
     trailer_off = len(buf) - 20
@@ -2455,6 +2691,18 @@ def _load_commit_graph_v1(common_dir: str) -> _CommitGraphV1 | None:
     if b"OIDF" not in chunks or b"OIDL" not in chunks or b"CDAT" not in chunks:
         return None
 
+    if expected_base_graphs == 0:
+        if b"BASE" in chunks:
+            return None
+    else:
+        if b"BASE" not in chunks:
+            return None
+        b_start, b_end = chunks[b"BASE"]
+        if (b_end - b_start) != expected_base_graphs * 20:
+            return None
+        if buf[b_start:b_end] != expected_base_oids:
+            return None
+
     oidf_start, oidf_end = chunks[b"OIDF"]
     if oidf_end - oidf_start != 1024:
         return None
@@ -2464,11 +2712,15 @@ def _load_commit_graph_v1(common_dir: str) -> _CommitGraphV1 | None:
         if count_val < prev:
             return None
         prev = count_val
-    total = fanout[255]
+    local_total = fanout[255]
+    if base_start_idx + local_total >= _CG_PARENT_NONE:
+        return None
 
     oidl_start, oidl_end = chunks[b"OIDL"]
     cdat_start, cdat_end = chunks[b"CDAT"]
-    if (oidl_end - oidl_start) != total * 20 or (cdat_end - cdat_start) != total * 36:
+    if (oidl_end - oidl_start) != local_total * 20 or (
+        cdat_end - cdat_start
+    ) != local_total * 36:
         return None
 
     edge_start = 0
@@ -2480,18 +2732,119 @@ def _load_commit_graph_v1(common_dir: str) -> _CommitGraphV1 | None:
 
     import hashlib
 
-    if hashlib.sha1(memoryview(buf)[:trailer_off]).digest() != buf[trailer_off:]:
+    trailer = buf[trailer_off:]
+    if expected_trailer_oid is not None and trailer != expected_trailer_oid:
+        return None
+    if hashlib.sha1(memoryview(buf)[:trailer_off]).digest() != trailer:
         return None
 
-    return _CommitGraphV1(
-        buf=buf,
-        total=total,
-        fanout=fanout,
-        oidl_start=oidl_start,
-        cdat_start=cdat_start,
-        edge_start=edge_start,
-        edge_end=edge_end,
+    return (
+        _CommitGraphLayer(
+            buf=buf,
+            base_start_idx=base_start_idx,
+            local_total=local_total,
+            fanout=fanout,
+            oidl_start=oidl_start,
+            cdat_start=cdat_start,
+            edge_start=edge_start,
+            edge_end=edge_end,
+        ),
+        trailer,
     )
+
+
+def _load_commit_graph_v1(common_dir: str) -> _CommitGraphV1 | None:
+    """Parse & SHA-1-verify monolithic `commit-graph` or split `commit-graph-chain`; `None` fail-closed."""
+    cg_path = os.path.join(common_dir, "objects", "info", "commit-graph")
+    try:
+        cg_st = os.lstat(cg_path)
+    except FileNotFoundError:
+        cg_st = None
+    except OSError:
+        return None
+
+    if cg_st is not None:
+        if not stat.S_ISREG(cg_st.st_mode):
+            return None
+        mono = _parse_commit_graph_layer(cg_path, 0, b"", None, 0)
+        if mono is None:
+            return None
+        return _CommitGraphV1((mono[0],))
+
+    chains_dir = os.path.join(common_dir, "objects", "info", "commit-graphs")
+    chain_file = os.path.join(chains_dir, "commit-graph-chain")
+    fd = -1
+    try:
+        fd = os.open(chain_file, os.O_RDONLY | _O_BINARY)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 65536:
+            return None
+        raw_chain = _pread_exact(fd, st.st_size, 0)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    if not raw_chain:
+        return None
+    try:
+        chain_text = raw_chain.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+
+    if chain_text.endswith("\n"):
+        chain_text = chain_text[:-1]
+    if not chain_text:
+        return None
+    raw_lines = chain_text.split("\n")
+    if not (1 <= len(raw_lines) <= _COMMIT_GRAPH_MAX_CHAIN_LAYERS):
+        return None
+
+    layers: list[_CommitGraphLayer] = []
+    cum_base_oids = bytearray()
+    seen_hashes: set[bytes] = set()
+    cum_commits = 0
+    cum_bytes = 0
+
+    for layer_idx, raw_line in enumerate(raw_lines):
+        hex_oid = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+        if _SHA1_HEX_RE.fullmatch(hex_oid) is None:
+            return None
+        raw_oid = bytes.fromhex(hex_oid)
+        if raw_oid in seen_hashes:
+            return None
+        seen_hashes.add(raw_oid)
+
+        layer_path = os.path.join(chains_dir, f"graph-{hex_oid}.graph")
+        try:
+            lst = os.lstat(layer_path)
+        except OSError:
+            return None
+        if not stat.S_ISREG(lst.st_mode):
+            return None
+        cum_bytes += lst.st_size
+        if cum_bytes > _COMMIT_GRAPH_MAX_BYTES * 2:
+            return None
+
+        parsed = _parse_commit_graph_layer(
+            layer_path,
+            layer_idx,
+            bytes(cum_base_oids),
+            raw_oid,
+            cum_commits,
+        )
+        if parsed is None:
+            return None
+        layer_obj, _ = parsed
+        layers.append(layer_obj)
+        cum_base_oids.extend(raw_oid)
+        cum_commits = layer_obj.end_idx
+
+    return _CommitGraphV1(tuple(layers))
 
 
 def _peel_oid_to_commit(
@@ -2894,24 +3247,235 @@ def _parse_tree_body_subset(
     return found
 
 
+def _parse_tree_record_at(
+    body: bytes,
+    n: int,
+    pos: int,
+) -> tuple[int, bytes, bytes, bytes, bytes] | None:
+    sp = body.find(b" ", pos, min(n, pos + 7))
+    if sp <= pos:
+        return None
+    raw_mode = body[pos:sp]
+    if raw_mode not in _VALID_GIT_TREE_MODES:
+        return None
+    nul = body.find(b"\x00", sp + 1)
+    if nul <= sp + 1:
+        return None
+    end = nul + 21
+    if end > n:
+        return None
+    name = body[sp + 1 : nul]
+    if b"/" in name:
+        return None
+    is_dir = raw_mode in (b"40000", b"040000")
+    mode_norm = _TREE_MODE_DIR if is_dir else raw_mode
+    sort_key = (name + b"/") if is_dir else name
+    return end, name, mode_norm, body[nul + 1 : end], sort_key
+
+
+def _snap_tree_record_in_range(
+    body: bytes,
+    n: int,
+    lo: int,
+    hi: int,
+    probe: int,
+) -> tuple[int, int, bytes, bytes, bytes, bytes] | None:
+    """Snap `probe` inside verified `[lo, hi)` to `(start, end, name, mode, oid, base_name_key)`."""
+    if probe == 0:
+        rec0 = _parse_tree_record_at(body, n, 0)
+        if rec0 is None or rec0[0] > hi:
+            return None
+        end0 = rec0[0]
+        if end0 != n:
+            rec_next = _parse_tree_record_at(body, n, end0)
+            if rec_next is None or rec_next[4] <= rec0[4]:
+                return None
+        return (0, *rec0)
+
+    search_nul = max(0, probe - 21)
+    limit_nul = min(hi, probe + 320) - 21
+    while search_nul <= limit_nul:
+        prev_nul = body.find(b"\x00", search_nul, limit_nul + 1)
+        if prev_nul < 0:
+            break
+        s = prev_nul + 21
+        search_nul = prev_nul + 1
+        if s < lo or s < 28:
+            continue
+        if s >= hi:
+            break
+        rec = _parse_tree_record_at(body, n, s)
+        if rec is None or rec[0] > hi:
+            continue
+        end = rec[0]
+        if end != n:
+            rec2 = _parse_tree_record_at(body, n, end)
+            if rec2 is None or rec2[4] <= rec[4]:
+                continue
+        return (s, *rec)
+
+    rec_lo = _parse_tree_record_at(body, n, lo)
+    if rec_lo is not None and rec_lo[0] <= hi:
+        end_lo = rec_lo[0]
+        if end_lo == n:
+            return (lo, *rec_lo)
+        rec_lo2 = _parse_tree_record_at(body, n, end_lo)
+        if rec_lo2 is not None and rec_lo2[4] > rec_lo[4]:
+            return (lo, *rec_lo)
+    return None
+
+
+def _bsearch_tree_lower_bound(
+    body: bytes,
+    n: int,
+    lo: int,
+    hi: int,
+    target_key: bytes,
+    prev_bound_key: bytes | None,
+) -> tuple[int, bytes | None] | None:
+    low_max_key = prev_bound_key
+    high_min_key: bytes | None = None
+    while hi - lo > _TREE_BSEARCH_LEAF_BYTES:
+        mid = (lo + hi) >> 1
+        snapped = _snap_tree_record_in_range(body, n, lo, hi, mid)
+        if snapped is None:
+            return None
+        rec_s, rec_e, _nm, _md, _oid, skey = snapped
+        if low_max_key is not None and skey <= low_max_key:
+            return None
+        if high_min_key is not None and skey >= high_min_key:
+            return None
+        if skey < target_key:
+            if rec_e <= lo:
+                return None
+            lo = rec_e
+            low_max_key = skey
+        else:
+            if rec_s >= hi:
+                return None
+            hi = rec_s
+            high_min_key = skey
+
+    cur = lo
+    last_key = low_max_key
+    while cur < hi:
+        rec = _parse_tree_record_at(body, n, cur)
+        if rec is None:
+            return None
+        rec_e, _nm, _md, _oid, skey = rec
+        if rec_e > hi:
+            return None
+        if last_key is not None and skey <= last_key:
+            return None
+        if high_min_key is not None and skey >= high_min_key:
+            return None
+        if skey >= target_key:
+            return cur, last_key
+        last_key = skey
+        cur = rec_e
+    return hi, last_key
+
+
+def _lookup_tree_body_subset(
+    body: bytes,
+    wanted: frozenset[bytes],
+) -> dict[bytes, tuple[bytes, bytes]] | None:
+    """Lookup `wanted` entries via `base_name_compare` binary search (`>= 2 KiB`, `<= 32` names)."""
+    n = len(body)
+    if (
+        n < _TREE_BSEARCH_MIN_BYTES
+        or not wanted
+        or len(wanted) > _TREE_BSEARCH_MAX_WANTED
+    ):
+        return _parse_tree_body_subset(body, wanted)
+    if body[n - 21] != 0 or _parse_tree_record_at(body, n, 0) is None:
+        return _parse_tree_body_subset(body, wanted)
+
+    for w_chk in wanted:
+        if not w_chk or b"\x00" in w_chk or b"/" in w_chk:
+            return _parse_tree_body_subset(body, wanted)
+
+    found: dict[bytes, tuple[bytes, bytes]] = {}
+    search_lo = 0
+    search_lo_prev_key: bytes | None = None
+
+    for w in sorted(wanted):
+        lb_res = _bsearch_tree_lower_bound(
+            body, n, search_lo, n, w, search_lo_prev_key
+        )
+        if lb_res is None:
+            return _parse_tree_body_subset(body, wanted)
+        pos, prev_k = lb_res
+        search_lo = pos
+        search_lo_prev_key = prev_k
+        if pos >= n:
+            break
+
+        w_dir_key = w + b"/"
+        cur = pos
+        cur_prev_k = prev_k
+        steps = 0
+        need_dir_bsearch = False
+        while cur < n:
+            rec = _parse_tree_record_at(body, n, cur)
+            if rec is None:
+                return _parse_tree_body_subset(body, wanted)
+            rec_e, nm, md, oid_b, skey = rec
+            if cur_prev_k is not None and skey <= cur_prev_k:
+                return _parse_tree_body_subset(body, wanted)
+            if nm == w:
+                found[w] = (md, oid_b)
+                break
+            if skey > w_dir_key:
+                break
+            cur_prev_k = skey
+            cur = rec_e
+            steps += 1
+            if steps >= 8:
+                need_dir_bsearch = True
+                break
+
+        if need_dir_bsearch and cur < n:
+            dir_lb = _bsearch_tree_lower_bound(
+                body, n, cur, n, w_dir_key, cur_prev_k
+            )
+            if dir_lb is None:
+                return _parse_tree_body_subset(body, wanted)
+            d_pos, d_prev_k = dir_lb
+            if d_pos < n:
+                rec_d = _parse_tree_record_at(body, n, d_pos)
+                if rec_d is None:
+                    return _parse_tree_body_subset(body, wanted)
+                if d_prev_k is not None and rec_d[4] <= d_prev_k:
+                    return _parse_tree_body_subset(body, wanted)
+                if rec_d[1] == w:
+                    found[w] = (rec_d[2], rec_d[3])
+
+    return found
+
+
 def _read_loose_root_tree_subset(
     common_dir: str,
     tree_oid: str,
     wanted: frozenset[bytes],
+    max_obj_bytes: int = _MAX_TREE_OBJECT_BYTES,
 ) -> dict[bytes, tuple[bytes, bytes]] | None:
-    """Parse a loose root Git tree (`<= 64 KiB`) into `{name: (norm_mode, 20B_oid)}`."""
+    """Parse a loose Git tree (`<= max_obj_bytes`, default `4 MiB`) into `{name: (norm_mode, 20B_oid)}`."""
+    if _SHA1_HEX_RE.fullmatch(tree_oid) is None:
+        return None
     obj_path = os.path.join(common_dir, "objects", tree_oid[:2], tree_oid[2:])
+    max_comp_bytes = max_obj_bytes + 65536
     try:
         with open(obj_path, "rb") as fh:
-            raw = fh.read(_MAX_LOOSE_TREE_COMPRESSED_BYTES + 1)
+            raw = fh.read(max_comp_bytes + 1)
     except OSError:
         return None
-    if not raw or len(raw) > _MAX_LOOSE_TREE_COMPRESSED_BYTES:
+    if not raw or len(raw) > max_comp_bytes:
         return None
 
     try:
         dobj = zlib.decompressobj()
-        data = dobj.decompress(raw, _MAX_LOOSE_TREE_DECOMPRESSED_BYTES + 64)
+        data = dobj.decompress(raw, max_obj_bytes + 64)
     except zlib.error:
         return None
     if dobj.unconsumed_tail or not dobj.eof:
@@ -2922,9 +3486,9 @@ def _read_loose_root_tree_subset(
         return None
     expected_len = int(data[5:nul])
     body = data[nul + 1 :]
-    if expected_len > _MAX_LOOSE_TREE_DECOMPRESSED_BYTES or len(body) != expected_len:
+    if expected_len > max_obj_bytes or len(body) != expected_len:
         return None
-    return _parse_tree_body_subset(body, wanted)
+    return _lookup_tree_body_subset(body, wanted)
 
 
 def _read_root_tree_subset(
@@ -2933,18 +3497,15 @@ def _read_root_tree_subset(
     tree_oid: str,
     wanted: frozenset[bytes],
 ) -> dict[bytes, tuple[bytes, bytes]] | None:
-    loose = _read_loose_root_tree_subset(common_dir, tree_oid, wanted)
+    loose = _read_loose_root_tree_subset(
+        common_dir, tree_oid, wanted, max_obj_bytes=_MAX_TREE_OBJECT_BYTES
+    )
     if loose is not None:
         return loose
-    loose_big = _read_loose_typed_object(common_dir, tree_oid)
-    if loose_big is not None:
-        if loose_big[0] != _OBJ_TREE:
-            return None
-        return _parse_tree_body_subset(loose_big[1], wanted)
     packed_body = pack_store.read_tree_body(tree_oid)
     if packed_body is None:
         return None
-    return _parse_tree_body_subset(packed_body, wanted)
+    return _lookup_tree_body_subset(packed_body, wanted)
 
 
 _TREE_MODE_DIR = b"40000"

@@ -37,6 +37,7 @@ SEMVER_RE = re.compile(
 _O_BINARY = getattr(os, "O_BINARY", 0)
 _HAS_PREAD = hasattr(os, "pread")
 _ORIG_OS_OPEN = os.open
+_ORIG_OS_READ = os.read
 _ORIG_OS_WRITE = os.write
 
 _ZIP_MIN_DATETIME: tuple[int, int, int, int, int, int] = (1980, 1, 1, 0, 0, 0)
@@ -108,6 +109,17 @@ _DEFLATE_MEMO_BYTES: list[int] = [0]
 _VERIFY_SEEN_ONCE: set[tuple[int, int]] = set()
 _VERIFY_MEMO: dict[tuple[int, int], bytes] = {}
 _VERIFY_MEMO_BYTES: list[int] = [0]
+_SRC_CRC_MEMO_MAX_ENTRIES = 4096
+_ZIP_VERIFIED_MEMO_MAX_ENTRIES = 2048
+_SRC_CRC_MEMO_LOCK = threading.Lock()
+_ZIP_VERIFIED_MEMO_LOCK = threading.Lock()
+_SRC_CRC_MEMO: dict[
+    tuple[int, int, int, int, int, int], tuple[int, int, int, bytes | None]
+] = {}
+_ZIP_VERIFIED_MEMO: dict[
+    tuple[int, int, int, int, int],
+    tuple[int, int, tuple[tuple[str, int, int, int], ...]],
+] = {}
 
 
 class PackagingError(RuntimeError):
@@ -250,6 +262,36 @@ def _crc32_regular_file_no_follow(
     path: str, *, keep_bytes: bool = False
 ) -> tuple[int, int, int, bytes | None]:
     """Open ``path`` fail-closed without following symlinks and compute C ``zlib.crc32``."""
+    can_memo = os.open is _ORIG_OS_OPEN and os.read is _ORIG_OS_READ
+    now_ns = 0
+    if can_memo:
+        now_ns = time.time_ns()
+        try:
+            lst = os.lstat(path)
+        except OSError:
+            lst = None
+        if lst is not None and stat.S_ISREG(lst.st_mode):
+            l_ctime = lst.st_ctime_ns
+            if (
+                lst.st_mtime_ns <= now_ns
+                and (now_ns - l_ctime) >= 1_000_000_000
+                and (l_ctime % 1_000_000_000) != 0
+            ):
+                mkey = (
+                    lst.st_dev,
+                    lst.st_ino,
+                    lst.st_size,
+                    lst.st_mtime_ns,
+                    l_ctime,
+                    lst.st_mode,
+                )
+                hit = _SRC_CRC_MEMO.get(mkey)
+                if hit is not None:
+                    if not keep_bytes:
+                        return hit[0], hit[1], hit[2], None
+                    if hit[3] is not None:
+                        return hit
+
     try:
         fd = os.open(path, _OPEN_REGULAR_READ_FLAGS)
     except (OSError, RuntimeError) as exc:
@@ -261,16 +303,58 @@ def _crc32_regular_file_no_follow(
         if keep_bytes or fst.st_size <= 262144:
             data = _read_all_fd(fd, fst.st_size)
             crc = zlib.crc32(data) & 0xFFFFFFFF
-            return crc, len(data), fst.st_mode, (data if keep_bytes else None)
-        crc = 0
-        total = 0
-        while True:
-            chunk = os.read(fd, 262144)
-            if not chunk:
-                break
-            crc = zlib.crc32(chunk, crc)
-            total += len(chunk)
-        return crc & 0xFFFFFFFF, total, fst.st_mode, None
+            actual_size = len(data)
+        else:
+            data = None
+            crc = 0
+            actual_size = 0
+            while True:
+                chunk = os.read(fd, 262144)
+                if not chunk:
+                    break
+                crc = zlib.crc32(chunk, crc)
+                actual_size += len(chunk)
+            crc &= 0xFFFFFFFF
+
+        if can_memo:
+            f_ctime = fst.st_ctime_ns
+            if (
+                fst.st_size == actual_size
+                and fst.st_mtime_ns <= now_ns
+                and (now_ns - f_ctime) >= 1_000_000_000
+                and (f_ctime % 1_000_000_000) != 0
+            ):
+                fkey = (
+                    fst.st_dev,
+                    fst.st_ino,
+                    fst.st_size,
+                    fst.st_mtime_ns,
+                    f_ctime,
+                    fst.st_mode,
+                )
+                cached_raw = (
+                    data
+                    if (
+                        data is not None
+                        and actual_size <= 65536
+                        and (keep_bytes or path.endswith("SKILL.md"))
+                    )
+                    else None
+                )
+                with _SRC_CRC_MEMO_LOCK:
+                    if len(_SRC_CRC_MEMO) >= _SRC_CRC_MEMO_MAX_ENTRIES:
+                        _SRC_CRC_MEMO.clear()
+                    if cached_raw is None:
+                        prev = _SRC_CRC_MEMO.get(fkey)
+                        if prev is not None and prev[3] is not None:
+                            cached_raw = prev[3]
+                    _SRC_CRC_MEMO[fkey] = (
+                        crc,
+                        actual_size,
+                        fst.st_mode,
+                        cached_raw,
+                    )
+        return crc, actual_size, fst.st_mode, (data if keep_bytes else None)
     except PackagingError:
         raise
     except (OSError, RuntimeError) as exc:
@@ -298,6 +382,9 @@ def _write_all_fd(fd: int, payload: bytes) -> None:
             written += chunk_n
 
 
+_SPECIAL_LINEBREAK_CHARS = ("\x85", "\u2028", "\u2029", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e")
+
+
 def extract_skill_description(skill_md_bytes: bytes, skill_id: str) -> str:
     """Extract and slice the SKILL.md frontmatter description to 80 Unicode codepoints."""
     try:
@@ -307,18 +394,75 @@ def extract_skill_description(skill_md_bytes: bytes, skill_id: str) -> str:
             f"invalid UTF-8 in {skill_id}/SKILL.md: {exc}"
         ) from exc
 
-    lines = text.splitlines()
-    if not lines or lines[0].strip() != "---":
-        return skill_id
-
-    raw_desc: str | None = None
-    for line in lines[1:]:
-        if line.strip() == "---":
-            break
-        if raw_desc is None and line.startswith("description:"):
-            raw_desc = line[len("description:") :]
+    nl0 = text.find("\n")
+    if nl0 < 0:
+        if "\r" not in text and not any(c in text for c in _SPECIAL_LINEBREAK_CHARS):
+            return skill_id
+        lines = text.splitlines()
+        if not lines or lines[0].strip() != "---":
+            return skill_id
+        raw_desc: str | None = None
+        for line in lines[1:]:
+            if line.strip() == "---":
+                break
+            if raw_desc is None and line.startswith("description:"):
+                raw_desc = line[12:]
+        else:
+            return skill_id
     else:
-        return skill_id
+        first_line = text[:nl0]
+        if "\r" in first_line[:-1] or any(
+            c in first_line for c in _SPECIAL_LINEBREAK_CHARS
+        ):
+            lines = text.splitlines()
+            if not lines or lines[0].strip() != "---":
+                return skill_id
+            raw_desc = None
+            for line in lines[1:]:
+                if line.strip() == "---":
+                    break
+                if raw_desc is None and line.startswith("description:"):
+                    raw_desc = line[12:]
+            else:
+                return skill_id
+        else:
+            if first_line.strip() != "---":
+                return skill_id
+            raw_desc = None
+            pos = nl0 + 1
+            n = len(text)
+            closed = False
+            fallback_splitlines = False
+            while pos < n:
+                nl = text.find("\n", pos)
+                if nl < 0:
+                    line = text[pos:]
+                    pos = n
+                else:
+                    line = text[pos:nl]
+                    pos = nl + 1
+                if (line and "\r" in line[:-1]) or any(
+                    c in line for c in _SPECIAL_LINEBREAK_CHARS
+                ):
+                    fallback_splitlines = True
+                    break
+                if line.strip() == "---":
+                    closed = True
+                    break
+                if raw_desc is None and line.startswith("description:"):
+                    raw_desc = line[12:]
+            if fallback_splitlines:
+                lines = text.splitlines()
+                raw_desc = None
+                for line in lines[1:]:
+                    if line.strip() == "---":
+                        break
+                    if raw_desc is None and line.startswith("description:"):
+                        raw_desc = line[12:]
+                else:
+                    return skill_id
+            elif not closed:
+                return skill_id
 
     if raw_desc is None:
         return skill_id
@@ -1317,6 +1461,9 @@ def _verify_persisted_zip_bytes(
         )
 
 
+_ORIG_VERIFY_PERSISTED_ZIP_BYTES = _verify_persisted_zip_bytes
+
+
 def _zip_central_directory_matches_expected(
     disk_bytes: bytes,
     expected_cd: list[tuple[str, int, int, int]],
@@ -1430,6 +1577,7 @@ def _try_warm_cd_causality_skip(
     zip_dt: tuple[int, int, int, int, int, int],
     *,
     need_description: bool,
+    now_ns: int | None = None,
 ) -> tuple[bool, str]:
     """Fail-closed metadata + source CRC-32 vs Central Directory check skipping deflate & writes."""
     if not skill_id.isascii():
@@ -1549,6 +1697,39 @@ def _try_warm_cd_causality_skip(
     if not has_skill_md:
         raise PackagingError(f"missing regular SKILL.md in {skill_dir}")
 
+    year, month, day, hour, minute, second = zip_dt
+    dos_date = ((year - 1980) << 9) | (month << 5) | day
+    dos_time = (hour << 11) | (minute << 5) | (second >> 1)
+
+    check_now_ns = time.time_ns() if now_ns is None else now_ns
+    zip_memo_eligible = (
+        os.open is _ORIG_OS_OPEN
+        and os.read is _ORIG_OS_READ
+        and os.write is _ORIG_OS_WRITE
+        and _verify_persisted_zip_bytes is _ORIG_VERIFY_PERSISTED_ZIP_BYTES
+        and zip_mtime_ns <= check_now_ns
+        and (check_now_ns - zip_ctime_ns) >= 1_000_000_000
+        and (zip_ctime_ns % 1_000_000_000) != 0
+    )
+    zip_memo_key = (
+        zip_st.st_dev,
+        zip_st.st_ino,
+        zip_st.st_size,
+        zip_mtime_ns,
+        zip_ctime_ns,
+    )
+    expected_cd_tuple = tuple(expected_cd)
+    if zip_memo_eligible:
+        zhit = _ZIP_VERIFIED_MEMO.get(zip_memo_key)
+        if zhit is not None:
+            if zhit == (dos_date, dos_time, expected_cd_tuple):
+                description = ""
+                if need_description:
+                    assert skill_md_bytes is not None
+                    description = extract_skill_description(skill_md_bytes, skill_id)
+                return True, description
+            return False, ""
+
     try:
         fd = os.open(final_zip_path, _OPEN_REGULAR_READ_FLAGS)
     except OSError as exc:
@@ -1590,9 +1771,6 @@ def _try_warm_cd_causality_skip(
     if len(disk_bytes) != zip_st.st_size:
         return False, ""
 
-    year, month, day, hour, minute, second = zip_dt
-    dos_date = ((year - 1980) << 9) | (month << 5) | day
-    dos_time = (hour << 11) | (minute << 5) | (second >> 1)
     if not _zip_central_directory_matches_expected(
         disk_bytes, expected_cd, dos_date, dos_time
     ):
@@ -1604,6 +1782,16 @@ def _try_warm_cd_causality_skip(
         )
     except PackagingError:
         return False, ""
+
+    if zip_memo_eligible:
+        with _ZIP_VERIFIED_MEMO_LOCK:
+            if len(_ZIP_VERIFIED_MEMO) >= _ZIP_VERIFIED_MEMO_MAX_ENTRIES:
+                _ZIP_VERIFIED_MEMO.clear()
+            _ZIP_VERIFIED_MEMO[zip_memo_key] = (
+                dos_date,
+                dos_time,
+                expected_cd_tuple,
+            )
 
     description = ""
     if need_description:
@@ -1947,7 +2135,10 @@ def package_skills(
                             pass
 
     now_ns = time.time_ns()
-    per_skill_deflate_workers = min(jobs, 4) if jobs > 1 else 1
+    total_skills = len(skill_ids)
+    per_skill_deflate_workers = (
+        min(jobs, 4) if (jobs > 1 and total_skills < jobs) else 1
+    )
     pid = os.getpid()
     seq_counter = itertools.count(1)
     stage_lock = threading.Lock()
@@ -1957,13 +2148,20 @@ def package_skills(
         with stage_lock:
             staged_tmp_paths.append(tmp_path)
 
-    def _package_one(skill_id: str) -> tuple[str, str | None, str, str]:
+    stage1_checked: set[int] = set()
+
+    def _package_one(
+        skill_id: str,
+        *,
+        skip_warm_cd: bool = False,
+    ) -> tuple[str, str | None, str, str]:
         target_name = f"{skill_id}.zip"
         final_zip_path = os.path.join(out_dir_str, target_name)
         skill_folder = os.path.join(skills_dir_str, skill_id)
         existing_zst = existing_regular_zip_stats.get(target_name)
         if (
-            can_warm_cd_skip
+            not skip_warm_cd
+            and can_warm_cd_skip
             and existing_zst is not None
             and existing_zst.st_mtime_ns <= now_ns
         ):
@@ -1974,6 +2172,7 @@ def package_skills(
                 existing_zst,
                 zip_dt,
                 need_description=(menu_out is not None),
+                now_ns=now_ns,
             )
             if warm_ok:
                 return skill_id, None, final_zip_path, warm_desc
@@ -2022,21 +2221,72 @@ def package_skills(
         return skill_id, tmp_path, final_zip_path, description
 
     try:
-        total_skills = len(skill_ids)
-        effective_jobs = min(jobs, total_skills)
         results_list: list[tuple[str | None, str, str] | None] = [
             None
         ] * total_skills
         descriptions: dict[str, str] = {}
+        pending_indices: list[int] = []
 
+        # Stage-1 warm-hit filter before spawning worker threads:
+        # resolve memo-warm skills inline on the main thread with 0 pthreads & 0 lock contention.
+        can_probe_zip_memo = (
+            can_warm_cd_skip
+            and os.read is _ORIG_OS_READ
+            and _verify_persisted_zip_bytes is _ORIG_VERIFY_PERSISTED_ZIP_BYTES
+        )
+        for idx, sid in enumerate(skill_ids):
+            target_name = f"{sid}.zip"
+            existing_zst = existing_regular_zip_stats.get(target_name)
+            if (
+                can_probe_zip_memo
+                and existing_zst is not None
+                and existing_zst.st_mtime_ns <= now_ns
+                and (now_ns - existing_zst.st_ctime_ns) >= 1_000_000_000
+                and (existing_zst.st_ctime_ns % 1_000_000_000) != 0
+                and (
+                    existing_zst.st_dev,
+                    existing_zst.st_ino,
+                    existing_zst.st_size,
+                    existing_zst.st_mtime_ns,
+                    existing_zst.st_ctime_ns,
+                )
+                in _ZIP_VERIFIED_MEMO
+            ):
+                final_zip_path = os.path.join(out_dir_str, target_name)
+                skill_folder = os.path.join(skills_dir_str, sid)
+                warm_ok, warm_desc = _try_warm_cd_causality_skip(
+                    skill_folder,
+                    sid,
+                    final_zip_path,
+                    existing_zst,
+                    zip_dt,
+                    need_description=(menu_out is not None),
+                    now_ns=now_ns,
+                )
+                if warm_ok:
+                    results_list[idx] = (None, final_zip_path, warm_desc)
+                    if menu_out is not None:
+                        descriptions[sid] = warm_desc
+                    continue
+                stage1_checked.add(idx)
+            pending_indices.append(idx)
+
+        n_pending = len(pending_indices)
+        if n_pending > 0 and jobs > 1 and n_pending < jobs:
+            per_skill_deflate_workers = min(jobs, 4)
+
+        effective_jobs = min(jobs, n_pending) if n_pending > 0 else 0
         if effective_jobs == 1:
-            for idx, sid in enumerate(skill_ids):
-                _, tmp_p, final_p, desc = _package_one(sid)
+            for idx in pending_indices:
+                sid = skill_ids[idx]
+                _, tmp_p, final_p, desc = _package_one(
+                    sid, skip_warm_cd=(idx in stage1_checked)
+                )
                 results_list[idx] = (tmp_p, final_p, desc)
                 if menu_out is not None:
                     descriptions[sid] = desc
-        else:
-            next_index = itertools.count(0)
+        elif effective_jobs > 1:
+            next_slot = itertools.count(0)
             abort_flag = False
             errors_captured: list[tuple[int, BaseException]] = []
             err_lock = threading.Lock()
@@ -2044,11 +2294,15 @@ def package_skills(
             def _worker() -> None:
                 nonlocal abort_flag
                 while not abort_flag:
-                    idx = next(next_index)
-                    if idx >= total_skills:
+                    p_slot = next(next_slot)
+                    if p_slot >= n_pending:
                         return
+                    idx = pending_indices[p_slot]
                     try:
-                        _, tmp_p, final_p, desc = _package_one(skill_ids[idx])
+                        _, tmp_p, final_p, desc = _package_one(
+                            skill_ids[idx],
+                            skip_warm_cd=(idx in stage1_checked),
+                        )
                         results_list[idx] = (tmp_p, final_p, desc)
                     except BaseException as exc:
                         with err_lock:
@@ -2079,10 +2333,10 @@ def package_skills(
                 raise errors_captured[0][1]
 
             if menu_out is not None:
-                for idx, sid in enumerate(skill_ids):
+                for idx in pending_indices:
                     slot = results_list[idx]
                     assert slot is not None
-                    descriptions[sid] = slot[2]
+                    descriptions[skill_ids[idx]] = slot[2]
 
         commit_pairs: list[tuple[str, str]] = []
         for slot in results_list:

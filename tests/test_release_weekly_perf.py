@@ -150,6 +150,7 @@ def _seed_repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
     subprocess.run(
         ["git", "init", "--quiet", f"--template={empty_template}", "-b", "main"],
         cwd=repo,
+        capture_output=True,
         check=True,
         timeout=30,
     )
@@ -216,6 +217,7 @@ def _seed_repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
         ["git", "fast-import", "--quiet", "--date-format=raw"],
         cwd=repo,
         input=stream,
+        capture_output=True,
         check=True,
         timeout=30,
     )
@@ -1342,6 +1344,7 @@ def test_packed_ofs_and_ref_deltas_repack_zero_spawn_and_cli_parity(
     subprocess.run(
         ["git", "init", "--quiet", f"--template={empty_tpl}", "-b", "main"],
         cwd=repo,
+        capture_output=True,
         check=True,
         timeout=30,
     )
@@ -1412,6 +1415,7 @@ def test_packed_ofs_and_ref_deltas_repack_zero_spawn_and_cli_parity(
         ["git", "fast-import", "--quiet", "--date-format=raw"],
         cwd=repo,
         input=b"".join(stream_parts),
+        capture_output=True,
         check=True,
         timeout=30,
     )
@@ -1432,10 +1436,17 @@ def test_packed_ofs_and_ref_deltas_repack_zero_spawn_and_cli_parity(
     )
 
     # 1. `git repack -a -d --depth=20 --window=20` + `git pack-refs --all` -> OBJ_OFS_DELTA (type 6).
-    subprocess.run(["git", "pack-refs", "--all"], cwd=repo, check=True, timeout=30)
+    subprocess.run(
+        ["git", "pack-refs", "--all"],
+        cwd=repo,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
     subprocess.run(
         ["git", "repack", "-a", "-d", "-q", "--depth=20", "--window=20"],
         cwd=repo,
+        capture_output=True,
         check=True,
         timeout=30,
     )
@@ -1937,6 +1948,51 @@ def test_versions_noop_zero_write_surgical_parity_and_enospc_two_phase_rollback(
             versions.set_group_version(adv_dir, "adv_corrupt", "3.0.0")
 
 
+def _write_rfc1950_pack_and_idx_v2(
+    pack_dir: Path,
+    prefix_name: str,
+    entries: list[tuple[bytes, int, bytes]],
+) -> tuple[Path, Path]:
+    """Write a genuine Git `.pack` v2 + `.idx` v2 (with verified CRC-32 & SHA-1 trailers)."""
+    pack_buf = bytearray(b"PACK\x00\x00\x00\x02" + len(entries).to_bytes(4, "big"))
+    idx_records: list[tuple[bytes, int, int]] = []
+    for raw_oid, obj_type_int, raw_payload in entries:
+        off = len(pack_buf)
+        hdr = _encode_pack_entry_header(obj_type_int, len(raw_payload))
+        entry_bytes = hdr + zlib.compress(raw_payload)
+        crc = zlib.crc32(entry_bytes) & 0xFFFFFFFF
+        pack_buf.extend(entry_bytes)
+        idx_records.append((raw_oid, crc, off))
+
+    pack_sha1 = hashlib.sha1(pack_buf).digest()
+    pack_buf.extend(pack_sha1)
+
+    idx_records.sort(key=lambda rec: rec[0])
+    counts = [0] * 256
+    for raw_oid, _, _ in idx_records:
+        counts[raw_oid[0]] += 1
+    running = 0
+    idx_buf = bytearray(b"\xfftOc\x00\x00\x00\x02")
+    for c in counts:
+        running += c
+        idx_buf.extend(running.to_bytes(4, "big"))
+    for raw_oid, _, _ in idx_records:
+        idx_buf.extend(raw_oid)
+    for _, crc, _ in idx_records:
+        idx_buf.extend(crc.to_bytes(4, "big"))
+    for _, _, off in idx_records:
+        idx_buf.extend(off.to_bytes(4, "big"))
+    idx_buf.extend(pack_sha1)
+    idx_buf.extend(hashlib.sha1(idx_buf).digest())
+
+    stem = f"{prefix_name}-{pack_sha1.hex()}"
+    pack_path = pack_dir / f"{stem}.pack"
+    idx_path = pack_dir / f"{stem}.idx"
+    pack_path.write_bytes(bytes(pack_buf))
+    idx_path.write_bytes(bytes(idx_buf))
+    return pack_path, idx_path
+
+
 def test_multipack_lazy_mru_open_large_300kb_commit_12_parent_octopus_and_orphan_idx_zero_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1948,6 +2004,7 @@ def test_multipack_lazy_mru_open_large_300kb_commit_12_parent_octopus_and_orphan
     subprocess.run(
         ["git", "init", "--quiet", f"--template={empty_tpl}", "-b", "main"],
         cwd=repo,
+        capture_output=True,
         check=True,
         timeout=30,
     )
@@ -1982,12 +2039,13 @@ def test_multipack_lazy_mru_open_large_300kb_commit_12_parent_octopus_and_orphan
             if len(bucket.name) == 2 and bucket.is_dir():
                 shutil.rmtree(bucket)
 
-    # Create 32 historical packs (`pack-00` .. `pack-31`) that must NOT be opened during planning!
-    prev_sha: str | None = None
+    # Emit all 35 pack groups (`pack-00` .. `pack-34`, including baseline tag skills-v1.2.3,
+    # 12-parent octopus merge, and 300 KiB commit) in 1 `git fast-import` call, pack into 35
+    # genuine RFC-1950 `.pack` v2 + `.idx` v2 files in Python, and verify via `git fsck --full`!
+    all_fi_chunks: list[bytes] = []
     for p_idx in range(32):
-        fi_chunks: list[bytes] = []
         for c_idx in range(4):
-            mark = c_idx + 1
+            mark = p_idx * 4 + c_idx + 1
             msg = f"historical pack {p_idx:02d} commit {c_idx}".encode("ascii")
             hdr = (
                 f"commit refs/heads/main\nmark :{mark}\nauthor ".encode("ascii")
@@ -1998,10 +2056,8 @@ def test_multipack_lazy_mru_open_large_300kb_commit_12_parent_octopus_and_orphan
                 + msg
                 + b"\n"
             )
-            if c_idx == 0 and prev_sha is not None:
-                hdr += f"from {prev_sha}\n".encode("ascii")
-            elif c_idx > 0:
-                hdr += f"from :{c_idx}\n".encode("ascii")
+            if mark > 1:
+                hdr += f"from :{mark - 1}\n".encode("ascii")
             if p_idx == 0 and c_idx == 0:
                 files = _version_group_payloads("1.2.3")
                 body = b"".join(
@@ -2019,91 +2075,63 @@ def test_multipack_lazy_mru_open_large_300kb_commit_12_parent_octopus_and_orphan
                     + pl
                     + b"\n"
                 )
-            fi_chunks.append(hdr + body)
-        subprocess.run(
-            ["git", "fast-import", "--quiet", "--date-format=raw"],
-            cwd=repo,
-            input=b"".join(fi_chunks),
-            check=True,
-            timeout=30,
-        )
-        prev_sha = (repo / ".git" / "refs" / "heads" / "main").read_text(encoding="utf-8").strip()
-        _pack_current_loose(f"pack-{p_idx:02d}")
+            all_fi_chunks.append(hdr + body)
 
-    # Pack 32: baseline release commit + annotated tag skills-v1.2.3.
-    assert prev_sha is not None
+    # Pack 32 (mark :129): baseline release commit + annotated tag skills-v1.2.3.
     base_msg = b"release 1.2.3 baseline"
     tag_msg = b"Annotated Skills 1.2.3"
-    fi_32 = (
-        b"commit refs/heads/main\nmark :1\nauthor "
+    all_fi_chunks.append(
+        b"commit refs/heads/main\nmark :129\nauthor "
         + _FAST_IMPORT_IDENT
         + b"\ncommitter "
         + _FAST_IMPORT_IDENT
         + f"\ndata {len(base_msg)}\n".encode("ascii")
         + base_msg
-        + f"\nfrom {prev_sha}\n".encode("ascii")
+        + b"\nfrom :128\n"
         + b"M 100644 inline scripts/tool.py\ndata 12\nVALUE = 100\n\n"
-        + b"tag skills-v1.2.3\nfrom :1\ntagger "
+        + b"tag skills-v1.2.3\nfrom :129\ntagger "
         + _FAST_IMPORT_IDENT
         + f"\ndata {len(tag_msg)}\n".encode("ascii")
         + tag_msg
         + b"\n"
     )
-    subprocess.run(
-        ["git", "fast-import", "--quiet", "--date-format=raw"],
-        cwd=repo,
-        input=fi_32,
-        check=True,
-        timeout=30,
-    )
-    base_tag_commit = (
-        (repo / ".git" / "refs" / "heads" / "main").read_text(encoding="utf-8").strip()
-    )
-    _pack_current_loose("pack-32")
 
-    # Pack 33: 11 side commits + a 12-parent octopus merge commit (header > 620 bytes!).
-    fi_33_parts: list[bytes] = []
+    # Pack 33 (marks :130..:140 side commits + mark :141 12-parent octopus merge > 620B header!).
     for s_idx in range(1, 12):
+        s_mark = 129 + s_idx
         s_msg = f"side branch {s_idx}".encode("ascii")
         s_pl = f"# side {s_idx}\n".encode("ascii")
-        fi_33_parts.append(
-            f"commit refs/heads/_side_{s_idx}\nmark :{s_idx}\nauthor ".encode("ascii")
+        all_fi_chunks.append(
+            f"commit refs/heads/_side_{s_idx}\nmark :{s_mark}\nauthor ".encode("ascii")
             + _FAST_IMPORT_IDENT
             + b"\ncommitter "
             + _FAST_IMPORT_IDENT
             + f"\ndata {len(s_msg)}\n".encode("ascii")
             + s_msg
-            + f"\nfrom {base_tag_commit}\n".encode("ascii")
-            + f"M 100644 inline scripts/side_{s_idx}.py\ndata {len(s_pl)}\n".encode("ascii")
+            + b"\nfrom :129\n"
+            + f"M 100644 inline scripts/side_{s_idx}.py\ndata {len(s_pl)}\n".encode(
+                "ascii"
+            )
             + s_pl
             + b"\n"
         )
     octo_msg = b"chore: 12-parent octopus merge commit"
-    merge_lines = b"".join(f"merge :{s_idx}\n".encode("ascii") for s_idx in range(1, 12))
-    fi_33_parts.append(
-        b"commit refs/heads/main\nmark :20\nauthor "
+    merge_lines = b"".join(
+        f"merge :{129 + s_idx}\n".encode("ascii") for s_idx in range(1, 12)
+    )
+    all_fi_chunks.append(
+        b"commit refs/heads/main\nmark :141\nauthor "
         + _FAST_IMPORT_IDENT
         + b"\ncommitter "
         + _FAST_IMPORT_IDENT
         + f"\ndata {len(octo_msg)}\n".encode("ascii")
         + octo_msg
-        + f"\nfrom {base_tag_commit}\n".encode("ascii")
+        + b"\nfrom :129\n"
         + merge_lines
         + b"M 100644 inline scripts/octo.py\ndata 9\nOCTO = 1\n\n"
     )
-    subprocess.run(
-        ["git", "fast-import", "--quiet", "--date-format=raw"],
-        cwd=repo,
-        input=b"".join(fi_33_parts),
-        check=True,
-        timeout=30,
-    )
-    for s_idx in range(1, 12):
-        (repo / ".git" / "refs" / "heads" / f"_side_{s_idx}").unlink()
-    octo_sha = (repo / ".git" / "refs" / "heads" / "main").read_text(encoding="utf-8").strip()
-    _pack_current_loose("pack-33")
 
-    # Pack 34 (newest): 300 KiB (> _MAX_PACK_OBJECT_BYTES = 256 KiB) changelog commit updating skills/!
+    # Pack 34 (mark :142, newest): 300 KiB (> _MAX_PACK_OBJECT_BYTES = 256 KiB) changelog commit updating skills/!
     huge_commit_msg = (
         "feat: update skill with 300 KiB release changelog body\n\n"
         + ("- Detailed release changelog line for verification.\n" * 6200)
@@ -2112,29 +2140,154 @@ def test_multipack_lazy_mru_open_large_300kb_commit_12_parent_octopus_and_orphan
     updated_skill_b = (
         b"---\nname: neatlogs-example\ndescription: Updated in 300KB commit.\n---\n\n# Updated\n"
     )
-    fi_34 = (
-        b"commit refs/heads/main\nmark :1\nauthor "
+    all_fi_chunks.append(
+        b"commit refs/heads/main\nmark :142\nauthor "
         + _FAST_IMPORT_IDENT
         + b"\ncommitter "
         + _FAST_IMPORT_IDENT
         + f"\ndata {len(huge_commit_msg)}\n".encode("ascii")
         + huge_commit_msg
-        + f"\nfrom {octo_sha}\n".encode("ascii")
+        + b"\nfrom :141\n"
         + f"M 100644 inline skills/neatlogs-example/SKILL.md\ndata {len(updated_skill_b)}\n".encode(
             "ascii"
         )
         + updated_skill_b
         + b"\n"
     )
+
+    marks_file = tmp_path / "hist_marks.txt"
     subprocess.run(
-        ["git", "fast-import", "--quiet", "--date-format=raw"],
+        [
+            "git",
+            "-c",
+            "fastimport.unpackLimit=10000",
+            "fast-import",
+            "--quiet",
+            "--date-format=raw",
+            f"--export-marks={marks_file}",
+        ],
         cwd=repo,
-        input=fi_34,
+        input=b"".join(all_fi_chunks),
+        capture_output=True,
         check=True,
         timeout=30,
     )
-    _pack_current_loose("pack-34")
-    subprocess.run(["git", "pack-refs", "--all"], cwd=repo, check=True, timeout=30)
+    for s_idx in range(1, 12):
+        (repo / ".git" / "refs" / "heads" / f"_side_{s_idx}").unlink()
+
+    mark_to_sha: dict[int, str] = {}
+    for line in marks_file.read_text(encoding="ascii").splitlines():
+        if line.startswith(":"):
+            m_str, sha_str = line.split()
+            mark_to_sha[int(m_str[1:])] = sha_str
+
+    objects_root = repo / ".git" / "objects"
+    type_map = {b"commit": 1, b"tree": 2, b"blob": 3, b"tag": 4}
+    packed_raw_oids: set[bytes] = set()
+
+    def _read_loose_obj(oid_hex: str) -> tuple[int, bytes]:
+        raw_z = (objects_root / oid_hex[:2] / oid_hex[2:]).read_bytes()
+        full = zlib.decompress(raw_z)
+        nul = full.index(b"\x00")
+        t_name = full[: full.index(b" ", 0, nul)]
+        return type_map[t_name], full[nul + 1 :]
+
+    def _collect_tree_closure(
+        tree_raw_oid: bytes,
+        out_entries: list[tuple[bytes, int, bytes]],
+    ) -> None:
+        if tree_raw_oid in packed_raw_oids:
+            return
+        packed_raw_oids.add(tree_raw_oid)
+        t_type, t_body = _read_loose_obj(tree_raw_oid.hex())
+        assert t_type == 2
+        out_entries.append((tree_raw_oid, 2, t_body))
+        pos = 0
+        n = len(t_body)
+        while pos < n:
+            sp = t_body.index(b" ", pos)
+            mode_b = t_body[pos:sp]
+            nul = t_body.index(b"\x00", sp + 1)
+            child_oid = t_body[nul + 1 : nul + 21]
+            pos = nul + 21
+            if mode_b == b"40000":
+                _collect_tree_closure(child_oid, out_entries)
+            elif child_oid not in packed_raw_oids:
+                packed_raw_oids.add(child_oid)
+                c_type, c_body = _read_loose_obj(child_oid.hex())
+                out_entries.append((child_oid, c_type, c_body))
+
+    def _add_commit_to_group(
+        c_sha: str, out_entries: list[tuple[bytes, int, bytes]]
+    ) -> None:
+        c_raw_oid = bytes.fromhex(c_sha)
+        if c_raw_oid in packed_raw_oids:
+            return
+        packed_raw_oids.add(c_raw_oid)
+        c_type, c_body = _read_loose_obj(c_sha)
+        assert c_type == 1
+        out_entries.append((c_raw_oid, 1, c_body))
+        tree_hex = c_body[5:45].decode("ascii")
+        _collect_tree_closure(bytes.fromhex(tree_hex), out_entries)
+
+    for p_idx in range(32):
+        group_entries: list[tuple[bytes, int, bytes]] = []
+        for c_idx in range(4):
+            _add_commit_to_group(mark_to_sha[p_idx * 4 + c_idx + 1], group_entries)
+        _write_rfc1950_pack_and_idx_v2(pack_dir, f"pack-{p_idx:02d}", group_entries)
+
+    # Pack 32: baseline commit (:129) + annotated tag skills-v1.2.3
+    tag_obj_sha = (
+        (repo / ".git" / "refs" / "tags" / "skills-v1.2.3")
+        .read_text(encoding="utf-8")
+        .strip()
+    )
+    base_tag_commit = mark_to_sha[129]
+    pack32_entries: list[tuple[bytes, int, bytes]] = []
+    _add_commit_to_group(base_tag_commit, pack32_entries)
+    tag_raw_oid = bytes.fromhex(tag_obj_sha)
+    packed_raw_oids.add(tag_raw_oid)
+    t_obj_type, t_obj_body = _read_loose_obj(tag_obj_sha)
+    assert t_obj_type == 4
+    pack32_entries.append((tag_raw_oid, 4, t_obj_body))
+    _write_rfc1950_pack_and_idx_v2(pack_dir, "pack-32", pack32_entries)
+
+    # Pack 33: 11 side commits (:130..:140) + 12-parent octopus merge (:141)
+    pack33_entries: list[tuple[bytes, int, bytes]] = []
+    for m_id in range(130, 142):
+        _add_commit_to_group(mark_to_sha[m_id], pack33_entries)
+    _write_rfc1950_pack_and_idx_v2(pack_dir, "pack-33", pack33_entries)
+
+    # Pack 34: 300 KiB head commit (:142)
+    tip_34_sha = mark_to_sha[142]
+    pack34_entries: list[tuple[bytes, int, bytes]] = []
+    _add_commit_to_group(tip_34_sha, pack34_entries)
+    _write_rfc1950_pack_and_idx_v2(pack_dir, "pack-34", pack34_entries)
+
+    for bucket in list(objects_root.iterdir()):
+        if len(bucket.name) == 2 and bucket.is_dir():
+            shutil.rmtree(bucket)
+    shutil.rmtree(repo / ".git" / "logs", ignore_errors=True)
+
+    (repo / ".git" / "packed-refs").write_text(
+        "# pack-refs with: peeled fully-peeled sorted \n"
+        f"{tip_34_sha} refs/heads/main\n"
+        f"{tag_obj_sha} refs/tags/skills-v1.2.3\n"
+        f"^{base_tag_commit}\n",
+        encoding="utf-8",
+    )
+    (repo / ".git" / "refs" / "heads" / "main").unlink(missing_ok=True)
+    (repo / ".git" / "refs" / "tags" / "skills-v1.2.3").unlink(missing_ok=True)
+
+    fsck = subprocess.run(
+        ["git", "fsck", "--full"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert fsck.returncode == 0, fsck.stderr
 
     idx_files = sorted(pack_dir.glob("pack-*.idx"))
     assert len(idx_files) == 35
@@ -2235,37 +2388,56 @@ def test_versions_multi_mb_surgical_splice_perf_and_single_key_metadata_guards(
     bench_dir = tmp_path / "multi_mb_versions"
     bench_dir.mkdir()
 
-    # ~2.5 MiB multi-thousand-plugin array manifest + ~2.5 MiB single-key manifest
-    array_doc = {
-        "name": "neatlogs",
-        "description": "Multi-MB marketplace — UTF-8 em-dash parity.",
-        "plugins": [
-            {
-                "name": f"neatlogs-plugin-{idx:05d}",
-                "source": ".",
-                "description": "x" * 170,
-                "version": "1.0.0",
-            }
-            for idx in range(8500)
-        ],
-    }
-    single_doc = {
-        "name": "launch-support",
-        "channel": "stable",
-        "skills_version": "1.0.0",
-        "matrix": [f"entry-{idx:05d}-" + ("y" * 190) for idx in range(10000)],
-    }
+    # Build canonical ~2.5 MiB byte templates once and reuse derived templates instead of
+    # repeatedly re-serializing/parsing multi-MB manifests across sub-assertions!
+    desc_pad = "x" * 170
+    row_pad = "y" * 190
+    plugin_entries = [
+        (
+            '    {\n'
+            f'      "name": "neatlogs-plugin-{idx:05d}",\n'
+            '      "source": ".",\n'
+            f'      "description": "{desc_pad}",\n'
+            '      "version": "1.0.0"\n'
+            '    }'
+        )
+        for idx in range(8500)
+    ]
+    mp_initial = (
+        '{\n'
+        '  "name": "neatlogs",\n'
+        '  "description": "Multi-MB marketplace — UTF-8 em-dash parity.",\n'
+        '  "plugins": [\n'
+        + ",\n".join(plugin_entries)
+        + "\n  ]\n}\n"
+    ).encode("utf-8")
 
-    mp_path = bench_dir / "marketplace.json"
-    sm_path = bench_dir / "support.json"
-    mp_initial = (json.dumps(array_doc, indent=2, ensure_ascii=False) + "\n").encode(
-        "utf-8"
+    mp_256_initial = (
+        '{\n'
+        '  "name": "neatlogs",\n'
+        '  "description": "256-slot surgical splice ceiling manifest — em-dash.",\n'
+        '  "plugins": [\n'
+        + ",\n".join(plugin_entries[:256])
+        + "\n  ]\n}\n"
+    ).encode("utf-8")
+
+    matrix_entries = ",\n".join(
+        f'    "entry-{idx:05d}-{row_pad}"' for idx in range(10000)
     )
-    sm_initial = (json.dumps(single_doc, indent=2, ensure_ascii=False) + "\n").encode(
-        "utf-8"
-    )
+    sm_initial = (
+        '{\n'
+        '  "name": "launch-support",\n'
+        '  "channel": "stable",\n'
+        '  "skills_version": "1.0.0",\n'
+        '  "matrix": [\n'
+        + matrix_entries
+        + "\n  ]\n}\n"
+    ).encode("utf-8")
+
     assert len(mp_initial) > 2_000_000
     assert len(sm_initial) > 2_000_000
+    mp_path = bench_dir / "marketplace.json"
+    sm_path = bench_dir / "support.json"
     mp_path.write_bytes(mp_initial)
     sm_path.write_bytes(sm_initial)
 
@@ -2278,15 +2450,22 @@ def test_versions_multi_mb_surgical_splice_perf_and_single_key_metadata_guards(
         },
     )
 
-    # 1. Measure _try_surgical_splice directly on both >2 MiB manifests (< 2000.0 ms).
-    for item in array_doc["plugins"]:
+    # 1. Verify slot_count <= 256 surgical splice gate:
+    # - 8,500-slot array (> 256) returns None immediately so set_group_version uses C json.dumps!
+    # - 256-slot array (<= 256) and >2 MiB single-key manifest splice directly in C bytes!
+    array_doc_8500 = json.loads(mp_initial)
+    for item in array_doc_8500["plugins"]:
         item["version"] = "1.0.1"
+    array_doc_256 = json.loads(mp_256_initial)
+    for item in array_doc_256["plugins"]:
+        item["version"] = "1.0.1"
+    single_doc = json.loads(sm_initial)
     single_doc["skills_version"] = "1.0.1"
 
-    spliced_mp, mp_ms = _best_of_ms(
+    gated_8500, gate_ms = _best_of_ms(
         lambda: versions._try_surgical_splice(
             mp_initial,
-            array_doc,
+            array_doc_8500,
             ("plugins", "*", "version"),
             "1.0.0",
             "1.0.1",
@@ -2295,8 +2474,25 @@ def test_versions_multi_mb_surgical_splice_perf_and_single_key_metadata_guards(
         ),
         repeats=3,
     )
-    assert spliced_mp is not None
-    assert mp_ms < 2000.0
+    assert gated_8500 is None
+    assert gate_ms < 2000.0
+
+    spliced_256, mp256_ms = _best_of_ms(
+        lambda: versions._try_surgical_splice(
+            mp_256_initial,
+            array_doc_256,
+            ("plugins", "*", "version"),
+            "1.0.0",
+            "1.0.1",
+            256,
+            verify_full_loads=True,
+        ),
+        repeats=3,
+    )
+    assert spliced_256 == mp_256_initial.replace(
+        b'"version": "1.0.0"', b'"version": "1.0.1"'
+    )
+    assert mp256_ms < 2000.0
 
     spliced_sm, sm_ms = _best_of_ms(
         lambda: versions._try_surgical_splice(
@@ -2313,28 +2509,34 @@ def test_versions_multi_mb_surgical_splice_perf_and_single_key_metadata_guards(
     assert spliced_sm is not None
     assert sm_ms < 2000.0
 
-    # 2. End-to-end set_group_version (both disk-only and pre-loaded payloads) produces canonical bytes.
+    # 2. End-to-end set_group_version produces exact canonical bytes (< 2000.0 ms).
+    expected_mp_101 = mp_initial.replace(
+        b'"version": "1.0.0"', b'"version": "1.0.1"'
+    )
+    expected_sm_101 = sm_initial.replace(
+        b'"skills_version": "1.0.0"', b'"skills_version": "1.0.1"'
+    )
     payloads: dict[str, dict] = {}
-    assert {v for _, v in versions.group_versions(bench_dir, "multi_mb_test", payloads)} == {
-        "1.0.0"
-    }
-    versions.set_group_version(bench_dir, "multi_mb_test", "1.0.1", payloads)
-    assert mp_path.read_bytes() == (
-        json.dumps(array_doc, indent=2, ensure_ascii=False) + "\n"
-    ).encode("utf-8")
-    assert sm_path.read_bytes() == (
-        json.dumps(single_doc, indent=2, ensure_ascii=False) + "\n"
-    ).encode("utf-8")
+    assert {
+        v for _, v in versions.group_versions(bench_dir, "multi_mb_test", payloads)
+    } == {"1.0.0"}
+    _, set_8500_ms = _best_of_ms(
+        lambda: versions.set_group_version(
+            bench_dir, "multi_mb_test", "1.0.1", payloads
+        ),
+        repeats=1,
+    )
+    assert set_8500_ms < 2000.0
+    assert mp_path.read_bytes() == expected_mp_101
+    assert sm_path.read_bytes() == expected_sm_101
 
     # 3. Caller in-memory metadata mutation on >64 KiB single-key AND multi-key manifests
-    # (nested edit inside data[keys[0]], deleted top-level key, and numeric prefix 10 -> 1)
     # ALWAYS falls back to json.dumps cleanly without dropping caller mutations!
-    mp_doc_base = json.loads(mp_path.read_bytes())
-    mp_doc_base["count"] = 10
-    mp_doc_base["obsolete_meta"] = "drop-me"
-    mp_path.write_bytes(
-        (json.dumps(mp_doc_base, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    mp_with_extra = (
+        expected_mp_101[:-2]
+        + b',\n  "count": 10,\n  "obsolete_meta": "drop-me"\n}\n'
     )
+    mp_path.write_bytes(mp_with_extra)
 
     mut_payloads: dict[str, dict] = {}
     versions.group_versions(bench_dir, "multi_mb_test", mut_payloads)
@@ -2355,33 +2557,41 @@ def test_versions_multi_mb_surgical_splice_perf_and_single_key_metadata_guards(
     assert parsed_mp["count"] == 1
 
     # Non-canonical spacing buried past byte 4,096 (>64 KiB) returns None from _try_surgical_splice
-    # and set_group_version(payloads=None) canonicalizes via json.dumps!
-    mp_canonical = mp_path.read_bytes()
-    mid_colon = mp_canonical.find(b'": "', 500_000)
-    assert mid_colon > 4096
+    # (tested on <=256-slot >64 KiB manifest so spacing check itself rejects!) and set_group_version canonicalizes!
+    mp_256_102 = mp_256_initial.replace(
+        b'"version": "1.0.0"', b'"version": "1.0.2"'
+    )
+    assert len(mp_256_102) > 65536
+    mid_colon = mp_256_102.find(b'": "', 20_000)
+    assert mid_colon > 16384
     mp_noncanonical = (
-        mp_canonical[:mid_colon] + b'":  "' + mp_canonical[mid_colon + 4 :]
+        mp_256_102[:mid_colon] + b'":  "' + mp_256_102[mid_colon + 4 :]
     )
     mp_path.write_bytes(mp_noncanonical)
-    expected_103 = json.loads(mp_noncanonical)
-    for item in expected_103["plugins"]:
+    sm_path.write_bytes(
+        expected_sm_101.replace(
+            b'"skills_version": "1.0.1"', b'"skills_version": "1.0.2"'
+        )
+    )
+    expected_256_103_doc = json.loads(mp_noncanonical)
+    for item in expected_256_103_doc["plugins"]:
         item["version"] = "1.0.3"
     assert (
         versions._try_surgical_splice(
             mp_noncanonical,
-            expected_103,
+            expected_256_103_doc,
             ("plugins", "*", "version"),
             "1.0.2",
             "1.0.3",
-            len(expected_103["plugins"]),
+            len(expected_256_103_doc["plugins"]),
             verify_full_loads=True,
         )
         is None
     )
     versions.set_group_version(bench_dir, "multi_mb_test", "1.0.3")
-    assert mp_path.read_bytes() == (
-        json.dumps(expected_103, indent=2, ensure_ascii=False) + "\n"
-    ).encode("utf-8")
+    assert mp_path.read_bytes() == mp_256_initial.replace(
+        b'"version": "1.0.0"', b'"version": "1.0.3"'
+    )
 
     # 4. Malformed JSON syntax in >2 MiB manifest ALWAYS raises JSONDecodeError on group_versions / --check!
     sm_path.write_bytes(sm_path.read_bytes()[:-16] + b"BROKEN_JSON\n}\n")
@@ -2463,6 +2673,7 @@ def test_commit_graph_v1_1500_merge_dag_diverged_stale_paint_clock_skew_and_fall
     subprocess.run(
         ["git", "init", "--quiet", f"--template={empty_tpl}", "-b", "main"],
         cwd=repo,
+        capture_output=True,
         check=True,
         timeout=30,
     )
@@ -2639,6 +2850,7 @@ def test_commit_graph_v1_1500_merge_dag_diverged_stale_paint_clock_skew_and_fall
         ["git", "fast-import", "--quiet", "--date-format=raw"],
         cwd=repo,
         input=b"".join(stream),
+        capture_output=True,
         check=True,
         timeout=30,
     )
@@ -2654,16 +2866,24 @@ def test_commit_graph_v1_1500_merge_dag_diverged_stale_paint_clock_skew_and_fall
 
     # Keep temporary refs during repack + commit-graph write so all branches enter `.pack` & `commit-graph`,
     # then remove helper branch refs.
-    subprocess.run(["git", "pack-refs", "--all"], cwd=repo, check=True, timeout=30)
+    subprocess.run(
+        ["git", "pack-refs", "--all"],
+        cwd=repo,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
     subprocess.run(
         ["git", "repack", "-a", "-d", "-q"],
         cwd=repo,
+        capture_output=True,
         check=True,
         timeout=30,
     )
     subprocess.run(
         ["git", "commit-graph", "write", "--reachable"],
         cwd=repo,
+        capture_output=True,
         check=True,
         timeout=30,
     )
@@ -2836,6 +3056,7 @@ def test_recursive_merkle_path_trie_nested_release_paths_zero_spawn_and_cli_pari
     subprocess.run(
         ["git", "init", "--quiet", f"--template={empty_tpl}", "-b", "main"],
         cwd=repo,
+        capture_output=True,
         check=True,
         timeout=30,
     )
@@ -2953,6 +3174,7 @@ def test_recursive_merkle_path_trie_nested_release_paths_zero_spawn_and_cli_pari
         ["git", "fast-import", "--quiet", "--date-format=raw"],
         cwd=repo,
         input=stream,
+        capture_output=True,
         check=True,
         timeout=30,
     )
@@ -2967,6 +3189,7 @@ def test_recursive_merkle_path_trie_nested_release_paths_zero_spawn_and_cli_pari
     subprocess.run(
         ["git", "repack", "-a", "-d", "-q"],
         cwd=repo,
+        capture_output=True,
         check=True,
         timeout=30,
     )
@@ -3176,22 +3399,27 @@ def test_packed_only_refs_replace_without_loose_dir_falls_back_to_git_cli(
     repo = tmp_path / "packed_replace_repo"
     repo.mkdir()
     _write_version_group_files(repo, version="1.0.0")
-    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], capture_output=True, check=True)
     subprocess.run(
         ["git", "-C", str(repo), "config", "user.email", "test@example.invalid"],
+        capture_output=True,
         check=True,
     )
     subprocess.run(
         ["git", "-C", str(repo), "config", "user.name", "Release Test"],
+        capture_output=True,
         check=True,
     )
-    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], capture_output=True, check=True)
     subprocess.run(
         ["git", "-C", str(repo), "commit", "-q", "-m", "init v1.0.0"],
+        capture_output=True,
         check=True,
     )
     subprocess.run(
-        ["git", "-C", str(repo), "tag", "skills-v1.0.0"], check=True
+        ["git", "-C", str(repo), "tag", "skills-v1.0.0"],
+        capture_output=True,
+        check=True,
     )
     tag_tree = subprocess.check_output(
         ["git", "-C", str(repo), "rev-parse", "skills-v1.0.0^{tree}"],
@@ -3203,9 +3431,10 @@ def test_packed_only_refs_replace_without_loose_dir_falls_back_to_git_cli(
     skill_md = repo / "skills" / "demo" / "SKILL.md"
     skill_md.parent.mkdir(parents=True, exist_ok=True)
     skill_md.write_text("# Demo\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], capture_output=True, check=True)
     subprocess.run(
         ["git", "-C", str(repo), "commit", "-q", "-m", "touch skills"],
+        capture_output=True,
         check=True,
     )
     head_tree = subprocess.check_output(
@@ -3213,10 +3442,12 @@ def test_packed_only_refs_replace_without_loose_dir_falls_back_to_git_cli(
     ).strip()
     subprocess.run(
         ["git", "-C", str(repo), "replace", head_tree, tag_tree],
+        capture_output=True,
         check=True,
     )
     subprocess.run(
         ["git", "-C", str(repo), "pack-refs", "--all", "--prune"],
+        capture_output=True,
         check=True,
     )
     loose_replace_dir = repo / ".git" / "refs" / "replace"
@@ -3238,6 +3469,893 @@ def test_packed_only_refs_replace_without_loose_dir_falls_back_to_git_cli(
     res = weekly.plan(False)
     assert git_calls, "packed refs/replace/ must fall back to git CLI"
     assert res["action"] == "skip"
+
+
+def _build_synthetic_cgph_layer_bytes(
+    layer_idx: int,
+    base_oids_raw: bytes,
+    commits: list[tuple[bytes, bytes, tuple[int, ...], int]],
+) -> tuple[bytes, str]:
+    """Build a valid SHA-1-verified `CGPH` v1 split or monolithic commit-graph layer."""
+    import struct
+
+    counts = [0] * 256
+    oidl = bytearray()
+    cdat = bytearray()
+    edge_words: list[int] = []
+
+    for idx_in_layer, (raw_oid, tree_oid, parents, gen) in enumerate(commits):
+        counts[raw_oid[0]] += 1
+        oidl.extend(raw_oid)
+        if not parents:
+            p1 = 0x70000000
+            p2 = 0x70000000
+        elif len(parents) == 1:
+            p1 = parents[0]
+            p2 = 0x70000000
+        elif len(parents) == 2:
+            p1 = parents[0]
+            p2 = parents[1]
+        else:
+            p1 = parents[0]
+            p2 = 0x80000000 | len(edge_words)
+            for extra_p in parents[1:-1]:
+                edge_words.append(extra_p)
+            edge_words.append(0x80000000 | parents[-1])
+        gen_word = gen << 2
+        cdat.extend(tree_oid)
+        cdat.extend(
+            struct.pack(">4I", p1, p2, gen_word, 1_700_000_000 + idx_in_layer)
+        )
+
+    oidf = bytearray()
+    running = 0
+    for c in counts:
+        running += c
+        oidf.extend(running.to_bytes(4, "big"))
+
+    chunk_items: list[tuple[bytes, bytes]] = []
+    if layer_idx > 0:
+        assert len(base_oids_raw) == layer_idx * 20
+        chunk_items.append((b"BASE", base_oids_raw))
+    chunk_items.append((b"OIDF", bytes(oidf)))
+    chunk_items.append((b"OIDL", bytes(oidl)))
+    chunk_items.append((b"CDAT", bytes(cdat)))
+    if edge_words:
+        chunk_items.append(
+            (b"EDGE", b"".join(w.to_bytes(4, "big") for w in edge_words))
+        )
+
+    num_chunks = len(chunk_items)
+    buf = bytearray(b"CGPH" + bytes([1, 1, num_chunks, layer_idx]))
+    cur_off = 8 + (num_chunks + 1) * 12
+    for cid, payload in chunk_items:
+        buf.extend(cid)
+        buf.extend(struct.pack(">Q", cur_off))
+        cur_off += len(payload)
+    buf.extend(b"\x00\x00\x00\x00")
+    buf.extend(struct.pack(">Q", cur_off))
+    for _cid, payload in chunk_items:
+        buf.extend(payload)
+
+    trailer = hashlib.sha1(buf).digest()
+    buf.extend(trailer)
+    return bytes(buf), trailer.hex()
+
+
+def test_split_commit_graph_chain_66k_edge_octopus_and_corrupt_base_trailer_fallbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Part 1: Genuine Git 3-layer split `commit-graph-chain` (`git commit-graph write --split=no-merge`)
+    # with cross-layer 2-parent & 4-parent EDGE octopus merges + adversarial corruption controls!
+    empty_tpl = tmp_path / "empty_tpl"
+    empty_tpl.mkdir()
+    repo = tmp_path / "split_cg_repo"
+    repo.mkdir()
+    subprocess.run(
+        ["git", "init", "--quiet", f"--template={empty_tpl}", "-b", "main"],
+        cwd=repo,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    _write_version_group_files(repo, version="1.2.3")
+
+    # Layer 0: initial release + tag skills-v1.2.3 + diverged branch + 150 commits
+    l0_parts = [
+        _fi_commit("refs/heads/main", 1, "init 1.2.3", _version_group_payloads("1.2.3")),
+        _fi_tag("skills-v1.2.3", 1, "Skills 1.2.3"),
+        _fi_commit(
+            "refs/heads/_diverged",
+            2,
+            "diverged 2.0.0",
+            _version_group_payloads("2.0.0"),
+            from_mark=1,
+        ),
+    ]
+    prev_m = 1
+    for i in range(3, 153):
+        l0_parts.append(
+            _fi_commit(
+                "refs/heads/main",
+                i,
+                f"l0 commit {i}",
+                {"scripts/tool.py": f"VALUE = {i}\n".encode("ascii")},
+                from_mark=prev_m,
+            )
+        )
+        prev_m = i
+    subprocess.run(
+        ["git", "fast-import", "--quiet", "--date-format=raw"],
+        cwd=repo,
+        input=b"".join(l0_parts),
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    l0_tip = (repo / ".git/refs/heads/main").read_text(encoding="utf-8").strip()
+    div_sha = (repo / ".git/refs/heads/_diverged").read_text(encoding="utf-8").strip()
+    subprocess.run(
+        ["git", "repack", "-a", "-d", "-q"],
+        cwd=repo,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    subprocess.run(
+        ["git", "commit-graph", "write", "--reachable", "--split=no-merge"],
+        cwd=repo,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+
+    # Layer 1: 120 commits building on Layer 0 + side branches for cross-layer octopus merge
+    l1_parts: list[bytes] = []
+    for s_i in range(1, 4):
+        s_msg = f"side {s_i}".encode("ascii")
+        s_pl = f"X = {s_i}\n".encode("ascii")
+        l1_parts.append(
+            f"commit refs/heads/_octo_{s_i}\nmark :{s_i}\nauthor ".encode("ascii")
+            + _FAST_IMPORT_IDENT
+            + b"\ncommitter "
+            + _FAST_IMPORT_IDENT
+            + f"\ndata {len(s_msg)}\n".encode("ascii")
+            + s_msg
+            + f"\nfrom {l0_tip}\n".encode("ascii")
+            + f"M 100644 inline scripts/s_{s_i}.py\ndata {len(s_pl)}\n".encode("ascii")
+            + s_pl
+            + b"\n"
+        )
+    for step in range(10, 130):
+        from_line = (
+            f"from {l0_tip}\n".encode("ascii")
+            if step == 10
+            else f"from :{step - 1}\n".encode("ascii")
+        )
+        m_msg = f"l1 {step}".encode("ascii")
+        pl = f"VALUE = {1000 + step}\n".encode("ascii")
+        l1_parts.append(
+            f"commit refs/heads/main\nmark :{step}\nauthor ".encode("ascii")
+            + _FAST_IMPORT_IDENT
+            + b"\ncommitter "
+            + _FAST_IMPORT_IDENT
+            + f"\ndata {len(m_msg)}\n".encode("ascii")
+            + m_msg
+            + b"\n"
+            + from_line
+            + f"M 100644 inline scripts/tool.py\ndata {len(pl)}\n".encode("ascii")
+            + pl
+            + b"\n"
+        )
+    subprocess.run(
+        ["git", "fast-import", "--quiet", "--date-format=raw"],
+        cwd=repo,
+        input=b"".join(l1_parts),
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    l1_tip = (repo / ".git/refs/heads/main").read_text(encoding="utf-8").strip()
+    octo_shas = [
+        (repo / f".git/refs/heads/_octo_{s_i}").read_text(encoding="utf-8").strip()
+        for s_i in range(1, 4)
+    ]
+    subprocess.run(
+        ["git", "repack", "-a", "-d", "-q"],
+        cwd=repo,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    subprocess.run(
+        ["git", "commit-graph", "write", "--reachable", "--split=no-merge"],
+        cwd=repo,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+
+    # Layer 2: 4-parent cross-layer EDGE octopus merge + 100 linear commits (non-release tip + release tip)
+    merges_b = b"".join(f"merge {s}\n".encode("ascii") for s in octo_shas)
+    l2_parts: list[bytes] = [
+        b"commit refs/heads/main\nmark :1\nauthor "
+        + _FAST_IMPORT_IDENT
+        + b"\ncommitter "
+        + _FAST_IMPORT_IDENT
+        + b"\ndata 11\ncross-octo!\n"
+        + f"from {l1_tip}\n".encode("ascii")
+        + merges_b
+        + b"M 100644 inline scripts/octo.py\ndata 6\nO = 1\n\n"
+    ]
+    for step in range(2, 102):
+        m2_msg = f"l2 {step}".encode("ascii")
+        pl = f"VALUE = {2000 + step}\n".encode("ascii")
+        l2_parts.append(
+            f"commit refs/heads/main\nmark :{step}\nauthor ".encode("ascii")
+            + _FAST_IMPORT_IDENT
+            + b"\ncommitter "
+            + _FAST_IMPORT_IDENT
+            + f"\ndata {len(m2_msg)}\n".encode("ascii")
+            + m2_msg
+            + f"\nfrom :{step - 1}\n".encode("ascii")
+            + f"M 100644 inline scripts/tool.py\ndata {len(pl)}\n".encode("ascii")
+            + pl
+            + b"\n"
+        )
+    upd_md = b"---\nname: neatlogs-example\ndescription: Split CG.\n---\n# Split\n"
+    l2_parts.append(
+        b"commit refs/heads/_rel_tip\nmark :200\nauthor "
+        + _FAST_IMPORT_IDENT
+        + b"\ncommitter "
+        + _FAST_IMPORT_IDENT
+        + b"\ndata 8\nrel bump\nfrom :101\n"
+        + f"M 100644 inline skills/neatlogs-example/SKILL.md\ndata {len(upd_md)}\n".encode(
+            "ascii"
+        )
+        + upd_md
+        + b"\n"
+    )
+    subprocess.run(
+        ["git", "fast-import", "--quiet", "--date-format=raw"],
+        cwd=repo,
+        input=b"".join(l2_parts),
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    non_rel_tip = (repo / ".git/refs/heads/main").read_text(encoding="utf-8").strip()
+    rel_tip = (repo / ".git/refs/heads/_rel_tip").read_text(encoding="utf-8").strip()
+    subprocess.run(
+        ["git", "repack", "-a", "-d", "-q"],
+        cwd=repo,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    subprocess.run(
+        ["git", "commit-graph", "write", "--reachable", "--split=no-merge"],
+        cwd=repo,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    subprocess.run(
+        ["git", "pack-refs", "--all"],
+        cwd=repo,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+
+    chains_dir = repo / ".git/objects/info/commit-graphs"
+    chain_file = chains_dir / "commit-graph-chain"
+    assert not (repo / ".git/objects/info/commit-graph").exists()
+    chain_lines = chain_file.read_text(encoding="ascii").strip().splitlines()
+    assert len(chain_lines) == 3
+
+    cg = weekly._load_commit_graph_v1(os.fspath(repo / ".git"))
+    assert cg is not None and len(cg._layers) == 3 and cg.total >= 370
+    assert cg.edge_end > cg.edge_start
+
+    monkeypatch.setattr(weekly, "ROOT", repo)
+    monkeypatch.setattr(weekly, "PLUGIN", repo / ".claude-plugin/plugin.json")
+    git_calls: list[tuple[str, ...]] = []
+    real_git = weekly.git
+    monkeypatch.setattr(
+        weekly,
+        "git",
+        lambda *a, **kw: (git_calls.append(a), real_git(*a, **kw))[1],
+    )
+
+    res_skip, skip_ms = _best_of_ms(lambda: weekly.plan(False), repeats=3)
+    assert res_skip == {
+        "action": "skip",
+        "version": "1.2.3",
+        "baseline": "skills-v1.2.3",
+    }
+    assert git_calls == []
+    assert skip_ms < 2000.0
+
+    (repo / ".git/refs/heads/main").write_text(f"{rel_tip}\n", encoding="utf-8")
+    res_pub, pub_ms = _best_of_ms(lambda: weekly.plan(False), repeats=3)
+    assert res_pub == {
+        "action": "publish",
+        "version": "1.2.4",
+        "bump": True,
+        "commit": True,
+        "baseline": "skills-v1.2.3",
+    }
+    assert git_calls == []
+    assert pub_ms < 2000.0
+
+    (repo / ".git/refs/tags/skills-v2.0.0").write_text(f"{div_sha}\n", encoding="utf-8")
+    with pytest.raises(
+        ValueError,
+        match=r"latest release tag skills-v2\.0\.0 is not an ancestor of HEAD",
+    ):
+        weekly.plan(False)
+    assert git_calls == []
+    (repo / ".git/refs/tags/skills-v2.0.0").unlink()
+    (repo / ".git/refs/heads/main").write_text(f"{non_rel_tip}\n", encoding="utf-8")
+
+    # Adversarial negative controls on split commit-graph-chain (Git writes 0o444 on chain files):
+    os.chmod(chain_file, 0o644)
+    orig_chain_bytes = chain_file.read_bytes()
+    tip_hash = chain_lines[2]
+    tip_graph_path = chains_dir / f"graph-{tip_hash}.graph"
+    orig_tip_bytes = tip_graph_path.read_bytes()
+
+    # Negative Control A: Corrupt `BASE` chunk OID in layer 2 (even with recomputed valid SHA-1 trailer!)
+    base_idx = orig_tip_bytes.index(bytes.fromhex(chain_lines[0]))
+    mut_base = bytearray(orig_tip_bytes[:-20])
+    mut_base[base_idx] ^= 0xFF
+    new_base_sha = hashlib.sha1(mut_base).digest()
+    forged_graph = chains_dir / f"graph-{new_base_sha.hex()}.graph"
+    forged_graph.write_bytes(bytes(mut_base) + new_base_sha)
+    chain_file.write_text(
+        f"{chain_lines[0]}\n{chain_lines[1]}\n{new_base_sha.hex()}\n",
+        encoding="ascii",
+    )
+    assert weekly._load_commit_graph_v1(os.fspath(repo / ".git")) is None
+    assert weekly.plan(False) == res_skip
+    assert git_calls == []
+    forged_graph.unlink()
+
+    # Negative Control B: Valid internal SHA-1 trailer that mismatches `<sha1>` filename!
+    wrong_name_hash = ("0" if tip_hash[0] != "0" else "1") + tip_hash[1:]
+    wrong_graph = chains_dir / f"graph-{wrong_name_hash}.graph"
+    wrong_graph.write_bytes(orig_tip_bytes)
+    chain_file.write_text(
+        f"{chain_lines[0]}\n{chain_lines[1]}\n{wrong_name_hash}\n",
+        encoding="ascii",
+    )
+    assert weekly._load_commit_graph_v1(os.fspath(repo / ".git")) is None
+    wrong_graph.unlink()
+
+    # Negative Control C: SHA-256 hash_version == 2 rejected fail-closed!
+    mut_sha256 = bytearray(orig_tip_bytes[:-20])
+    mut_sha256[5] = 2
+    sha256_trl = hashlib.sha1(mut_sha256).digest()
+    sha256_graph = chains_dir / f"graph-{sha256_trl.hex()}.graph"
+    sha256_graph.write_bytes(bytes(mut_sha256) + sha256_trl)
+    chain_file.write_text(
+        f"{chain_lines[0]}\n{chain_lines[1]}\n{sha256_trl.hex()}\n",
+        encoding="ascii",
+    )
+    assert weekly._load_commit_graph_v1(os.fspath(repo / ".git")) is None
+    sha256_graph.unlink()
+
+    # Negative Control D: Missing intermediate layer file fails closed!
+    mid_graph = chains_dir / f"graph-{chain_lines[1]}.graph"
+    mid_bytes = mid_graph.read_bytes()
+    chain_file.write_bytes(orig_chain_bytes)
+    mid_graph.unlink()
+    assert weekly._load_commit_graph_v1(os.fspath(repo / ".git")) is None
+    assert weekly.plan(False) == res_skip
+    mid_graph.write_bytes(mid_bytes)
+    assert weekly._load_commit_graph_v1(os.fspath(repo / ".git")) is not None
+
+    # Part 2: Synthetic 66,000-commit (>65,535!) 3-layer split `commit-graph-chain` with
+    # cross-layer >65k `EDGE` 5-parent octopus merge and zero-allocation bytearray walk!
+    syn_git = tmp_path / "syn_66k_git"
+    syn_chains = syn_git / "objects" / "info" / "commit-graphs"
+    syn_chains.mkdir(parents=True)
+    dummy_tree = b"\xaa" * 20
+
+    def _oid_for(layer_no: int, local_no: int, layer_len: int) -> bytes:
+        bucket = layer_no * 64 + (local_no * 64 // layer_len) + 1
+        return (bucket << 152 | (local_no + 1)).to_bytes(20, "big")
+
+    # Layer 0: 25,000 commits (0 .. 24,999); commit 5 is baseline tag, commit 6 is diverged side tip!
+    l0_commits: list[tuple[bytes, bytes, tuple[int, ...], int]] = []
+    for k in range(25_000):
+        oid_b = _oid_for(0, k, 25_000)
+        if k == 0:
+            parents, gen = (), 1
+        elif k == 6:
+            parents, gen = (4,), 6  # diverged off commit 4 (before tag at commit 5!)
+        elif k == 7:
+            parents, gen = (5,), 7  # main spine continues from tag commit 5!
+        else:
+            parents, gen = (k - 1,), k + 1
+        l0_commits.append((oid_b, dummy_tree, parents, gen))
+
+    # Layer 1: 25,000 commits (25,000 .. 49,999) chaining from commit 24,999
+    l1_commits: list[tuple[bytes, bytes, tuple[int, ...], int]] = []
+    for k in range(25_000):
+        g_idx = 25_000 + k
+        oid_b = _oid_for(1, k, 25_000)
+        l1_commits.append((oid_b, dummy_tree, (g_idx - 1,), g_idx + 1))
+
+    # Layer 2: 16,000 commits (50,000 .. 65,999), where commit 65,999 is a 5-parent EDGE octopus merge
+    # referencing >65k parent indices (65,998, 65,800, 65,600) AND cross-layer parents (40,000, 5)!
+    l2_commits: list[tuple[bytes, bytes, tuple[int, ...], int]] = []
+    for k in range(16_000):
+        g_idx = 50_000 + k
+        oid_b = _oid_for(2, k, 16_000)
+        if g_idx == 65_999:
+            parents = (65_998, 65_800, 65_600, 40_000, 12)
+        else:
+            parents = (g_idx - 1,)
+        l2_commits.append((oid_b, dummy_tree, parents, g_idx + 1))
+
+    b0, h0 = _build_synthetic_cgph_layer_bytes(0, b"", l0_commits)
+    b1, h1 = _build_synthetic_cgph_layer_bytes(1, bytes.fromhex(h0), l1_commits)
+    b2, h2 = _build_synthetic_cgph_layer_bytes(
+        2, bytes.fromhex(h0) + bytes.fromhex(h1), l2_commits
+    )
+    (syn_chains / f"graph-{h0}.graph").write_bytes(b0)
+    (syn_chains / f"graph-{h1}.graph").write_bytes(b1)
+    (syn_chains / f"graph-{h2}.graph").write_bytes(b2)
+    (syn_chains / "commit-graph-chain").write_text(
+        f"{h0}\n{h1}\n{h2}\n", encoding="ascii"
+    )
+
+    cg66k = weekly._load_commit_graph_v1(os.fspath(syn_git))
+    assert cg66k is not None
+    assert cg66k.total == 66_000
+    assert cg66k.parent_indices(65_999) == (65_998, 65_800, 65_600, 40_000, 12)
+
+    tag_hex = l0_commits[5][0].hex()
+    div_hex = l0_commits[6][0].hex()
+    tip_hex = l2_commits[-1][0].hex()
+    meta_tip = cg66k.commit_meta_by_oid(tip_hex)
+    assert meta_tip is not None and len(meta_tip[1]) == 5
+
+    is_anc, anc_66k_ms = _best_of_ms(
+        lambda: cg66k.is_ancestor(tag_hex, tip_hex), repeats=3
+    )
+    assert is_anc is True
+    assert anc_66k_ms < 2000.0
+    assert cg66k.is_ancestor(div_hex, tip_hex) is False
+
+
+def test_50_deep_ofs_delta_2gen_pack_cache_rotation_and_verify_hop_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _varint(n: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            if n:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                return bytes(out)
+
+    def _full_replace_delta(base_b: bytes, target_b: bytes) -> bytes:
+        p = 0
+        lim = min(len(base_b), len(target_b), 65535)
+        while p < lim and base_b[p] == target_b[p]:
+            p += 1
+        out = bytearray(_varint(len(base_b)) + _varint(len(target_b)))
+        if p >= 8:
+            cmd = 0x80
+            args = bytearray()
+            if p & 0xFF:
+                cmd |= 0x10
+                args.append(p & 0xFF)
+            if (p >> 8) & 0xFF:
+                cmd |= 0x20
+                args.append((p >> 8) & 0xFF)
+            out.append(cmd)
+            out.extend(args)
+        else:
+            p = 0
+        rem = target_b[p:]
+        pos = 0
+        while pos < len(rem):
+            chunk = rem[pos : pos + 127]
+            out.append(len(chunk))
+            out.extend(chunk)
+            pos += len(chunk)
+        return bytes(out)
+
+    empty_tpl = tmp_path / "empty_tpl"
+    empty_tpl.mkdir()
+    repo = tmp_path / "deep_delta_repo"
+    repo.mkdir()
+    subprocess.run(
+        ["git", "init", "--quiet", f"--template={empty_tpl}", "-b", "main"],
+        cwd=repo,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    _write_version_group_files(repo, version="1.2.3")
+
+    upd_md = b"---\nname: neatlogs-example\ndescription: 52-deep delta.\n---\n# Delta\n"
+    fi_seed = b"".join(
+        [
+            _fi_commit("refs/heads/_t_base", 1, "base", _version_group_payloads("1.2.3")),
+            _fi_commit(
+                "refs/heads/_t_rel",
+                2,
+                "rel",
+                {
+                    **_version_group_payloads("1.2.3"),
+                    "skills/neatlogs-example/SKILL.md": upd_md,
+                },
+                from_mark=1,
+            ),
+        ]
+    )
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "fastimport.unpackLimit=1000",
+            "fast-import",
+            "--quiet",
+            "--date-format=raw",
+        ],
+        cwd=repo,
+        input=fi_seed,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    c_base_seed = (repo / ".git/refs/heads/_t_base").read_text(encoding="utf-8").strip()
+    c_rel_seed = (repo / ".git/refs/heads/_t_rel").read_text(encoding="utf-8").strip()
+    base_tree_oid = weekly._read_loose_commit_meta(
+        os.fspath(repo / ".git"), c_base_seed
+    )[0]
+    rel_tree_oid = weekly._read_loose_commit_meta(
+        os.fspath(repo / ".git"), c_rel_seed
+    )[0]
+    (repo / ".git/refs/heads/_t_base").unlink()
+    (repo / ".git/refs/heads/_t_rel").unlink()
+    shutil.rmtree(repo / ".git/logs", ignore_errors=True)
+
+    objects_root = repo / ".git/objects"
+    type_map = {b"commit": 1, b"tree": 2, b"blob": 3, b"tag": 4}
+    base_entries: list[tuple[bytes, int, bytes]] = []
+    for bucket in sorted(objects_root.iterdir()):
+        if len(bucket.name) == 2 and bucket.is_dir():
+            for obj_f in sorted(bucket.iterdir()):
+                oid_hex = bucket.name + obj_f.name
+                if oid_hex in (c_base_seed, c_rel_seed):
+                    continue
+                full = zlib.decompress(obj_f.read_bytes())
+                nul = full.index(b"\x00")
+                t_name = full[: full.index(b" ", 0, nul)]
+                base_entries.append(
+                    (bytes.fromhex(oid_hex), type_map[t_name], full[nul + 1 :])
+                )
+            shutil.rmtree(bucket)
+
+    pack_buf = bytearray(b"PACK\x00\x00\x00\x02")
+    idx_records: list[tuple[bytes, int, int]] = []
+
+    def _add_raw_entry(raw_oid: bytes, obj_type: int, payload: bytes) -> int:
+        off = len(pack_buf)
+        eb = _encode_pack_entry_header(obj_type, len(payload)) + zlib.compress(payload)
+        pack_buf.extend(eb)
+        idx_records.append((raw_oid, zlib.crc32(eb) & 0xFFFFFFFF, off))
+        return off
+
+    def _add_ofs_delta_entry(
+        raw_oid: bytes, base_off: int, delta_payload: bytes
+    ) -> int:
+        off = len(pack_buf)
+        eb = (
+            _encode_pack_entry_header(6, len(delta_payload))
+            + _encode_ofs_delta_distance(off - base_off)
+            + zlib.compress(delta_payload)
+        )
+        pack_buf.extend(eb)
+        idx_records.append((raw_oid, zlib.crc32(eb) & 0xFFFFFFFF, off))
+        return off
+
+    pack_buf.extend(b"\x00\x00\x00\x00")
+    for r_oid, t_int, body_b in base_entries:
+        _add_raw_entry(r_oid, t_int, body_b)
+
+    pad_notes = b"Shared release verification notes.\n" * 40
+    commit_shas: list[str] = []
+    prev_body = b""
+    prev_off = -1
+    for depth_i in range(53):
+        t_oid = rel_tree_oid if depth_i == 52 else base_tree_oid
+        parent_line = (
+            b""
+            if depth_i == 0
+            else f"parent {commit_shas[-1]}\n".encode("ascii")
+        )
+        c_body = (
+            f"tree {t_oid}\n".encode("ascii")
+            + parent_line
+            + b"author "
+            + _FAST_IMPORT_IDENT
+            + b"\ncommitter "
+            + _FAST_IMPORT_IDENT
+            + f"\n\ncommit step {depth_i:03d}\n".encode("ascii")
+            + pad_notes
+        )
+        full_hdr = f"commit {len(c_body)}\x00".encode("ascii") + c_body
+        c_raw = hashlib.sha1(full_hdr).digest()
+        commit_shas.append(c_raw.hex())
+        if depth_i == 0:
+            prev_off = _add_raw_entry(c_raw, 1, c_body)
+        else:
+            d_bytes = _full_replace_delta(prev_body, c_body)
+            prev_off = _add_ofs_delta_entry(c_raw, prev_off, d_bytes)
+        prev_body = c_body
+
+    blob_prev = b"Blob base content line.\n" * 20
+    blob_hdr0 = f"blob {len(blob_prev)}\x00".encode("ascii") + blob_prev
+    blob_off = _add_raw_entry(hashlib.sha1(blob_hdr0).digest(), 3, blob_prev)
+    last_blob_hex = ""
+    for b_i in range(1, 53):
+        b_cur = blob_prev + f"extra {b_i}\n".encode("ascii")
+        b_raw = hashlib.sha1(f"blob {len(b_cur)}\x00".encode("ascii") + b_cur).digest()
+        last_blob_hex = b_raw.hex()
+        blob_off = _add_ofs_delta_entry(
+            b_raw, blob_off, _full_replace_delta(blob_prev, b_cur)
+        )
+        blob_prev = b_cur
+
+    extra_blob_oids: list[bytes] = []
+    for e_i in range(280):
+        eb_body = f"cache-gen-blob-{e_i:04d}\n".encode("ascii") * 32
+        eb_raw = hashlib.sha1(
+            f"blob {len(eb_body)}\x00".encode("ascii") + eb_body
+        ).digest()
+        extra_blob_oids.append(eb_raw)
+        _add_raw_entry(eb_raw, 3, eb_body)
+
+    pack_buf[8:12] = len(idx_records).to_bytes(4, "big")
+    pack_sha1 = hashlib.sha1(pack_buf).digest()
+    pack_buf.extend(pack_sha1)
+
+    idx_records.sort(key=lambda r: r[0])
+    counts = [0] * 256
+    for r_oid, _, _ in idx_records:
+        counts[r_oid[0]] += 1
+    running = 0
+    idx_buf = bytearray(b"\xfftOc\x00\x00\x00\x02")
+    for c in counts:
+        running += c
+        idx_buf.extend(running.to_bytes(4, "big"))
+    for r_oid, _, _ in idx_records:
+        idx_buf.extend(r_oid)
+    for _, crc, _ in idx_records:
+        idx_buf.extend(crc.to_bytes(4, "big"))
+    for _, _, off in idx_records:
+        idx_buf.extend(off.to_bytes(4, "big"))
+    idx_buf.extend(pack_sha1)
+    idx_buf.extend(hashlib.sha1(idx_buf).digest())
+
+    pack_dir = repo / ".git/objects/pack"
+    pack_dir.mkdir(parents=True, exist_ok=True)
+    (pack_dir / f"pack-{pack_sha1.hex()}.pack").write_bytes(bytes(pack_buf))
+    (pack_dir / f"pack-{pack_sha1.hex()}.idx").write_bytes(bytes(idx_buf))
+
+    (repo / ".git/refs/heads/main").write_text(f"{commit_shas[-1]}\n", encoding="utf-8")
+    (repo / ".git/refs/tags/skills-v1.2.3").write_text(
+        f"{commit_shas[0]}\n", encoding="utf-8"
+    )
+    (repo / ".git/refs/tags/_keep_blob_chain").write_text(
+        f"{last_blob_hex}\n", encoding="utf-8"
+    )
+    for e_i, eb_raw in enumerate(extra_blob_oids):
+        (repo / f".git/refs/tags/_keep_eb_{e_i:03d}").write_text(
+            f"{eb_raw.hex()}\n", encoding="utf-8"
+        )
+
+    fsck = subprocess.run(
+        ["git", "fsck", "--full"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert fsck.returncode == 0, fsck.stderr
+
+    idx_cache: list[list[tuple[str, bytes]] | None] = [None]
+    assert (
+        weekly._verify_packed_commit_oid(
+            os.fspath(repo / ".git"),
+            commit_shas[-1],
+            commit_type_guaranteed=False,
+            idx_cache=idx_cache,
+        )
+        is True
+    )
+    assert (
+        weekly._verify_packed_commit_oid(
+            os.fspath(repo / ".git"),
+            last_blob_hex,
+            commit_type_guaranteed=True,
+            idx_cache=idx_cache,
+        )
+        is False
+    )
+
+    with weekly._FastPackStore(os.fspath(repo / ".git")) as store:
+        hot_loc = store._locate_oid(bytes.fromhex(commit_shas[-1]))
+        assert hot_loc[0] and hot_loc[1] >= 0
+        assert store.read_commit_meta(commit_shas[-1]) is not None
+        for eb_raw in extra_blob_oids:
+            ok, sl, off = store._locate_oid(eb_raw)
+            assert ok and sl >= 0
+            assert store._read_entry_at(sl, off) is not None
+            assert len(store._obj_cache) <= weekly._PACK_OBJ_CACHE_GEN_MAX_ENTRIES
+            assert len(store._obj_cache_old) <= weekly._PACK_OBJ_CACHE_GEN_MAX_ENTRIES
+            assert store._obj_cache_bytes <= weekly._PACK_OBJ_CACHE_GEN_MAX_BYTES
+        assert len(store._obj_cache_old) > 0
+
+    monkeypatch.setattr(weekly, "ROOT", repo)
+    monkeypatch.setattr(weekly, "PLUGIN", repo / ".claude-plugin/plugin.json")
+    git_calls: list[tuple[str, ...]] = []
+    real_git = weekly.git
+    monkeypatch.setattr(
+        weekly,
+        "git",
+        lambda *a, **kw: (git_calls.append(a), real_git(*a, **kw))[1],
+    )
+    res, delta_ms = _best_of_ms(lambda: weekly.plan(False), repeats=3)
+    assert git_calls == []
+    assert delta_ms < 2000.0
+    assert res == {
+        "action": "publish",
+        "version": "1.2.4",
+        "bump": True,
+        "commit": True,
+        "baseline": "skills-v1.2.3",
+    }
+
+
+def test_sorted_git_tree_bsearch_base_name_compare_4mb_tree_and_malformed_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert weekly._MAX_PACK_OBJECT_BYTES == 262144
+    assert weekly._MAX_TREE_OBJECT_BYTES == 4_194_304
+
+    tricky_oid_a = b"\x00100644 a\x00" + (b"\x7f" * 10)
+    tricky_oid_b = (b"\x55" * 19) + b"\x00"
+    assert len(tricky_oid_a) == 20 and len(tricky_oid_b) == 20
+
+    entries_dir_skills: list[tuple[bytes, bytes, bytes]] = []
+    for idx in range(9500):
+        oid = tricky_oid_a if (idx & 1) == 0 else tricky_oid_b
+        entries_dir_skills.append(
+            (b"100644", f"pad-entry-{idx:05d}.txt".encode("ascii"), oid)
+        )
+    entries_dir_skills.append((b"100644", b"skills!bang", b"\x10" * 20))
+    for s_i in range(55):
+        entries_dir_skills.append(
+            (b"100644", f"skills-{s_i:03d}".encode("ascii"), b"\x11" * 20)
+        )
+    entries_dir_skills.append((b"40000", b"skills-aaa", b"\x12" * 20))
+    entries_dir_skills.append((b"100644", b"skills.dot", b"\x13" * 20))
+    entries_dir_skills.append((b"40000", b"skills", b"\x22" * 20))
+    entries_dir_skills.append((b"100644", b"skills0", b"\x23" * 20))
+    entries_dir_skills.append((b"100644", b"skills_under", b"\x24" * 20))
+    entries_dir_skills.append((b"100644", b"README.md", b"\x33" * 20))
+    entries_dir_skills.append((b"100755", b"CHANGELOG.md", b"\x44" * 20))
+
+    def _git_tree_sort_key(item: tuple[bytes, bytes, bytes]) -> bytes:
+        return (item[1] + b"/") if item[0] in (b"40000", b"040000") else item[1]
+
+    entries_dir_skills.sort(key=_git_tree_sort_key)
+    tree_body_1 = b"".join(
+        m + b" " + nm + b"\x00" + oid for m, nm, oid in entries_dir_skills
+    )
+    assert len(tree_body_1) > 350_000 > weekly._MAX_PACK_OBJECT_BYTES
+
+    wanted = frozenset(
+        {
+            b"skills",
+            b"skills-aaa",
+            b"skills.dot",
+            b"skills0",
+            b"skills_under",
+            b"README.md",
+            b"CHANGELOG.md",
+            b"nonexistent-entry",
+        }
+    )
+    expected_linear = weekly._parse_tree_body_subset(tree_body_1, wanted)
+    got_bsearch, bsearch_ms = _best_of_ms(
+        lambda: weekly._lookup_tree_body_subset(tree_body_1, wanted),
+        repeats=10,
+    )
+    assert got_bsearch == expected_linear
+    assert got_bsearch[b"skills"] == (b"40000", b"\x22" * 20)
+    assert got_bsearch[b"skills-aaa"] == (b"40000", b"\x12" * 20)
+    assert got_bsearch[b"skills.dot"] == (b"100644", b"\x13" * 20)
+    assert got_bsearch[b"skills0"] == (b"100644", b"\x23" * 20)
+    assert bsearch_ms < 2000.0
+
+    entries_file_skills = [
+        (b"100644", b"skills", b"\x99" * 20) if nm == b"skills" else (m, nm, o)
+        for m, nm, o in entries_dir_skills
+    ]
+    entries_file_skills.sort(key=_git_tree_sort_key)
+    tree_body_file = b"".join(
+        m + b" " + nm + b"\x00" + oid for m, nm, oid in entries_file_skills
+    )
+    assert weekly._lookup_tree_body_subset(
+        tree_body_file, wanted
+    ) == weekly._parse_tree_body_subset(tree_body_file, wanted)
+
+    entries_no_skills = [
+        (m, nm, o) for m, nm, o in entries_dir_skills if nm != b"skills"
+    ]
+    tree_body_absent = b"".join(
+        m + b" " + nm + b"\x00" + oid for m, nm, oid in entries_no_skills
+    )
+    res_absent = weekly._lookup_tree_body_subset(tree_body_absent, wanted)
+    assert res_absent is not None and b"skills" not in res_absent
+    assert res_absent == weekly._parse_tree_body_subset(tree_body_absent, wanted)
+
+    unsorted_entries = list(reversed(entries_dir_skills[:120]))
+    unsorted_body = b"".join(
+        m + b" " + nm + b"\x00" + oid for m, nm, oid in unsorted_entries
+    )
+    assert len(unsorted_body) >= 2048
+    assert weekly._lookup_tree_body_subset(
+        unsorted_body, wanted
+    ) == weekly._parse_tree_body_subset(unsorted_body, wanted)
+
+    fake_git = tmp_path / "big_tree_git"
+    (fake_git / "objects" / "pack").mkdir(parents=True)
+    tree_body_2 = tree_body_1.replace(b"\x22" * 20, b"\x29" * 20)
+    loose_oid_1 = _write_loose_git_object(fake_git, b"tree", tree_body_1)
+
+    t2_hdr = f"tree {len(tree_body_2)}\x00".encode("ascii") + tree_body_2
+    packed_raw_2 = hashlib.sha1(t2_hdr).digest()
+    _write_rfc1950_pack_and_idx_v2(
+        fake_git / "objects" / "pack",
+        "pack-bigtree",
+        [(packed_raw_2, 2, tree_body_2)],
+    )
+    with weekly._FastPackStore(os.fspath(fake_git)) as store:
+        assert (
+            weekly._diff_root_trees(
+                os.fspath(fake_git),
+                store,
+                loose_oid_1,
+                packed_raw_2.hex(),
+                ("skills", "README.md"),
+            )
+            is True
+        )
+        assert (
+            weekly._diff_root_trees(
+                os.fspath(fake_git),
+                store,
+                loose_oid_1,
+                packed_raw_2.hex(),
+                ("README.md", "CHANGELOG.md"),
+            )
+            is False
+        )
+
 
 
 

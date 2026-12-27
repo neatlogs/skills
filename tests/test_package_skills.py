@@ -2013,3 +2013,170 @@ def test_subsecond_back_to_back_warm_crc_skip_and_parallel_large_file_deflate_pa
     assert os.lstat(z1_path).st_mtime_ns <= time.time_ns() + 1_000_000_000
 
 
+def test_two_stage_immutable_ctime_warm_memo_nested_thread_gate_and_zero_splitlines_frontmatter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    PACKAGER._SRC_CRC_MEMO.clear()
+    PACKAGER._ZIP_VERIFIED_MEMO.clear()
+
+    # 1. Nested-thread-storm gate:
+    # - Packaging >= jobs (8 >= 4) large multi-file skills spawns ONLY outer worker threads (0 inner deflate threads)!
+    # - Packaging < jobs (1 < 4) large multi-file hub skill spawns inner `neatlogs-deflate-*` helper threads!
+    large_files = {
+        "references/big-a.md": b"# Big A\n" + (b"Telemetry specification line A.\n" * 9500),
+        "references/big-b.md": b"# Big B\n" + (b"Telemetry specification line B.\n" * 9500),
+    }
+    assert sum(len(v) for v in large_files.values()) > 550_000
+    many_skills = tmp_path / "many_large_skills"
+    for idx in range(8):
+        _write_skill(
+            many_skills,
+            f"large-skill-{idx:02d}",
+            f"Large skill {idx:02d} — UTF-8 frontmatter.",
+            extra_files=large_files,
+        )
+
+    started_thread_names: list[str] = []
+    real_thread_start = threading.Thread.start
+
+    def tracking_thread_start(self_th: threading.Thread) -> None:
+        started_thread_names.append(self_th.name)
+        real_thread_start(self_th)
+
+    monkeypatch.setattr(threading.Thread, "start", tracking_thread_start)
+
+    out_many = tmp_path / "out_many"
+    PACKAGER.package_skills(
+        skills_dir=many_skills,
+        out_dir=out_many,
+        menu_out=out_many / "skill-menu.json",
+        version="1.0.0",
+        jobs=4,
+    )
+    assert [n for n in started_thread_names if n.startswith("neatlogs-deflate-")] == []
+    assert len([n for n in started_thread_names if n.startswith("neatlogs-pkg-")]) == 3
+
+    # Single huge skill with jobs=4 (1 < 4) enables parallel per-skill deflate!
+    started_thread_names.clear()
+    one_sf = tmp_path / "one_skill.txt"
+    one_sf.write_text("large-skill-00\n", encoding="utf-8")
+    out_one = tmp_path / "out_one"
+    PACKAGER.package_skills(
+        skills_dir=many_skills,
+        skills_file=one_sf,
+        out_dir=out_one,
+        jobs=4,
+    )
+    assert len([n for n in started_thread_names if n.startswith("neatlogs-deflate-")]) >= 1
+    assert _sha256(out_one / "large-skill-00.zip") == _sha256(
+        out_many / "large-skill-00.zip"
+    )
+
+    # 2. Two-stage immutable-ctime_ns warm memo (`_SRC_CRC_MEMO` + `_ZIP_VERIFIED_MEMO` + Stage-1 filter):
+    # Wait >= 1.05s once so source files and `.zip` files are >= 1s old with non-zero subsecond ctime_ns.
+    time.sleep(1.05)
+    # Pass 1 populates _SRC_CRC_MEMO and _ZIP_VERIFIED_MEMO.
+    PACKAGER.package_skills(
+        skills_dir=many_skills,
+        out_dir=out_many,
+        menu_out=out_many / "skill-menu.json",
+        version="1.0.0",
+        jobs=4,
+    )
+    assert len(PACKAGER._SRC_CRC_MEMO) >= 16
+    assert len(PACKAGER._ZIP_VERIFIED_MEMO) == 8
+
+    # Pass 2 hits Stage-1 warm filter on main thread: 0 worker threads spawned, 0 file opens on skills/zips!
+    started_thread_names.clear()
+    _, stage1_ms = _best_of_ms(
+        lambda: PACKAGER.package_skills(
+            skills_dir=many_skills,
+            out_dir=out_many,
+            menu_out=out_many / "skill-menu.json",
+            version="1.0.0",
+            jobs=4,
+        ),
+        repeats=3,
+    )
+    assert stage1_ms < 2000.0
+    assert started_thread_names == []
+    assert [p.name for p in out_many.iterdir() if p.name.startswith(".")] == []
+
+    # 3. Adversarial W6-F1 checks against populated _SRC_CRC_MEMO & _ZIP_VERIFIED_MEMO:
+    # 3a. Directory `mv` swap between large-skill-01 and large-skill-02 (SKILL.md inodes swap -> c_crc mismatch!)
+    d01 = many_skills / "large-skill-01"
+    d02 = many_skills / "large-skill-02"
+    swap_d = tmp_path / "swap_dir"
+    os.rename(d01, swap_d)
+    os.rename(d02, d01)
+    os.rename(swap_d, d02)
+    PACKAGER.package_skills(
+        skills_dir=many_skills,
+        out_dir=out_many,
+        menu_out=out_many / "skill-menu.json",
+        version="1.0.0",
+        jobs=4,
+    )
+    with zipfile.ZipFile(out_many / "large-skill-01.zip") as zf1:
+        assert b"Large skill 02" in zf1.read("large-skill-01/SKILL.md")
+    with zipfile.ZipFile(out_many / "large-skill-02.zip") as zf2:
+        assert b"Large skill 01" in zf2.read("large-skill-02/SKILL.md")
+
+    # 3b. Same-size edit + backdated utime advances st_ctime_ns -> misses _SRC_CRC_MEMO -> rebuilds!
+    ref03 = many_skills / "large-skill-03" / "references" / "big-a.md"
+    orig_ref03 = ref03.read_bytes()
+    edited_ref03 = b"# BIG X\n" + orig_ref03[8:]
+    assert len(edited_ref03) == len(orig_ref03)
+    old_ns = time.time_ns() - 20_000_000_000 + 123_456
+    ref03.write_bytes(edited_ref03)
+    os.utime(ref03, ns=(old_ns, old_ns))
+    PACKAGER.package_skills(skills_dir=many_skills, out_dir=out_many, jobs=4)
+    with zipfile.ZipFile(out_many / "large-skill-03.zip") as zf3:
+        assert zf3.read("large-skill-03/references/big-a.md") == edited_ref03
+
+    # 3c. 1-byte `.zip` bit-flip + backdated utime advances `.zip` st_ctime_ns -> misses _ZIP_VERIFIED_MEMO -> repairs!
+    z04 = out_many / "large-skill-04.zip"
+    good_z04 = _sha256(z04)
+    flipped = bytearray(z04.read_bytes())
+    flipped[len(flipped) // 2] ^= 0xA5
+    z04.write_bytes(bytes(flipped))
+    os.utime(z04, ns=(old_ns, old_ns))
+    PACKAGER.package_skills(skills_dir=many_skills, out_dir=out_many, jobs=4)
+    assert _sha256(z04) == good_z04
+    assert [p.name for p in out_many.iterdir() if p.name.startswith(".")] == []
+
+    # 3d. Changing SOURCE_DATE_EPOCH invalidates (dos_date, dos_time) in _ZIP_VERIFIED_MEMO and updates archive!
+    z00_before = _sha256(out_many / "large-skill-00.zip")
+    with pytest.MonkeyPatch.context() as mp_sde:
+        mp_sde.setenv("SOURCE_DATE_EPOCH", "1710000000")
+        PACKAGER.package_skills(
+            skills_dir=many_skills,
+            skills_file=one_sf,
+            out_dir=out_many,
+            jobs=2,
+        )
+    assert _sha256(out_many / "large-skill-00.zip") != z00_before
+
+    # 4. Zero-splitlines() extract_skill_description parity (LF, CRLF, CR-only, huge body, invalid trailing UTF-8):
+    huge_md = (
+        b"---\r\nname: s\r\ndescription: 'Fast ''frontmatter'' scan'\r\n---\r\n"
+        + (b"# Heading\nMarkdown prose line.\n" * 3000)
+    )
+    got_desc, desc_ms = _best_of_ms(
+        lambda: PACKAGER.extract_skill_description(huge_md, "s"), repeats=10
+    )
+    assert got_desc == "Fast 'frontmatter' scan"
+    assert desc_ms < 2000.0
+    assert (
+        PACKAGER.extract_skill_description(
+            b"---\rname: s\rdescription: Classic CR\r---\r# Body\r", "s"
+        )
+        == "Classic CR"
+    )
+    with pytest.raises(PACKAGER.PackagingError, match="invalid UTF-8"):
+        PACKAGER.extract_skill_description(huge_md + b"\xff\xfe", "s")
+
+
+

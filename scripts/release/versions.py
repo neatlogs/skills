@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 _O_BINARY = getattr(os, "O_BINARY", 0)
 _SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 _TMP_SEQ = itertools.count(1)
+_MAX_SURGICAL_SPLICE_SLOTS = 256
 
 VERSION_GROUPS: dict[str, dict[str, tuple[str, ...]]] = {
     "skills": {
@@ -434,6 +435,7 @@ def _try_surgical_splice(
     """Splice canonical 2-space UTF-8 JSON in C `bytes`; return `None` to fall back to `json.dumps`."""
     if (
         slot_count < 1
+        or slot_count > _MAX_SURGICAL_SPLICE_SLOTS
         or type(data) is not dict
         or not _is_plain_json_str(old_ver)
         or not _is_plain_json_str(new_ver)

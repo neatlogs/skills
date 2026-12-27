@@ -12,10 +12,12 @@ Usage:
 
 from __future__ import annotations
 
+import _thread
 import errno
 import os
 import stat
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,7 +40,12 @@ MAX_SHARED_BYTES = 4500
 _O_BINARY = getattr(os, "O_BINARY", 0)
 _ORIG_OS_WRITE = os.write
 _ORIG_OS_OPEN = os.open
+_ORIG_OS_READ = os.read
+_ORIG_OS_REPLACE = os.replace
 CLONE_NOFOLLOW = 0x0001
+_DEST_MEMO_MAX_ENTRIES = 4096
+_DEST_MEMO_LOCK = _thread.allocate_lock()
+_DEST_VERIFIED_MEMO: dict[tuple[int, int, int, int, int, int], bytes] = {}
 _HAS_O_NOFOLLOW = hasattr(os, "O_NOFOLLOW")
 _OPEN_REGULAR_READ_FLAGS = (
     os.O_RDONLY
@@ -65,10 +72,11 @@ _CLONEFILE_DISABLE_ERRNOS = frozenset(
 )
 
 _CTYPES_GET_ERRNO = None
+_NATIVE_DARWIN_CLONEFILE = None
 
 
 def _bind_darwin_clonefile():
-    global _CTYPES_GET_ERRNO
+    global _CTYPES_GET_ERRNO, _NATIVE_DARWIN_CLONEFILE
     if sys.platform != "darwin":
         return None
     import ctypes
@@ -80,6 +88,7 @@ def _bind_darwin_clonefile():
             fn = lib.clonefile
             fn.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32)
             fn.restype = ctypes.c_int
+            _NATIVE_DARWIN_CLONEFILE = fn
             return fn
         except Exception:
             continue
@@ -93,6 +102,23 @@ def _get_darwin_clonefile():
     fn = _bind_darwin_clonefile()
     g["_DARWIN_CLONEFILE"] = fn
     return fn
+
+
+def _can_use_clonefile() -> bool:
+    return (
+        _get_darwin_clonefile() is not None
+        and os.write is _ORIG_OS_WRITE
+        and os.open is _ORIG_OS_OPEN
+    )
+
+
+def _can_use_dir_clonefile() -> bool:
+    if not _can_use_clonefile() or os.replace is not _ORIG_OS_REPLACE:
+        return False
+    clone_fn = _get_darwin_clonefile()
+    return clone_fn is _NATIVE_DARWIN_CLONEFILE or bool(
+        getattr(clone_fn, "_supports_dir_clone", False)
+    )
 
 
 def __getattr__(name: str):
@@ -392,7 +418,12 @@ _SYMLINK_NOFOLLOW_ERRNOS = frozenset(
 )
 
 
-def _classify_dest_file(dest_path: str, src_bytes: bytes) -> int:
+def _classify_dest_file(
+    dest_path: str,
+    src_bytes: bytes,
+    *,
+    now_ns: int = 0,
+) -> int:
     src_len = len(src_bytes)
     try:
         lst = os.lstat(dest_path)
@@ -408,6 +439,59 @@ def _classify_dest_file(dest_path: str, src_bytes: bytes) -> int:
     if lst.st_size != src_len:
         return _STATE_DRIFTED
 
+    can_memo = (
+        now_ns > 0
+        and os.open is _ORIG_OS_OPEN
+        and os.read is _ORIG_OS_READ
+        and src_len <= 65536
+    )
+    l_ctime = lst.st_ctime_ns
+    if (
+        can_memo
+        and lst.st_mtime_ns <= now_ns
+        and (now_ns - l_ctime) >= 1_000_000_000
+        and (l_ctime % 1_000_000_000) != 0
+    ):
+        memo_key = (
+            lst.st_dev,
+            lst.st_ino,
+            lst.st_size,
+            lst.st_mtime_ns,
+            l_ctime,
+            lmode,
+        )
+        cached_bytes = _DEST_VERIFIED_MEMO.get(memo_key)
+        if cached_bytes is not None:
+            return _STATE_MATCH if cached_bytes == src_bytes else _STATE_DRIFTED
+
+    def _record_memo_from_fd(fd_val: int) -> None:
+        if not can_memo:
+            return
+        try:
+            fst = os.fstat(fd_val)
+        except OSError:
+            return
+        f_ctime = fst.st_ctime_ns
+        if (
+            stat.S_ISREG(fst.st_mode)
+            and fst.st_size == src_len
+            and fst.st_mtime_ns <= now_ns
+            and (now_ns - f_ctime) >= 1_000_000_000
+            and (f_ctime % 1_000_000_000) != 0
+        ):
+            fkey = (
+                fst.st_dev,
+                fst.st_ino,
+                fst.st_size,
+                fst.st_mtime_ns,
+                f_ctime,
+                fst.st_mode,
+            )
+            with _DEST_MEMO_LOCK:
+                if len(_DEST_VERIFIED_MEMO) >= _DEST_MEMO_MAX_ENTRIES:
+                    _DEST_VERIFIED_MEMO.clear()
+                _DEST_VERIFIED_MEMO[fkey] = src_bytes
+
     if _HAS_O_NOFOLLOW:
         try:
             fd = os.open(dest_path, _OPEN_REGULAR_READ_FLAGS)
@@ -422,6 +506,7 @@ def _classify_dest_file(dest_path: str, src_bytes: bytes) -> int:
         try:
             buf = os.read(fd, src_len + 1)
             if len(buf) == src_len and buf == src_bytes and not os.read(fd, 1):
+                _record_memo_from_fd(fd)
                 return _STATE_MATCH
             if 0 < len(buf) < src_len and src_bytes.startswith(buf):
                 chunks = [buf]
@@ -433,6 +518,7 @@ def _classify_dest_file(dest_path: str, src_bytes: bytes) -> int:
                     chunks.append(chunk)
                     total += len(chunk)
                 if total == src_len and b"".join(chunks) == src_bytes:
+                    _record_memo_from_fd(fd)
                     return _STATE_MATCH
             fmode = os.fstat(fd).st_mode
             if not stat.S_ISREG(fmode):
@@ -458,9 +544,12 @@ def _classify_dest_file(dest_path: str, src_bytes: bytes) -> int:
     fd = os.open(dest_path, os.O_RDONLY | _O_BINARY)
     try:
         data = _read_all_fd(fd, src_len)
+        if data == src_bytes:
+            _record_memo_from_fd(fd)
+            return _STATE_MATCH
+        return _STATE_DRIFTED
     finally:
         os.close(fd)
-    return _STATE_MATCH if data == src_bytes else _STATE_DRIFTED
 
 
 def _format_expected_manifest(current_names: list[str]) -> str:
@@ -643,12 +732,109 @@ def sync_shared_references(
     ensured_refs_dirs: set[str] = set()
     imode_cache: list[int | None] = [None]
     clone_disabled: list[bool] = [False]
+    cloned_skills: set[str] = set()
 
+    if not check and canonical_sources and _can_use_dir_clonefile():
+        missing_ref_targets: list[tuple[str, str]] = []
+        for skill, skill_dir_str, refs_dir_str in skill_targets:
+            try:
+                os.lstat(refs_dir_str)
+            except FileNotFoundError:
+                skill_exists = os.path.isdir(skill_dir_str)
+                skill_exists_cache[skill] = skill_exists
+                if skill_exists:
+                    missing_ref_targets.append((skill, refs_dir_str))
+            except OSError:
+                pass
+
+        if len(missing_ref_targets) >= 4:
+            pid = os.getpid()
+            tid = _thread.get_ident()
+            tpl_dir_str = ""
+            attempt = 0
+            try:
+                while True:
+                    tpl_name = (
+                        f".neatlogs-sync-tpl-{pid}-{tid}"
+                        if attempt == 0
+                        else f".neatlogs-sync-tpl-{pid}-{tid}-{attempt}"
+                    )
+                    cand_tpl = os.path.join(shared_dir_str, tpl_name)
+                    try:
+                        os.mkdir(cand_tpl)
+                        tpl_dir_str = cand_tpl
+                        break
+                    except FileExistsError:
+                        attempt += 1
+                    except OSError:
+                        break
+
+                if tpl_dir_str:
+                    target_imode: int | None = None
+                    for src_name, _src_str, src_bytes, _src_imode in canonical_sources:
+                        tpl_file = os.path.join(tpl_dir_str, src_name)
+                        fd = os.open(
+                            tpl_file,
+                            os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY,
+                            0o666,
+                        )
+                        try:
+                            if target_imode is None:
+                                target_imode = stat.S_IMODE(os.fstat(fd).st_mode)
+                                imode_cache[0] = target_imode
+                            os.fchmod(fd, target_imode)
+                            total = len(src_bytes)
+                            if total:
+                                written = os.write(fd, src_bytes)
+                                if written <= 0:
+                                    raise OSError(errno.EIO, "short write")
+                                if written < total:
+                                    mv = memoryview(src_bytes)
+                                    while written < total:
+                                        n_w = os.write(fd, mv[written:])
+                                        if n_w <= 0:
+                                            raise OSError(errno.EIO, "short write")
+                                        written += n_w
+                        finally:
+                            os.close(fd)
+
+                    clone_fn = _get_darwin_clonefile()
+                    if clone_fn is not None:
+                        tpl_b = os.fsencode(tpl_dir_str)
+                        for skill, refs_dir_str in missing_ref_targets:
+                            rc = clone_fn(
+                                tpl_b, os.fsencode(refs_dir_str), CLONE_NOFOLLOW
+                            )
+                            if rc == 0:
+                                cloned_skills.add(skill)
+                                ensured_refs_dirs.add(refs_dir_str)
+                            else:
+                                get_err = _CTYPES_GET_ERRNO
+                                if get_err is None:
+                                    import ctypes
+
+                                    get_err = ctypes.get_errno
+                                err = get_err()
+                                if err != errno.EEXIST:
+                                    _rmtree(refs_dir_str)
+                                if err in _CLONEFILE_DISABLE_ERRNOS:
+                                    clone_disabled[0] = True
+                                    break
+            except OSError:
+                pass
+            finally:
+                if tpl_dir_str:
+                    _rmtree(tpl_dir_str)
+
+    now_ns = time.time_ns()
     count = 0
     for src_name, src_str, src_bytes, src_imode in canonical_sources:
         for skill, skill_dir_str, refs_dir_str in skill_targets:
+            if skill in cloned_skills:
+                count += 1
+                continue
             dest_str = os.path.join(refs_dir_str, src_name)
-            state = _classify_dest_file(dest_str, src_bytes)
+            state = _classify_dest_file(dest_str, src_bytes, now_ns=now_ns)
             if state == _STATE_MISSING:
                 skill_exists = skill_exists_cache.get(skill)
                 if skill_exists is None:
