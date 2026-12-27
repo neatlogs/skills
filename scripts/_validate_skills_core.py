@@ -10,19 +10,24 @@ from __future__ import annotations
 
 import collections
 import functools
-import gc
 import hashlib
 import json
 import math
 import os
 import posixpath
 import re
+import stat
 import sys
 import threading
+import time
 import types
-import weakref
 from collections import OrderedDict
 from pathlib import Path
+
+_ORIG_OS_OPEN = os.open
+_ORIG_OS_READ = os.read
+_ORIG_OS_SCANDIR = os.scandir
+_ORIG_OS_LSTAT = os.lstat
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS_DIR = ROOT / "skills"
@@ -1506,12 +1511,28 @@ def _build_cli_040_indices(
     )
 
 
+def _compile_cli_group_slash_shorthand_re(
+    groups: frozenset[str],
+) -> re.Pattern[str] | None:
+    if not groups:
+        return None
+    alt = "|".join(sorted((re.escape(g) for g in groups), key=len, reverse=True))
+    return re.compile(
+        rf"(?<![a-z])(?:{alt})(?![a-z0-9-]|/[a-z][a-z0-9-])[^a-z`\n]+"
+        rf"(?:[a-z][a-z0-9-]*(?![a-z0-9-]|/[a-z][a-z0-9-])[^a-z`\n]+)?"
+        rf"[a-z][a-z0-9-]*/[a-z][a-z0-9-]+"
+    )
+
+
 (
     SHIPPED_CLI_040_GROUPS,
     SHIPPED_CLI_040_PREFIXES,
     _NON_LEAF_CLI_PREFIXES,
     _MAX_GROUP_DEPTH,
 ) = _build_cli_040_indices(SHIPPED_CLI_040_COMMANDS)
+_CLI_GROUP_SLASH_SHORTHAND_RE = _compile_cli_group_slash_shorthand_re(
+    SHIPPED_CLI_040_GROUPS
+)
 # Exact root global options registered on neatlogs-cli@0.4.0 (cli/src/cli.ts).
 CLI_GLOBAL_VALUE_FLAGS: frozenset[str] = frozenset(
     (
@@ -1589,7 +1610,7 @@ CLI_COMMAND_TOKEN_RE = re.compile(r"[a-z][a-z0-9-]*(?:(?:/|\\?\|)[a-z][a-z0-9-]+
 CLI_TOKEN_ALT_SPLIT_RE = re.compile(r"/|\\?\|")
 SHELL_PROMPT_RE = re.compile(r"^\$[ \t]+")
 SHELL_ENV_PREFIX_RE = re.compile(
-    r"^(?:env[ \t]+(?:-u[ \t]+\S+[ \t]+)*|[A-Z_][A-Z0-9_]*=(?:\"[^\"]*\"|'[^']*'|\S+)[ \t]+)+"
+    r"^(?:env[ \t]+(?:-u[ \t]+\S+[ \t]+)*|[A-Z_][A-Z0-9_]*=(?:\"(?:\\[\s\S]|[^\"\\])*\"|'[^']*'|\S+)[ \t]+)+"
 )
 LINE_CONTINUATION_RE = re.compile(r"\\\r?\n[ \t]*")
 INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
@@ -1770,6 +1791,7 @@ STALE_DOCTOR_PHRASES = (
     "candidate_offset",
 )
 _DEFAULT_STALE_DOCTOR_PHRASES = STALE_DOCTOR_PHRASES
+_STALE_DOCTOR_PHRASES_SYNCED_TUPLE: tuple[str, ...] = STALE_DOCTOR_PHRASES
 INTERNAL_DOCTOR_TERMS = (
     "diagnostic-session",
     "diagnostic-receipt",
@@ -1878,6 +1900,14 @@ def _may_have_internal_doctor_term(lowered: str) -> bool:
     )
 
 
+_STALE_DOCTOR_NEATLOGS_BYTES_RE = re.compile(
+    rb"neatlogs(?:\.doctor/v1|/wizard@latest doctor|\.verification\.marker|-verification:)"
+)
+_STALE_DOCTOR_UNDERSCORE_BYTES_RE = re.compile(
+    rb"_(?:version: 1|sdk_fixture|context|offset)"
+)
+
+
 def _may_have_stale_doctor_phrase_bytes(lowered_bytes: bytes) -> bool:
     if (
         STALE_DOCTOR_PHRASES is not _DEFAULT_STALE_DOCTOR_PHRASES
@@ -1885,25 +1915,9 @@ def _may_have_stale_doctor_phrase_bytes(lowered_bytes: bytes) -> bool:
     ):
         return True
     return (
-        (
-            b"_" in lowered_bytes
-            and (
-                b"trace_context" in lowered_bytes
-                or b"doctor_version: 1" in lowered_bytes
-                or b"wizard_sdk_fixture" in lowered_bytes
-                or b"candidate_offset" in lowered_bytes
-            )
-        )
-        or (
-            b"/" in lowered_bytes
-            and (
-                b"@neatlogs/wizard@latest doctor" in lowered_bytes
-                or b"neatlogs.doctor/v1" in lowered_bytes
-                or b"/api/diagnostics/" in lowered_bytes
-            )
-        )
-        or b"neatlogs.verification.marker" in lowered_bytes
-        or b"neatlogs-verification:" in lowered_bytes
+        b"/api/diagnostics/" in lowered_bytes
+        or _STALE_DOCTOR_NEATLOGS_BYTES_RE.search(lowered_bytes) is not None
+        or _STALE_DOCTOR_UNDERSCORE_BYTES_RE.search(lowered_bytes) is not None
     )
 
 
@@ -3155,20 +3169,16 @@ _CLI_ENV_IDENT_EQ_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _CLI_QUOTED_ENV_BEFORE_RE = re.compile(
     r'(?:^|[\s;|&(`$])[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\[\s\S]|[^"\\])*"|\'[^\']*\')$'
 )
-_SLASH_SPACE_SHORTHAND_RE = re.compile(r" [a-z][a-z0-9-]*/[a-z]")
-_SLASH_ALT_SEP_SHORTHAND_RE = re.compile(r"[\t,;()][a-z][a-z0-9-]*/[a-z]")
+_ASCII_ENV_VAR_CHARS: frozenset[str] = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"
+)
 
 
 def _may_have_slash_shorthand(text: str) -> bool:
     if "/" not in text:
         return False
-    if _SLASH_SPACE_SHORTHAND_RE.search(text) is not None:
-        return True
-    if (
-        "\t" in text or "," in text or ";" in text or "(" in text or ")" in text
-    ) and _SLASH_ALT_SEP_SHORTHAND_RE.search(text) is not None:
-        return True
-    return False
+    rx = _CLI_GROUP_SLASH_SHORTHAND_RE
+    return rx is not None and rx.search(text) is not None
 
 
 def _has_plausible_shell_neatlogs_token(line: str) -> bool:
@@ -3176,6 +3186,8 @@ def _has_plausible_shell_neatlogs_token(line: str) -> bool:
         return True
     n = len(line)
     pos = 0
+    dead_dq_floor = 0
+    dead_sq_floor = 0
     while True:
         idx = line.find("neatlogs", pos)
         if idx == -1:
@@ -3198,13 +3210,54 @@ def _has_plausible_shell_neatlogs_token(line: str) -> bool:
                 if j < 0 or line[j] in _CLI_IMMEDIATE_PRE_NEATLOGS_CHARS:
                     return True
                 end_ch = line[j]
-                if end_ch == '"' or end_ch == "'":
-                    if (
-                        "=" in line[:j]
-                        and _CLI_QUOTED_ENV_BEFORE_RE.search(line, 0, j + 1)
-                        is not None
-                    ):
-                        return True
+                if end_ch == '"':
+                    bs = 0
+                    k_bs = j - 1
+                    while k_bs >= 0 and line[k_bs] == "\\":
+                        bs += 1
+                        k_bs -= 1
+                    if (bs & 1) == 0:
+                        dq_start = dead_dq_floor - 1 if dead_dq_floor > 0 else 0
+                        eq_idx = line.rfind('="', dq_start, j)
+                        if eq_idx >= 1:
+                            v_start = eq_idx
+                            while (
+                                v_start > 0
+                                and line[v_start - 1] in _ASCII_ENV_VAR_CHARS
+                            ):
+                                v_start -= 1
+                            if (
+                                v_start < eq_idx
+                                and _CLI_QUOTED_ENV_BEFORE_RE.search(
+                                    line,
+                                    0 if v_start == 0 else v_start - 1,
+                                    j + 1,
+                                )
+                                is not None
+                            ):
+                                return True
+                        dead_dq_floor = j
+                elif end_ch == "'":
+                    open_q = line.rfind("'", dead_sq_floor, j)
+                    if open_q >= 2 and line[open_q - 1] == "=":
+                        eq_idx = open_q - 1
+                        v_start = eq_idx
+                        while (
+                            v_start > 0
+                            and line[v_start - 1] in _ASCII_ENV_VAR_CHARS
+                        ):
+                            v_start -= 1
+                        if (
+                            v_start < eq_idx
+                            and _CLI_QUOTED_ENV_BEFORE_RE.search(
+                                line,
+                                0 if v_start == 0 else v_start - 1,
+                                j + 1,
+                            )
+                            is not None
+                        ):
+                            return True
+                    dead_sq_floor = j
                 else:
                     tok_start = j
                     while (
@@ -3375,7 +3428,55 @@ def _eval_cli_inline_span(span: str) -> tuple[str, ...]:
     return res
 
 
-_INLINE_NEATLOGS_CODE_RE = re.compile(r"`([^`\n]*neatlogs[^`\n]*)`")
+_BACKTICK_SLASH_SPAN_RE = re.compile(r"`[^`\n/]*+/[^`\n]*+`")
+
+
+def _scan_inline_cli_spans_in_chunk(
+    chunk: str,
+    scan_cli: bool,
+    scan_shorthand: bool,
+    seen_spans: set[str],
+    record_fn,
+) -> None:
+    n_chunk = len(chunk)
+    pos = 0
+    next_nl_hit = -2 if scan_cli else -1
+    sh_re = _CLI_GROUP_SLASH_SHORTHAND_RE if scan_shorthand else None
+    next_sh_pos = -2 if sh_re is not None else -1
+    while pos < n_chunk:
+        if next_nl_hit != -1 and next_nl_hit < pos:
+            next_nl_hit = chunk.find("neatlogs", pos)
+        if next_sh_pos != -1 and next_sh_pos < pos:
+            m_sh = sh_re.search(chunk, pos)  # type: ignore[union-attr]
+            next_sh_pos = m_sh.start() if m_sh is not None else -1
+        if next_nl_hit == -1:
+            cand = next_sh_pos
+        elif next_sh_pos == -1:
+            cand = next_nl_hit
+        else:
+            cand = next_nl_hit if next_nl_hit <= next_sh_pos else next_sh_pos
+        if cand == -1:
+            break
+        nl_b = chunk.rfind("\n", pos, cand)
+        ls = pos if nl_b == -1 else nl_b + 1
+        nl_a = chunk.find("\n", cand)
+        le = n_chunk if nl_a == -1 else nl_a
+        pos = le + 1
+        bt0 = chunk.find("`", ls, le)
+        if bt0 == -1:
+            continue
+        last_bt = chunk.rfind("`", bt0 + 1, le)
+        if last_bt == -1:
+            continue
+        for inline in INLINE_CODE_RE.finditer(chunk, bt0, last_bt + 1):
+            span = inline.group(1)
+            if span not in seen_spans:
+                seen_spans.add(span)
+                if (scan_cli and "neatlogs" in span) or (
+                    scan_shorthand and _may_have_slash_shorthand(span)
+                ):
+                    for item in _eval_cli_inline_span(span):
+                        record_fn(item)
 
 
 def _scan_standalone_cli_lines_in_prose(
@@ -3520,82 +3621,35 @@ def _find_disallowed_cli_040_commands_uncached(text: str) -> tuple[str, ...]:
             _scan_standalone_cli_lines_in_prose(folded_text, _record, fenced_spans)
 
     # 3. Inline backticked invocations and slash-expanded group shorthands.
-    can_have_shorthand = has_backtick and _may_have_slash_shorthand(folded_text)
+    can_have_shorthand = (
+        has_backtick
+        and "/" in folded_text
+        and _BACKTICK_SLASH_SPAN_RE.search(folded_text) is not None
+        and _may_have_slash_shorthand(folded_text)
+    )
     if has_backtick and (has_cli_tok or can_have_shorthand):
+        seen_spans: set[str] = set()
         if fast_fence_parts is not None:
-            seen_spans: set[str] = set()
             for part_chunk in dict.fromkeys(fast_fence_parts):
                 if "`" not in part_chunk:
                     continue
                 if not can_have_shorthand and "neatlogs" not in part_chunk:
                     continue
-                for span in INLINE_CODE_RE.findall(part_chunk):
-                    if span not in seen_spans:
-                        seen_spans.add(span)
-                        if "neatlogs" in span or (
-                            can_have_shorthand and _may_have_slash_shorthand(span)
-                        ):
-                            for item in _eval_cli_inline_span(span):
-                                _record(item)
-        elif not can_have_shorthand:
-            for span in dict.fromkeys(
-                _INLINE_NEATLOGS_CODE_RE.findall(folded_text)
-            ):
-                for item in _eval_cli_inline_span(span):
-                    _record(item)
-        elif not has_cli_tok:
-            shorthand_re = (
-                _SLASH_ALT_SEP_SHORTHAND_RE
-                if _SLASH_SPACE_SHORTHAND_RE.search(folded_text) is None
-                else None
-            )
-            pos_s = 0
-            n_folded = len(folded_text)
-            seen_sh_spans: set[str] = set()
-            while pos_s < n_folded:
-                if shorthand_re is not None:
-                    m_sh = shorthand_re.search(folded_text, pos_s)
-                else:
-                    m_sp = _SLASH_SPACE_SHORTHAND_RE.search(folded_text, pos_s)
-                    m_alt = (
-                        _SLASH_ALT_SEP_SHORTHAND_RE.search(folded_text, pos_s)
-                        if (
-                            "\t" in folded_text
-                            or "," in folded_text
-                            or ";" in folded_text
-                            or "(" in folded_text
-                            or ")" in folded_text
-                        )
-                        else None
-                    )
-                    if m_sp is None:
-                        m_sh = m_alt
-                    elif m_alt is None or m_sp.start() <= m_alt.start():
-                        m_sh = m_sp
-                    else:
-                        m_sh = m_alt
-                if m_sh is None:
-                    break
-                sh_idx = m_sh.start()
-                nl_b = folded_text.rfind("\n", pos_s, sh_idx)
-                ls = pos_s if nl_b == -1 else nl_b + 1
-                nl_a = folded_text.find("\n", m_sh.end())
-                le = n_folded if nl_a == -1 else nl_a
-                pos_s = le + 1
-                bt0 = folded_text.find("`", ls, le)
-                if bt0 == -1 or folded_text.find("`", bt0 + 1, le) == -1:
-                    continue
-                for inline in INLINE_CODE_RE.finditer(folded_text, bt0, le):
-                    span = inline.group(1)
-                    if span not in seen_sh_spans and _may_have_slash_shorthand(span):
-                        seen_sh_spans.add(span)
-                        for item in _eval_cli_inline_span(span):
-                            _record(item)
+                _scan_inline_cli_spans_in_chunk(
+                    part_chunk,
+                    has_cli_tok,
+                    can_have_shorthand,
+                    seen_spans,
+                    _record,
+                )
         else:
-            for span in dict.fromkeys(INLINE_CODE_RE.findall(folded_text)):
-                if "neatlogs" in span or _may_have_slash_shorthand(span):
-                    for item in _eval_cli_inline_span(span):
-                        _record(item)
+            _scan_inline_cli_spans_in_chunk(
+                folded_text,
+                has_cli_tok,
+                can_have_shorthand,
+                seen_spans,
+                _record,
+            )
 
     return tuple(findings)
 
@@ -3606,8 +3660,13 @@ _find_disallowed_cli_040_commands_cached = _DigestLRUCache(
 
 
 def _find_stale_doctor_phrases_uncached(text: str) -> tuple[str, ...]:
+    in_sync = (
+        STALE_DOCTOR_PHRASES is _STALE_DOCTOR_PHRASES_SYNCED_TUPLE
+        or tuple(STALE_DOCTOR_PHRASES) == _STALE_DOCTOR_PHRASES_SYNCED_TUPLE
+    )
     if (
-        len(text) > 4096
+        in_sync
+        and len(text) > 4096
         and "\u212a" not in text
         and "\u0130" not in text
         and len(_STALE_DOCTOR_PHRASES_LOWER_BYTES) == len(STALE_DOCTOR_PHRASES)
@@ -3616,6 +3675,10 @@ def _find_stale_doctor_phrases_uncached(text: str) -> tuple[str, ...]:
             text.encode("utf-8", "surrogatepass"), text
         )
     lowered = text.lower()
+    if not in_sync:
+        return tuple(
+            phrase for phrase in STALE_DOCTOR_PHRASES if phrase.lower() in lowered
+        )
     if not _may_have_stale_doctor_phrase(lowered):
         return ()
     return tuple(
@@ -3773,6 +3836,7 @@ def _lexical_intra_skill_norm(
     clean: str,
     symlink_rel_paths: set[str] | frozenset[str],
     symlink_rel_paths_cf: set[str] | frozenset[str] | None = None,
+    symlink_top_segs_cf: set[str] | frozenset[str] | None = None,
 ) -> str | None:
     """Normalize an intra-skill relative link step-by-step, returning None if any traversed prefix is a symlink (case-insensitively) or pops above root."""
     if _is_abs_link_target(clean):
@@ -3784,11 +3848,34 @@ def _lexical_intra_skill_norm(
         if rel_norm == ".." or rel_norm.startswith("../"):
             return None
         return rel_norm
-    sym_cf = (
-        symlink_rel_paths_cf
-        if symlink_rel_paths_cf is not None
-        else {p.casefold() for p in symlink_rel_paths}
-    )
+    if ".." not in clean_posix and (not rel_dir or ".." not in rel_dir):
+        joined = f"{rel_dir}/{clean_posix}" if rel_dir else clean_posix
+        rel_norm = posixpath.normpath(joined)
+        if rel_norm == ".":
+            return "."
+        slash_idx = rel_norm.find("/")
+        top_cf = (rel_norm if slash_idx == -1 else rel_norm[:slash_idx]).casefold()
+        if symlink_top_segs_cf is not None and top_cf not in symlink_top_segs_cf:
+            return rel_norm
+        sym_cf = (
+            symlink_rel_paths_cf
+            if symlink_rel_paths_cf is not None
+            else {p.casefold() for p in symlink_rel_paths}
+        )
+        if slash_idx == -1:
+            return None if top_cf in sym_cf else rel_norm
+        if rel_norm.find("/", slash_idx + 1) == -1:
+            return (
+                None
+                if (top_cf in sym_cf or rel_norm.casefold() in sym_cf)
+                else rel_norm
+            )
+    else:
+        sym_cf = (
+            symlink_rel_paths_cf
+            if symlink_rel_paths_cf is not None
+            else {p.casefold() for p in symlink_rel_paths}
+        )
     parts: list[str] = []
     if rel_dir:
         for seg in rel_dir.split("/"):
@@ -3853,6 +3940,7 @@ _VFS_CACHE_LOCK = threading.RLock()
 _MAX_MANIFEST_PARSE_CACHE = 4096
 _MAX_VFS_FILE_SCAN_CACHE = 16384
 _MAX_VFS_SKILL_TREE_CACHE = 4096
+_MAX_VFS_STAT_CACHE = 4096
 _MANIFEST_PARSE_CACHE: OrderedDict[
     tuple[int, bytes],
     tuple[
@@ -3870,18 +3958,33 @@ _VFS_SKILL_TREE_CACHE: OrderedDict[
     tuple[object, ...],
     tuple[str, tuple[tuple[str, str], ...], tuple[tuple[str, bool, str], ...]],
 ] = OrderedDict()
+_VFS_STAT_CACHE: OrderedDict[
+    str,
+    tuple[
+        tuple[tuple[str, tuple[int, int, int, int, int, int]], ...],
+        "_SkillVFS",
+    ],
+] = OrderedDict()
 
 
-def _read_raw_file_bytes(path_str: str, size_hint: int = 0) -> bytes:
+def _read_raw_file_bytes(path_str: str, size_hint: int = -1) -> bytes:
     fd = os.open(path_str, _O_RDONLY_BIN)
     try:
-        step = size_hint + 1 if size_hint >= 131_072 else 131_072
-        first = os.read(fd, step)
-        if not first:
-            return first
-        more = os.read(fd, 131_072)
-        if not more:
-            return first
+        if size_hint >= 0:
+            step = size_hint + 1 if size_hint >= 4095 else 4096
+            first = os.read(fd, step)
+            if not first:
+                return first
+            more = os.read(fd, 1 if len(first) == size_hint else 131_072)
+            if not more:
+                return first
+        else:
+            first = os.read(fd, 131_072)
+            if not first:
+                return first
+            more = os.read(fd, 131_072)
+            if not more:
+                return first
         chunks = [first, more]
         while True:
             chunk = os.read(fd, 131_072)
@@ -3907,11 +4010,15 @@ class _SkillVFS:
         "frontmatter_meta",
         "frontmatter_error",
         "has_internal_symlinks",
+        "all_symlinks_internal",
         "entries",
         "existing_rel_paths",
         "dir_rel_paths",
         "symlink_rel_paths",
         "symlink_rel_paths_cf",
+        "symlink_top_segs_cf",
+        "symlink_readlinks",
+        "symlink_resolved",
         "file_bytes",
         "file_sizes",
         "file_sha16",
@@ -3929,11 +4036,15 @@ class _SkillVFS:
         self.frontmatter_meta: dict[str, str] | None = None
         self.frontmatter_error: str | None = None
         self.has_internal_symlinks: bool = False
+        self.all_symlinks_internal: bool = True
         self.entries: list[tuple[str, bool, bool]] = []
         self.existing_rel_paths: set[str] = {"", "."}
         self.dir_rel_paths: set[str] = {"", "."}
         self.symlink_rel_paths: set[str] = set()
         self.symlink_rel_paths_cf: set[str] = set()
+        self.symlink_top_segs_cf: set[str] = set()
+        self.symlink_readlinks: dict[str, str] = {}
+        self.symlink_resolved: dict[str, tuple[Path, bool, bool]] = {}
         self.file_bytes: dict[str, bytes] = {}
         self.file_sizes: dict[str, int] = {}
         self.file_sha16: dict[str, bytes] = {}
@@ -3988,14 +4099,90 @@ class _SkillVFS:
                 h.update(s16)
             else:
                 h.update(f"D:{len(rel_posix)}:{rel_posix}\n".encode("utf-8"))
+        if self.symlink_readlinks:
+            for s_rel, raw_link in sorted(self.symlink_readlinks.items()):
+                rl_b = os.fsencode(raw_link)
+                h.update(f"S:{len(s_rel)}:{s_rel}:{len(rl_b)}:".encode("utf-8"))
+                h.update(rl_b)
+                h.update(b"\n")
         td = h.digest()
         self._tree_digest = td
         return td
 
 
-def _walk_skill_vfs(scan_dir: Path, skill_root: Path | None = None) -> _SkillVFS | None:
+def _walk_skill_vfs(
+    scan_dir: Path | str, skill_root: Path | None = None
+) -> _SkillVFS | None:
+    can_stat_cache = (
+        os.open is _ORIG_OS_OPEN
+        and os.read is _ORIG_OS_READ
+        and os.scandir is _ORIG_OS_SCANDIR
+        and os.lstat is _ORIG_OS_LSTAT
+    )
+    raw_dir_str = scan_dir if type(scan_dir) is str else os.fspath(scan_dir)
+    scan_dir_str = (
+        raw_dir_str if os.path.isabs(raw_dir_str) else os.path.abspath(raw_dir_str)
+    )
+    if can_stat_cache:
+        with _VFS_CACHE_LOCK:
+            cached_stat_entry = _VFS_STAT_CACHE.get(scan_dir_str)
+            if cached_stat_entry is not None:
+                _VFS_STAT_CACHE.move_to_end(scan_dir_str)
+        if cached_stat_entry is not None:
+            stat_snap, cached_vfs = cached_stat_entry
+            snap_ok = True
+            try:
+                for p_str, exp_st in stat_snap:
+                    cur_st = _ORIG_OS_LSTAT(p_str)
+                    if (
+                        cur_st.st_mtime_ns != exp_st[4]
+                        or cur_st.st_ctime_ns != exp_st[5]
+                        or cur_st.st_size != exp_st[3]
+                        or cur_st.st_ino != exp_st[1]
+                        or cur_st.st_mode != exp_st[2]
+                        or cur_st.st_dev != exp_st[0]
+                    ):
+                        snap_ok = False
+                        break
+            except OSError:
+                snap_ok = False
+            if snap_ok:
+                if skill_root is not None and cached_vfs._skill_root != skill_root:
+                    cached_vfs._skill_root = skill_root
+                return cached_vfs
+
+    walk_start_ns = time.time_ns() if can_stat_cache else 0
+    sealable = can_stat_cache
+    stat_records: list[tuple[str, tuple[int, int, int, int, int, int]]] = []
+    if sealable:
+        try:
+            root_st = _ORIG_OS_LSTAT(scan_dir_str)
+        except OSError:
+            return None
+        if (
+            stat.S_ISLNK(root_st.st_mode)
+            or (root_st.st_ctime_ns % 1_000_000_000) == 0
+            or walk_start_ns - root_st.st_ctime_ns < 1_000_000_000
+            or walk_start_ns - root_st.st_mtime_ns < 1_000_000_000
+        ):
+            sealable = False
+        else:
+            stat_records.append(
+                (
+                    scan_dir_str,
+                    (
+                        root_st.st_dev,
+                        root_st.st_ino,
+                        root_st.st_mode,
+                        root_st.st_size,
+                        root_st.st_mtime_ns,
+                        root_st.st_ctime_ns,
+                    ),
+                )
+            )
+
     try:
-        with os.scandir(scan_dir) as it:
+        with os.scandir(raw_dir_str) as it:
             top_entries = sorted(it, key=lambda e: e.name)
     except OSError:
         return None
@@ -4008,16 +4195,23 @@ def _walk_skill_vfs(scan_dir: Path, skill_root: Path | None = None) -> _SkillVFS
     if manifest_entry is None:
         return None
     manifest_is_sym = manifest_entry.is_symlink()
-    manifest_is_file = (
-        _direntry_is_file_following(manifest_entry)
-        if manifest_is_sym
-        else manifest_entry.is_file(follow_symlinks=False)
-    )
+    manifest_size_hint = -1
+    if manifest_is_sym:
+        manifest_is_file = _direntry_is_file_following(manifest_entry)
+    elif can_stat_cache:
+        try:
+            m_st = manifest_entry.stat(follow_symlinks=False)
+            manifest_is_file = stat.S_ISREG(m_st.st_mode)
+            manifest_size_hint = m_st.st_size
+        except OSError:
+            manifest_is_file = False
+    else:
+        manifest_is_file = manifest_entry.is_file(follow_symlinks=False)
     if not manifest_is_file:
         return None
 
     vfs = _SkillVFS(skill_root)
-    manifest_bytes = _read_raw_file_bytes(manifest_entry.path)
+    manifest_bytes = _read_raw_file_bytes(manifest_entry.path, manifest_size_hint)
     vfs.manifest_bytes = manifest_bytes
     manifest_sha16 = hashlib.sha256(manifest_bytes).digest()[:16]
     vfs.manifest_sha16 = manifest_sha16
@@ -4077,35 +4271,96 @@ def _walk_skill_vfs(scan_dir: Path, skill_root: Path | None = None) -> _SkillVFS
                 _MANIFEST_PARSE_CACHE.popitem(last=False)
 
     if skill_root is None:
-        vfs._scan_dir = scan_dir
+        vfs._scan_dir = scan_dir if isinstance(scan_dir, Path) else Path(scan_dir_str)
 
     def _process_entries(dir_entries: list[os.DirEntry[str]], rel_prefix: str) -> None:
+        nonlocal sealable
         for entry in dir_entries:
             rel_posix = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
             is_sym = entry.is_symlink()
+            entry_size_hint = -1
+            st_no_follow: os.stat_result | None = None
+            if can_stat_cache:
+                try:
+                    st_no_follow = entry.stat(follow_symlinks=False)
+                except OSError:
+                    sealable = False
+                else:
+                    if not is_sym:
+                        entry_size_hint = st_no_follow.st_size
+                    if sealable:
+                        c_ns = st_no_follow.st_ctime_ns
+                        m_ns = st_no_follow.st_mtime_ns
+                        if (
+                            (c_ns % 1_000_000_000) == 0
+                            or walk_start_ns - c_ns < 1_000_000_000
+                            or walk_start_ns - m_ns < 1_000_000_000
+                        ):
+                            sealable = False
+                        else:
+                            stat_records.append(
+                                (
+                                    entry.path,
+                                    (
+                                        st_no_follow.st_dev,
+                                        st_no_follow.st_ino,
+                                        st_no_follow.st_mode,
+                                        st_no_follow.st_size,
+                                        m_ns,
+                                        c_ns,
+                                    ),
+                                )
+                            )
             if is_sym:
                 vfs.has_internal_symlinks = True
                 vfs.symlink_rel_paths.add(rel_posix)
                 vfs.symlink_rel_paths_cf.add(rel_posix.casefold())
+                vfs.symlink_top_segs_cf.add(rel_posix.split("/", 1)[0].casefold())
+                try:
+                    raw_link = os.readlink(entry.path)
+                except OSError:
+                    raw_link = ""
+                vfs.symlink_readlinks[rel_posix] = raw_link
                 is_f = _direntry_is_file_following(entry)
                 is_d_no_follow = False
-                if is_f or _direntry_is_dir_following(entry):
+                target_exists = is_f or _direntry_is_dir_following(entry)
+                if target_exists:
                     vfs.existing_rel_paths.add(rel_posix)
+                s_root = vfs.skill_root
+                resolved_sym = _safe_resolve(Path(entry.path))
+                sym_internal = (
+                    s_root is not None and resolved_sym.is_relative_to(s_root)
+                )
+                if not sym_internal:
+                    vfs.all_symlinks_internal = False
+                vfs.symlink_resolved[rel_posix] = (
+                    resolved_sym,
+                    sym_internal,
+                    target_exists,
+                )
             else:
                 vfs.existing_rel_paths.add(rel_posix)
-                is_d_no_follow = entry.is_dir(follow_symlinks=False)
-                if is_d_no_follow:
-                    is_f = False
-                    vfs.dir_rel_paths.add(rel_posix)
+                if st_no_follow is not None:
+                    is_d_no_follow = stat.S_ISDIR(st_no_follow.st_mode)
+                    if is_d_no_follow:
+                        is_f = False
+                        vfs.dir_rel_paths.add(rel_posix)
+                    else:
+                        is_f = stat.S_ISREG(st_no_follow.st_mode)
                 else:
-                    is_f = entry.is_file(follow_symlinks=False)
+                    is_d_no_follow = entry.is_dir(follow_symlinks=False)
+                    if is_d_no_follow:
+                        is_f = False
+                        vfs.dir_rel_paths.add(rel_posix)
+                    else:
+                        is_f = entry.is_file(follow_symlinks=False)
 
             vfs.entries.append((rel_posix, is_sym, is_f))
             if is_f:
                 if rel_posix == "SKILL.md":
                     data = manifest_bytes
                 else:
-                    data = _read_raw_file_bytes(entry.path)
+                    data = _read_raw_file_bytes(entry.path, entry_size_hint)
                 vfs.file_bytes[rel_posix] = data
                 vfs.file_sizes[rel_posix] = len(data)
             if is_d_no_follow:
@@ -4114,6 +4369,12 @@ def _walk_skill_vfs(scan_dir: Path, skill_root: Path | None = None) -> _SkillVFS
                 _process_entries(sub_entries, rel_posix)
 
     _process_entries(top_entries, "")
+    if sealable and vfs.frontmatter_error is None and vfs.all_symlinks_internal:
+        vfs.get_tree_digest()
+        with _VFS_CACHE_LOCK:
+            _VFS_STAT_CACHE[scan_dir_str] = (tuple(stat_records), vfs)
+            if len(_VFS_STAT_CACHE) > _MAX_VFS_STAT_CACHE:
+                _VFS_STAT_CACHE.popitem(last=False)
     return vfs
 
 
@@ -4124,9 +4385,12 @@ class _ValidationPassContext:
         self.repo_root: Path = ROOT.resolve()
         self.plugin_skills_root: Path | None = None
         self.skills_root: Path | None = None
-        self.standalone_non_symlink_roots: dict[str, Path] = {}
-        self.standalone_roots_by_name: dict[str, Path] = {}
-        self.standalone_dir_entries: list[tuple[str, Path, Path]] = []
+        self._standalone_non_symlink_root_strs: dict[str, str] = {}
+        self._standalone_root_strs_by_name: dict[str, str] = {}
+        self._standalone_dir_entry_strs: list[tuple[str, str, str]] = []
+        self._standalone_non_symlink_roots_cache: dict[str, Path] | None = None
+        self._standalone_roots_by_name_cache: dict[str, Path] | None = None
+        self._standalone_dir_entries_cache: list[tuple[str, Path, Path]] | None = None
         self._standalone_names_cache: list[str] | None = None
 
         self.shared_dir_exists: bool = False
@@ -4135,12 +4399,24 @@ class _ValidationPassContext:
 
         self.plugin_only_names: set[str] = set()
         self.plugin_symlink_names: set[str] = set()
-        self.plugin_symlink_targets: dict[str, Path] = {}
-        self.plugin_iter_dirs: list[Path] = []
-        self.plugin_entry_info: dict[str, tuple[Path, Path, bool, bool, str]] = {}
+        self._plugin_symlink_target_strs: dict[str, str] = {}
+        self._plugin_symlink_targets_cache: dict[str, Path] | None = None
+        self._plugin_fast_entries: list[
+            tuple[str, str, str, bool, bool, str, str]
+        ] = []
+        self._plugin_fast_by_name: dict[
+            str, tuple[str, str, bool, bool, str, str]
+        ] = {}
+        self._plugin_iter_dirs_cache: list[Path] | None = None
+        self._plugin_entry_info_cache: (
+            dict[str, tuple[Path, Path, bool, bool, str]] | None
+        ) = None
+        self.plugin_skill_rel_prefix: dict[str, str] = {}
 
         self.vfs_by_root: dict[Path, _SkillVFS | None] = {}
+        self.vfs_by_root_str: dict[str, _SkillVFS | None] = {}
         self.outside_md_links_by_root: dict[Path, set[str]] = {}
+        self.outside_md_links_by_root_str: dict[str, set[str]] = {}
         self.bytes_by_path: dict[Path, bytes] = {}
         self.text_by_path: dict[Path, str] = {}
         self.json_by_path: dict[Path, object] = {}
@@ -4150,11 +4426,95 @@ class _ValidationPassContext:
         self._scan_skills_dir()
         self._scan_plugin_skills_dir()
 
+    @property
+    def standalone_non_symlink_roots(self) -> dict[str, Path]:
+        c = self._standalone_non_symlink_roots_cache
+        if c is None:
+            c = {
+                k: Path(v)
+                for k, v in self._standalone_non_symlink_root_strs.items()
+            }
+            self._standalone_non_symlink_roots_cache = c
+        return c
+
+    @property
+    def standalone_roots_by_name(self) -> dict[str, Path]:
+        c = self._standalone_roots_by_name_cache
+        if c is None:
+            non_sym = self.standalone_non_symlink_roots
+            c = {
+                k: (non_sym[k] if k in non_sym else Path(v))
+                for k, v in self._standalone_root_strs_by_name.items()
+            }
+            self._standalone_roots_by_name_cache = c
+        return c
+
+    @property
+    def standalone_dir_entries(self) -> list[tuple[str, Path, Path]]:
+        c = self._standalone_dir_entries_cache
+        if c is None:
+            roots = self.standalone_roots_by_name
+            c = [
+                (nm, roots[nm] if d_str == r_str else Path(d_str), roots[nm])
+                for nm, d_str, r_str in self._standalone_dir_entry_strs
+            ]
+            self._standalone_dir_entries_cache = c
+        return c
+
+    @property
+    def plugin_symlink_targets(self) -> dict[str, Path]:
+        c = self._plugin_symlink_targets_cache
+        if c is None:
+            s_roots = self.standalone_roots_by_name
+            by_str = {v: s_roots[k] for k, v in self._standalone_root_strs_by_name.items()}
+            c = {
+                k: (by_str[v] if v in by_str else Path(v))
+                for k, v in self._plugin_symlink_target_strs.items()
+            }
+            self._plugin_symlink_targets_cache = c
+        return c
+
+    @property
+    def plugin_iter_dirs(self) -> list[Path]:
+        c = self._plugin_iter_dirs_cache
+        if c is None:
+            c = [Path(e[1]) for e in self._plugin_fast_entries]
+            self._plugin_iter_dirs_cache = c
+        return c
+
+    @property
+    def plugin_entry_info(self) -> dict[str, tuple[Path, Path, bool, bool, str]]:
+        c = self._plugin_entry_info_cache
+        if c is None:
+            iter_dirs = self.plugin_iter_dirs
+            sym_targets = self.plugin_symlink_targets
+            c = {}
+            for idx, (
+                ename,
+                _s_dir_str,
+                r_str,
+                is_po,
+                in_b,
+                rel_r,
+                _rel_pref,
+            ) in enumerate(self._plugin_fast_entries):
+                r_path = (
+                    sym_targets[ename]
+                    if ename in sym_targets
+                    else Path(r_str)
+                )
+                c[ename] = (iter_dirs[idx], r_path, is_po, in_b, rel_r)
+            self._plugin_entry_info_cache = c
+        return c
+
     def read_bytes(self, path: Path) -> bytes:
         cached = self.bytes_by_path.get(path)
         if cached is not None:
             return cached
-        data = path.read_bytes()
+        if os.open is _ORIG_OS_OPEN and os.read is _ORIG_OS_READ:
+            data = _read_raw_file_bytes(os.fspath(path))
+        else:
+            data = path.read_bytes()
         self.bytes_by_path[path] = data
         return data
 
@@ -4162,12 +4522,7 @@ class _ValidationPassContext:
         cached = self.text_by_path.get(path)
         if cached is not None:
             return cached
-        raw = self.bytes_by_path.get(path)
-        text = (
-            raw.decode("utf-8")
-            if raw is not None
-            else path.read_text(encoding="utf-8")
-        )
+        text = self.read_bytes(path).decode("utf-8")
         self.text_by_path[path] = text
         return text
 
@@ -4208,8 +4563,9 @@ class _ValidationPassContext:
         self.shared_md_names = frozenset(md_names)
 
     def _scan_skills_dir(self) -> None:
+        skills_dir_str = os.fspath(SKILLS_DIR)
         try:
-            with os.scandir(SKILLS_DIR) as it:
+            with os.scandir(skills_dir_str) as it:
                 entries = sorted(it, key=lambda e: e.name)
         except OSError:
             if SKILLS_DIR.exists():
@@ -4217,30 +4573,37 @@ class _ValidationPassContext:
             return
         skills_root = _safe_resolve(SKILLS_DIR)
         self.skills_root = skills_root
+        skills_root_str = os.fspath(skills_root)
+        sep = os.sep
         for entry in entries:
+            ename = entry.name
             if not entry.is_symlink():
                 if entry.is_dir(follow_symlinks=False):
-                    resolved = skills_root / entry.name
-                    self.standalone_non_symlink_roots[entry.name] = resolved
-                    self.standalone_roots_by_name[entry.name] = resolved
-                    self.standalone_dir_entries.append(
-                        (entry.name, SKILLS_DIR / entry.name, resolved)
+                    resolved_str = f"{skills_root_str}{sep}{ename}"
+                    self._standalone_non_symlink_root_strs[ename] = resolved_str
+                    self._standalone_root_strs_by_name[ename] = resolved_str
+                    self._standalone_dir_entry_strs.append(
+                        (ename, entry.path, resolved_str)
                     )
             elif _direntry_is_dir_following(entry):
-                dir_path = SKILLS_DIR / entry.name
-                resolved = _safe_resolve(dir_path)
-                self.standalone_roots_by_name[entry.name] = resolved
-                self.standalone_dir_entries.append((entry.name, dir_path, resolved))
+                resolved_str = os.fspath(_safe_resolve(Path(entry.path)))
+                self._standalone_root_strs_by_name[ename] = resolved_str
+                self._standalone_dir_entry_strs.append(
+                    (ename, entry.path, resolved_str)
+                )
 
     def _scan_plugin_skills_dir(self) -> None:
         plugin_skills_root = _safe_resolve(PLUGIN_SKILLS_DIR)
-        with os.scandir(PLUGIN_SKILLS_DIR) as it:
+        plugin_dir_str = os.fspath(PLUGIN_SKILLS_DIR)
+        with os.scandir(plugin_dir_str) as it:
             entries = sorted(it, key=lambda e: e.name)
         self.plugin_skills_root = plugin_skills_root
-        plugin_root_str = str(plugin_skills_root)
-        skills_root_str = str(self.skills_root) if self.skills_root is not None else None
+        plugin_root_str = os.fspath(plugin_skills_root)
+        skills_root_str = (
+            os.fspath(self.skills_root) if self.skills_root is not None else None
+        )
 
-        repo_root_str = str(self.repo_root)
+        repo_root_str = os.fspath(self.repo_root)
         plugin_rel_root = os.path.relpath(plugin_root_str, repo_root_str).replace(
             os.sep, "/"
         )
@@ -4253,36 +4616,81 @@ class _ValidationPassContext:
             )
             skills_in_bundle = not skills_rel_root.startswith("..")
 
+        plugin_dir_rel_prefix: str = ""
+        has_rel_prefix = False
+        try:
+            rel_psd = PLUGIN_SKILLS_DIR.relative_to(ROOT)
+            plugin_dir_rel_prefix = (
+                "" if rel_psd == Path(".") else rel_psd.as_posix()
+            )
+            has_rel_prefix = True
+        except ValueError:
+            has_rel_prefix = False
+
+        three_up_is_skills = (
+            skills_root_str is not None
+            and os.path.normpath(os.path.join(plugin_root_str, "../../../skills"))
+            == skills_root_str
+        )
+        plugin_root_prefix = plugin_root_str + os.sep
+        skills_root_prefix = (
+            (skills_root_str + os.sep) if skills_root_str is not None else None
+        )
+        sep = os.sep
+        non_sym_strs = self._standalone_non_symlink_root_strs
+
         for entry in entries:
-            skill_dir = PLUGIN_SKILLS_DIR / entry.name
+            ename = entry.name
             if not entry.is_symlink():
                 if entry.is_dir(follow_symlinks=False):
-                    resolved = plugin_skills_root / entry.name
+                    resolved_str = f"{plugin_root_str}{sep}{ename}"
                     if plugin_in_bundle:
                         rel_root = (
-                            entry.name
+                            ename
                             if plugin_rel_root == "."
-                            else f"{plugin_rel_root}/{entry.name}"
+                            else f"{plugin_rel_root}/{ename}"
                         )
                         in_bundle = True
                     else:
-                        rel_root = os.path.relpath(resolved, repo_root_str).replace(
-                            os.sep, "/"
-                        )
+                        rel_root = os.path.relpath(
+                            resolved_str, repo_root_str
+                        ).replace(os.sep, "/")
                         in_bundle = rel_root != "." and not rel_root.startswith("..")
-                    self.plugin_only_names.add(entry.name)
-                    self.plugin_iter_dirs.append(skill_dir)
-                    self.plugin_entry_info[entry.name] = (
-                        skill_dir,
-                        resolved,
+                    s_rel_pref = (
+                        (
+                            f"{plugin_dir_rel_prefix}/{ename}"
+                            if plugin_dir_rel_prefix
+                            else ename
+                        )
+                        if has_rel_prefix
+                        else ""
+                    )
+                    self.plugin_only_names.add(ename)
+                    if has_rel_prefix:
+                        self.plugin_skill_rel_prefix[ename] = s_rel_pref
+                    self._plugin_fast_entries.append(
+                        (
+                            ename,
+                            entry.path,
+                            resolved_str,
+                            True,
+                            in_bundle,
+                            rel_root,
+                            s_rel_pref if has_rel_prefix else "__COMPUTE__",
+                        )
+                    )
+                    self._plugin_fast_by_name[ename] = (
+                        entry.path,
+                        resolved_str,
                         True,
                         in_bundle,
                         rel_root,
+                        s_rel_pref if has_rel_prefix else "__COMPUTE__",
                     )
                 continue
 
-            self.plugin_symlink_names.add(entry.name)
-            resolved_target: Path | None = None
+            self.plugin_symlink_names.add(ename)
+            resolved_target_str: str | None = None
             is_dir = False
             matched_standalone_base: str | None = None
             if skills_root_str is not None:
@@ -4291,30 +4699,40 @@ class _ValidationPassContext:
                 except OSError:
                     raw_link = ""
                 if raw_link:
-                    candidate: str | None = None
-                    if not os.path.isabs(raw_link):
-                        if _has_only_leading_parent_refs(raw_link):
-                            candidate = os.path.normpath(
-                                os.path.join(plugin_root_str, raw_link)
-                            )
-                    elif ".." not in raw_link:
-                        candidate = os.path.normpath(raw_link)
-                    if candidate is not None:
-                        target_base = os.path.basename(candidate)
+                    if three_up_is_skills and raw_link.startswith("../../../skills/"):
+                        t_base = raw_link[16:]
                         if (
-                            os.path.dirname(candidate) == skills_root_str
-                            and target_base in self.standalone_non_symlink_roots
+                            t_base
+                            and "/" not in t_base
+                            and "\\" not in t_base
+                            and t_base in non_sym_strs
                         ):
-                            resolved_target = self.standalone_non_symlink_roots[
-                                target_base
-                            ]
+                            resolved_target_str = non_sym_strs[t_base]
                             is_dir = True
-                            matched_standalone_base = target_base
-            if resolved_target is None:
-                resolved_target = _safe_resolve(skill_dir)
+                            matched_standalone_base = t_base
+                    if resolved_target_str is None:
+                        candidate: str | None = None
+                        if not os.path.isabs(raw_link):
+                            if _has_only_leading_parent_refs(raw_link):
+                                candidate = os.path.normpath(
+                                    os.path.join(plugin_root_str, raw_link)
+                                )
+                        elif ".." not in raw_link:
+                            candidate = os.path.normpath(raw_link)
+                        if candidate is not None:
+                            target_base = os.path.basename(candidate)
+                            if (
+                                os.path.dirname(candidate) == skills_root_str
+                                and target_base in non_sym_strs
+                            ):
+                                resolved_target_str = non_sym_strs[target_base]
+                                is_dir = True
+                                matched_standalone_base = target_base
+            if resolved_target_str is None:
+                resolved_target_str = os.fspath(_safe_resolve(Path(entry.path)))
                 is_dir = _direntry_is_dir_following(entry)
 
-            self.plugin_symlink_targets[entry.name] = resolved_target
+            self._plugin_symlink_target_strs[ename] = resolved_target_str
             if is_dir:
                 if matched_standalone_base is not None and skills_rel_root is not None:
                     if skills_in_bundle:
@@ -4326,38 +4744,82 @@ class _ValidationPassContext:
                         in_bundle = True
                     else:
                         rel_root = os.path.relpath(
-                            resolved_target, repo_root_str
+                            resolved_target_str, repo_root_str
                         ).replace(os.sep, "/")
                         in_bundle = False
                 else:
-                    rel_root = os.path.relpath(resolved_target, repo_root_str).replace(
-                        os.sep, "/"
-                    )
+                    rel_root = os.path.relpath(
+                        resolved_target_str, repo_root_str
+                    ).replace(os.sep, "/")
                     in_bundle = (
                         rel_root != "."
                         and not rel_root.startswith("..")
                         and (
-                            resolved_target.is_relative_to(plugin_skills_root)
+                            resolved_target_str == plugin_root_str
+                            or resolved_target_str.startswith(plugin_root_prefix)
                             or (
-                                self.skills_root is not None
-                                and resolved_target.is_relative_to(self.skills_root)
+                                skills_root_str is not None
+                                and skills_root_prefix is not None
+                                and (
+                                    resolved_target_str == skills_root_str
+                                    or resolved_target_str.startswith(
+                                        skills_root_prefix
+                                    )
+                                )
                             )
                         )
                     )
-                self.plugin_iter_dirs.append(skill_dir)
-                self.plugin_entry_info[entry.name] = (
-                    skill_dir,
-                    resolved_target,
+                s_rel_pref = (
+                    (
+                        f"{plugin_dir_rel_prefix}/{ename}"
+                        if plugin_dir_rel_prefix
+                        else ename
+                    )
+                    if has_rel_prefix
+                    else ""
+                )
+                if has_rel_prefix:
+                    self.plugin_skill_rel_prefix[ename] = s_rel_pref
+                self._plugin_fast_entries.append(
+                    (
+                        ename,
+                        entry.path,
+                        resolved_target_str,
+                        False,
+                        in_bundle,
+                        rel_root,
+                        s_rel_pref if has_rel_prefix else "__COMPUTE__",
+                    )
+                )
+                self._plugin_fast_by_name[ename] = (
+                    entry.path,
+                    resolved_target_str,
                     False,
                     in_bundle,
                     rel_root,
+                    s_rel_pref if has_rel_prefix else "__COMPUTE__",
                 )
 
+    def get_or_walk_vfs_str(self, skill_root_str: str) -> _SkillVFS | None:
+        if skill_root_str in self.vfs_by_root_str:
+            return self.vfs_by_root_str[skill_root_str]
+        vfs = _walk_skill_vfs(skill_root_str, None)
+        self.vfs_by_root_str[skill_root_str] = vfs
+        if self._standalone_roots_by_name_cache is not None or self.vfs_by_root:
+            self.vfs_by_root[Path(skill_root_str)] = vfs
+        return vfs
+
     def get_or_walk_vfs(self, skill_root: Path) -> _SkillVFS | None:
+        r_str = os.fspath(skill_root)
+        if r_str in self.vfs_by_root_str:
+            vfs = self.vfs_by_root_str[r_str]
+            self.vfs_by_root[skill_root] = vfs
+            return vfs
         if skill_root in self.vfs_by_root:
             return self.vfs_by_root[skill_root]
         vfs = _walk_skill_vfs(skill_root, skill_root)
         self.vfs_by_root[skill_root] = vfs
+        self.vfs_by_root_str[r_str] = vfs
         return vfs
 
     def get_standalone_skills(self) -> list[str]:
@@ -4365,11 +4827,16 @@ class _ValidationPassContext:
             return list(self._standalone_names_cache)
         names: list[str] = []
         sep = os.sep
-        for name, dir_path, resolved_root in self.standalone_dir_entries:
-            if resolved_root in self.vfs_by_root:
-                if self.vfs_by_root[resolved_root] is not None:
+        vfs_str_map = self.vfs_by_root_str
+        vfs_path_map = self.vfs_by_root
+        for name, dir_str, resolved_str in self._standalone_dir_entry_strs:
+            if resolved_str in vfs_str_map:
+                if vfs_str_map[resolved_str] is not None:
                     names.append(name)
-            elif os.path.isfile(f"{os.fspath(dir_path)}{sep}SKILL.md"):
+            elif vfs_path_map and Path(resolved_str) in vfs_path_map:
+                if vfs_path_map[Path(resolved_str)] is not None:
+                    names.append(name)
+            elif os.path.isfile(f"{dir_str}{sep}SKILL.md"):
                 names.append(name)
         self._standalone_names_cache = names
         return list(names)
@@ -4454,7 +4921,8 @@ def validate_skill_size_budgets(
     use_fast_vfs = (
         _vfs is not None
         and (_vfs._skill_root is not None or _vfs._scan_dir is not None)
-        and not _vfs.has_internal_symlinks
+        and _vfs.all_symlinks_internal
+        and "references" not in _vfs.symlink_rel_paths_cf
     )
     if doctor_language(name) is not None:
         if total_lines > MAX_DOCTOR_TOTAL_LINES:
@@ -4675,9 +5143,11 @@ def validate_shared_references(errors: list[str]) -> None:
                 continue
             if can_use_ctx_vfs:
                 assert ctx is not None
-                non_sym_root = ctx.standalone_non_symlink_roots.get(skill_name)
-                if non_sym_root is not None:
-                    candidate_vfs = ctx.vfs_by_root.get(non_sym_root)
+                non_sym_str = ctx._standalone_non_symlink_root_strs.get(skill_name)
+                if non_sym_str is not None:
+                    candidate_vfs = ctx.vfs_by_root_str.get(non_sym_str)
+                    if candidate_vfs is None and ctx.vfs_by_root:
+                        candidate_vfs = ctx.vfs_by_root.get(Path(non_sym_str))
                     if (
                         candidate_vfs is not None
                         and candidate_vfs.frontmatter_error is None
@@ -5198,13 +5668,22 @@ def local_link_target(markdown: Path, raw_target: str) -> Path | None:
         md_parent = markdown.parent
         if (
             md_parent.parent == SKILLS_DIR
-            and md_parent.name in ctx.standalone_non_symlink_roots
+            and md_parent.name in ctx._standalone_non_symlink_root_strs
         ):
-            s_root = ctx.standalone_non_symlink_roots[md_parent.name]
-            vfs = ctx.vfs_by_root.get(s_root)
-            if vfs is not None and not vfs.has_internal_symlinks:
-                rel_norm = posixpath.normpath(target.replace("\\", "/"))
-                if rel_norm != ".." and not rel_norm.startswith("../"):
+            s_root_str = ctx._standalone_non_symlink_root_strs[md_parent.name]
+            vfs = ctx.vfs_by_root_str.get(s_root_str)
+            if vfs is None and ctx.vfs_by_root:
+                vfs = ctx.vfs_by_root.get(Path(s_root_str))
+            if vfs is not None and vfs.all_symlinks_internal:
+                rel_norm = _lexical_intra_skill_norm(
+                    "",
+                    target,
+                    vfs.symlink_rel_paths,
+                    vfs.symlink_rel_paths_cf,
+                    vfs.symlink_top_segs_cf,
+                )
+                if rel_norm is not None:
+                    s_root = Path(s_root_str)
                     return s_root if rel_norm == "." else s_root / rel_norm
     joined_str = os.path.join(os.path.dirname(os.fspath(markdown)), target)
     if (
@@ -5283,26 +5762,38 @@ def _try_resolve_plugin_peer_link(
     if ups != needed_ups or len(parts) <= ups:
         return None
     peer_name = parts[ups]
-    peer_info = ctx.plugin_entry_info.get(peer_name)
-    if peer_info is None:
+    peer_fast = ctx._plugin_fast_by_name.get(peer_name)
+    if peer_fast is None:
         return None
-    _, peer_root, _, peer_in_bundle, peer_rel_root = peer_info
+    _, peer_root_str, _, peer_in_bundle, peer_rel_root, _ = peer_fast
     if not peer_in_bundle:
         return None
+    peer_root = Path(peer_root_str)
     if len(parts) == ups + 1:
         return (peer_root, peer_rel_root, "", True)
     peer_vfs = (
-        ctx.vfs_by_root[peer_root]
-        if peer_root in ctx.vfs_by_root
-        else ctx.get_or_walk_vfs(peer_root)
+        ctx.vfs_by_root_str[peer_root_str]
+        if peer_root_str in ctx.vfs_by_root_str
+        else ctx.get_or_walk_vfs_str(peer_root_str)
     )
     if (
         peer_vfs is None
         or peer_vfs.frontmatter_error is not None
-        or peer_vfs.has_internal_symlinks
+        or not peer_vfs.all_symlinks_internal
     ):
         return None
     peer_rel = "/".join(parts[ups + 1 :])
+    if peer_vfs.has_internal_symlinks and (
+        _lexical_intra_skill_norm(
+            "",
+            peer_rel,
+            peer_vfs.symlink_rel_paths,
+            peer_vfs.symlink_rel_paths_cf,
+            peer_vfs.symlink_top_segs_cf,
+        )
+        is None
+    ):
+        return None
     exists = (
         True
         if peer_rel in peer_vfs.existing_rel_paths
@@ -5378,11 +5869,9 @@ def _scan_vfs_file_cached(
     if (
         not had_invalid_utf8
         and len(_STALE_DOCTOR_PHRASES_LOWER_BYTES) == len(STALE_DOCTOR_PHRASES)
-        and all(
-            phrase == orig
-            for phrase, (orig, _) in zip(
-                STALE_DOCTOR_PHRASES, _STALE_DOCTOR_PHRASES_LOWER
-            )
+        and (
+            STALE_DOCTOR_PHRASES is _STALE_DOCTOR_PHRASES_SYNCED_TUPLE
+            or tuple(STALE_DOCTOR_PHRASES) == _STALE_DOCTOR_PHRASES_SYNCED_TUPLE
         )
     ):
         stale_phrases = _find_stale_doctor_phrases_from_bytes(data, decoded)
@@ -5482,20 +5971,129 @@ def _get_direct_resolved_roots() -> tuple[Path, Path | None, Path] | None:
     return (repo_r, skills_r, plugin_r)
 
 
+def _validate_ctx_plugin_skill_fast(
+    ctx: _ValidationPassContext,
+    entry_name: str,
+    skill_dir_str: str,
+    skill_root_str: str,
+    is_plugin_only: bool,
+    skill_rel_prefix_opt: str,
+    errors: list[str],
+) -> str | None:
+    vfs = ctx.get_or_walk_vfs_str(skill_root_str)
+    if vfs is None:
+        return None
+    if skill_rel_prefix_opt != "__COMPUTE__":
+        skill_rel_prefix = skill_rel_prefix_opt
+    else:
+        rel_dir_to_root = Path(skill_dir_str).relative_to(ROOT)
+        skill_rel_prefix = (
+            "" if rel_dir_to_root == Path(".") else rel_dir_to_root.as_posix()
+        )
+    label = f"{skill_rel_prefix}/SKILL.md" if skill_rel_prefix else "SKILL.md"
+    if vfs.frontmatter_error is not None:
+        errors.append(f"{label}: {vfs.frontmatter_error}")
+        return None
+
+    metadata = vfs.frontmatter_meta
+    assert metadata is not None
+    name = metadata.get("name", "").strip()
+    can_use_vfs_caches = (
+        "unquote" not in _DELETED_LAZY_ATTRS
+        and validate_skill_size_budgets is _DEFAULT_VALIDATE_SKILL_SIZE_BUDGETS
+        and validate_doctor_guidance is _DEFAULT_VALIDATE_DOCTOR_GUIDANCE
+        and validate_forbidden_markdown_content
+        is _DEFAULT_VALIDATE_FORBIDDEN_MARKDOWN_CONTENT
+        and _strip_fenced_code_blocks is _DEFAULT_STRIP_FENCED_CODE_BLOCKS
+        and doctor_language is _DEFAULT_DOCTOR_LANGUAGE
+        and extract_markdown_links is _DEFAULT_EXTRACT_MARKDOWN_LINKS
+        and find_disallowed_cli_040_commands
+        is _DEFAULT_FIND_DISALLOWED_CLI_040_COMMANDS
+        and local_link_target is _DEFAULT_LOCAL_LINK_TARGET
+    )
+    if can_use_vfs_caches and vfs.all_symlinks_internal:
+        tree_key = (
+            entry_name,
+            is_plugin_only,
+            ctx.shared_md_names,
+            vfs.get_tree_digest(),
+            MAX_COMBINED_BYTES,
+            MAX_NON_DOCTOR_SKILL_BYTES,
+            MAX_NON_DOCTOR_LINES,
+            MAX_DOCTOR_TOTAL_LINES,
+            MAX_DOCTOR_NON_SAFETY_GATE_LINES,
+            REQUIRED_SHARED_FILES,
+            SHARED_CONSUMING_SKILLS,
+            LEGACY_NON_DOCTOR_SKILL_BYTE_CAPS.get(name),
+            LEGACY_NON_DOCTOR_COMBINED_BYTE_CAPS.get(name),
+            PREVIEW_NON_DOCTOR_SKILL_BYTE_CAPS.get(name),
+            PREVIEW_NON_DOCTOR_COMBINED_BYTE_CAPS.get(name),
+        )
+        cached_tree = None
+        with _VFS_CACHE_LOCK:
+            if tree_key in _VFS_SKILL_TREE_CACHE:
+                _VFS_SKILL_TREE_CACHE.move_to_end(tree_key)
+                cached_tree = _VFS_SKILL_TREE_CACHE[tree_key]
+        if cached_tree is not None:
+            ret_name, rel_errors, peer_checks = cached_tree
+            hit_valid = True
+            hit_outside: set[str] = set()
+            if peer_checks:
+                if not is_plugin_only:
+                    hit_valid = False
+                else:
+                    s_root_hit = Path(skill_root_str)
+                    for p_rel_dir, p_is_dot_md, p_clean in peer_checks:
+                        peer_hit = _try_resolve_plugin_peer_link(
+                            ctx, p_rel_dir, p_clean
+                        )
+                        if peer_hit is None:
+                            hit_valid = False
+                            break
+                        p_root, p_rel_root, p_rel, p_exists = peer_hit
+                        if not p_exists:
+                            hit_valid = False
+                            break
+                        if p_is_dot_md and p_root != s_root_hit:
+                            p_out = (
+                                f"{p_rel_root}/{p_rel}" if p_rel else p_rel_root
+                            )
+                            hit_outside.add(
+                                p_out.replace("/", os.sep)
+                                if os.sep != "/"
+                                else p_out
+                            )
+            if hit_valid:
+                ctx.outside_md_links_by_root_str[skill_root_str] = hit_outside
+                for err_rel, err_suf in rel_errors:
+                    p_lbl = (
+                        f"{skill_rel_prefix}/{err_rel}"
+                        if skill_rel_prefix
+                        else err_rel
+                    )
+                    errors.append(f"{p_lbl}: {err_suf}")
+                return ret_name
+
+    return validate_skill(Path(skill_dir_str), errors)
+
+
 def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
     ctx = _get_active_vfs_ctx()
     use_ctx_entry = (
         ctx is not None
         and skill_dir.parent == PLUGIN_SKILLS_DIR
-        and skill_dir.name in ctx.plugin_entry_info
+        and skill_dir.name in ctx._plugin_fast_by_name
     )
     skill_root: Path | None = None
+    skill_root_str_ctx: str | None = None
     if use_ctx_entry:
         assert ctx is not None
-        _, skill_root, is_plugin_only, _, _ = ctx.plugin_entry_info[skill_dir.name]
+        _, skill_root_str_ctx, is_plugin_only, _, _, _ = ctx._plugin_fast_by_name[
+            skill_dir.name
+        ]
         plugin_skills_root = ctx.plugin_skills_root
         skills_root = ctx.skills_root
-        vfs = ctx.get_or_walk_vfs(skill_root)
+        vfs = ctx.get_or_walk_vfs_str(skill_root_str_ctx)
     else:
         vfs = _walk_skill_vfs(skill_dir)
         if vfs is None:
@@ -5566,10 +6164,18 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
 
     if vfs is None:
         return None
-    rel_dir_to_root = skill_dir.relative_to(ROOT)
-    skill_rel_prefix = (
-        "" if rel_dir_to_root == Path(".") else rel_dir_to_root.as_posix()
+    cached_rel_prefix = (
+        ctx.plugin_skill_rel_prefix.get(skill_dir.name)
+        if use_ctx_entry and ctx is not None
+        else None
     )
+    if cached_rel_prefix is not None:
+        skill_rel_prefix = cached_rel_prefix
+    else:
+        rel_dir_to_root = skill_dir.relative_to(ROOT)
+        skill_rel_prefix = (
+            "" if rel_dir_to_root == Path(".") else rel_dir_to_root.as_posix()
+        )
     label = f"{skill_rel_prefix}/SKILL.md" if skill_rel_prefix else "SKILL.md"
     if vfs.frontmatter_error is not None:
         errors.append(f"{label}: {vfs.frontmatter_error}")
@@ -5578,8 +6184,12 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
     def _get_skill_root() -> Path:
         nonlocal skill_root
         if skill_root is None:
-            skill_root = vfs.skill_root
-            assert skill_root is not None
+            if skill_root_str_ctx is not None:
+                skill_root = Path(skill_root_str_ctx)
+                vfs._skill_root = skill_root
+            else:
+                skill_root = vfs.skill_root
+                assert skill_root is not None
         return skill_root
 
     metadata = vfs.frontmatter_meta
@@ -5587,6 +6197,7 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
     name = metadata.get("name", "").strip()
     is_doc_skill = doctor_language(name) is not None
     no_internal_symlinks = not vfs.has_internal_symlinks
+    all_symlinks_internal = vfs.all_symlinks_internal
 
     can_use_vfs_caches = (
         "unquote" not in _DELETED_LAZY_ATTRS
@@ -5608,7 +6219,7 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
     )
 
     tree_key: tuple[object, ...] | None = None
-    if can_use_vfs_caches and no_internal_symlinks:
+    if can_use_vfs_caches and all_symlinks_internal:
         tree_key = (
             skill_dir.name,
             is_plugin_only,
@@ -5658,7 +6269,12 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
                             )
             if hit_valid:
                 if ctx is not None:
-                    ctx.outside_md_links_by_root[_get_skill_root()] = hit_outside
+                    r_key_str = (
+                        skill_root_str_ctx
+                        if skill_root_str_ctx is not None
+                        else os.fspath(_get_skill_root())
+                    )
+                    ctx.outside_md_links_by_root_str[r_key_str] = hit_outside
                 for err_rel, err_suf in rel_errors:
                     p_lbl = (
                         f"{skill_rel_prefix}/{err_rel}"
@@ -5709,16 +6325,24 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
     existing_rel_paths = vfs.existing_rel_paths
     symlink_rel_paths = vfs.symlink_rel_paths
     symlink_rel_paths_cf = vfs.symlink_rel_paths_cf
+    symlink_top_segs_cf = vfs.symlink_top_segs_cf
+    symlink_resolved = vfs.symlink_resolved
     resolved_memo: dict[tuple[str, str], tuple[Path, bool]] = {}
 
     for rel_posix, is_sym, is_f in vfs.entries:
         path_label = (
             f"{skill_rel_prefix}/{rel_posix}" if skill_rel_prefix else rel_posix
         )
-        if is_sym:
+        if is_sym and not all_symlinks_internal:
             tree_cacheable = False
-            resolved_sym = _safe_resolve(skill_dir / rel_posix)
-            if not resolved_sym.is_relative_to(_get_skill_root()):
+            sym_info = symlink_resolved.get(rel_posix)
+            if sym_info is not None:
+                sym_ok = sym_info[1]
+            else:
+                sym_ok = _safe_resolve(skill_dir / rel_posix).is_relative_to(
+                    _get_skill_root()
+                )
+            if not sym_ok:
                 errors.append(
                     f"{path_label}: symlink escapes its published skill directory"
                 )
@@ -5803,6 +6427,20 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
         is_dot_md = rel_posix.endswith(".md")
         file_path: Path | None = None
         resolved_md_parent: Path | None = None
+        rel_dir_no_sym = no_internal_symlinks or (
+            all_symlinks_internal
+            and (
+                not rel_dir
+                or _lexical_intra_skill_norm(
+                    "",
+                    rel_dir,
+                    symlink_rel_paths,
+                    symlink_rel_paths_cf,
+                    symlink_top_segs_cf,
+                )
+                is not None
+            )
+        )
 
         for target in links:
             clean_target = _clean_local_link_path(target)
@@ -5810,12 +6448,16 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
                 continue
 
             rel_norm = _lexical_intra_skill_norm(
-                rel_dir, clean_target, symlink_rel_paths, symlink_rel_paths_cf
+                rel_dir,
+                clean_target,
+                symlink_rel_paths,
+                symlink_rel_paths_cf,
+                symlink_top_segs_cf,
             )
             if rel_norm is not None:
                 if rel_norm in existing_rel_paths:
                     if is_manifest and rel_norm.startswith("references/"):
-                        if no_internal_symlinks:
+                        if all_symlinks_internal:
                             linked_ref_rels.add(rel_norm)
                         else:
                             linked_ref_paths.add(_get_skill_root() / rel_norm)
@@ -5828,14 +6470,14 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
                         f"{path_label}: local link {target!r} does not exist"
                     )
                 elif is_manifest and rel_norm.startswith("references/"):
-                    if no_internal_symlinks:
+                    if all_symlinks_internal:
                         linked_ref_rels.add(rel_norm)
                     else:
                         linked_ref_paths.add(resolved_intra)
                 continue
 
             if (
-                no_internal_symlinks
+                rel_dir_no_sym
                 and is_plugin_only
                 and use_ctx_entry
                 and ctx is not None
@@ -5873,11 +6515,41 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
                             )
                     continue
 
+            if (
+                all_symlinks_internal
+                and rel_dir_no_sym
+                and ".." not in clean_target
+                and not _is_abs_link_target(clean_target)
+            ):
+                cand_rel = posixpath.normpath(
+                    f"{rel_dir}/{clean_target}" if rel_dir else clean_target
+                )
+                cand_parent = posixpath.dirname(cand_rel)
+                if cand_rel in symlink_resolved and (
+                    not cand_parent
+                    or _lexical_intra_skill_norm(
+                        "",
+                        cand_parent,
+                        symlink_rel_paths,
+                        symlink_rel_paths_cf,
+                        symlink_top_segs_cf,
+                    )
+                    is not None
+                ):
+                    sym_res, _, sym_exists = symlink_resolved[cand_rel]
+                    if not sym_exists:
+                        errors.append(
+                            f"{path_label}: local link {target!r} does not exist"
+                        )
+                    elif is_manifest:
+                        linked_ref_paths.add(sym_res)
+                    continue
+
             tree_cacheable = False
             s_root = _get_skill_root()
             if file_path is None:
                 file_path = skill_dir / rel_posix
-            if resolved_md_parent is None and no_internal_symlinks:
+            if resolved_md_parent is None and rel_dir_no_sym:
                 resolved_md_parent = s_root / rel_dir if rel_dir else s_root
             memo_key = (rel_dir, clean_target)
             cached_res = resolved_memo.get(memo_key)
@@ -5922,7 +6594,9 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
                 linked_ref_paths.add(resolved)
 
     if ctx is not None:
-        ctx.outside_md_links_by_root[_get_skill_root()] = outside_md_links
+        s_r_obj = _get_skill_root()
+        ctx.outside_md_links_by_root[s_r_obj] = outside_md_links
+        ctx.outside_md_links_by_root_str[os.fspath(s_r_obj)] = outside_md_links
 
     if can_use_vfs_caches and vfs.manifest_line_counts is not None:
         validate_skill_size_budgets(
@@ -5984,6 +6658,9 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
     return name
 
 
+_DEFAULT_VALIDATE_SKILL = validate_skill
+
+
 def validate_plugin_metadata(skill_names: set[str], errors: list[str]) -> None:
     plugin_path = ROOT / ".claude-plugin" / "plugin.json"
     marketplace_path = ROOT / ".claude-plugin" / "marketplace.json"
@@ -6016,7 +6693,8 @@ def validate_plugin_metadata(skill_names: set[str], errors: list[str]) -> None:
                 f"{marketplace_label}: plugin entry must be an object"
             )
             continue
-        name = str(entry.get("name", ""))
+        raw_name = entry.get("name", "")
+        name = raw_name if type(raw_name) is str else str(raw_name)
         if name in seen:
             errors.append(
                 f"{marketplace_label}: duplicate plugin {name!r}"
@@ -6045,7 +6723,9 @@ def validate_plugin_metadata(skill_names: set[str], errors: list[str]) -> None:
             errors.append(
                 f"{marketplace_label}: plugin {name!r} has no skill directory"
             )
-        if str(entry.get("version", "")) != expected_version:
+        raw_ver = entry.get("version", "")
+        entry_ver = raw_ver if type(raw_ver) is str else str(raw_ver)
+        if entry_ver != expected_version:
             errors.append(
                 f"{marketplace_label}: plugin {name!r} version must equal {expected_version}"
             )
@@ -6131,7 +6811,7 @@ _DEFAULT_VALIDATE_DOCTOR_RESULT_SEMANTICS = validate_doctor_result_semantics
 # solely on raw JSON bytes. Bounded LRU digest sets avoid repeating identical checks
 # in-process while capping memory and never caching failures.
 _MAX_PASSED_SCHEMA_DIGESTS = 64
-_MAX_PASSED_SCHEMA_FIXTURE_DIGESTS = 4096
+_MAX_PASSED_SCHEMA_FIXTURE_DIGESTS = 16384
 _MAX_COMPILED_SCHEMA_CLOSURES = 16
 _PASSED_SCHEMA_DIGESTS: OrderedDict[str, None] = OrderedDict()
 _TELEMETRY_SCHEMA_DIGESTS_PASSED = _PASSED_SCHEMA_DIGESTS
@@ -12714,6 +13394,32 @@ def _schema_allows_doctor_v2_checks_fastpath(schema: dict) -> bool:
     return True
 
 
+_MAX_VALIDATED_DONOR_TAILS = 64
+
+
+def _fixture_digest_contains(key: tuple[str, str]) -> bool:
+    with _LRU_HELPER_LOCK:
+        if key not in _PASSED_SCHEMA_FIXTURE_DIGESTS:
+            return False
+        _PASSED_SCHEMA_FIXTURE_DIGESTS.move_to_end(key, last=False)
+        return True
+
+
+def _fixture_digest_record(key: tuple[str, str], maxsize: int) -> None:
+    with _LRU_HELPER_LOCK:
+        if maxsize <= 0:
+            _PASSED_SCHEMA_FIXTURE_DIGESTS.clear()
+            return
+        if key in _PASSED_SCHEMA_FIXTURE_DIGESTS:
+            _PASSED_SCHEMA_FIXTURE_DIGESTS.move_to_end(key, last=False)
+            while len(_PASSED_SCHEMA_FIXTURE_DIGESTS) > maxsize:
+                _PASSED_SCHEMA_FIXTURE_DIGESTS.popitem(last=True)
+            return
+        while len(_PASSED_SCHEMA_FIXTURE_DIGESTS) >= maxsize:
+            _PASSED_SCHEMA_FIXTURE_DIGESTS.popitem(last=True)
+        _PASSED_SCHEMA_FIXTURE_DIGESTS[key] = None
+
+
 def validate_doctor_contract(errors: list[str]) -> None:
     schema_path = DOCTOR_CONTRACT_DIR / "neatlogs-doctor.schema.json"
     try:
@@ -12774,10 +13480,25 @@ def validate_doctor_contract(errors: list[str]) -> None:
     fixture_digests: dict[str, str] = {}
     fixture_names: set[str] = set()
     fixture_schema_errors: list[str] = []
-    validated_doctor_tails: dict[
-        tuple[int, bytes, bytes, bytes],
-        list[tuple[bytes, str, str | None, list[dict], bool, bool]],
+    first_seen_doctor_tails: dict[
+        tuple[int, bytes, bytes, bytes], tuple[str, int, int, bool]
     ] = {}
+    validated_doctor_tails: OrderedDict[
+        tuple[int, bytes, bytes, bytes],
+        tuple[
+            bytes,
+            bytes,
+            str,
+            str | None,
+            list[dict],
+            list[dict],
+            bool,
+            bool,
+            bool,
+            bool,
+            bool,
+        ],
+    ] = OrderedDict()
 
     b_cache = _public_doctor_boundary_errors_cached
     b_cache_data = b_cache._data
@@ -12867,9 +13588,7 @@ def validate_doctor_contract(errors: list[str]) -> None:
                     if is_post_loop:
                         fixture_digests[fname] = fixture_digest
                     pair_key = (val_digest, fixture_digest)
-                    already_passed = _lru_contains(
-                        _PASSED_SCHEMA_FIXTURE_DIGESTS, pair_key
-                    )
+                    already_passed = _fixture_digest_contains(pair_key)
                     if already_passed and not is_post_loop:
                         if not boundary_done:
                             decoded = raw_data.decode("utf-8")
@@ -12887,6 +13606,7 @@ def validate_doctor_contract(errors: list[str]) -> None:
                             )
                     else:
                         t_idx = -1
+                        c_end_idx = raw_len
                         fp_key: tuple[int, bytes, bytes, bytes] | None = None
                         if allow_checks_donor_fastpath and raw_len >= 384:
                             t_idx = raw_data.find(b'"checks":', 0, 4096)
@@ -12895,13 +13615,26 @@ def validate_doctor_contract(errors: list[str]) -> None:
                                 and raw_data[t_idx - 1] in b" \t\r\n,"
                                 and raw_len - t_idx >= 64
                             ):
-                                tail_len = raw_len - t_idx
-                                mid = t_idx + (tail_len >> 1) - 16
+                                c_comma = raw_data.rfind(b"\n    },", t_idx + 32)
+                                if c_comma != -1 and c_comma + 7 < raw_len:
+                                    c_end_idx = c_comma + 7
+                                else:
+                                    c_comma2 = raw_data.rfind(b"},{", t_idx + 32)
+                                    c_end_idx = (
+                                        c_comma2 + 2
+                                        if (
+                                            c_comma2 != -1
+                                            and c_comma2 + 2 < raw_len
+                                        )
+                                        else raw_len
+                                    )
+                                span_len = c_end_idx - t_idx
+                                mid = t_idx + (span_len >> 1) - 16
                                 fp_key = (
-                                    tail_len,
+                                    span_len,
                                     raw_data[t_idx : t_idx + 32],
                                     raw_data[mid : mid + 32],
-                                    raw_data[-32:],
+                                    raw_data[c_end_idx - 32 : c_end_idx],
                                 )
 
                         donor_handled = False
@@ -12910,22 +13643,259 @@ def validate_doctor_contract(errors: list[str]) -> None:
                             and not is_post_loop
                             and not already_passed
                         ):
-                            donor_cands = validated_doctor_tails.get(fp_key)
-                            if donor_cands:
-                                matched_donor = None
-                                for dc in donor_cands:
-                                    if raw_data.endswith(dc[0]):
-                                        matched_donor = dc
-                                        break
-                                if matched_donor is not None:
-                                    (
-                                        _d_tail,
-                                        d_status,
-                                        d_ff,
-                                        d_stub_checks,
-                                        d_b_clean,
-                                        d_tail_ascii,
-                                    ) = matched_donor
+                            matched_donor = validated_doctor_tails.get(fp_key)
+                            if matched_donor is not None:
+                                validated_doctor_tails.move_to_end(fp_key)
+                                if raw_data[t_idx:c_end_idx] != matched_donor[0]:
+                                    matched_donor = None
+                            elif fp_key in first_seen_doctor_tails:
+                                d_path, d_t_idx, d_c_end, d_b_clean_1 = (
+                                    first_seen_doctor_tails.pop(fp_key)
+                                )
+                                try:
+                                    d_raw = _read_raw_file_bytes(d_path)
+                                    d_fix = _STDLIB_JSON_LOADS(d_raw)
+                                except Exception:
+                                    d_raw = b""
+                                    d_fix = None
+                                if (
+                                    isinstance(d_fix, dict)
+                                    and 0 < d_t_idx < d_c_end <= len(d_raw)
+                                    and d_raw[d_t_idx : d_t_idx + 9] == b'"checks":'
+                                ):
+                                    d_st = d_fix.get("status")
+                                    d_first_f = d_fix.get("first_failure")
+                                    d_chks = d_fix.get("checks")
+                                    if (
+                                        type(d_st) is str
+                                        and (
+                                            d_first_f is None
+                                            or type(d_first_f) is str
+                                        )
+                                        and type(d_chks) is list
+                                        and len(d_chks) >= 1
+                                    ):
+                                        rep_chk: dict | None = None
+                                        if d_st == "pass":
+                                            if isinstance(d_chks[0], dict):
+                                                rep_chk = d_chks[0]
+                                        elif d_st == "warn":
+                                            rep_chk = next(
+                                                (
+                                                    c
+                                                    for c in d_chks
+                                                    if isinstance(c, dict)
+                                                    and c.get("status") == "warn"
+                                                ),
+                                                None,
+                                            )
+                                        elif d_st == "fail":
+                                            rep_chk = next(
+                                                (
+                                                    c
+                                                    for c in d_chks
+                                                    if isinstance(c, dict)
+                                                    and c.get("status") == "fail"
+                                                ),
+                                                None,
+                                            )
+                                        if rep_chk is not None:
+                                            donor_full_tail_b = d_raw[d_t_idx:]
+                                            try:
+                                                dh_d = _STDLIB_JSON_LOADS(
+                                                    d_raw[:d_t_idx]
+                                                    + b'"__tail__":0}',
+                                                    object_pairs_hook=_strict_no_dup_json_dict,
+                                                )
+                                                dt_p = _STDLIB_JSON_LOADS(
+                                                    b"{" + donor_full_tail_b,
+                                                    object_pairs_hook=list,
+                                                )
+                                            except Exception:
+                                                dh_d = None
+                                                dt_p = None
+                                            if (
+                                                type(dh_d) is dict
+                                                and len(dh_d) >= 6
+                                                and "checks" not in dh_d
+                                                and dh_d.popitem()
+                                                == ("__tail__", 0)
+                                                and type(dt_p) is list
+                                                and len(dt_p) == 1
+                                                and dt_p[0][0] == "checks"
+                                            ):
+                                                stub_list = [rep_chk]
+                                                stub_doc = {
+                                                    **d_fix,
+                                                    "checks": stub_list,
+                                                }
+                                                stub_sem: list[str] = []
+                                                validate_doctor_result_semantics(
+                                                    stub_doc, stub_sem, rel_label
+                                                )
+                                                if validator is None:
+                                                    validator = _get_fast_validator(
+                                                        schema,
+                                                        raw_digest=schema_digest,
+                                                    )
+                                                if not stub_sem and validator.is_valid(
+                                                    stub_doc
+                                                ):
+                                                    is_pref_split = False
+                                                    pref_stub: list[dict] = stub_list
+                                                    if d_c_end < len(d_raw):
+                                                        try:
+                                                            dp_p = _STDLIB_JSON_LOADS(
+                                                                b"{"
+                                                                + d_raw[
+                                                                    d_t_idx:d_c_end
+                                                                ]
+                                                                + b"0]}",
+                                                                object_pairs_hook=list,
+                                                            )
+                                                            dl_p = _STDLIB_JSON_LOADS(
+                                                                b'{"checks":['
+                                                                + d_raw[d_c_end:],
+                                                                object_pairs_hook=list,
+                                                            )
+                                                        except Exception:
+                                                            dp_p = None
+                                                            dl_p = None
+                                                        if (
+                                                            type(dp_p) is list
+                                                            and len(dp_p) == 1
+                                                            and dp_p[0][0] == "checks"
+                                                            and type(dp_p[0][1])
+                                                            is list
+                                                            and len(dp_p[0][1]) >= 2
+                                                            and type(dl_p) is list
+                                                            and len(dl_p) == 1
+                                                            and dl_p[0][0] == "checks"
+                                                            and type(dl_p[0][1])
+                                                            is list
+                                                            and len(dl_p[0][1]) == 1
+                                                        ):
+                                                            p_chks = d_chks[:-1]
+                                                            p_reps: list[dict] = []
+                                                            for want_st in (
+                                                                "fail",
+                                                                "warn",
+                                                                "unknown",
+                                                            ):
+                                                                found_c = next(
+                                                                    (
+                                                                        c
+                                                                        for c in p_chks
+                                                                        if isinstance(
+                                                                            c, dict
+                                                                        )
+                                                                        and c.get(
+                                                                            "status"
+                                                                        )
+                                                                        == want_st
+                                                                    ),
+                                                                    None,
+                                                                )
+                                                                if (
+                                                                    found_c
+                                                                    is not None
+                                                                ):
+                                                                    p_reps.append(
+                                                                        found_c
+                                                                    )
+                                                            if (
+                                                                not p_reps
+                                                                and p_chks
+                                                                and isinstance(
+                                                                    p_chks[0], dict
+                                                                )
+                                                            ):
+                                                                p_reps.append(
+                                                                    p_chks[0]
+                                                                )
+                                                            if p_reps:
+                                                                is_pref_split = True
+                                                                pref_stub = p_reps
+
+                                                    if is_pref_split:
+                                                        d_mid_b = d_raw[
+                                                            d_t_idx:d_c_end
+                                                        ]
+                                                        d_last_b = d_raw[d_c_end:]
+                                                        d_mid_b_clean = (
+                                                            d_b_clean_1
+                                                            or not _compute_public_doctor_boundary_from_bytes(
+                                                                d_mid_b
+                                                            )
+                                                        )
+                                                        promoted = (
+                                                            d_mid_b,
+                                                            d_last_b,
+                                                            d_st,
+                                                            d_first_f,
+                                                            stub_list,
+                                                            pref_stub,
+                                                            d_b_clean_1,
+                                                            donor_full_tail_b.isascii(),
+                                                            d_mid_b_clean,
+                                                            d_mid_b.isascii(),
+                                                            True,
+                                                        )
+                                                    else:
+                                                        promoted = (
+                                                            donor_full_tail_b,
+                                                            b"",
+                                                            d_st,
+                                                            d_first_f,
+                                                            stub_list,
+                                                            stub_list,
+                                                            d_b_clean_1,
+                                                            donor_full_tail_b.isascii(),
+                                                            d_b_clean_1,
+                                                            donor_full_tail_b.isascii(),
+                                                            False,
+                                                        )
+                                                    if is_pref_split or d_c_end == len(
+                                                        d_raw
+                                                    ):
+                                                        validated_doctor_tails[
+                                                            fp_key
+                                                        ] = promoted
+                                                        if (
+                                                            len(validated_doctor_tails)
+                                                            > _MAX_VALIDATED_DONOR_TAILS
+                                                        ):
+                                                            validated_doctor_tails.popitem(
+                                                                last=False
+                                                            )
+                                                        if (
+                                                            raw_data[
+                                                                t_idx:c_end_idx
+                                                            ]
+                                                            == promoted[0]
+                                                        ):
+                                                            matched_donor = promoted
+
+                            if matched_donor is not None:
+                                (
+                                    _d_mid,
+                                    d_last_b,
+                                    d_status,
+                                    d_ff,
+                                    d_stub_checks,
+                                    d_pref_stub,
+                                    d_b_clean,
+                                    d_tail_ascii,
+                                    d_mid_b_clean,
+                                    d_mid_ascii,
+                                    is_pref_split,
+                                ) = matched_donor
+                                exact_full_tail = (
+                                    c_end_idx == raw_len
+                                    if not is_pref_split
+                                    else (raw_data[c_end_idx:] == d_last_b)
+                                )
+                                if exact_full_tail:
                                     if (
                                         not boundary_done
                                         and allow_boundary_seam_fastpath
@@ -13027,12 +13997,148 @@ def validate_doctor_contract(errors: list[str]) -> None:
                                                 cand_hdr, sem_tmp, rel_label
                                             )
                                             if not sem_tmp:
-                                                _lru_record(
-                                                    _PASSED_SCHEMA_FIXTURE_DIGESTS,
+                                                _fixture_digest_record(
                                                     pair_key,
                                                     _MAX_PASSED_SCHEMA_FIXTURE_DIGESTS,
                                                 )
                                                 donor_handled = True
+                                elif is_pref_split and c_end_idx < raw_len:
+                                    cand_last_b = raw_data[c_end_idx:]
+                                    if (
+                                        not boundary_done
+                                        and allow_boundary_seam_fastpath
+                                        and d_mid_b_clean
+                                    ):
+                                        prefix_bytes = raw_data[:t_idx]
+                                        prefix_ascii = prefix_bytes.isascii()
+                                        if not prefix_ascii:
+                                            prefix_bytes.decode("utf-8")
+                                        last_ascii = cand_last_b.isascii()
+                                        if not last_ascii:
+                                            cand_last_b.decode("utf-8")
+                                        seam_end = (
+                                            raw_len
+                                            if t_idx + 64 >= raw_len
+                                            else t_idx + 64
+                                        )
+                                        while (
+                                            seam_end < raw_len
+                                            and (raw_data[seam_end] & 0xC0) == 0x80
+                                        ):
+                                            seam_end += 1
+                                        t_seam_start = (
+                                            t_idx
+                                            if c_end_idx - 64 <= t_idx
+                                            else c_end_idx - 64
+                                        )
+                                        while (
+                                            t_seam_start > t_idx
+                                            and (raw_data[t_seam_start] & 0xC0)
+                                            == 0x80
+                                        ):
+                                            t_seam_start -= 1
+                                        if not _compute_public_doctor_boundary_from_bytes(
+                                            raw_data[:seam_end]
+                                        ) and not _compute_public_doctor_boundary_from_bytes(
+                                            raw_data[t_seam_start:]
+                                        ):
+                                            boundary_done = True
+                                            boundary_clean = True
+                                            if (
+                                                prefix_ascii
+                                                and d_mid_ascii
+                                                and last_ascii
+                                                and raw_len
+                                                <= _MAX_CACHED_MARKDOWN_CHARS
+                                            ):
+                                                b_key_store = (
+                                                    raw_len,
+                                                    True,
+                                                    raw_hash[:16],
+                                                )
+                                                with b_cache_lock:
+                                                    b_cache._misses += 1
+                                                    b_cache_data[b_key_store] = ()
+                                                    b_cache_data.move_to_end(
+                                                        b_key_store
+                                                    )
+                                                    while (
+                                                        len(b_cache_data)
+                                                        > b_cache_max
+                                                    ):
+                                                        b_cache_data.popitem(
+                                                            last=False
+                                                        )
+                                    if not boundary_done:
+                                        decoded = raw_data.decode("utf-8")
+                                        d_key = (
+                                            (
+                                                len(decoded),
+                                                raw_len == len(decoded),
+                                                raw_hash[:16],
+                                            )
+                                            if len(decoded)
+                                            <= _MAX_CACHED_MARKDOWN_CHARS
+                                            else None
+                                        )
+                                        b_before = len(errors)
+                                        validate_public_doctor_boundary(
+                                            decoded,
+                                            errors,
+                                            rel_label,
+                                            _digest_key=d_key,
+                                        )
+                                        boundary_done = True
+                                        boundary_clean = len(errors) == b_before
+
+                                    if (
+                                        cand_last_b.find(b'"checks"') == -1
+                                        and b"\\u" not in cand_last_b
+                                    ):
+                                        try:
+                                            cand_hdr = _STDLIB_JSON_LOADS(
+                                                raw_data[:t_idx]
+                                                + b'"__tail__":0}',
+                                                object_pairs_hook=_strict_no_dup_json_dict,
+                                            )
+                                            tail_parsed = _STDLIB_JSON_LOADS(
+                                                b'{"checks":[' + cand_last_b
+                                            )
+                                        except Exception:
+                                            cand_hdr = None
+                                            tail_parsed = None
+                                        if (
+                                            type(cand_hdr) is dict
+                                            and len(cand_hdr) >= 6
+                                            and "checks" not in cand_hdr
+                                            and cand_hdr.popitem()
+                                            == ("__tail__", 0)
+                                            and type(tail_parsed) is dict
+                                            and len(tail_parsed) == 1
+                                            and "checks" in tail_parsed
+                                            and type(tail_parsed["checks"]) is list
+                                            and len(tail_parsed["checks"]) >= 1
+                                        ):
+                                            cand_hdr["checks"] = [
+                                                *d_pref_stub,
+                                                *tail_parsed["checks"],
+                                            ]
+                                            if validator is None:
+                                                validator = _get_fast_validator(
+                                                    schema,
+                                                    raw_digest=schema_digest,
+                                                )
+                                            if validator.is_valid(cand_hdr):
+                                                sem_tmp = []
+                                                validate_doctor_result_semantics(
+                                                    cand_hdr, sem_tmp, rel_label
+                                                )
+                                                if not sem_tmp:
+                                                    _fixture_digest_record(
+                                                        pair_key,
+                                                        _MAX_PASSED_SCHEMA_FIXTURE_DIGESTS,
+                                                    )
+                                                    donor_handled = True
 
                         if not donor_handled:
                             if not boundary_done:
@@ -13088,108 +14194,22 @@ def validate_doctor_contract(errors: list[str]) -> None:
                                             fixture, fixture_schema_errors, rel_label
                                         )
                                     if len(fixture_schema_errors) == f_errs_before:
-                                        _lru_record(
-                                            _PASSED_SCHEMA_FIXTURE_DIGESTS,
+                                        _fixture_digest_record(
                                             pair_key,
                                             _MAX_PASSED_SCHEMA_FIXTURE_DIGESTS,
                                         )
                                         if (
                                             fp_key is not None
                                             and fp_key not in validated_doctor_tails
+                                            and fp_key not in first_seen_doctor_tails
                                             and isinstance(fixture, dict)
                                         ):
-                                            d_st = fixture.get("status")
-                                            d_first_f = fixture.get("first_failure")
-                                            d_chks = fixture.get("checks")
-                                            if (
-                                                type(d_st) is str
-                                                and (
-                                                    d_first_f is None
-                                                    or type(d_first_f) is str
-                                                )
-                                                and type(d_chks) is list
-                                                and len(d_chks) >= 1
-                                            ):
-                                                rep_chk: dict | None = None
-                                                if d_st == "pass":
-                                                    if isinstance(d_chks[0], dict):
-                                                        rep_chk = d_chks[0]
-                                                elif d_st == "warn":
-                                                    rep_chk = next(
-                                                        (
-                                                            c
-                                                            for c in d_chks
-                                                            if isinstance(c, dict)
-                                                            and c.get("status")
-                                                            == "warn"
-                                                        ),
-                                                        None,
-                                                    )
-                                                elif d_st == "fail":
-                                                    rep_chk = next(
-                                                        (
-                                                            c
-                                                            for c in d_chks
-                                                            if isinstance(c, dict)
-                                                            and c.get("status")
-                                                            == "fail"
-                                                        ),
-                                                        None,
-                                                    )
-                                                if rep_chk is not None:
-                                                    donor_tail_b = raw_data[t_idx:]
-                                                    try:
-                                                        dh_d = _STDLIB_JSON_LOADS(
-                                                            raw_data[:t_idx]
-                                                            + b'"__tail__":0}',
-                                                            object_pairs_hook=_strict_no_dup_json_dict,
-                                                        )
-                                                        dt_p = _STDLIB_JSON_LOADS(
-                                                            b"{" + donor_tail_b,
-                                                            object_pairs_hook=list,
-                                                        )
-                                                    except Exception:
-                                                        dh_d = None
-                                                        dt_p = None
-                                                    if (
-                                                        type(dh_d) is dict
-                                                        and len(dh_d) >= 6
-                                                        and "checks" not in dh_d
-                                                        and dh_d.popitem()
-                                                        == ("__tail__", 0)
-                                                        and type(dt_p) is list
-                                                        and len(dt_p) == 1
-                                                        and dt_p[0][0] == "checks"
-                                                    ):
-                                                        stub_list = [rep_chk]
-                                                        stub_doc = {
-                                                            **fixture,
-                                                            "checks": stub_list,
-                                                        }
-                                                        stub_sem: list[str] = []
-                                                        validate_doctor_result_semantics(
-                                                            stub_doc,
-                                                            stub_sem,
-                                                            rel_label,
-                                                        )
-                                                        if (
-                                                            not stub_sem
-                                                            and validator.is_valid(
-                                                                stub_doc
-                                                            )
-                                                        ):
-                                                            validated_doctor_tails[
-                                                                fp_key
-                                                            ] = [
-                                                                (
-                                                                    donor_tail_b,
-                                                                    d_st,
-                                                                    d_first_f,
-                                                                    stub_list,
-                                                                    boundary_clean,
-                                                                    donor_tail_b.isascii(),
-                                                                )
-                                                            ]
+                                            first_seen_doctor_tails[fp_key] = (
+                                                entry.path,
+                                                t_idx,
+                                                c_end_idx,
+                                                boundary_clean,
+                                            )
 
             if is_d and not is_sym:
                 _walk_doctor_dir(
@@ -13274,7 +14294,7 @@ def validate_doctor_contract(errors: list[str]) -> None:
             val_digest,
             f"fwd:{fixture_digests.get('local-warning.json', '')}",
         )
-        if not _lru_contains(_PASSED_SCHEMA_FIXTURE_DIGESTS, fwd_key):
+        if not _fixture_digest_contains(fwd_key):
             if validator is None:
                 validator = _get_fast_validator(schema, raw_digest=schema_digest)
             orig_checks = local_warning["checks"]
@@ -13294,8 +14314,7 @@ def validate_doctor_contract(errors: list[str]) -> None:
                     "Doctor v2 schema must accept forward-compatible reason codes"
                 )
             else:
-                _lru_record(
-                    _PASSED_SCHEMA_FIXTURE_DIGESTS,
+                _fixture_digest_record(
                     fwd_key,
                     _MAX_PASSED_SCHEMA_FIXTURE_DIGESTS,
                 )
@@ -13329,6 +14348,22 @@ _CANONICAL_V2_TAIL_KEYS: frozenset[str] = frozenset(
         "attributes",
     )
 )
+_CANONICAL_V2_MID_KEYS: frozenset[str] = _CANONICAL_V2_TAIL_KEYS - frozenset(
+    ("attributes",)
+)
+_CANONICAL_V2_JSON_VALUE_DEF: dict[str, object] = {
+    "oneOf": [
+        {"type": "null"},
+        {"type": "boolean"},
+        {"type": "number"},
+        {"type": "string"},
+        {"type": "array", "items": {"$ref": "#/$defs/jsonValue"}},
+        {
+            "type": "object",
+            "additionalProperties": {"$ref": "#/$defs/jsonValue"},
+        },
+    ]
+}
 _CANONICAL_V2_ALL_PROPS: frozenset[str] = (
     _CANONICAL_V2_HEADER_KEYS | _CANONICAL_V2_TAIL_KEYS
 )
@@ -13422,6 +14457,77 @@ def _schema_allows_v2_prefix_tail_fastpath(schema: dict) -> frozenset[str] | Non
             ):
                 return None
     return frozenset(sk_def["enum"])
+
+
+def _schema_allows_v2_middle_attr_fastpath(schema: dict) -> bool:
+    props = schema.get("properties")
+    defs = schema.get("$defs")
+    if not isinstance(props, dict) or not isinstance(defs, dict):
+        return False
+    if defs.get("jsonValue") != _CANONICAL_V2_JSON_VALUE_DEF:
+        return False
+    attr_s = props.get("attributes")
+    if (
+        not isinstance(attr_s, dict)
+        or not (
+            set(attr_s.keys())
+            <= {"type", "description", "properties", "additionalProperties"}
+        )
+        or attr_s.get("type") != "object"
+        or attr_s.get("additionalProperties") != {"$ref": "#/$defs/jsonValue"}
+    ):
+        return False
+    attr_props = attr_s.get("properties")
+    if not isinstance(attr_props, dict) or set(attr_props.keys()) != {
+        "neatlogs.session.name"
+    }:
+        return False
+    sn_s = attr_props["neatlogs.session.name"]
+    if (
+        not isinstance(sn_s, dict)
+        or not (set(sn_s.keys()) <= {"type", "maxLength", "description"})
+        or sn_s.get("type") != "string"
+        or sn_s.get("maxLength") != 255
+    ):
+        return False
+    all_of = schema.get("allOf")
+    if isinstance(all_of, list):
+        for rule in all_of:
+            then_props = (
+                rule.get("then", {}).get("properties", {})
+                if isinstance(rule, dict)
+                else {}
+            )
+            if isinstance(then_props, dict) and "attributes" in then_props:
+                return False
+    return True
+
+
+def _is_finite_json_value(val: object) -> bool:
+    t = type(val)
+    if t is str or t is int or t is bool or val is None:
+        return True
+    if t is float:
+        return math.isfinite(val)
+    if t is list:
+        return all(_is_finite_json_value(item) for item in val)
+    if t is dict:
+        return all(
+            type(k) is str and _is_finite_json_value(v) for k, v in val.items()
+        )
+    return False
+
+
+def _is_valid_canonical_v2_attributes(attr_val: object) -> bool:
+    if type(attr_val) is not dict:
+        return False
+    if "neatlogs.session.name" in attr_val:
+        sn = attr_val["neatlogs.session.name"]
+        if type(sn) is not str or len(sn) > 255:
+            return False
+    return all(
+        type(k) is str and _is_finite_json_value(v) for k, v in attr_val.items()
+    )
 
 
 def _is_valid_canonical_v2_header(
@@ -13593,9 +14699,16 @@ def validate_contract(errors: list[str]) -> None:
         if (manifest_sv == 2 and json.loads is _STDLIB_JSON_LOADS)
         else None
     )
-    validated_v2_tails: dict[
-        tuple[int, bytes, bytes, bytes], list[tuple[bytes, str]]
+    allow_v2_mid_attr_fastpath = (
+        fast_v2_span_kinds is not None
+        and _schema_allows_v2_middle_attr_fastpath(schema)
+    )
+    first_seen_v2_mids: dict[
+        tuple[int, bytes, bytes, bytes], tuple[str, int, int]
     ] = {}
+    validated_v2_mids: OrderedDict[
+        tuple[int, bytes, bytes, bytes], tuple[bytes, bytes, str, bool]
+    ] = OrderedDict()
 
     for entry in golden_entries:
         fname = entry.name
@@ -13607,36 +14720,175 @@ def validate_contract(errors: list[str]) -> None:
             continue
         fixture_digest = hashlib.sha256(fixture_bytes).hexdigest()
         pair_key = (val_digest, fixture_digest)
-        already_passed = _lru_contains(_PASSED_SCHEMA_FIXTURE_DIGESTS, pair_key)
+        already_passed = _fixture_digest_contains(pair_key)
         if already_passed and manifest_sv == 2 and not is_post_loop:
             continue
 
         t_idx = -1
+        a_idx = -1
         fp_key: tuple[int, bytes, bytes, bytes] | None = None
-        if fast_v2_span_kinds is not None and len(fixture_bytes) >= 2048:
+        f_len = len(fixture_bytes)
+        if fast_v2_span_kinds is not None and f_len >= 1024:
             t_idx = fixture_bytes.find(b'"ownership":', 0, 2048)
             if (
                 t_idx > 1
                 and fixture_bytes[t_idx - 1] in b" \t\r\n,"
-                and len(fixture_bytes) - t_idx >= 96
+                and f_len - t_idx >= 96
             ):
-                tail_len = len(fixture_bytes) - t_idx
-                mid = t_idx + (tail_len >> 1) - 16
+                cand_a = fixture_bytes.rfind(b'"attributes":', t_idx + 64)
+                if (
+                    cand_a > t_idx + 64
+                    and fixture_bytes[cand_a - 1] in b" \t\r\n,"
+                ):
+                    a_idx = cand_a
+                else:
+                    a_idx = f_len
+                span_len = a_idx - t_idx
+                mid = t_idx + (span_len >> 1) - 16
                 fp_key = (
-                    tail_len,
+                    span_len,
                     fixture_bytes[t_idx : t_idx + 32],
                     fixture_bytes[mid : mid + 32],
-                    fixture_bytes[-32:],
+                    fixture_bytes[a_idx - 32 : a_idx],
                 )
                 if not is_post_loop and not already_passed:
-                    tail_cands = validated_v2_tails.get(fp_key)
-                    if tail_cands:
-                        matched_kind: str | None = None
-                        for cand_tail, cand_kind in tail_cands:
-                            if fixture_bytes.endswith(cand_tail):
-                                matched_kind = cand_kind
-                                break
-                        if matched_kind is not None:
+                    matched_v2 = validated_v2_mids.get(fp_key)
+                    if matched_v2 is not None:
+                        validated_v2_mids.move_to_end(fp_key)
+                        if fixture_bytes[t_idx:a_idx] != matched_v2[0]:
+                            matched_v2 = None
+                    elif fp_key in first_seen_v2_mids:
+                        d_path, d_t_idx, d_a_idx = first_seen_v2_mids.pop(fp_key)
+                        try:
+                            d_bytes = _read_raw_file_bytes(d_path)
+                        except OSError:
+                            d_bytes = b""
+                        if 0 < d_t_idx < d_a_idx <= len(d_bytes):
+                            try:
+                                d_hdr = _STDLIB_JSON_LOADS(
+                                    d_bytes[:d_t_idx] + b'"":0}',
+                                    object_pairs_hook=list,
+                                )
+                            except Exception:
+                                d_hdr = None
+                            d_kind = (
+                                next(
+                                    (
+                                        v
+                                        for p in d_hdr[:-1]
+                                        if type(p) is tuple
+                                        and len(p) == 2
+                                        and p[0] == "kind"
+                                        for v in (p[1],)
+                                    ),
+                                    None,
+                                )
+                                if type(d_hdr) is list and len(d_hdr) >= 7
+                                else None
+                            )
+                            if (
+                                type(d_kind) is str
+                                and type(d_hdr) is list
+                                and d_hdr[-1] == ("", 0)
+                                and _is_valid_canonical_v2_header(
+                                    d_hdr, d_kind, fast_v2_span_kinds
+                                )
+                            ):
+                                promoted_v2: tuple[bytes, bytes, str, bool] | None = (
+                                    None
+                                )
+                                if d_a_idx < len(d_bytes):
+                                    try:
+                                        d_mid_p = _STDLIB_JSON_LOADS(
+                                            b"{"
+                                            + d_bytes[d_t_idx:d_a_idx]
+                                            + b'"":0}',
+                                            object_pairs_hook=list,
+                                        )
+                                        d_attr_p = _STDLIB_JSON_LOADS(
+                                            b"{" + d_bytes[d_a_idx:],
+                                            object_pairs_hook=list,
+                                        )
+                                    except Exception:
+                                        d_mid_p = None
+                                        d_attr_p = None
+                                    if (
+                                        type(d_mid_p) is list
+                                        and len(d_mid_p)
+                                        == len(_CANONICAL_V2_MID_KEYS) + 1
+                                        and d_mid_p[-1] == ("", 0)
+                                        and {k for k, _ in d_mid_p[:-1]}
+                                        == _CANONICAL_V2_MID_KEYS
+                                        and type(d_attr_p) is list
+                                        and len(d_attr_p) == 1
+                                        and d_attr_p[0][0] == "attributes"
+                                    ):
+                                        promoted_v2 = (
+                                            d_bytes[d_t_idx:d_a_idx],
+                                            d_bytes[d_a_idx:],
+                                            d_kind,
+                                            True,
+                                        )
+                                else:
+                                    try:
+                                        d_tail_p = _STDLIB_JSON_LOADS(
+                                            b"{" + d_bytes[d_t_idx:],
+                                            object_pairs_hook=list,
+                                        )
+                                    except Exception:
+                                        d_tail_p = None
+                                    if (
+                                        type(d_tail_p) is list
+                                        and len(d_tail_p)
+                                        == len(_CANONICAL_V2_TAIL_KEYS)
+                                        and {k for k, _ in d_tail_p}
+                                        == _CANONICAL_V2_TAIL_KEYS
+                                    ):
+                                        promoted_v2 = (
+                                            d_bytes[d_t_idx:],
+                                            b"",
+                                            d_kind,
+                                            False,
+                                        )
+                                if promoted_v2 is not None:
+                                    validated_v2_mids[fp_key] = promoted_v2
+                                    if (
+                                        len(validated_v2_mids)
+                                        > _MAX_VALIDATED_DONOR_TAILS
+                                    ):
+                                        validated_v2_mids.popitem(last=False)
+                                    if fixture_bytes[t_idx:a_idx] == promoted_v2[0]:
+                                        matched_v2 = promoted_v2
+
+                    if matched_v2 is not None:
+                        _, d_attr_tail, matched_kind, is_mid_split = matched_v2
+                        attr_ok = False
+                        if not is_mid_split:
+                            attr_ok = a_idx == f_len
+                        elif a_idx < f_len:
+                            cand_attr_tail = fixture_bytes[a_idx:]
+                            if cand_attr_tail == d_attr_tail:
+                                attr_ok = True
+                            elif (
+                                allow_v2_mid_attr_fastpath
+                                and cand_attr_tail.find(b'"attributes"', 13) == -1
+                                and b"\\u" not in cand_attr_tail
+                            ):
+                                try:
+                                    attr_root = _STDLIB_JSON_LOADS(
+                                        b"{" + cand_attr_tail
+                                    )
+                                except Exception:
+                                    attr_root = None
+                                attr_ok = (
+                                    type(attr_root) is dict
+                                    and len(attr_root) == 1
+                                    and "attributes" in attr_root
+                                    and _is_valid_canonical_v2_attributes(
+                                        attr_root["attributes"]
+                                    )
+                                )
+                        if attr_ok:
                             try:
                                 hdr_pairs = _STDLIB_JSON_LOADS(
                                     fixture_bytes[:t_idx] + b'"":0}',
@@ -13654,8 +14906,7 @@ def validate_contract(errors: list[str]) -> None:
                                     fast_v2_span_kinds,
                                 )
                             ):
-                                _lru_record(
-                                    _PASSED_SCHEMA_FIXTURE_DIGESTS,
+                                _fixture_digest_record(
                                     pair_key,
                                     _MAX_PASSED_SCHEMA_FIXTURE_DIGESTS,
                                 )
@@ -13692,39 +14943,16 @@ def validate_contract(errors: list[str]) -> None:
             )
         if len(errors) == errs_before and isinstance(fixture, dict) and fixture.get("schema_version") == 2:
             if not already_passed:
-                _lru_record(
-                    _PASSED_SCHEMA_FIXTURE_DIGESTS,
+                _fixture_digest_record(
                     pair_key,
                     _MAX_PASSED_SCHEMA_FIXTURE_DIGESTS,
                 )
-            if fp_key is not None and fp_key not in validated_v2_tails:
-                donor_kind = fixture.get("kind")
-                if type(donor_kind) is str:
-                    donor_tail = fixture_bytes[t_idx:]
-                    try:
-                        d_hdr = _STDLIB_JSON_LOADS(
-                            fixture_bytes[:t_idx] + b'"":0}',
-                            object_pairs_hook=list,
-                        )
-                        d_tail_pairs = _STDLIB_JSON_LOADS(
-                            b"{" + donor_tail,
-                            object_pairs_hook=list,
-                        )
-                    except Exception:
-                        d_hdr = None
-                        d_tail_pairs = None
-                    if (
-                        type(d_hdr) is list
-                        and len(d_hdr) >= 7
-                        and d_hdr[-1] == ("", 0)
-                        and _is_valid_canonical_v2_header(
-                            d_hdr, donor_kind, fast_v2_span_kinds  # type: ignore[arg-type]
-                        )
-                        and type(d_tail_pairs) is list
-                        and len(d_tail_pairs) == len(_CANONICAL_V2_TAIL_KEYS)
-                        and {k for k, _ in d_tail_pairs} == _CANONICAL_V2_TAIL_KEYS
-                    ):
-                        validated_v2_tails[fp_key] = [(donor_tail, donor_kind)]
+            if (
+                fp_key is not None
+                and fp_key not in validated_v2_mids
+                and fp_key not in first_seen_v2_mids
+            ):
+                first_seen_v2_mids[fp_key] = (entry.path, t_idx, a_idx)
 
     llm = fixtures.get("llm-tool-envelope.json", {})
     choices = llm.get("semantic", {}).get("response", {}).get("choices", [])
@@ -13913,6 +15141,9 @@ def plugin_only_skills() -> set[str]:
 _POTENTIAL_OUTSIDE_LINK_BYTES_RE = re.compile(
     rb"\.\.|%|\\|\]:|(?<![A-Za-z])[A-Za-z]:/|[\x00- (<>\x80-\xff]/"
 )
+_UNICODE_TO_ASCII_CF_BYTES_RE = re.compile(
+    rb"\xc4[\xb0\xb1]|\xc5\xbf|\xe2\x84\xaa"
+)
 
 
 def _raw_md_may_have_outside_link(
@@ -13921,7 +15152,10 @@ def _raw_md_may_have_outside_link(
     sym_has_non_ascii: bool = False,
 ) -> bool:
     if sym_basenames_bytes:
-        if sym_has_non_ascii or not raw.isascii():
+        if sym_has_non_ascii or (
+            not raw.isascii()
+            and _UNICODE_TO_ASCII_CF_BYTES_RE.search(raw) is not None
+        ):
             return True
         raw_low = raw.lower()
         for bname in sym_basenames_bytes:
@@ -13957,6 +15191,8 @@ def _links_outside_from_dir(
 ) -> set[str]:
     md_files: list[tuple[str, str]] = []
     symlink_rel_paths: set[str] = set()
+    symlink_entries: list[tuple[str, str]] = []
+    symlink_top_segs_cf: set[str] = set()
 
     def _scan_dir(abs_dir: str, rel_prefix: str) -> None:
         subdirs: list[tuple[str, str]] = []
@@ -13968,6 +15204,10 @@ def _links_outside_from_dir(
                     )
                     if entry.is_symlink():
                         symlink_rel_paths.add(rel_posix)
+                        symlink_entries.append((rel_posix, entry.path))
+                        symlink_top_segs_cf.add(
+                            rel_posix.split("/", 1)[0].casefold()
+                        )
                         if entry.name.endswith(".md") and _direntry_is_file_following(
                             entry
                         ):
@@ -13997,15 +15237,37 @@ def _links_outside_from_dir(
         if symlink_rel_paths
         else set()
     )
-    sym_has_non_ascii = any(not sp.isascii() for sp in symlink_rel_paths)
+    escaping_symlinks: list[str] = []
+    if symlink_entries:
+        if skill_root is None:
+            if (
+                _nonsym_name is not None
+                and _lazy_roots is not None
+                and _lazy_roots[1] is not None
+            ):
+                skill_root = _lazy_roots[1] / _nonsym_name
+            else:
+                skill_root = _safe_resolve(
+                    skill_dir if skill_dir is not None else Path(abs_skill_dir)
+                )
+        for sp_rel, sp_abs in symlink_entries:
+            try:
+                sp_real = Path(os.path.realpath(sp_abs))
+                is_esc = not sp_real.is_relative_to(skill_root)
+            except OSError:
+                is_esc = True
+            if is_esc:
+                escaping_symlinks.append(sp_rel)
+
+    sym_has_non_ascii = any(not sp.isascii() for sp in escaping_symlinks)
     sym_basenames_bytes: tuple[bytes, ...] = (
         tuple(
             {
                 posixpath.basename(sp).casefold().encode("utf-8", "surrogatepass")
-                for sp in symlink_rel_paths
+                for sp in escaping_symlinks
             }
         )
-        if symlink_rel_paths
+        if escaping_symlinks
         else ()
     )
     resolved_memo: dict[tuple[str, str], Path] = {}
@@ -14039,7 +15301,11 @@ def _links_outside_from_dir(
                 continue
             if (
                 _lexical_intra_skill_norm(
-                    rel_dir, clean, symlink_rel_paths, symlink_rel_paths_cf
+                    rel_dir,
+                    clean,
+                    symlink_rel_paths,
+                    symlink_rel_paths_cf,
+                    symlink_top_segs_cf,
                 )
                 is not None
             ):
@@ -14082,18 +15348,25 @@ def links_outside(skill_dir: Path) -> set[str]:
     repo_root: Path | None = None
     if ctx is not None:
         repo_root = ctx.repo_root
+        r_str: str | None = None
         if (
             skill_dir.parent == SKILLS_DIR
-            and skill_dir.name in ctx.standalone_roots_by_name
+            and skill_dir.name in ctx._standalone_root_strs_by_name
         ):
-            skill_root = ctx.standalone_roots_by_name[skill_dir.name]
+            r_str = ctx._standalone_root_strs_by_name[skill_dir.name]
         elif (
             skill_dir.parent == PLUGIN_SKILLS_DIR
-            and skill_dir.name in ctx.plugin_entry_info
+            and skill_dir.name in ctx._plugin_fast_by_name
         ):
-            skill_root = ctx.plugin_entry_info[skill_dir.name][1]
+            r_str = ctx._plugin_fast_by_name[skill_dir.name][1]
         else:
             skill_root = _safe_resolve(skill_dir)
+            r_str = os.fspath(skill_root)
+        cached_s = ctx.outside_md_links_by_root_str.get(r_str)
+        if cached_s is not None:
+            return set(cached_s)
+        if skill_root is None:
+            skill_root = Path(r_str)
         cached = ctx.outside_md_links_by_root.get(skill_root)
         if cached is not None:
             return set(cached)
@@ -14130,13 +15403,14 @@ _DEFAULT_STANDALONE_SKILLS = standalone_skills
 def validate_standalone_boundaries(errors: list[str]) -> None:
     ctx = _get_active_vfs_ctx()
     if ctx is not None:
+        root_strs = ctx._standalone_root_strs_by_name
+        out_str_map = ctx.outside_md_links_by_root_str
+        out_path_map = ctx.outside_md_links_by_root
         for name in ctx.get_standalone_skills():
-            skill_root = ctx.standalone_roots_by_name.get(name)
-            cached = (
-                ctx.outside_md_links_by_root.get(skill_root)
-                if skill_root is not None
-                else None
-            )
+            r_str = root_strs.get(name)
+            cached = out_str_map.get(r_str) if r_str is not None else None
+            if cached is None and out_path_map and r_str is not None:
+                cached = out_path_map.get(Path(r_str))
             outside = (
                 cached if cached is not None else links_outside(SKILLS_DIR / name)
             )
@@ -14188,13 +15462,24 @@ def validate_plugin_skills(errors: list[str]) -> None:
     if ctx is not None:
         public = set(ctx.get_standalone_skills())
         linked = ctx.plugin_symlink_names
-        for name in sorted(public ^ linked):
-            errors.append(f"plugins/neatlogs/skills/{name}: link exactly the skills in skills/")
-        for name in sorted(linked & public):
-            if ctx.plugin_symlink_targets[name] != ctx.standalone_roots_by_name[name]:
+        diff_pl = public ^ linked
+        if diff_pl:
+            for name in sorted(diff_pl):
+                errors.append(f"plugins/neatlogs/skills/{name}: link exactly the skills in skills/")
+        sym_target_strs = ctx._plugin_symlink_target_strs
+        s_root_strs = ctx._standalone_root_strs_by_name
+        bad_links = [
+            name
+            for name in (linked & public)
+            if sym_target_strs[name] != s_root_strs[name]
+        ]
+        if bad_links:
+            for name in sorted(bad_links):
                 errors.append(f"plugins/neatlogs/skills/{name}: must link to skills/{name}")
-        for name in sorted(public & ctx.plugin_only_names):
-            errors.append(f"skills/{name}: a preview skill in skills/ would reach every public install")
+        leaked = public & ctx.plugin_only_names
+        if leaked:
+            for name in sorted(leaked):
+                errors.append(f"skills/{name}: a preview skill in skills/ would reach every public install")
         return
 
     skills_dir_str = os.fspath(SKILLS_DIR)
@@ -14263,32 +15548,244 @@ def validate_plugin_skills(errors: list[str]) -> None:
         errors.append(f"skills/{name}: a preview skill in skills/ would reach every public install")
 
 
+_MAX_VERSION_GROUP_SUMMARY_CACHE = 256
+_VERSION_GROUP_FILE_SUMMARY_CACHE: OrderedDict[
+    tuple[int, bytes, tuple[str, ...]], tuple[bool, frozenset[str]]
+] = OrderedDict()
+_VERSION_GROUP_LSTAT_CACHE: OrderedDict[
+    tuple[str, tuple[str, ...]],
+    tuple[tuple[int, int, int, int, int, int], tuple[bool, frozenset[str]]],
+] = OrderedDict()
+
+
+def _summarize_version_values(values: list[object]) -> tuple[bool, frozenset[str]]:
+    if not values:
+        return (False, frozenset())
+    try:
+        raw_unique = set(values)
+    except TypeError:
+        return (True, frozenset(str(v) for v in values))
+    return (
+        True,
+        frozenset(v if type(v) is str else str(v) for v in raw_unique),
+    )
+
+
 def validate_version_groups(errors: list[str]) -> None:
     ctx = _get_active_vfs_ctx()
-    use_ctx_fast = ctx is not None and group_versions is _DEFAULT_GROUP_VERSIONS
-    for group in VERSION_GROUPS:
-        try:
-            if use_ctx_fast:
-                assert ctx is not None
-                found: list[tuple[str, object]] = []
-                for relative, keys in VERSION_GROUPS[group].items():
-                    data = ctx.read_json(ROOT / relative)
-                    for value in _extract_version_values(data, keys):
-                        found.append((relative, value))
-            else:
+    if group_versions is not _DEFAULT_GROUP_VERSIONS:
+        for group in VERSION_GROUPS:
+            try:
                 found = group_versions(ROOT, group)
+            except (OSError, json.JSONDecodeError, AttributeError) as exc:
+                errors.append(f"version group {group!r} is unreadable: {exc}")
+                continue
+            has_any, versions = _summarize_version_values([v for _, v in found])
+            if (
+                not has_any
+                or len(versions) != 1
+                or not SEMVER.fullmatch(next(iter(versions)))
+            ):
+                sorted_found = sorted(
+                    found,
+                    key=lambda item: (
+                        item[0],
+                        "" if item[1] is None else str(item[1]),
+                    ),
+                )
+                errors.append(
+                    f"version group {group!r} must share one x.y.z version: {sorted_found}"
+                )
+        return
+
+    can_cross_cache = json.loads is _STDLIB_JSON_LOADS
+    can_lstat_cache = (
+        can_cross_cache
+        and ctx is None
+        and os.open is _ORIG_OS_OPEN
+        and os.read is _ORIG_OS_READ
+        and os.lstat is _ORIG_OS_LSTAT
+    )
+    vg_start_ns = time.time_ns() if can_lstat_cache else 0
+    root_fspath = os.fspath(ROOT) if can_lstat_cache else ""
+    lstat_by_rel: dict[str, tuple[str, tuple[int, int, int, int, int, int], bool]] = {}
+    raw_sha16_by_rel: dict[str, tuple[bytes, bytes]] = {}
+    parsed_by_rel: dict[str, object] = {}
+    local_summary_memo: dict[
+        tuple[str, tuple[str, ...]], tuple[bool, frozenset[str]]
+    ] = {}
+
+    def _get_parsed_rel(relative: str) -> object:
+        if relative in parsed_by_rel:
+            return parsed_by_rel[relative]
+        p = ROOT / relative
+        if ctx is not None and p in ctx.json_by_path:
+            obj = ctx.json_by_path[p]
+            parsed_by_rel[relative] = obj
+            return obj
+        if relative in raw_sha16_by_rel:
+            raw_b = raw_sha16_by_rel[relative][0]
+        elif ctx is not None:
+            raw_b = ctx.read_bytes(p)
+        elif os.open is _ORIG_OS_OPEN and os.read is _ORIG_OS_READ:
+            raw_b = _read_raw_file_bytes(os.fspath(p))
+        else:
+            raw_b = p.read_bytes()
+        obj = json.loads(raw_b.decode("utf-8"))
+        parsed_by_rel[relative] = obj
+        if ctx is not None:
+            ctx.json_by_path[p] = obj
+        return obj
+
+    for group in VERSION_GROUPS:
+        group_items = VERSION_GROUPS[group]
+        group_has_any = False
+        group_versions_acc: set[str] = set()
+        try:
+            for relative, keys in group_items.items():
+                m_key = (relative, keys)
+                summary = local_summary_memo.get(m_key)
+                if summary is None:
+                    lstat_cache_key: tuple[str, tuple[str, ...]] | None = None
+                    lstat_6tup: tuple[int, int, int, int, int, int] | None = None
+                    lstat_sealable = False
+                    if can_lstat_cache:
+                        ls_info = lstat_by_rel.get(relative)
+                        if ls_info is None:
+                            abs_p = os.path.join(root_fspath, relative)
+                            st_v = _ORIG_OS_LSTAT(abs_p)
+                            c_ns = st_v.st_ctime_ns
+                            m_ns = st_v.st_mtime_ns
+                            s_tup = (
+                                st_v.st_dev,
+                                st_v.st_ino,
+                                st_v.st_mode,
+                                st_v.st_size,
+                                m_ns,
+                                c_ns,
+                            )
+                            s_ok = (
+                                not stat.S_ISLNK(st_v.st_mode)
+                                and (c_ns % 1_000_000_000) != 0
+                                and vg_start_ns - c_ns >= 1_000_000_000
+                                and vg_start_ns - m_ns >= 1_000_000_000
+                            )
+                            ls_info = (abs_p, s_tup, s_ok)
+                            lstat_by_rel[relative] = ls_info
+                        lstat_cache_key = (ls_info[0], keys)
+                        lstat_6tup = ls_info[1]
+                        lstat_sealable = ls_info[2]
+                        with _VFS_CACHE_LOCK:
+                            cached_ls = _VERSION_GROUP_LSTAT_CACHE.get(
+                                lstat_cache_key
+                            )
+                            if cached_ls is not None and cached_ls[0] == lstat_6tup:
+                                _VERSION_GROUP_LSTAT_CACHE.move_to_end(
+                                    lstat_cache_key
+                                )
+                                summary = cached_ls[1]
+
+                    cache_lookup_key: tuple[int, bytes, tuple[str, ...]] | None = None
+                    if summary is None and can_cross_cache:
+                        rs = raw_sha16_by_rel.get(relative)
+                        if rs is None:
+                            p = ROOT / relative
+                            if ctx is not None:
+                                raw_b = ctx.read_bytes(p)
+                            elif os.open is _ORIG_OS_OPEN and os.read is _ORIG_OS_READ:
+                                raw_b = _read_raw_file_bytes(
+                                    os.fspath(p),
+                                    lstat_6tup[3] if lstat_6tup is not None else -1,
+                                )
+                            else:
+                                raw_b = p.read_bytes()
+                            s16 = hashlib.sha256(raw_b).digest()[:16]
+                            rs = (raw_b, s16)
+                            raw_sha16_by_rel[relative] = rs
+                        cache_lookup_key = (len(rs[0]), rs[1], keys)
+                        with _VFS_CACHE_LOCK:
+                            cached_sum = _VERSION_GROUP_FILE_SUMMARY_CACHE.get(
+                                cache_lookup_key
+                            )
+                            if cached_sum is not None:
+                                _VERSION_GROUP_FILE_SUMMARY_CACHE.move_to_end(
+                                    cache_lookup_key
+                                )
+                                summary = cached_sum
+                                if (
+                                    lstat_sealable
+                                    and lstat_cache_key is not None
+                                    and lstat_6tup is not None
+                                ):
+                                    _VERSION_GROUP_LSTAT_CACHE[lstat_cache_key] = (
+                                        lstat_6tup,
+                                        summary,
+                                    )
+                                    if (
+                                        len(_VERSION_GROUP_LSTAT_CACHE)
+                                        > _MAX_VERSION_GROUP_SUMMARY_CACHE
+                                    ):
+                                        _VERSION_GROUP_LSTAT_CACHE.popitem(
+                                            last=False
+                                        )
+                    if summary is None:
+                        data = _get_parsed_rel(relative)
+                        summary = _summarize_version_values(
+                            _extract_version_values(data, keys)
+                        )
+                        if cache_lookup_key is not None:
+                            with _VFS_CACHE_LOCK:
+                                _VERSION_GROUP_FILE_SUMMARY_CACHE[
+                                    cache_lookup_key
+                                ] = summary
+                                if (
+                                    len(_VERSION_GROUP_FILE_SUMMARY_CACHE)
+                                    > _MAX_VERSION_GROUP_SUMMARY_CACHE
+                                ):
+                                    _VERSION_GROUP_FILE_SUMMARY_CACHE.popitem(
+                                        last=False
+                                    )
+                                if (
+                                    lstat_sealable
+                                    and lstat_cache_key is not None
+                                    and lstat_6tup is not None
+                                ):
+                                    _VERSION_GROUP_LSTAT_CACHE[lstat_cache_key] = (
+                                        lstat_6tup,
+                                        summary,
+                                    )
+                                    if (
+                                        len(_VERSION_GROUP_LSTAT_CACHE)
+                                        > _MAX_VERSION_GROUP_SUMMARY_CACHE
+                                    ):
+                                        _VERSION_GROUP_LSTAT_CACHE.popitem(
+                                            last=False
+                                        )
+                    local_summary_memo[m_key] = summary
+                has_v, ver_set = summary
+                if has_v:
+                    group_has_any = True
+                    group_versions_acc.update(ver_set)
         except (OSError, json.JSONDecodeError, AttributeError) as exc:
             errors.append(f"version group {group!r} is unreadable: {exc}")
             continue
-        try:
-            raw_unique = {value for _, value in found}
-        except TypeError:
-            versions = {str(value) for _, value in found}
-        else:
-            versions = {v if type(v) is str else str(v) for v in raw_unique}
-        if not found or len(versions) != 1 or not SEMVER.fullmatch(next(iter(versions))):
+
+        if (
+            not group_has_any
+            or len(group_versions_acc) != 1
+            or not SEMVER.fullmatch(next(iter(group_versions_acc)))
+        ):
+            try:
+                found_full: list[tuple[str, object]] = []
+                for relative, keys in group_items.items():
+                    data = _get_parsed_rel(relative)
+                    for value in _extract_version_values(data, keys):
+                        found_full.append((relative, value))
+            except (OSError, json.JSONDecodeError, AttributeError) as exc:
+                errors.append(f"version group {group!r} is unreadable: {exc}")
+                continue
             sorted_found = sorted(
-                found,
+                found_full,
                 key=lambda item: (item[0], "" if item[1] is None else str(item[1])),
             )
             errors.append(
@@ -14369,6 +15866,9 @@ def validate_preview_plugin(skill_names: set[str], errors: list[str]) -> None:
 
 
 def main() -> int:
+    if sys.argv[1:] in (["-h"], ["--help"]):
+        print("usage: validate-skills.py [--list-standalone]")
+        return 0
     if sys.argv[1:] == ["--list-standalone"]:
         standalone = standalone_skills()
         if standalone:
@@ -14379,22 +15879,48 @@ def main() -> int:
     ctx = _ValidationPassContext()
     _set_active_vfs_ctx(ctx)
     try:
-        for skill_dir in ctx.plugin_iter_dirs:
-            name = validate_skill(skill_dir, errors)
-            if name:
-                names.append(name)
+        if validate_skill is _DEFAULT_VALIDATE_SKILL:
+            for (
+                ename,
+                s_dir_str,
+                s_root_str,
+                is_po,
+                _in_b,
+                _rel_r,
+                s_rel_pref,
+            ) in ctx._plugin_fast_entries:
+                name = _validate_ctx_plugin_skill_fast(
+                    ctx,
+                    ename,
+                    s_dir_str,
+                    s_root_str,
+                    is_po,
+                    s_rel_pref,
+                    errors,
+                )
+                if name:
+                    names.append(name)
+        else:
+            for skill_dir in ctx.plugin_iter_dirs:
+                name = validate_skill(skill_dir, errors)
+                if name:
+                    names.append(name)
 
-        duplicates = sorted(
-            name for name, count in collections.Counter(names).items() if count > 1
-        )
-        for name in duplicates:
-            errors.append(f"duplicate skill frontmatter name: {name}")
+        skill_names_set = set(names)
+        if len(skill_names_set) != len(names):
+            duplicates = sorted(
+                name
+                for name, count in collections.Counter(names).items()
+                if count > 1
+            )
+            for name in duplicates:
+                errors.append(f"duplicate skill frontmatter name: {name}")
 
         validate_shared_references(errors)
-        validate_plugin_metadata(set(names), errors)
+        validate_plugin_metadata(skill_names_set, errors)
         validate_version_groups(errors)
         validate_standalone_boundaries(errors)
-        validate_preview_plugin(set(names), errors)
+        validate_preview_plugin(skill_names_set, errors)
         validate_contract(errors)
         validate_doctor_contract(errors)
         validate_launch_support_manifest(errors)
@@ -14431,20 +15957,21 @@ _PROXY_OWN_DUNDERS: frozenset[str] = frozenset(
     }
 )
 _CORE_MODULE = sys.modules[__name__]
-_LIVE_PROXIES: weakref.WeakSet[types.ModuleType] = weakref.WeakSet()
+_LIVE_PROXIES: object = ()
 
 
 _CLI_INDEX_DERIVED_ATTRS: frozenset[str] = frozenset(
     {
-        "SHIPPED_CLI_040_GROUPS",
         "SHIPPED_CLI_040_PREFIXES",
         "_NON_LEAF_CLI_PREFIXES",
         "_MAX_GROUP_DEPTH",
+        "_CLI_GROUP_SLASH_SHORTHAND_RE",
     }
 )
 _DOCTOR_DERIVED_ATTRS: frozenset[str] = frozenset(
     {
         "_STALE_DOCTOR_PHRASES_LOWER",
+        "_STALE_DOCTOR_PHRASES_SYNCED_TUPLE",
         "_INTERNAL_DOCTOR_TERMS_LOWER",
         "_STALE_DOCTOR_PHRASES_LOWER_BYTES",
         "_INTERNAL_DOCTOR_TERMS_LOWER_BYTES",
@@ -14464,23 +15991,36 @@ def _sync_derived_policy_tables_and_caches(name: str) -> None:
         groups, prefixes, non_leaf, max_depth = _build_cli_040_indices(
             frozenset(SHIPPED_CLI_040_COMMANDS)
         )
+        group_sh_re = _compile_cli_group_slash_shorthand_re(groups)
         for d_name, d_val in (
             ("SHIPPED_CLI_040_GROUPS", groups),
             ("SHIPPED_CLI_040_PREFIXES", prefixes),
             ("_NON_LEAF_CLI_PREFIXES", non_leaf),
             ("_MAX_GROUP_DEPTH", max_depth),
+            ("_CLI_GROUP_SLASH_SHORTHAND_RE", group_sh_re),
         ):
             object.__setattr__(_CORE_MODULE, d_name, d_val)
             for proxy in list(_LIVE_PROXIES):
                 proxy.__dict__[d_name] = d_val
+    elif name == "SHIPPED_CLI_040_GROUPS":
+        group_sh_re = _compile_cli_group_slash_shorthand_re(
+            frozenset(SHIPPED_CLI_040_GROUPS)
+        )
+        object.__setattr__(
+            _CORE_MODULE, "_CLI_GROUP_SLASH_SHORTHAND_RE", group_sh_re
+        )
+        for proxy in list(_LIVE_PROXIES):
+            proxy.__dict__["_CLI_GROUP_SLASH_SHORTHAND_RE"] = group_sh_re
     elif name == "STALE_DOCTOR_PHRASES":
-        stale_low = tuple((p, p.lower()) for p in STALE_DOCTOR_PHRASES)
+        synced_tup = tuple(STALE_DOCTOR_PHRASES)
+        stale_low = tuple((p, p.lower()) for p in synced_tup)
         stale_bytes: tuple[tuple[str, bytes], ...] = (
             tuple((p, pl.encode("ascii")) for p, pl in stale_low)
             if all(pl.isascii() for _, pl in stale_low)
             else ()
         )
         for d_name, d_val in (
+            ("_STALE_DOCTOR_PHRASES_SYNCED_TUPLE", synced_tup),
             ("_STALE_DOCTOR_PHRASES_LOWER", stale_low),
             ("_STALE_DOCTOR_PHRASES_LOWER_BYTES", stale_bytes),
         ):
@@ -14501,11 +16041,22 @@ def _sync_derived_policy_tables_and_caches(name: str) -> None:
             object.__setattr__(_CORE_MODULE, d_name, d_val)
             for proxy in list(_LIVE_PROXIES):
                 proxy.__dict__[d_name] = d_val
+    elif name == "_MAX_PASSED_SCHEMA_FIXTURE_DIGESTS":
+        with _LRU_HELPER_LOCK:
+            cap = _MAX_PASSED_SCHEMA_FIXTURE_DIGESTS
+            if cap <= 0:
+                _PASSED_SCHEMA_FIXTURE_DIGESTS.clear()
+            else:
+                while len(_PASSED_SCHEMA_FIXTURE_DIGESTS) > cap:
+                    _PASSED_SCHEMA_FIXTURE_DIGESTS.popitem(last=True)
 
     with _VFS_CACHE_LOCK:
         _VFS_SKILL_TREE_CACHE.clear()
         _VFS_FILE_SCAN_CACHE.clear()
         _MANIFEST_PARSE_CACHE.clear()
+        _VFS_STAT_CACHE.clear()
+        _VERSION_GROUP_FILE_SUMMARY_CACHE.clear()
+        _VERSION_GROUP_LSTAT_CACHE.clear()
     with _CLI_MEMO_LOCK:
         _CLI_LINE_MEMO.clear()
         _CLI_BODY_MEMO.clear()
@@ -14592,6 +16143,7 @@ class _CoreProxyModule(types.ModuleType):
 
 def _install_module_proxy(ns: dict[str, object], module_name: str) -> None:
     """Bind a dynamically loaded scripts/validate-skills.py module directly to _CORE_MODULE."""
+    global _LIVE_PROXIES
     target_mod: types.ModuleType | None = None
     registered = sys.modules.get(module_name)
     if isinstance(registered, types.ModuleType) and registered.__dict__ is ns:
@@ -14607,12 +16159,18 @@ def _install_module_proxy(ns: dict[str, object], module_name: str) -> None:
                 break
             frame = frame.f_back
         if target_mod is None:
+            import gc
+
             for ref in gc.get_referrers(ns):
                 if isinstance(ref, types.ModuleType) and ref.__dict__ is ns:
                     target_mod = ref
                     break
 
     if target_mod is not None:
+        if type(_LIVE_PROXIES) is tuple:
+            import weakref
+
+            _LIVE_PROXIES = weakref.WeakSet()
         for key in list(ns):
             if key not in _PROXY_OWN_DUNDERS:
                 del ns[key]

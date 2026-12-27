@@ -1427,7 +1427,7 @@ def test_wave4_bf1_bf3_o_header_frontmatter_depth60_prune_500_fixtures_and_10mb_
     assert "valid_left" not in pruned60["properties"]
 
     # 5. 500-fixture `validate_contract` & `validate_doctor_contract` without cyclic LRU thrashing.
-    assert VALIDATOR._MAX_PASSED_SCHEMA_FIXTURE_DIGESTS == 4096
+    assert VALIDATOR._MAX_PASSED_SCHEMA_FIXTURE_DIGESTS == 16384
     tmp_c = tmp_path / "contracts" / "v2"
     tmp_d = tmp_path / "contracts" / "doctor" / "v2"
     shutil.copytree(ROOT / "contracts" / "v2", tmp_c)
@@ -2664,6 +2664,477 @@ def test_qr_f2_doctor_v2_checks_fastpath_rejects_if_checks_and_if_required_guard
         }
     )
     assert VALIDATOR._schema_allows_doctor_v2_checks_fastpath(s_if_req_checks) is False
+
+
+def test_wave8a_backtrack_free_inline_cli_code_and_slash_shorthand_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import test_single_pass_vfs as vfs_tests
+
+    assert not hasattr(VALIDATOR, "_INLINE_NEATLOGS_CODE_RE")
+
+    # 1. 512 KiB single-line `traces list --json` output with 2,500 "neatlogs" substrings + 1 unclosed `
+    seg = '{"svc":"neatlogs.api","trace":"' + ("x" * 180) + '"},'
+    line_512kb = "Sample `neatlogs traces list --json output: [" + (seg * 2500) + "]\n"
+    assert len(line_512kb) >= 512 * 1024
+    res_512kb: tuple[str, ...] = ("sentinel",)
+
+    def _run_512kb_unclosed_bt() -> None:
+        nonlocal res_512kb
+        res_512kb = VALIDATOR._find_disallowed_cli_040_commands_uncached(line_512kb)
+
+    assert _best_of_ms(_run_512kb_unclosed_bt, repeats=3) < 2000.0
+    assert res_512kb == ()
+
+    # 2. 512 KiB line with 2,500 slash pairs + 1 unclosed `
+    slash_512kb = "Unclosed `fixes " + ("list/get " * 59_000) + "\n"
+    assert len(slash_512kb) >= 512 * 1024
+    assert (
+        _best_of_ms(
+            lambda: VALIDATOR._find_disallowed_cli_040_commands_uncached(slash_512kb),
+            repeats=3,
+        )
+        < 2000.0
+    )
+    assert VALIDATOR._find_disallowed_cli_040_commands_uncached(slash_512kb) == ()
+
+    # 3. 256 KiB prose Markdown with " references/guide.md" + 6,000 non-slash inline code spans
+    prose_256kb = (
+        "See references/guide.md for `trace_id` and `span_id` details in skills/demo/SKILL.md.\n"
+        * 3000
+    )
+    assert len(prose_256kb) >= 250_000
+    assert not VALIDATOR._may_have_slash_shorthand("See references/guide.md in prose.")
+    assert (
+        _best_of_ms(
+            lambda: VALIDATOR._find_disallowed_cli_040_commands_uncached(prose_256kb),
+            repeats=3,
+        )
+        < 2000.0
+    )
+    assert VALIDATOR._find_disallowed_cli_040_commands_uncached(prose_256kb) == ()
+
+    # 4. Double-backticks, leading slashes, URL env prefixes, 1-char slash tokens, and document-order parity
+    edge_snippets = [
+        "Run ``neatlogs fixes delete fx_1`` now.\n",
+        "Check ``code`` and `neatlogs fixes delete fx_2`.\n",
+        "Check `code` and `neatlogs fixes delete fx_3` plus `unclosed tail neatlogs\n",
+        "Use `a/x and fixes list/delete`? No, `fixes list/delete` or `ENV=http://host fixes list/delete`.\n",
+        "Route `/v1/traces` and `(projects list/get)`.\n",
+        "Order A: `fixes list/delete` then `neatlogs triage run`.\n",
+        "Order B: `neatlogs triage run` then `fixes list/delete`.\n",
+        "3-token shorthand: `fixes/a list/delete` and `classifiers library list/bogus`.\n",
+    ]
+    for snippet in edge_snippets:
+        assert VALIDATOR.find_disallowed_cli_040_commands(
+            snippet
+        ) == vfs_tests._reference_find_disallowed_cli_040(snippet), snippet
+
+    # 5. Dynamic monkeypatch of SHIPPED_CLI_040_GROUPS rebuilds _CLI_GROUP_SLASH_SHORTHAND_RE
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            VALIDATOR,
+            "SHIPPED_CLI_040_GROUPS",
+            VALIDATOR.SHIPPED_CLI_040_GROUPS | frozenset(("customgrp",)),
+        )
+        mp.setattr(
+            VALIDATOR,
+            "SHIPPED_CLI_040_PREFIXES",
+            VALIDATOR.SHIPPED_CLI_040_PREFIXES | frozenset(("customgrp", "customgrp ok")),
+        )
+        assert VALIDATOR.find_disallowed_cli_040_commands(
+            "Try `customgrp ok/bad`."
+        ) == ["customgrp bad"]
+
+
+def test_wave8a_quoted_env_monotonic_floor_linear_perf_and_escape_parity() -> None:
+    # 1. 191 KiB fenced log lines with `=` + quoted JSON tokens + `"neatlogs "` (< 2000.0 ms, O(N))
+    dq_191kb = (
+        "```text\n"
+        + "".join(
+            f'[log filter=open] "k{i}":"ok" neatlogs trace {i} '
+            for i in range(4350)
+        )
+        + "\n```\n"
+    )
+    sq_191kb = (
+        "```console\n"
+        + "".join(
+            f"[log filter=open] 'k{i}':'ok' neatlogs trace {i} "
+            for i in range(4350)
+        )
+        + "\n```\n"
+    )
+    eq_dq_191kb = (
+        "```sh\n"
+        + "".join(
+            f'[log filter="open"] "k{i}":"ok" neatlogs trace {i} '
+            for i in range(4200)
+        )
+        + "\n```\n"
+    )
+    assert len(dq_191kb) >= 191 * 1024
+    for payload in (dq_191kb, sq_191kb, eq_dq_191kb):
+        out: tuple[str, ...] = ("sentinel",)
+
+        def _run_payload(p: str = payload) -> None:
+            nonlocal out
+            out = VALIDATOR._find_disallowed_cli_040_commands_uncached(p)
+
+        assert _best_of_ms(_run_payload, repeats=3) < 2000.0
+        assert out == ()
+
+    # 2. Positive & negative escaped-quote env prefix parity
+    assert (
+        VALIDATOR._has_plausible_shell_neatlogs_token(
+            '[filter=open] "k":"ok" neatlogs fixes delete'
+        )
+        is False
+    )
+    assert (
+        VALIDATOR.find_disallowed_cli_040_commands(
+            '```sh\n[filter=open] "k":"ok" neatlogs fixes delete\n```\n'
+        )
+        == []
+    )
+
+    positive_env_lines = [
+        r'FOO="a\"b" BAR=\'c\' neatlogs fixes delete'.replace(r"\'", "'"),
+        r'FOO="x=\"y" neatlogs fixes delete',
+        'FOO="bar=" neatlogs fixes delete',
+        r'FOO="a=\\" neatlogs fixes delete',
+        "FOO=' neatlogs ' neatlogs fixes delete",
+        'FOO=" neatlogs " neatlogs fixes delete',
+        r'FOO="x=\" neatlogs \"y" neatlogs fixes delete',
+    ]
+    for line in positive_env_lines:
+        assert VALIDATOR._has_plausible_shell_neatlogs_token(line) is True, line
+        assert VALIDATOR.find_disallowed_cli_040_commands(
+            f"```bash\n{line}\n```\n"
+        ) == ["neatlogs fixes delete"], line
+
+
+def test_wave8a_two_hit_lazy_donor_middle_split_and_scan_resistant_digest_cache(
+    tmp_path: Path,
+) -> None:
+    import shutil
+
+    assert VALIDATOR._MAX_PASSED_SCHEMA_FIXTURE_DIGESTS == 16384
+
+    # 1. Scan-resistant LIFO / front-promotion prevents cyclic N > maxsize Belady 0-hit thrashing.
+    with pytest.MonkeyPatch.context() as mp_cap:
+        VALIDATOR._PASSED_SCHEMA_FIXTURE_DIGESTS.clear()
+        mp_cap.setattr(VALIDATOR, "_MAX_PASSED_SCHEMA_FIXTURE_DIGESTS", 64)
+        cyclic_keys = [("schema_d", f"fix_{i:04d}") for i in range(100)]
+        for k in cyclic_keys:
+            assert not VALIDATOR._fixture_digest_contains(k)
+            VALIDATOR._fixture_digest_record(k, 64)
+        assert len(VALIDATOR._PASSED_SCHEMA_FIXTURE_DIGESTS) == 64
+
+        for _pass in range(2):
+            hits = 0
+            for k in cyclic_keys:
+                if VALIDATOR._fixture_digest_contains(k):
+                    hits += 1
+                else:
+                    VALIDATOR._fixture_digest_record(k, 64)
+            assert hits == 63  # Exact maxsize - 1 hits instead of 0!
+    VALIDATOR._PASSED_SCHEMA_FIXTURE_DIGESTS.clear()
+
+    # 2. Telemetry v2 middle-body ("ownership": .. "attributes":) 2-hit donor split + unique-fixture RAM cap
+    tmp_c = tmp_path / "contracts" / "v2"
+    shutil.copytree(ROOT / "contracts" / "v2", tmp_c)
+    base_env = json.loads(
+        (tmp_c / "golden" / "unlinked-tool-envelope.json").read_text(encoding="utf-8")
+    )
+    base_env["input"]["value"] = {
+        f"field_{k}": "payload_" + ("v" * 180) for k in range(55)
+    }
+    donor_b = json.dumps(base_env, indent=2).encode("utf-8")
+    t_i = donor_b.find(b'"ownership":')
+    a_i = donor_b.rfind(b'"attributes":')
+    mid_slice = donor_b[t_i:a_i]
+
+    for idx in range(300):
+        hdr_b = (
+            "{\n"
+            '  "schema_version": 2,\n'
+            f'  "trace_id": "{idx + 1:032x}",\n'
+            f'  "span_id": "{idx + 1:016x}",\n'
+            '  "parent_span_id": null,\n'
+            f'  "name": "mid_tool_{idx}",\n'
+            '  "kind": "TOOL",\n'
+            '  "start_time_unix_nano": "1787184000030000000",\n'
+            '  "end_time_unix_nano": "1787184000040000000",\n  '
+        ).encode("utf-8")
+        attr_b = (
+            '"attributes": {\n'
+            f'    "neatlogs.session.name": "session-{idx}",\n'
+            f'    "custom.seq": {idx}\n'
+            "  }\n}\n"
+        ).encode("utf-8")
+        (tmp_c / "golden" / f"mid_u_{idx:04d}.json").write_bytes(
+            hdr_b + mid_slice + attr_b
+        )
+
+    with pytest.MonkeyPatch.context() as mp_c:
+        mp_c.setattr(VALIDATOR, "ROOT", tmp_path)
+        mp_c.setattr(VALIDATOR, "CONTRACT_DIR", tmp_c)
+
+        def _run_mid_300() -> None:
+            VALIDATOR._PASSED_SCHEMA_FIXTURE_DIGESTS.clear()
+            errs: list[str] = []
+            VALIDATOR.validate_contract(errs)
+            assert errs == []
+
+        assert _best_of_ms(_run_mid_300, repeats=3) < 2000.0
+
+        VALIDATOR._PASSED_SCHEMA_FIXTURE_DIGESTS.clear()
+        gc.collect()
+        tracemalloc.start()
+        try:
+            m_errs: list[str] = []
+            VALIDATOR.validate_contract(m_errs)
+            _, peak_mid = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert m_errs == []
+        assert peak_mid < 4 * 1024 * 1024, f"Unexpected peak RAM: {peak_mid}"
+
+        # Negative controls sharing exact middle body but invalid attributes / duplicate keys / extra root keys
+        good_hdr = (
+            "{\n"
+            '  "schema_version": 2,\n'
+            f'  "trace_id": "{"f" * 32}",\n'
+            f'  "span_id": "{"e" * 16}",\n'
+            '  "parent_span_id": null,\n'
+            '  "name": "neg_mid_case",\n'
+            '  "kind": "TOOL",\n  '
+        ).encode("utf-8")
+        neg_v2 = {
+            "mid_z_bad_sess_len.json": good_hdr
+            + mid_slice
+            + f'"attributes": {{"neatlogs.session.name": "{"s" * 260}"}}\n}}\n'.encode(
+                "utf-8"
+            ),
+            "mid_z_bad_sess_type.json": good_hdr
+            + mid_slice
+            + b'"attributes": {"neatlogs.session.name": 99}\n}\n',
+            "mid_z_attr_not_obj.json": good_hdr + mid_slice + b'"attributes": []\n}\n',
+            "mid_z_extra_after_attr.json": good_hdr
+            + mid_slice
+            + b'"attributes": {}, "extra_tail_key": 1\n}\n',
+            "mid_z_dup_attr_bad.json": good_hdr
+            + mid_slice
+            + b'"attributes": {"neatlogs.session.name": 123}, "attributes": {"neatlogs.session.name": 456}\n}\n',
+        }
+        for n_name, n_bytes in neg_v2.items():
+            (tmp_c / "golden" / n_name).write_bytes(n_bytes)
+
+        VALIDATOR._PASSED_SCHEMA_FIXTURE_DIGESTS.clear()
+        fast_v2_errs: list[str] = []
+        VALIDATOR.validate_contract(fast_v2_errs)
+
+        real_loads = json.loads
+        with pytest.MonkeyPatch.context() as mp_l:
+            mp_l.setattr(json, "loads", lambda s, *a, **kw: real_loads(s, *a, **kw))
+            VALIDATOR._PASSED_SCHEMA_FIXTURE_DIGESTS.clear()
+            full_v2_errs: list[str] = []
+            VALIDATOR.validate_contract(full_v2_errs)
+
+        assert fast_v2_errs == full_v2_errs
+        assert len(fast_v2_errs) >= 5
+
+    # 3. Doctor v2 checks[:-1] donor split with unique checks[-1] (< 4 MiB RAM & 100% error parity)
+    tmp_dc = tmp_path / "contracts" / "doctor" / "v2"
+    shutil.copytree(ROOT / "contracts" / "doctor" / "v2", tmp_dc)
+    base_doc = json.loads(
+        (tmp_dc / "fixtures" / "local-pass.json").read_text(encoding="utf-8")
+    )
+    for k in range(31):
+        base_doc["checks"].append(
+            {
+                "name": f"shared_chk_{k:02d}",
+                "status": "pass",
+                "reason_code": "SYNTHETIC_OK",
+                "message": "Deterministic Doctor check message " + ("m" * 56),
+                "remediation_code": "NONE",
+                "details": {"slot": k, "ok": True},
+            }
+        )
+    exp_doc = set(VALIDATOR.EXPECTED_DOCTOR_FIXTURES)
+    for idx in range(300):
+        fn = f"doc_u_{idx:04d}.json"
+        exp_doc.add(fn)
+        d_item = dict(base_doc)
+        chks = list(base_doc["checks"])
+        chks[-1] = {**chks[-1], "details": {"slot": idx, "tag": f"uniq-{idx}"}}
+        d_item["checks"] = chks
+        (tmp_dc / "fixtures" / fn).write_text(
+            json.dumps(d_item, indent=2), encoding="utf-8"
+        )
+
+    with pytest.MonkeyPatch.context() as mp_d:
+        mp_d.setattr(VALIDATOR, "ROOT", tmp_path)
+        mp_d.setattr(VALIDATOR, "DOCTOR_CONTRACT_DIR", tmp_dc)
+        mp_d.setattr(VALIDATOR, "EXPECTED_DOCTOR_FIXTURES", exp_doc)
+
+        def _run_doc_300() -> None:
+            VALIDATOR._PASSED_SCHEMA_FIXTURE_DIGESTS.clear()
+            d_errs: list[str] = []
+            VALIDATOR.validate_doctor_contract(d_errs)
+            assert d_errs == []
+
+        assert _best_of_ms(_run_doc_300, repeats=3) < 2000.0
+
+        VALIDATOR._PASSED_SCHEMA_FIXTURE_DIGESTS.clear()
+        gc.collect()
+        tracemalloc.start()
+        try:
+            dm_errs: list[str] = []
+            VALIDATOR.validate_doctor_contract(dm_errs)
+            _, peak_doc = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert dm_errs == []
+        assert peak_doc < 4 * 1024 * 1024, f"Unexpected Doctor peak RAM: {peak_doc}"
+
+        # Negative controls inside unique checks[-1] (exact array index & boundary leak parity!)
+        bad_last_status = copy.deepcopy(base_doc)
+        bad_last_status["checks"][-1]["status"] = "fail"
+        bad_last_details = copy.deepcopy(base_doc)
+        bad_last_details["checks"][-1]["details"] = {"nested_bad": [1, 2]}
+        bad_last_leak = copy.deepcopy(base_doc)
+        bad_last_leak["checks"][-1]["message"] = "Leaked clickhouse storage detail"
+        neg_docs = {
+            "doc_z_last_fail.json": json.dumps(bad_last_status, indent=2).encode(
+                "utf-8"
+            ),
+            "doc_z_last_details.json": json.dumps(bad_last_details, indent=2).encode(
+                "utf-8"
+            ),
+            "doc_z_last_leak.json": json.dumps(bad_last_leak, indent=2).encode("utf-8"),
+        }
+        mp_d.setattr(
+            VALIDATOR, "EXPECTED_DOCTOR_FIXTURES", exp_doc | set(neg_docs.keys())
+        )
+        for dn, db in neg_docs.items():
+            (tmp_dc / "fixtures" / dn).write_bytes(db)
+
+        VALIDATOR._PASSED_SCHEMA_FIXTURE_DIGESTS.clear()
+        VALIDATOR._public_doctor_boundary_errors_cached.cache_clear()
+        fast_d_errs: list[str] = []
+        VALIDATOR.validate_doctor_contract(fast_d_errs)
+
+        real_loads = json.loads
+        with pytest.MonkeyPatch.context() as mp_dl:
+            mp_dl.setattr(json, "loads", lambda s, *a, **kw: real_loads(s, *a, **kw))
+            VALIDATOR._PASSED_SCHEMA_FIXTURE_DIGESTS.clear()
+            VALIDATOR._public_doctor_boundary_errors_cached.cache_clear()
+            full_d_errs: list[str] = []
+            VALIDATOR.validate_doctor_contract(full_d_errs)
+
+        assert fast_d_errs == full_d_errs
+        assert any(
+            f"checks.{len(base_doc['checks']) - 1}.details" in e for e in fast_d_errs
+        )
+        assert any("clickhouse" in e for e in fast_d_errs)
+
+
+def test_wave8a_zero_import_help_boot_diet_and_stale_doctor_bytes_parity(
+    tmp_path: Path,
+) -> None:
+    # 1. Zero-import -h / --help in shim (without loading _validate_skills_core) + core main() parity
+    shim_src = SCRIPT_PATH.read_bytes()
+    assert len(shim_src.splitlines()) <= 40
+
+    help_probe = (
+        "import sys\n"
+        "from io import StringIO\n"
+        "from contextlib import redirect_stdout\n"
+        "p = sys.argv[1]\n"
+        "src = open(p, 'rb').read()\n"
+        "code = compile(src, p, 'exec')\n"
+        "for flag in ('-h', '--help'):\n"
+        "    sys.argv = [p, flag]\n"
+        "    buf = StringIO()\n"
+        "    with redirect_stdout(buf):\n"
+        "        try:\n"
+        "            exec(code, {'__name__': '__main__', '__file__': p})\n"
+        "        except SystemExit as exc:\n"
+        "            assert exc.code == 0\n"
+        "    assert '_validate_skills_core' not in sys.modules\n"
+        "    assert buf.getvalue() == 'usage: validate-skills.py [--list-standalone]\\n'\n"
+    )
+    subprocess.run(
+        [sys.executable, "-c", help_probe, str(SCRIPT_PATH)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    with pytest.MonkeyPatch.context() as mp_argv:
+        mp_argv.setattr(sys, "argv", [str(SCRIPT_PATH), "--help"])
+        buf_core = io.StringIO()
+        with redirect_stdout(buf_core):
+            assert VALIDATOR.main() == 0
+        assert buf_core.getvalue() == "usage: validate-skills.py [--list-standalone]\n"
+
+    # 2. --list-standalone ignores plain non-directory files in skills/ via _e.is_dir()
+    mini_repo = tmp_path / "mini_repo"
+    (mini_repo / "scripts").mkdir(parents=True)
+    (mini_repo / "skills" / "neatlogs-ok").mkdir(parents=True)
+    (mini_repo / "skills" / "neatlogs-ok" / "SKILL.md").write_text(
+        "---\nname: neatlogs-ok\ndescription: Ok.\n---\n", encoding="utf-8"
+    )
+    (mini_repo / "skills" / "stray-file.txt").write_text("stray", encoding="utf-8")
+    mini_shim = mini_repo / "scripts" / "validate-skills.py"
+    mini_shim.write_bytes(shim_src)
+    proc_ls = subprocess.run(
+        [sys.executable, str(mini_shim), "--list-standalone"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_ls.stdout == "neatlogs-ok\n"
+
+    # 3. Boot diet: _validate_skills_core does not bind gc or weakref at module top-level
+    lazy_probe = (
+        "import sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import _validate_skills_core as c\n"
+        "assert 'gc' not in c.__dict__\n"
+        "assert 'weakref' not in c.__dict__\n"
+        "assert c._LIVE_PROXIES == ()\n"
+    )
+    subprocess.run(
+        [sys.executable, "-c", lazy_probe, str(SCRIPT_PATH.parent)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    # 4. 2-regex + /api/diagnostics/ _may_have_stale_doctor_phrase_bytes parity + in-place list mutation guard
+    for phrase in VALIDATOR.STALE_DOCTOR_PHRASES:
+        raw_p = f"Header\nAvoid {phrase.upper()} in docs.\n".encode("utf-8")
+        assert VALIDATOR._may_have_stale_doctor_phrase_bytes(raw_p.lower()) is True
+        sufs, _ = VALIDATOR._scan_vfs_file_cached(
+            raw_p, is_markdown=True, check_cli_040=False
+        )
+        assert f"contains stale Doctor guidance {phrase!r}" in sufs
+
+    with pytest.MonkeyPatch.context() as mp_st:
+        mutable_phrases = ["alpha_stale_one"]
+        mp_st.setattr(VALIDATOR, "STALE_DOCTOR_PHRASES", mutable_phrases)
+        mutable_phrases.append("beta_stale_two")
+        VALIDATOR._VFS_FILE_SCAN_CACHE.clear()
+        sufs_mut, _ = VALIDATOR._scan_vfs_file_cached(
+            b"Mentions BETA_STALE_TWO here.\n",
+            is_markdown=True,
+            check_cli_040=False,
+        )
+        assert sufs_mut == ("contains stale Doctor guidance 'beta_stale_two'",)
+
 
 
 

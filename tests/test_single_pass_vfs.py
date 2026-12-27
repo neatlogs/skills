@@ -1688,3 +1688,305 @@ def test_wave7_enterprise_vfs_absolute_symlinks_direct_roots_memo_and_none_versi
     )
 
 
+def test_wave8a_internal_symlinks_keep_vfs_caches_peer_links_budgets_and_utf8_links_outside(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    skills_dir = tmp_path / "skills"
+    plugin_skills = tmp_path / "plugins" / "neatlogs" / "skills"
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", skills_dir)
+    monkeypatch.setattr(VALIDATOR, "PLUGIN_SKILLS_DIR", plugin_skills)
+    skills_dir.mkdir(parents=True)
+    plugin_skills.mkdir(parents=True)
+
+    # 1. Internal symlink metadata, tree-digest folding, warm _VFS_SKILL_TREE_CACHE hits, and in-RAM size budget
+    sym_skill = _write_skill(
+        skills_dir,
+        "neatlogs-intsym",
+        body=(
+            "# IntSym \u2014 Guide\n\n"
+            "See [g0](references/guide_0.md), [g1](references/guide_1.md), "
+            "and [sym](references/alias.md).\n\n"
+            + ("p" * 6000)
+            + "\n"
+        ),
+        files={
+            "references/guide_0.md": "# G0 \u2014 Clean\n\n\u251c\u2500\u2500 [g1](guide_1.md)\n",
+            "references/guide_1.md": "# G1 \u2014 Clean\n\n\u251c\u2500\u2500 [g0](guide_0.md)\n",
+            "assets/real_logo.svg": "<svg/>",
+        },
+    )
+    (sym_skill / "assets" / "logo.svg").symlink_to("real_logo.svg")
+    (sym_skill / "references" / "alias.md").symlink_to("guide_0.md")
+    (plugin_skills / "neatlogs-intsym").symlink_to("../../../skills/neatlogs-intsym")
+
+    vfs1 = VALIDATOR._walk_skill_vfs(sym_skill, sym_skill.resolve())
+    assert vfs1 is not None
+    assert vfs1.has_internal_symlinks is True
+    assert vfs1.all_symlinks_internal is True
+    assert vfs1.symlink_top_segs_cf == {"assets", "references"}
+    assert vfs1.symlink_readlinks == {
+        "assets/logo.svg": "real_logo.svg",
+        "references/alias.md": "guide_0.md",
+    }
+    digest_before = vfs1.get_tree_digest()
+
+    # Retargeting an internal symlink to another identical-or-different internal file changes tree_digest!
+    (sym_skill / "references" / "alias.md").unlink()
+    (sym_skill / "references" / "alias.md").symlink_to("guide_1.md")
+    VALIDATOR._VFS_STAT_CACHE.clear()
+    vfs2 = VALIDATOR._walk_skill_vfs(sym_skill, sym_skill.resolve())
+    assert vfs2 is not None and vfs2.get_tree_digest() != digest_before
+
+    # Plugin-only peer skill linking into a skill that has non-intersecting internal symlinks uses 0 realpaths!
+    peer_target = _write_skill(
+        plugin_skills,
+        "setup",
+        files={
+            "references/actions.md": "# Actions\n",
+            "assets/real.svg": "<svg/>",
+        },
+    )
+    (peer_target / "assets" / "sym.svg").symlink_to("real.svg")
+    caller_skill = _write_skill(
+        plugin_skills,
+        "verify",
+        body=(
+            "# Verify\n\n"
+            "See [act](../setup/references/actions.md) and "
+            "[int](../neatlogs-intsym/references/guide_0.md).\n"
+        ),
+    )
+
+    ctx = VALIDATOR._ValidationPassContext()
+    VALIDATOR._set_active_vfs_ctx(ctx)
+    try:
+        e_init: list[str] = []
+        assert VALIDATOR.validate_skill(plugin_skills / "neatlogs-intsym", e_init) == "neatlogs-intsym"
+        assert VALIDATOR.validate_skill(caller_skill, e_init) == "verify"
+        assert e_init == []
+
+        def _forbid_read_bytes(_self: Path) -> bytes:
+            raise AssertionError("Warm internal-symlink VFS must not call Path.read_bytes")
+
+        with pytest.MonkeyPatch.context() as mp_rb:
+            mp_rb.setattr(Path, "read_bytes", _forbid_read_bytes)
+
+            def _run_warm_20x() -> None:
+                w_errs: list[str] = []
+                for _ in range(20):
+                    VALIDATOR.validate_skill(plugin_skills / "neatlogs-intsym", w_errs)
+                    VALIDATOR.validate_skill(caller_skill, w_errs)
+                assert w_errs == []
+
+            assert _best_of_ms(_run_warm_20x, repeats=3) < 2000.0
+    finally:
+        VALIDATOR._set_active_vfs_ctx(None)
+
+    # Size budget with internal symlinks present uses fast VFS (zero Path.read_bytes calls!)
+    (sym_skill / "references" / "big.md").write_text(
+        "# Big\n\n" + ("b" * 7300) + "\n", encoding="utf-8"
+    )
+    (sym_skill / "SKILL.md").write_text(
+        "---\nname: neatlogs-intsym\ndescription: Concise.\n---\n\n"
+        "# IntSym\n\nSee [big](references/big.md) and [sym](references/alias.md).\n\n"
+        + ("a" * 6000)
+        + "\n",
+        encoding="utf-8",
+    )
+    VALIDATOR._VFS_STAT_CACHE.clear()
+    with pytest.MonkeyPatch.context() as mp_nb:
+        mp_nb.setattr(
+            Path,
+            "read_bytes",
+            lambda _s: (_ for _ in ()).throw(AssertionError("unexpected read_bytes")),
+        )
+        b_errs: list[str] = []
+        VALIDATOR.validate_skill(sym_skill, b_errs)
+        assert any("exceeds 13000 B" in e for e in b_errs), b_errs
+
+    # 2. UTF-8 links_outside byte prefilter stays active when all symlinks stay inside skill_root,
+    # and checks the 4 Unicode-to-ASCII casefold sequences when an escaping ASCII symlink exists.
+    (sym_skill / "references" / "big.md").unlink()
+    (sym_skill / "SKILL.md").write_text(
+        "---\nname: neatlogs-intsym\ndescription: Concise.\n---\n\n"
+        "# IntSym \u2014 Overview\n\n\u251c\u2500\u2500 [g0](references/guide_0.md)\n",
+        encoding="utf-8",
+    )
+    extract_calls: list[str] = []
+    orig_extract_key = VALIDATOR._extract_markdown_links_with_key
+
+    def _spy_extract(txt: str, dkey):
+        extract_calls.append(txt[:20])
+        return orig_extract_key(txt, dkey)
+
+    with pytest.MonkeyPatch.context() as mp_ex:
+        mp_ex.setattr(VALIDATOR, "_extract_markdown_links_with_key", _spy_extract)
+        assert VALIDATOR.links_outside(sym_skill) == set()
+        # Clean UTF-8 Markdown files (SKILL.md, guide_0.md, guide_1.md) skipped decoding completely;
+        # only alias.md (itself a symlink) was decoded!
+        assert len(extract_calls) == 1
+
+        # Add an escaping ASCII symlink `Escape.md -> ../../../outside.md`:
+        # clean UTF-8 prose without 'escape.md' or the 4 Unicode-to-ASCII casefold sequences STILL skips decoding!
+        (tmp_path / "outside.md").write_text("# Outside\n", encoding="utf-8")
+        (sym_skill / "references" / "Escape.md").symlink_to("../../../outside.md")
+        extract_calls.clear()
+        assert VALIDATOR.links_outside(sym_skill) == set()
+        assert len(extract_calls) == 1  # Only alias.md (Escape.md has no links; SKILL.md & guide_*.md skipped!)
+
+    # All 4 Unicode-to-ASCII casefold byte sequences trigger _raw_md_may_have_outside_link when sym_basenames_bytes is non-empty
+    for cf_seq in (b"\xc4\xb0", b"\xc4\xb1", b"\xc5\xbf", b"\xe2\x84\xaa"):
+        assert (
+            VALIDATOR._raw_md_may_have_outside_link(
+                b"See [x](references/" + cf_seq + b"foo.md).\n",
+                (b"escape.md",),
+            )
+            is True
+        )
+    # Ordinary UTF-8 em-dash (\xe2\x80\x94) without 'escape.md' returns False!
+    assert (
+        VALIDATOR._raw_md_may_have_outside_link(
+            "## Guide \u2014 [g0](references/guide_0.md)\n".encode("utf-8"),
+            (b"escape.md",),
+        )
+        is False
+    )
+
+
+def test_wave8a_vfs_stat_cache_causality_guard_short_reads_and_memoized_version_groups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. _read_raw_file_bytes with size_hint >= 0 (exact, 0, underestimated concurrent growth, and 19-byte short reads)
+    p_file = tmp_path / "short_read_hint.md"
+    payload = b"0123456789abcdef" * 400 + b"\nEOF"
+    p_file.write_bytes(payload)
+    assert VALIDATOR._read_raw_file_bytes(str(p_file), len(payload)) == payload
+    assert VALIDATOR._read_raw_file_bytes(str(p_file), 0) == payload
+    assert VALIDATOR._read_raw_file_bytes(str(p_file), 19) == payload
+
+    empty_f = tmp_path / "empty.md"
+    empty_f.write_bytes(b"")
+    assert VALIDATOR._read_raw_file_bytes(str(empty_f), 0) == b""
+
+    real_os_read = os.read
+
+    def _short_19_read(fd: int, n: int) -> bytes:
+        return real_os_read(fd, min(n, 19))
+
+    with pytest.MonkeyPatch.context() as mp_sr:
+        mp_sr.setattr(os, "read", _short_19_read)
+        assert VALIDATOR._read_raw_file_bytes(str(p_file), len(payload)) == payload
+        assert VALIDATOR._read_raw_file_bytes(str(p_file), 19) == payload
+
+    # 2. _VFS_STAT_CACHE 1-second + sub-second ctime causality guard, hit without open/scandir, & invalidation
+    VALIDATOR._VFS_STAT_CACHE.clear()
+    sdir = _write_skill(
+        tmp_path / "skills",
+        "neatlogs-statcache",
+        body="# StatCache\n\nSee [g](references/guide.md).\n",
+        files={"references/guide.md": "# Guide v1\n"},
+    )
+    sdir_resolved = sdir.resolve()
+    # Brand-new file (< 1s old) must NOT seal into _VFS_STAT_CACHE yet (race-free causality guard!)
+    vfs_fresh = VALIDATOR._walk_skill_vfs(sdir_resolved, sdir_resolved)
+    assert vfs_fresh is not None
+    assert os.fspath(sdir_resolved) not in VALIDATOR._VFS_STAT_CACHE
+
+    # Same-millisecond in-place overwrite of identical byte length is immediately observed
+    (sdir / "references" / "guide.md").write_text("# Guide v2\n", encoding="utf-8")
+    vfs_v2 = VALIDATOR._walk_skill_vfs(sdir_resolved, sdir_resolved)
+    assert vfs_v2 is not None and vfs_v2.file_bytes["references/guide.md"] == b"# Guide v2\n"
+
+    # Wait 1.05s so ctime_ns & mtime_ns are >= 1_000_000_000 ns older than walk_start_ns
+    time.sleep(1.05)
+    vfs_sealed = VALIDATOR._walk_skill_vfs(sdir_resolved, sdir_resolved)
+    assert vfs_sealed is not None
+    s_Info = os.lstat(sdir_resolved)
+    if (s_Info.st_ctime_ns % 1_000_000_000) != 0:
+        assert os.fspath(sdir_resolved) in VALIDATOR._VFS_STAT_CACHE
+        vfs_hit = VALIDATOR._walk_skill_vfs(sdir_resolved, sdir_resolved)
+        assert vfs_hit is vfs_sealed
+
+        # Monkeypatching os.open disables _VFS_STAT_CACHE lookup automatically
+        open_spied: list[str] = []
+        real_os_open = os.open
+
+        def _spy_open(path, flags, *a):
+            open_spied.append(str(path))
+            return real_os_open(path, flags, *a)
+
+        with pytest.MonkeyPatch.context() as mp_op:
+            mp_op.setattr(os, "open", _spy_open)
+            vfs_bypassed = VALIDATOR._walk_skill_vfs(sdir_resolved, sdir_resolved)
+            assert vfs_bypassed is not None and vfs_bypassed is not vfs_sealed
+            assert len(open_spied) == 2
+
+        # File mutation invalidates _VFS_STAT_CACHE immediately via lstat mismatch
+        (sdir / "references" / "guide.md").write_text("# Guide v3 updated\n", encoding="utf-8")
+        vfs_v3 = VALIDATOR._walk_skill_vfs(sdir_resolved, sdir_resolved)
+        assert vfs_v3 is not None and vfs_v3.file_bytes["references/guide.md"] == b"# Guide v3 updated\n"
+
+    # 3. Memoized validate_version_groups warm speed & lazy error materialization parity
+    vg_root = tmp_path / "vg_repo"
+    (vg_root / ".claude-plugin").mkdir(parents=True)
+    (vg_root / "contracts").mkdir(parents=True)
+    (vg_root / "plugins" / "neatlogs" / ".claude-plugin").mkdir(parents=True)
+    (vg_root / "preview" / ".claude-plugin").mkdir(parents=True)
+    (vg_root / ".claude-plugin" / "plugin.json").write_text(
+        '{"version": "2.3.4"}\n', encoding="utf-8"
+    )
+    (vg_root / "contracts" / "launch-support-manifest.json").write_text(
+        '{"skills_version": "2.3.4"}\n', encoding="utf-8"
+    )
+    (vg_root / ".claude-plugin" / "marketplace.json").write_text(
+        json.dumps(
+            {
+                "plugins": [
+                    {"name": f"neatlogs-p-{i:03d}", "version": "2.3.4"}
+                    for i in range(250)
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (vg_root / "plugins" / "neatlogs" / ".claude-plugin" / "plugin.json").write_text(
+        '{"version": "0.9.0"}\n', encoding="utf-8"
+    )
+    (vg_root / "plugins" / "neatlogs" / "plugin.json").write_text(
+        '{"version": "0.9.0"}\n', encoding="utf-8"
+    )
+    (vg_root / "preview" / ".claude-plugin" / "marketplace.json").write_text(
+        '{"plugins": [{"name": "neatlogs", "version": "0.9.0"}]}\n',
+        encoding="utf-8",
+    )
+
+    with pytest.MonkeyPatch.context() as mp_vg:
+        mp_vg.setattr(VALIDATOR, "ROOT", vg_root)
+        e_vg: list[str] = []
+        VALIDATOR.validate_version_groups(e_vg)
+        assert e_vg == []
+
+        def _run_vg_50x() -> None:
+            errs_loop: list[str] = []
+            for _ in range(50):
+                VALIDATOR.validate_version_groups(errs_loop)
+            assert errs_loop == []
+
+        assert _best_of_ms(_run_vg_50x, repeats=3) < 2000.0
+
+        # Introduce mismatch and verify lazy materialization matches group_versions error string byte-for-byte
+        (vg_root / "plugins" / "neatlogs" / "plugin.json").write_text(
+            '{"version": "0.9.1"}\n', encoding="utf-8"
+        )
+        fast_vg_errs: list[str] = []
+        VALIDATOR.validate_version_groups(fast_vg_errs)
+
+        orig_gv = VALIDATOR.group_versions
+        mp_vg.setattr(VALIDATOR, "group_versions", lambda r, g: orig_gv(r, g))
+        ref_vg_errs: list[str] = []
+        VALIDATOR.validate_version_groups(ref_vg_errs)
+        assert fast_vg_errs == ref_vg_errs and len(fast_vg_errs) == 1
+
+
+
