@@ -95,9 +95,9 @@ def _collect_expected_skill_tree(skill_dir: Path, skill_id: str) -> dict[str, by
 def _repo_j4_build(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> tuple[list[str], Path, Path, str, object]:
-    """Build all 28 real-repo standalone skills once (`jobs=4`) for read-only parity assertions."""
+    """Build all real-repo standalone skills once (`jobs=4`) for read-only parity assertions."""
     standalone_ids = VALIDATOR.standalone_skills()
-    assert len(standalone_ids) == 28
+    assert standalone_ids and standalone_ids == PACKAGER.discover_standalone_skill_ids(SKILLS_DIR)
 
     base_dir = tmp_path_factory.mktemp("repo_j4_build")
     skills_file = base_dir / "standalone-skills.txt"
@@ -128,9 +128,10 @@ def test_real_repo_28_skills_archive_parity_unzip_and_menu_parity(
     _repo_j4_build: tuple[list[str], Path, Path, str, object],
 ) -> None:
     standalone_ids, out_dir, menu_out, version, result = _repo_j4_build
-    assert len(standalone_ids) == 28
+    expected_standalone = VALIDATOR.standalone_skills()
+    assert standalone_ids == expected_standalone
     assert result.skill_ids == tuple(standalone_ids)
-    assert len(result.zip_paths) == 28
+    assert len(result.zip_paths) == len(standalone_ids)
     assert result.menu_path == menu_out
 
     # Zero temporary staging files left behind.
@@ -242,7 +243,7 @@ def test_deterministic_sha256_equality_between_jobs_1_and_jobs_4_and_source_date
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _, out_j4, _, version, _ = _repo_j4_build
+    standalone_ids, out_j4, _, version, _ = _repo_j4_build
     monkeypatch.delenv("SOURCE_DATE_EPOCH", raising=False)
     out_j1 = tmp_path / "j1"
 
@@ -257,7 +258,7 @@ def test_deterministic_sha256_equality_between_jobs_1_and_jobs_4_and_source_date
     files_j1 = sorted(p.name for p in out_j1.iterdir())
     files_j4 = sorted(p.name for p in out_j4.iterdir())
     assert files_j1 == files_j4
-    assert len(files_j1) == 29  # 28 ZIPs + skill-menu.json
+    assert len(files_j1) == len(standalone_ids) + 1  # standalone ZIPs + skill-menu.json
 
     for fname in files_j1:
         assert _sha256(out_j1 / fname) == _sha256(out_j4 / fname), fname

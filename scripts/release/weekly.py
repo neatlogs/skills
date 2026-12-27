@@ -36,6 +36,8 @@ _GIT_OVERRIDE_ENV_VARS = (
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_NAMESPACE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
 )
 _PER_WORKTREE_REF_PREFIXES = (
     "refs/bisect/",
@@ -277,6 +279,8 @@ def _resolve_git_dirs(root: Path) -> tuple[str, str] | None:
         os.path.exists(os.path.join(common_dir, "reftable"))
         or (git_dir != common_dir and os.path.exists(os.path.join(git_dir, "reftable")))
         or os.path.exists(os.path.join(common_dir, "objects", "info", "alternates"))
+        or os.path.exists(os.path.join(common_dir, "refs", "replace"))
+        or os.path.exists(os.path.join(common_dir, "info", "grafts"))
         or _has_unsupported_git_extensions(common_dir)
     ):
         return None

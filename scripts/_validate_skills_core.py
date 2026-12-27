@@ -4412,6 +4412,7 @@ def validate_shared_references(errors: list[str]) -> None:
             src_text = src_bytes.decode("utf-8")
             if (
                 AWS_ACCESS_KEY is not _DEFAULT_AWS_KEY_RE
+                or not src_bytes.isascii()
                 or _AWS_BYTES_PRE_RE.search(src_bytes) is not None
             ) and AWS_ACCESS_KEY.search(src_text):
                 errors.append(f"{src_label}: looks like a live AWS access key")
@@ -5016,6 +5017,7 @@ def _scan_vfs_file_cached(
     suffixes: list[str] = []
     if (
         AWS_ACCESS_KEY is not _DEFAULT_AWS_KEY_RE
+        or not data.isascii()
         or _AWS_BYTES_PRE_RE.search(data) is not None
     ):
         if decoded is None:
@@ -5331,6 +5333,7 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
             )
             if (
                 AWS_ACCESS_KEY is not _DEFAULT_AWS_KEY_RE
+                or not data.isascii()
                 or _AWS_BYTES_PRE_RE.search(data) is not None
             ) and AWS_ACCESS_KEY.search(decoded):
                 errors.append(f"{path_label}: looks like a live AWS access key")

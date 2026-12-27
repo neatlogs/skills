@@ -259,7 +259,14 @@ def test_pyc_boot_shim_cli_parity_strict_c_locale_and_no_jsonschema_import(
     )
     list_stdout, full_stdout = proc_combined.stdout.split("\0---SPLIT---\0", 1)
     assert list_stdout == expected_standalone
-    assert "Validated 41 skills (28 standalone packages)" in full_stdout
+    expected_standalone_count = len(VALIDATOR.standalone_skills())
+    expected_total_skills = expected_standalone_count + len(
+        VALIDATOR.plugin_only_skills()
+    )
+    assert (
+        f"Validated {expected_total_skills} skills ({expected_standalone_count} standalone packages)"
+        in full_stdout
+    )
 
     proc_cli = subprocess.run(
         [sys.executable, str(SCRIPT_PATH)],
@@ -1609,7 +1616,9 @@ def test_wave5_10mb_oversized_fast_paths_8_thread_concurrency_and_kelvin_doctor_
     plugin_dirs = [
         d for d in sorted(VALIDATOR.PLUGIN_SKILLS_DIR.iterdir()) if d.is_dir()
     ]
-    assert len(plugin_dirs) == 41
+    assert len(plugin_dirs) == len(VALIDATOR.standalone_skills()) + len(
+        VALIDATOR.plugin_only_skills()
+    )
 
     def _worker(tid: int) -> None:
         try:

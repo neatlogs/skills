@@ -2393,4 +2393,64 @@ def test_versions_multi_mb_surgical_splice_perf_and_single_key_metadata_guards(
     )
 
 
+def test_versions_read_bytes_and_mode_preserves_every_byte_on_short_read_and_post_fstat_growth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import stat as stat_mod
+    import versions
+
+    sample = (
+        json.dumps({"version": "1.2.3", "notes": "A" * 120}, indent=2) + "\n"
+    ).encode("utf-8")
+    target = tmp_path / "plugin.json"
+    target.write_bytes(sample)
+
+    real_read = os.read
+    real_fstat = os.fstat
+
+    # 1. Short initial os.read returning < size bytes (e.g. signal/pipe/chunked filesystem).
+    calls_short = 0
+
+    def short_os_read(fd: int, n: int) -> bytes:
+        nonlocal calls_short
+        calls_short += 1
+        if calls_short == 1:
+            return real_read(fd, 17)
+        return real_read(fd, min(n, 29))
+
+    with pytest.MonkeyPatch.context() as mp1:
+        mp1.setattr(os, "read", short_os_read)
+        got_bytes, got_mode = versions._read_bytes_and_mode(target)
+    assert got_bytes == sample
+    assert got_mode == stat_mod.S_IMODE(os.lstat(target).st_mode)
+
+    # 2. Post-fstat file growth: fstat reports smaller `size` (40) while file actually has `len(sample)` bytes,
+    # and initial `os.read(fd, size + 1)` returns exactly `size` (40) bytes so `extra = os.read(fd, 1)` is non-empty!
+    class _ShrunkStat:
+        def __init__(self, st: os.stat_result, fake_size: int) -> None:
+            self.st_size = fake_size
+            self.st_mode = st.st_mode
+
+    calls_grow = 0
+
+    def grow_fstat(fd: int):
+        return _ShrunkStat(real_fstat(fd), 40)
+
+    def grow_os_read(fd: int, n: int) -> bytes:
+        nonlocal calls_grow
+        calls_grow += 1
+        if calls_grow == 1:
+            assert n == 41
+            return real_read(fd, 40)
+        return real_read(fd, n)
+
+    with pytest.MonkeyPatch.context() as mp2:
+        mp2.setattr(os, "fstat", grow_fstat)
+        mp2.setattr(os, "read", grow_os_read)
+        grown_bytes, _ = versions._read_bytes_and_mode(target)
+    assert grown_bytes == sample
+    assert json.loads(grown_bytes)["notes"] == "A" * 120
+
+
+
 

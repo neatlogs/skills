@@ -1286,3 +1286,100 @@ def test_zero_fork_in_process_cr_strip_preserves_trailing_blanks_brackets_and_ut
     )
     assert rc2 == 0 and reported_pid2 == proc_pid2 and subcmd2 == "mcp-proxy"
     assert payload2 == '{"jsonrpc":"2.0","id":1,"method":"ping"}'
+
+
+@pytest.mark.parametrize("shell", POSIX_SHELLS)
+def test_nodejs_only_path_recovery_across_all_three_launchers_and_byte_identity(
+    tmp_path: Path, shell: str
+) -> None:
+    import json
+
+    dot_mcp = json.loads((PLUGIN_DIR / ".mcp.json").read_text(encoding="utf-8"))
+    codex_mcp = json.loads((PLUGIN_DIR / "mcp.json").read_text(encoding="utf-8"))
+    assert (
+        dot_mcp["mcpServers"]["NeatLogs"]["args"]
+        == codex_mcp["mcpServers"]["NeatLogs"]["args"]
+    )
+
+    untrusted_cwd = tmp_path / "untrusted_cwd_nodejs"
+    hijack_marker = tmp_path / "hijack_nodejs.txt"
+    _make_spy_fail_interpreter(untrusted_cwd / "nodejs", hijack_marker, exit_code=89)
+
+    debian_bin = tmp_path / "debian_usr_bin"
+    path_marker = tmp_path / "resolved_path_nodejs.txt"
+    # Only `nodejs` exists in PATH (no `node` binary anywhere in `debian_bin`).
+    _make_stub_interpreter(debian_bin / "nodejs", path_marker, tag="debian-nodejs")
+    assert not (debian_bin / "node").exists()
+    entry = _write_non_executable_entry(tmp_path / "cli_entry_nodejs.js")
+
+    # 1. Env-only recovery when NEATLOGS_SETUP_CLI_NODE is unset, empty, "node", "nodejs", or stale "/gone/nodejs".
+    for cli_node_val in (None, "", "node", "nodejs", str(tmp_path / "gone" / "nodejs")):
+        for cmd, subcmd, extra_env in (
+            (_mcp_launcher(), "mcp-proxy", {}),
+            (
+                _codex_command(),
+                "setup-gate",
+                {"NEATLOGS_SETUP_KEY_DIR": str(tmp_path / "keys")},
+            ),
+        ):
+            if path_marker.exists():
+                path_marker.unlink()
+            env = _clean_env(
+                tmp_path,
+                PATH=f".:{debian_bin}:/nonexistent",
+                XDG_CONFIG_HOME=str(tmp_path / "missing_xdg"),
+                NEATLOGS_SETUP_CLI_NODE=cli_node_val,
+                NEATLOGS_SETUP_CLI_ENTRY=str(entry),
+                **extra_env,
+            )
+            res = subprocess.run(
+                [shell, "-c", cmd],
+                cwd=untrusted_cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            assert res.returncode == 0, (shell, cli_node_val, subcmd, res.stderr)
+            assert not hijack_marker.exists()
+            assert (
+                path_marker.read_text(encoding="utf-8")
+                == f"debian-nodejs|{entry}|{subcmd}"
+            )
+
+    # 2. Stale `/old/apt/bin/nodejs` persisted in `cli-entry` file recovers via `debian_bin/nodejs` on PATH.
+    xdg_stale = tmp_path / "xdg_stale_nodejs"
+    (xdg_stale / "neatlogs").mkdir(parents=True)
+    (xdg_stale / "neatlogs" / "cli-entry").write_text(
+        f"{tmp_path / 'old' / 'apt' / 'bin' / 'nodejs'}\n{entry}\n",
+        encoding="utf-8",
+    )
+    for cmd, subcmd, extra_env in (
+        (_mcp_launcher(), "mcp-proxy", {}),
+        (
+            _codex_command(),
+            "setup-gate",
+            {"NEATLOGS_SETUP_KEY_DIR": str(tmp_path / "keys")},
+        ),
+    ):
+        if path_marker.exists():
+            path_marker.unlink()
+        res2 = subprocess.run(
+            [shell, "-c", cmd],
+            cwd=untrusted_cwd,
+            env=_clean_env(
+                tmp_path,
+                PATH=f".:{debian_bin}:/nonexistent",
+                XDG_CONFIG_HOME=str(xdg_stale),
+                **extra_env,
+            ),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert res2.returncode == 0, (shell, subcmd, res2.stderr)
+        assert not hijack_marker.exists()
+        assert (
+            path_marker.read_text(encoding="utf-8")
+            == f"debian-nodejs|{entry}|{subcmd}"
+        )

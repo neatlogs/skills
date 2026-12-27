@@ -1948,7 +1948,7 @@ def test_offline_token_budgets_across_shared_and_modular_skills() -> None:
             ):
                 skill_names.append(entry.name)
     skill_names.sort()
-    assert len(skill_names) == 28
+    assert skill_names == VALIDATOR.standalone_skills()
 
     for name in skill_names:
         skill_dir_str = os.path.join(skills_root_str, name)

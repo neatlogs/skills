@@ -418,6 +418,27 @@ def test_preview_marketplace_build_is_self_contained(
     assert load_marketplace_builder().main(["--out", str(out)]) == 0
 
 
+def test_preview_marketplace_cli_subprocess_entrypoint(tmp_path: Path) -> None:
+    import subprocess
+
+    cli_out = tmp_path / "cli_preview_out"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "build-preview-marketplace.py"),
+            "--out",
+            str(cli_out),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    assert proc.stdout.strip() == str(cli_out)
+    assert (cli_out / ".neatlogs-preview").is_file()
+    assert (cli_out / "neatlogs" / "plugin.json").is_file()
+
+
 def test_shared_session_fixtures_cache_preview_marketplace_and_markdown_corpus(
     built_preview_marketplace: Path,
     repo_markdown_corpus: tuple[tuple[Path, str], ...],

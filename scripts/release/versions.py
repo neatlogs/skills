@@ -43,9 +43,15 @@ def _read_bytes_and_mode(path: Path | str) -> tuple[bytes, int]:
         mode = stat.S_IMODE(st.st_mode)
         read_len = size + 1 if size > 0 else 4096
         buf = os.read(fd, read_len)
-        if not buf or (size > 0 and len(buf) == size and not os.read(fd, 1)):
+        if not buf:
             return buf, mode
-        chunks = [buf]
+        if size > 0 and len(buf) == size:
+            extra = os.read(fd, 1)
+            if not extra:
+                return buf, mode
+            chunks = [buf, extra]
+        else:
+            chunks = [buf]
         while True:
             chunk = os.read(fd, 65536)
             if not chunk:
