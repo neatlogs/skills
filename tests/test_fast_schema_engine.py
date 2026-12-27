@@ -74,8 +74,13 @@ def _assert_full_validator_parity(
     except Exception as stock_err_exc:
         with pytest.raises(type(stock_err_exc)):
             list(fast_v.iter_errors(instance))
-        with pytest.raises(type(stock_err_exc)):
-            fast_v.is_valid(instance)
+        try:
+            stock_ok = stock_v.is_valid(instance)
+        except Exception as stock_is_exc:
+            with pytest.raises(type(stock_is_exc)):
+                fast_v.is_valid(instance)
+        else:
+            assert fast_v.is_valid(instance) is stock_ok
         return
     fast_errs = list(fast_v.iter_errors(instance))
     expected_valid = not stock_errs
@@ -2014,4 +2019,621 @@ def test_multi_pattern_properties_combined_additional_properties_parity() -> Non
             fv_mid.is_valid(sample)
         with pytest.raises(re.error):
             list(fv_mid.iter_errors(sample))
+
+
+def test_type_partitioned_o1_enum_parity_nan_decimal_snan_and_5000_perf() -> None:
+    from decimal import Decimal, InvalidOperation
+
+    nan1 = float("nan")
+    nan2 = float("nan")
+    qnan1 = Decimal("NaN")
+    qnan2 = Decimal("NaN")
+    snan = Decimal("sNaN")
+
+    class _SubStr(str):
+        pass
+
+    class _SubInt(int):
+        pass
+
+    class _SubDict(dict):
+        pass
+
+    # 1. Exact parity across empty, str, nullable-str, numeric, mixed, NaN, and sNaN enums
+    parity_schemas = [
+        {"enum": []},
+        {"type": "string", "enum": ["alpha", "beta", "gamma"]},
+        {"type": ["string", "null"], "enum": ["alpha", "beta", None]},
+        {"enum": [0, 1, 2.5, -10]},
+        {"type": "integer", "enum": [1, 2.5, "not_int"]},
+        {
+            "enum": [
+                "tok",
+                0,
+                1,
+                True,
+                None,
+                {"nested": [1, False, "x"]},
+                [2, {"ok": True}],
+                nan1,
+                {"with_nan": nan1},
+                qnan1,
+            ]
+        },
+        {"enum": [snan, "ok"]},
+        {"enum": ["ok", snan]},
+    ]
+    probe_samples = [
+        "alpha",
+        _SubStr("alpha"),
+        "tok",
+        "__miss__",
+        None,
+        0,
+        -0.0,
+        1,
+        1.0,
+        _SubInt(1),
+        Decimal("1.0"),
+        2.5,
+        True,
+        False,
+        nan1,
+        nan2,
+        qnan1,
+        qnan2,
+        snan,
+        {"nested": [1.0, False, "x"]},
+        _SubDict({"nested": [1.0, False, "x"]}),
+        {"nested": [True, False, "x"]},
+        [2.0, {"ok": True}],
+        [2.0, {"ok": 1}],
+        {"with_nan": nan1},
+        {"with_nan": nan2},
+        (2, {"ok": True}),
+    ]
+    for s_enum in parity_schemas:
+        fv = VALIDATOR._FastDraft202012Validator(s_enum)
+        sv = Draft202012Validator(s_enum)
+        for sample in probe_samples:
+            _assert_full_validator_parity(fv, sv, sample)
+
+    # Explicit check that Decimal("sNaN") against numeric enum raises InvalidOperation
+    fv_num = VALIDATOR._FastDraft202012Validator({"enum": [1, 2, 3.5]})
+    with pytest.raises(InvalidOperation):
+        fv_num.is_valid(snan)
+    with pytest.raises(InvalidOperation):
+        list(fv_num.iter_errors(snan))
+
+    # 2. 5,000+ nullable-string, mixed-type, and dict-object enum scaling (< 200 ms)
+    nullable_5001 = {"type": ["string", "null"], "enum": [f"sym_{i}" for i in range(5_000)] + [None]}
+    fv_null_5001 = VALIDATOR._FastDraft202012Validator(nullable_5001)
+    sv_null_5001 = Draft202012Validator(nullable_5001)
+    for sample in ("sym_0", "sym_4999", None, "__miss__", 0, False):
+        _assert_full_validator_parity(fv_null_5001, sv_null_5001, sample)
+    assert fv_null_5001._fallback_validator is None
+
+    mixed_5200 = {
+        "enum": (
+            [f"tok_{i}" for i in range(4_000)]
+            + [i for i in range(800)]
+            + [float(i) + 0.5 for i in range(200)]
+            + [None, True]
+            + [{"id": i, "meta": [i, False]} for i in range(198)]
+        )
+    }
+    fv_mixed_5200 = VALIDATOR._FastDraft202012Validator(mixed_5200)
+    sv_mixed_5200 = Draft202012Validator(mixed_5200)
+    for sample in (
+        "tok_3999",
+        799.0,
+        Decimal("42.0"),
+        199.5,
+        None,
+        True,
+        False,  # False != 0 even though 0 is in enum!
+        {"id": 197.0, "meta": [197, False]},
+        {"id": 197, "meta": [197, 0]},
+        "__miss__",
+    ):
+        _assert_full_validator_parity(fv_mixed_5200, sv_mixed_5200, sample)
+    assert fv_mixed_5200._fallback_validator is None
+
+    dict_2000 = {
+        "enum": [{"kind": "tool", "idx": i, "cfg": {"v": 1}} for i in range(2_000)]
+    }
+    fv_dict_2000 = VALIDATOR._FastDraft202012Validator(dict_2000)
+    sv_dict_2000 = Draft202012Validator(dict_2000)
+    dict_hit = {"cfg": {"v": 1.0}, "idx": 1999.0, "kind": "tool"}
+    dict_miss = {"kind": "tool", "idx": 999999, "cfg": {"v": 1}}
+    _assert_full_validator_parity(fv_dict_2000, sv_dict_2000, dict_hit)
+    _assert_full_validator_parity(fv_dict_2000, sv_dict_2000, dict_miss)
+    assert fv_dict_2000._fallback_validator is None
+
+    assert (
+        _best_of_ms(
+            lambda: [
+                (
+                    fv_null_5001.is_valid("__miss__"),
+                    fv_mixed_5200.is_valid("__miss__"),
+                    fv_mixed_5200.is_valid(False),
+                )
+                for _ in range(500)
+            ],
+            repeats=3,
+        )
+        < 200.0
+    )
+    assert (
+        _best_of_ms(
+            lambda: [list(fv_mixed_5200.iter_errors("__miss__")) for _ in range(100)],
+            repeats=3,
+        )
+        < 200.0
+    )
+    assert (
+        _best_of_ms(
+            lambda: [
+                (
+                    fv_dict_2000.is_valid(dict_miss),
+                    fv_dict_2000.is_valid(dict_hit),
+                )
+                for _ in range(200)
+            ],
+            repeats=3,
+        )
+        < 200.0
+    )
+
+
+def test_adaptive_sparse_wide_properties_and_required_set_subset_parity_and_perf() -> None:
+    wide_props = {
+        f"prop_{i}": {"type": "integer", "minimum": 0} for i in range(2_000)
+    }
+    s_wide_open = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": wide_props,
+    }
+    s_wide_closed = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["prop_0"],
+        "properties": wide_props,
+    }
+    fv_open = VALIDATOR._FastDraft202012Validator(s_wide_open)
+    sv_open = Draft202012Validator(s_wide_open)
+    fv_closed = VALIDATOR._FastDraft202012Validator(s_wide_closed)
+    sv_closed = Draft202012Validator(s_wide_closed)
+
+    sparse_valid = {"prop_0": 1, "prop_999": 2, "prop_1999": 3}
+    # Reverse insertion order in instance dict with 3 failing properties:
+    # yield order MUST match schema properties insertion order (prop_0, prop_999, prop_1999)!
+    sparse_rev_bad = OrderedDict(
+        [("prop_1999", -5), ("prop_999", "not_int"), ("prop_0", True)]
+    )
+    sparse_extra_bad = OrderedDict(
+        [("prop_1999", -1), ("unknown_extra", 1), ("prop_0", "bad")]
+    )
+
+    for inst in (sparse_valid, sparse_rev_bad, sparse_extra_bad, {}, "not_obj"):
+        _assert_full_validator_parity(fv_open, sv_open, inst)
+        _assert_full_validator_parity(fv_closed, sv_closed, inst)
+
+    rev_errs = list(fv_open.iter_errors(sparse_rev_bad))
+    assert [list(e.absolute_path) for e in rev_errs] == [
+        ["prop_0"],
+        ["prop_999"],
+        ["prop_1999"],
+    ]
+    assert fv_open._fallback_validator is None
+    assert fv_closed._fallback_validator is None
+
+    # Custom dict subclass overriding .keys() and .items() hostily:
+    # JSON Schema object membership uses `k in instance` and `for k in instance`!
+    class _HostileKeysDict(dict):
+        def keys(self):  # type: ignore[override]
+            return frozenset(("bogus_unrelated_key",))
+
+        def items(self):  # type: ignore[override]
+            return [("bogus_unrelated_key", "corrupt")]
+
+    for n_req in (1, 2, 3, 4, 12, 500):
+        req_keys = [f"req_{i}" for i in range(n_req)]
+        s_req = {
+            "type": "object",
+            "required": req_keys,
+            "additionalProperties": False,
+            "properties": {k: {"type": "integer"} for k in req_keys},
+        }
+        s_req_open = {"type": "object", "required": req_keys}
+        for s_cur in (s_req, s_req_open):
+            fv_r = VALIDATOR._FastDraft202012Validator(s_cur)
+            sv_r = Draft202012Validator(s_cur)
+            full_d = {k: idx for idx, k in enumerate(req_keys)}
+            miss_last = {k: idx for idx, k in enumerate(req_keys[:-1])}
+            for candidate in (
+                full_d,
+                _HostileKeysDict(full_d),
+                miss_last,
+                _HostileKeysDict(miss_last),
+                _HostileKeysDict({**full_d, "extra_k": 1}),
+            ):
+                _assert_full_validator_parity(fv_r, sv_r, candidate)
+
+    hostile_sparse_ok = _HostileKeysDict(sparse_valid)
+    hostile_sparse_bad = _HostileKeysDict(sparse_rev_bad)
+    _assert_full_validator_parity(fv_open, sv_open, hostile_sparse_ok)
+    _assert_full_validator_parity(fv_open, sv_open, hostile_sparse_bad)
+    _assert_full_validator_parity(fv_closed, sv_closed, hostile_sparse_ok)
+    _assert_full_validator_parity(fv_closed, sv_closed, hostile_sparse_bad)
+
+    req_500 = [f"req_{i}" for i in range(500)]
+    fv_req_500 = VALIDATOR._FastDraft202012Validator(
+        {"type": "object", "required": req_500}
+    )
+    doc_req_500 = {f"req_{i}": i for i in range(500)}
+
+    assert (
+        _best_of_ms(
+            lambda: [
+                (fv_open.is_valid(sparse_valid), fv_closed.is_valid(sparse_valid))
+                for _ in range(1_000)
+            ],
+            repeats=3,
+        )
+        < 200.0
+    )
+    assert (
+        _best_of_ms(
+            lambda: [list(fv_open.iter_errors(sparse_rev_bad)) for _ in range(200)],
+            repeats=3,
+        )
+        < 200.0
+    )
+    assert (
+        _best_of_ms(
+            lambda: [fv_req_500.is_valid(doc_req_500) for _ in range(1_000)],
+            repeats=3,
+        )
+        < 200.0
+    )
+
+
+def test_universal_discriminator_anyof_oneof_vacuous_truth_context_and_lazy_fallback() -> None:
+    from decimal import Decimal, InvalidOperation
+
+    # 1. 400-branch Pydantic/MCP-style nullable anyOf with $defs + conjunctive allOf inheritance
+    mcp_defs: dict[str, object] = {
+        "BaseToolCall": {"type": "object", "required": ["tool_name"]},
+    }
+    for i in range(400):
+        mcp_defs[f"Tool_{i}"] = {
+            "allOf": [
+                {"$ref": "#/$defs/BaseToolCall"},
+                {
+                    "type": "object",
+                    "required": ["arg"],
+                    "additionalProperties": False,
+                    "properties": {
+                        "tool_name": {"const": f"tool_{i}"},
+                        "arg": {"type": "integer", "minimum": i},
+                    },
+                },
+            ]
+        }
+    s_any_400 = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://schemas.neatlogs.com/test/mcp-400.schema.json",
+        "anyOf": [
+            *[{"$ref": f"#/$defs/Tool_{i}"} for i in range(400)],
+            {"type": "null"},
+        ],
+        "$defs": mcp_defs,
+    }
+    fv_any = VALIDATOR._FastDraft202012Validator(s_any_400)
+    sv_any = Draft202012Validator(s_any_400)
+
+    for sample in (
+        {"tool_name": "tool_0", "arg": 0},
+        {"tool_name": "tool_399", "arg": 500},
+        None,
+        {"tool_name": "tool_399", "arg": 10},  # 0-match deep recursive .context!
+        {"tool_name": "unknown_tool", "arg": 1},
+        {},
+        42,
+    ):
+        _assert_full_validator_parity(fv_any, sv_any, sample)
+    assert fv_any._fallback_validator is None
+
+    # 2. 300-branch integer discriminator (0..299) + parent-typed "type": "object" + vacuous truth on 42
+    int_arms = [
+        {
+            "required": ["code", "payload"],
+            "properties": {
+                "code": {"const": i},
+                "payload": {"type": "string", "minLength": 1},
+            },
+        }
+        for i in range(300)
+    ]
+    s_parent_typed_one = {"type": "object", "oneOf": int_arms}
+    s_untyped_one = {"oneOf": int_arms}
+    s_untyped_any = {"anyOf": int_arms}
+
+    for s_int in (s_parent_typed_one, s_untyped_one, s_untyped_any):
+        fv_i = VALIDATOR._FastDraft202012Validator(s_int)
+        sv_i = Draft202012Validator(s_int)
+        for sample in (
+            {"code": 0, "payload": "ok"},
+            {"code": -0.0, "payload": "ok"},
+            {"code": 42.0, "payload": "ok"},
+            {"code": Decimal("42.0"), "payload": "ok"},
+            {"code": 299, "payload": "ok"},
+            {"code": True, "payload": "ok"},  # True != 1
+            {"code": False, "payload": "ok"},  # False != 0
+            {"code": float("nan"), "payload": "ok"},
+            {"code": 150, "payload": ""},  # 0-match .context parity
+            42,  # non-dict vacuous truth parity!
+            "str",
+            None,
+            [1],
+        ):
+            _assert_full_validator_parity(fv_i, sv_i, sample)
+        assert fv_i._fallback_validator is None
+        with pytest.raises(InvalidOperation):
+            fv_i.is_valid({"code": Decimal("sNaN"), "payload": "ok"})
+
+    # 3. Mixed scalar discriminator (True vs 1, False vs 0, None, str) + 2-match overlapping tag in oneOf
+    mixed_arms = [
+        *[
+            {
+                "type": "object",
+                "required": ["tag", "v"],
+                "properties": {"tag": {"const": f"s_{i}"}, "v": {"type": "integer"}},
+            }
+            for i in range(250)
+        ],
+        {
+            "type": "object",
+            "required": ["tag", "v"],
+            "properties": {"tag": {"const": 1}, "v": {"const": "int_one"}},
+        },
+        {
+            "type": "object",
+            "required": ["tag", "v"],
+            "properties": {"tag": {"const": True}, "v": {"const": "bool_true"}},
+        },
+        {
+            "type": "object",
+            "required": ["tag", "v"],
+            "properties": {"tag": {"const": 0}, "v": {"const": "int_zero"}},
+        },
+        {
+            "type": "object",
+            "required": ["tag", "v"],
+            "properties": {"tag": {"const": False}, "v": {"const": "bool_false"}},
+        },
+        {
+            "type": "object",
+            "required": ["tag", "v"],
+            "properties": {"tag": {"const": None}, "v": {"const": "null_tag"}},
+        },
+        # Overlapping tag "dup" across two arms to verify 2-match oneOf error parity!
+        {
+            "type": "object",
+            "required": ["tag", "v"],
+            "properties": {"tag": {"const": "dup"}, "v": {"type": "integer", "multipleOf": 2}},
+        },
+        {
+            "type": "object",
+            "required": ["tag", "v"],
+            "properties": {"tag": {"const": "dup"}, "v": {"type": "integer", "multipleOf": 3}},
+        },
+    ]
+    s_mix_one = {
+        "type": "object",
+        "required": ["tag", "v", "sibling_req"],
+        "oneOf": mixed_arms,
+    }
+    fv_mix = VALIDATOR._FastDraft202012Validator(s_mix_one)
+    sv_mix = Draft202012Validator(s_mix_one)
+    for sample in (
+        {"tag": 1, "v": "int_one", "sibling_req": True},
+        {"tag": 1.0, "v": "int_one", "sibling_req": True},
+        {"tag": True, "v": "bool_true", "sibling_req": True},
+        {"tag": 1, "v": "bool_true", "sibling_req": True},
+        {"tag": True, "v": "int_one", "sibling_req": True},
+        {"tag": 0, "v": "int_zero", "sibling_req": True},
+        {"tag": False, "v": "bool_false", "sibling_req": True},
+        {"tag": None, "v": "null_tag", "sibling_req": True},
+        {"tag": "s_249", "v": 10},  # passing oneOf + failing sibling_req!
+        {"tag": "dup", "v": 4, "sibling_req": True},  # 1-match in 2-arm bucket
+        {"tag": "dup", "v": 6, "sibling_req": True},  # 2-match oneOf error!
+        {"tag": "dup", "v": 5, "sibling_req": True},  # 0-match oneOf error!
+    ):
+        _assert_full_validator_parity(fv_mix, sv_mix, sample)
+    assert fv_mix._fallback_validator is None
+
+    # Unhandled keyword (unevaluatedProperties) lazily instantiates fallback when needed
+    s_with_uneval = {
+        "type": "object",
+        "properties": {"a": {"type": "integer"}},
+        "unevaluatedProperties": False,
+    }
+    fv_uneval = VALIDATOR._FastDraft202012Validator(s_with_uneval)
+    sv_uneval = Draft202012Validator(s_with_uneval)
+    _assert_full_validator_parity(fv_uneval, sv_uneval, {"a": 1, "extra": 2})
+    assert fv_uneval._fallback_validator is not None
+
+    hit_any = {"tool_name": "tool_399", "arg": 500}
+    hit_int = {"code": 299, "payload": "ok"}
+    fv_int_fast = VALIDATOR._FastDraft202012Validator(s_parent_typed_one)
+    sib_fail_doc = {"tag": "s_249", "v": 10}
+
+    assert (
+        _best_of_ms(
+            lambda: [
+                (fv_any.is_valid(hit_any), fv_int_fast.is_valid(hit_int))
+                for _ in range(500)
+            ],
+            repeats=3,
+        )
+        < 200.0
+    )
+    assert (
+        _best_of_ms(
+            lambda: [list(fv_mix.iter_errors(sib_fail_doc)) for _ in range(100)],
+            repeats=3,
+        )
+        < 200.0
+    )
+
+
+def test_multi_error_5000_prop_prune_check_schema_and_60_def_dag_cold_compile() -> None:
+    # 1. Multi-error 5,000-property / $defs / patternProperties / dependentRequired _fast_check_schema
+    props_5000 = {f"p_{i}": {"type": "string", "minLength": 1} for i in range(5_000)}
+    props_5000["zeta_bad"] = {"type": "not-a-valid-type-z"}
+    props_5000["alpha_bad"] = {"minLength": -99}
+    props_5000["000_bad"] = 12345
+    s_bad_props = {"type": "object", "properties": props_5000}
+
+    defs_3000 = {f"D_{i}": {"type": "integer"} for i in range(3_000)}
+    defs_3000["BadA"] = {"multipleOf": 0}
+    defs_3000["BadB"] = {"type": []}
+    s_bad_defs = {"$defs": defs_3000}
+
+    pats_3000 = {f"^k_{i}$": {"type": "boolean"} for i in range(3_000)}
+    pats_3000["[bad_rx_1"] = {"type": "boolean"}
+    pats_3000["[bad_rx_2"] = {"type": "boolean"}
+    s_bad_pat_keys = {"patternProperties": pats_3000}
+
+    pats_mix = dict(pats_3000)
+    pats_mix["^k_2999$"] = {"type": "bogus_val"}
+    s_bad_pat_mix = {"patternProperties": pats_mix}
+
+    dep_req_3000 = {f"d_{i}": ["a", "b"] for i in range(3_000)}
+    dep_req_3000["bad_1"] = ["dup", "dup"]
+    dep_req_3000["bad_2"] = "not_list"  # type: ignore[assignment]
+    s_bad_dep_req = {"dependentRequired": dep_req_3000}
+
+    for broken in (
+        s_bad_props,
+        s_bad_defs,
+        s_bad_pat_keys,
+        s_bad_pat_mix,
+        s_bad_dep_req,
+    ):
+        with pytest.raises(SchemaError) as stock_exc:
+            Draft202012Validator.check_schema(broken)
+        with pytest.raises(SchemaError) as fast_exc:
+            VALIDATOR._fast_check_schema(broken)
+        assert fast_exc.value.message == stock_exc.value.message
+        assert list(fast_exc.value.path) == list(stock_exc.value.path)
+        assert list(fast_exc.value.absolute_path) == list(stock_exc.value.absolute_path)
+        assert list(fast_exc.value.schema_path) == list(stock_exc.value.schema_path)
+        assert list(fast_exc.value.absolute_schema_path) == list(
+            stock_exc.value.absolute_schema_path
+        )
+        assert fast_exc.value.validator == stock_exc.value.validator
+        assert str(fast_exc.value) == str(stock_exc.value)
+
+    def _check_multi_bad_5000() -> None:
+        with pytest.raises(SchemaError):
+            VALIDATOR._fast_check_schema(s_bad_props)
+
+    assert _best_of_ms(_check_multi_bad_5000, repeats=3) < 200.0
+
+    # 2. 60-$def 4-way oneOf DAG cold compile + partial invalid meta-schema localizer compile
+    dag_defs: dict[str, object] = {}
+    for i in range(60):
+        if i >= 56:
+            dag_defs[f"d_{i}"] = {
+                "type": "object",
+                "required": ["leaf", "v"],
+                "properties": {
+                    "leaf": {"const": f"L_{i}"},
+                    "v": {"type": "integer", "minimum": 0},
+                },
+            }
+        else:
+            dag_defs[f"d_{i}"] = {
+                "oneOf": [
+                    {"$ref": f"#/$defs/d_{i + 1}"},
+                    {"$ref": f"#/$defs/d_{i + 2}"},
+                    {"$ref": f"#/$defs/d_{i + 3}"},
+                    {"$ref": f"#/$defs/d_{i + 4}"},
+                ]
+            }
+    s_dag = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$ref": "#/$defs/d_0",
+        "$defs": dag_defs,
+    }
+    assert _best_of_ms(lambda: VALIDATOR._compile_fast_draft202012(s_dag), repeats=3) < 200.0
+    fv_dag = VALIDATOR._FastDraft202012Validator(s_dag)
+    assert fv_dag.is_valid({"leaf": "L_59", "v": 1}) is True
+    assert fv_dag.is_valid({"leaf": "L_59", "v": -1}) is False
+    assert fv_dag.is_valid("not_obj") is False
+    assert fv_dag._fallback_validator is None
+
+    # Full parity against stock Draft202012Validator on an 8-def 4-way oneOf DAG (4^4 = 256 paths)
+    dag8_defs: dict[str, object] = {}
+    for i in range(8):
+        if i >= 4:
+            dag8_defs[f"d_{i}"] = {
+                "type": "object",
+                "required": ["leaf", "v"],
+                "properties": {
+                    "leaf": {"const": f"L_{i}"},
+                    "v": {"type": "integer", "minimum": 0},
+                },
+            }
+        else:
+            dag8_defs[f"d_{i}"] = {
+                "oneOf": [
+                    {"$ref": f"#/$defs/d_{i + 1}"},
+                    {"$ref": f"#/$defs/d_{i + 2}"},
+                    {"$ref": f"#/$defs/d_{i + 3}"},
+                    {"$ref": f"#/$defs/d_{i + 4}"},
+                ]
+            }
+    s_dag8 = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$ref": "#/$defs/d_0",
+        "$defs": dag8_defs,
+    }
+    fv_dag8 = VALIDATOR._FastDraft202012Validator(s_dag8)
+    sv_dag8 = Draft202012Validator(s_dag8)
+    for sample in ({"leaf": "L_7", "v": 1}, {"leaf": "L_7", "v": -1}, "not_obj"):
+        _assert_full_validator_parity(fv_dag8, sv_dag8, sample)
+
+    # Deep partial-mode schema with an unknown keyword in one leaf (O(N) valid_node_ids pass)
+    deep_partial: dict[str, object] = {
+        "type": "object",
+        "properties": {"bad_leaf": {"type": "string", "x_unknown_non_dash": 1}},
+    }
+    for lvl in range(25):
+        deep_partial = {
+            "type": "object",
+            "properties": {
+                f"ok_{lvl}_{j}": {"type": "integer", "minimum": 0}
+                for j in range(10)
+            }
+            | {"child": deep_partial},
+        }
+    assert (
+        _best_of_ms(
+            lambda: VALIDATOR._compile_schema_localizer(
+                deep_partial, lambda: Draft202012Validator(deep_partial)
+            ),
+            repeats=3,
+        )
+        < 200.0
+    )
+    fv_deep = VALIDATOR._FastDraft202012Validator(deep_partial)
+    sv_deep = Draft202012Validator(deep_partial)
+    _assert_full_validator_parity(fv_deep, sv_deep, {"ok_24_0": -1})
+
 
