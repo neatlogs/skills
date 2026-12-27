@@ -1872,3 +1872,144 @@ def test_two_hit_deflate_and_verify_memo_crc_collision_and_warm_cd_causality_ski
     with pytest.raises(PACKAGER.PackagingError, match="symlink rejected"):
         PACKAGER.package_skills(skills_dir=skills_dir, out_dir=warm_out, jobs=1)
 
+
+def test_subsecond_back_to_back_warm_crc_skip_and_parallel_large_file_deflate_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    skills_dir = tmp_path / "hub_skills"
+    large_chunks = {
+        f"references/part-{idx}.md": (
+            f"# Hub Reference Part {idx}\n".encode("utf-8")
+            + b"".join(
+                f"Section {idx}.{line:04d}: structured span attribute specification.\n".encode(
+                    "ascii"
+                )
+                for line in range(4200)
+            )
+        )
+        for idx in range(4)
+    }
+    assert sum(len(v) for v in large_chunks.values()) > 900_000
+    _write_skill(
+        skills_dir,
+        "hub-large-skill",
+        "Large multi-file hub skill.",
+        extra_files=large_chunks,
+    )
+    for idx in range(3):
+        _write_skill(
+            skills_dir,
+            f"small-skill-{idx}",
+            f"Small companion skill {idx}.",
+            extra_files={"references/note.md": f"Companion note {idx}\n".encode("utf-8")},
+        )
+
+    out_j4 = tmp_path / "out_j4"
+    out_j1 = tmp_path / "out_j1"
+
+    # 1. Cold build with `jobs=4` (exercising intra-skill parallel large-file deflate on `hub-large-skill`)
+    # MUST be 100% SHA-256 bit-identical to `jobs=1` and stdlib `zipfile.ZipFile`!
+    _, cold_j4_ms = _best_of_ms(
+        lambda: PACKAGER.package_skills(
+            skills_dir=skills_dir,
+            out_dir=out_j4,
+            menu_out=out_j4 / "skill-menu.json",
+            version="1.5.0",
+            jobs=4,
+        ),
+        repeats=1,
+    )
+    assert cold_j4_ms < 2500.0
+
+    PACKAGER.package_skills(
+        skills_dir=skills_dir,
+        out_dir=out_j1,
+        menu_out=out_j1 / "skill-menu.json",
+        version="1.5.0",
+        jobs=1,
+    )
+
+    for out_p in sorted(out_j4.iterdir()):
+        assert _sha256(out_p) == _sha256(out_j1 / out_p.name), out_p.name
+        if out_p.suffix == ".zip":
+            zbytes = out_p.read_bytes()
+            raw_entries: list[tuple[str, bytes | None, int]] = []
+            with zipfile.ZipFile(io.BytesIO(zbytes), "r") as zf:
+                for zi in zf.infolist():
+                    payload = None if zi.filename.endswith("/") else zf.read(zi.filename)
+                    raw_entries.append((zi.filename, payload, zi.external_attr))
+            assert zbytes == PACKAGER._encode_pkzip_zip64_fallback(
+                raw_entries, PACKAGER.DEFAULT_ZIP_DATETIME
+            )
+
+    # 2. Immediate `< 1s` back-to-back warm rerun (NO `os.utime` aging!) AND `1s`-granularity
+    # integer-second timestamp (`% 1_000_000_000 == 0`):
+    # ZERO `_build_skill_zip_bytes` calls, ZERO `.tmp` files staged, all inodes preserved!
+    inodes_before = {p.name: os.lstat(p).st_ino for p in sorted(out_j4.iterdir())}
+    build_calls: list[str] = []
+    staged_calls: list[str] = []
+    real_build = PACKAGER._build_skill_zip_bytes
+    real_stage = PACKAGER._stage_and_verify_zip_single_fd
+
+    def tracking_build(*args, **kwargs):
+        build_calls.append(args[1])
+        return real_build(*args, **kwargs)
+
+    def tracking_stage(*args, **kwargs):
+        staged_calls.append(args[1])
+        return real_stage(*args, **kwargs)
+
+    monkeypatch.setattr(PACKAGER, "_build_skill_zip_bytes", tracking_build)
+    monkeypatch.setattr(PACKAGER, "_stage_and_verify_zip_single_fd", tracking_stage)
+
+    def _run_immediate_warm():
+        build_calls.clear()
+        staged_calls.clear()
+        return PACKAGER.package_skills(
+            skills_dir=skills_dir,
+            out_dir=out_j4,
+            menu_out=out_j4 / "skill-menu.json",
+            version="1.5.0",
+            jobs=4,
+        )
+
+    _, subsec_warm_ms = _best_of_ms(_run_immediate_warm, repeats=3)
+    assert subsec_warm_ms < 2500.0
+    assert build_calls == []
+    assert staged_calls == []
+    assert {p.name: os.lstat(p).st_ino for p in sorted(out_j4.iterdir())} == inodes_before
+
+    # Simulate 1s-granularity filesystem (`st_mtime_ns % 1_000_000_000 == 0`): still warm-skips!
+    whole_sec_ns = (time.time_ns() // 1_000_000_000) * 1_000_000_000
+    for zp in out_j4.glob("*.zip"):
+        os.utime(zp, ns=(whole_sec_ns, whole_sec_ns))
+    _run_immediate_warm()
+    assert build_calls == []
+    assert staged_calls == []
+
+    # 3. Negative control A: Immediate `< 1s` equal-size edit MUST rebuild via `c_crc` mismatch!
+    note_0 = skills_dir / "small-skill-0" / "references" / "note.md"
+    orig_note = note_0.read_bytes()
+    edited_note = b"COMPANION NOTE 0\n"
+    assert len(edited_note) == len(orig_note) and edited_note != orig_note
+    note_0.write_bytes(edited_note)
+
+    _run_immediate_warm()
+    assert build_calls == ["small-skill-0"]
+    assert staged_calls == ["small-skill-0.zip"]
+    with zipfile.ZipFile(out_j4 / "small-skill-0.zip") as zf0:
+        assert zf0.read("small-skill-0/references/note.md") == edited_note
+    assert os.lstat(out_j4 / "hub-large-skill.zip").st_ino == inodes_before["hub-large-skill.zip"]
+
+    # 4. Negative control B: Future-dated `.zip` (`st_mtime_ns > now_ns`) MUST rebuild & repair timestamp!
+    z1_path = out_j4 / "small-skill-1.zip"
+    future_ns = time.time_ns() + 60_000_000_000
+    os.utime(z1_path, ns=(future_ns, future_ns))
+    _run_immediate_warm()
+    assert build_calls == ["small-skill-1"]
+    assert staged_calls == ["small-skill-1.zip"]
+    assert os.lstat(z1_path).st_mtime_ns <= time.time_ns() + 1_000_000_000
+
+

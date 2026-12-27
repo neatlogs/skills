@@ -2452,5 +2452,703 @@ def test_versions_read_bytes_and_mode_preserves_every_byte_on_short_read_and_pos
     assert json.loads(grown_bytes)["notes"] == "A" * 120
 
 
+def test_commit_graph_v1_1500_merge_dag_diverged_stale_paint_clock_skew_and_fallbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty_tpl = tmp_path / "empty_tpl"
+    empty_tpl.mkdir()
+    repo = tmp_path / "cg_1500_repo"
+    repo.mkdir()
+
+    subprocess.run(
+        ["git", "init", "--quiet", f"--template={empty_tpl}", "-b", "main"],
+        cwd=repo,
+        check=True,
+        timeout=30,
+    )
+    _write_version_group_files(repo, version="1.2.3")
+    base_payloads = _version_group_payloads("1.2.3")
+
+    def _ident_at(ts_sec: int) -> bytes:
+        return f"Release Test <release-test@example.invalid> {ts_sec} +0000".encode(
+            "ascii"
+        )
+
+    base_ts = 1_700_000_000
+    stream: list[bytes] = [
+        _fi_commit("refs/heads/main", 1, "initial 1.2.3", base_payloads),
+    ]
+    prev_mark = 1
+    next_mark = 2
+    tag_base_mark = 1
+    early_div_base_mark = 1
+    late_div_base_mark = 1
+
+    # Build a 1,500-commit DAG including 2-parent merges, a 4-parent octopus merge
+    # (exercising CGPH `EDGE` chunk!), and -300s severe committer clock skew!
+    for step in range(2, 1501):
+        ts_val = base_ts - 300 if (step % 17 == 0) else base_ts + step
+        ident_b = _ident_at(ts_val)
+        pl = f"VALUE = {step}\n".encode("ascii")
+        if step == 300:
+            # 4-parent octopus merge to exercise commit-graph `EDGE` extra-parent list.
+            octo_sides: list[int] = []
+            for s_i in range(3):
+                sm = next_mark
+                next_mark += 1
+                octo_sides.append(sm)
+                s_pl = f"OCTO_SIDE = {s_i}\n".encode("ascii")
+                stream.append(
+                    f"commit refs/heads/_side\nmark :{sm}\nauthor ".encode("ascii")
+                    + ident_b
+                    + b"\ncommitter "
+                    + ident_b
+                    + f"\ndata 4\nocto\nfrom :{prev_mark - s_i - 1}\n".encode("ascii")
+                    + f"M 100644 inline scripts/octo_{s_i}.py\ndata {len(s_pl)}\n".encode(
+                        "ascii"
+                    )
+                    + s_pl
+                    + b"\n"
+                )
+            mm = next_mark
+            next_mark += 1
+            merges_b = b"".join(f"merge :{sm}\n".encode("ascii") for sm in octo_sides)
+            stream.append(
+                f"commit refs/heads/main\nmark :{mm}\nauthor ".encode("ascii")
+                + ident_b
+                + b"\ncommitter "
+                + ident_b
+                + f"\ndata 7\noctopus\nfrom :{prev_mark}\n".encode("ascii")
+                + merges_b
+                + f"M 100644 inline scripts/tool.py\ndata {len(pl)}\n".encode("ascii")
+                + pl
+                + b"\n"
+            )
+            prev_mark = mm
+        elif step % 15 == 0 and step > 25:
+            sm = next_mark
+            next_mark += 1
+            stream.append(
+                f"commit refs/heads/_side\nmark :{sm}\nauthor ".encode("ascii")
+                + ident_b
+                + b"\ncommitter "
+                + ident_b
+                + f"\ndata 4\nside\nfrom :{prev_mark - 3}\n".encode("ascii")
+                + f"M 100644 inline scripts/side.py\ndata {len(pl)}\n".encode("ascii")
+                + pl
+                + b"\n"
+            )
+            mm = next_mark
+            next_mark += 1
+            stream.append(
+                f"commit refs/heads/main\nmark :{mm}\nauthor ".encode("ascii")
+                + ident_b
+                + b"\ncommitter "
+                + ident_b
+                + f"\ndata 5\nmerge\nfrom :{prev_mark}\nmerge :{sm}\n".encode("ascii")
+                + f"M 100644 inline scripts/tool.py\ndata {len(pl)}\n".encode("ascii")
+                + pl
+                + b"\n"
+            )
+            prev_mark = mm
+        else:
+            cm = next_mark
+            next_mark += 1
+            stream.append(
+                f"commit refs/heads/main\nmark :{cm}\nauthor ".encode("ascii")
+                + ident_b
+                + b"\ncommitter "
+                + ident_b
+                + f"\ndata 4\nstep\nfrom :{prev_mark}\n".encode("ascii")
+                + f"M 100644 inline scripts/tool.py\ndata {len(pl)}\n".encode("ascii")
+                + pl
+                + b"\n"
+            )
+            prev_mark = cm
+
+        if step == 20:
+            early_div_base_mark = prev_mark
+        elif step == 40:
+            tag_base_mark = prev_mark
+        elif step == 1492:
+            late_div_base_mark = prev_mark
+
+    # Annotated baseline tag skills-v1.2.3 near commit #40 (so HEAD is >1,450 commits ahead!).
+    stream.append(_fi_tag("skills-v1.2.3", tag_base_mark, "Skills 1.2.3"))
+
+    # Diverged commit A (low topological generation, branched off commit #20 BEFORE skills-v1.2.3,
+    # and with +300s future clock skew; NOT an ancestor of HEAD!).
+    div_low_mark = next_mark
+    next_mark += 1
+    ident_plus = _ident_at(base_ts + 5000)
+    stream.append(
+        f"commit refs/heads/_div_low\nmark :{div_low_mark}\nauthor ".encode("ascii")
+        + ident_plus
+        + b"\ncommitter "
+        + ident_plus
+        + f"\ndata 7\ndiv_low\nfrom :{early_div_base_mark}\n".encode("ascii")
+        + b"M 100644 inline scripts/div_low.py\ndata 6\nD = 1\n\n"
+    )
+
+    # Diverged chain B (higher topological generation than HEAD, 12 commits off commit #1492).
+    div_hi_prev = late_div_base_mark
+    for d_step in range(12):
+        dm = next_mark
+        next_mark += 1
+        d_pl = f"DH = {d_step}\n".encode("ascii")
+        stream.append(
+            f"commit refs/heads/_div_hi\nmark :{dm}\nauthor ".encode("ascii")
+            + _ident_at(base_ts - 300)
+            + b"\ncommitter "
+            + _ident_at(base_ts - 300)
+            + f"\ndata 6\ndiv_hi\nfrom :{div_hi_prev}\n".encode("ascii")
+            + f"M 100644 inline scripts/div_hi.py\ndata {len(d_pl)}\n".encode("ascii")
+            + d_pl
+            + b"\n"
+        )
+        div_hi_prev = dm
+
+    # Skewed merge commit: first parent is `_div_low` (NOT descended from skills-v1.2.3, +5000s),
+    # second parent is a `-300s` clock-skewed descendant of `skills-v1.2.3` touching `README.md`!
+    skew_anc_mark = next_mark
+    next_mark += 1
+    ident_minus_300 = _ident_at(base_ts - 300)
+    stream.append(
+        f"commit refs/heads/_skew_child\nmark :{skew_anc_mark}\nauthor ".encode("ascii")
+        + ident_minus_300
+        + b"\ncommitter "
+        + ident_minus_300
+        + f"\ndata 9\nskewchild\nfrom :{tag_base_mark}\n".encode("ascii")
+        + b"M 100644 inline README.md\ndata 21\n# Skewed README bump\n\n"
+    )
+    skew_merge_mark = next_mark
+    next_mark += 1
+    stream.append(
+        f"commit refs/heads/_skew_head\nmark :{skew_merge_mark}\nauthor ".encode("ascii")
+        + ident_minus_300
+        + b"\ncommitter "
+        + ident_minus_300
+        + f"\ndata 9\nskewmerge\nfrom :{div_low_mark}\nmerge :{skew_anc_mark}\n".encode(
+            "ascii"
+        )
+        + b"M 100644 inline README.md\ndata 21\n# Skewed README bump\n\n"
+        + b"M 100644 inline scripts/skew.py\ndata 6\nS = 1\n\n"
+    )
+
+    subprocess.run(
+        ["git", "fast-import", "--quiet", "--date-format=raw"],
+        cwd=repo,
+        input=b"".join(stream),
+        check=True,
+        timeout=30,
+    )
+
+    heads_dir = repo / ".git" / "refs" / "heads"
+    tags_dir = repo / ".git" / "refs" / "tags"
+    main_tip_sha = (heads_dir / "main").read_text(encoding="utf-8").strip()
+    div_low_sha = (heads_dir / "_div_low").read_text(encoding="utf-8").strip()
+    div_hi_sha = (heads_dir / "_div_hi").read_text(encoding="utf-8").strip()
+    skew_head_sha = (heads_dir / "_skew_head").read_text(encoding="utf-8").strip()
+    (heads_dir / "_side").unlink(missing_ok=True)
+    (heads_dir / "_skew_child").unlink(missing_ok=True)
+
+    # Keep temporary refs during repack + commit-graph write so all branches enter `.pack` & `commit-graph`,
+    # then remove helper branch refs.
+    subprocess.run(["git", "pack-refs", "--all"], cwd=repo, check=True, timeout=30)
+    subprocess.run(
+        ["git", "repack", "-a", "-d", "-q"],
+        cwd=repo,
+        check=True,
+        timeout=30,
+    )
+    subprocess.run(
+        ["git", "commit-graph", "write", "--reachable"],
+        cwd=repo,
+        check=True,
+        timeout=30,
+    )
+    cg_path = repo / ".git" / "objects" / "info" / "commit-graph"
+    assert cg_path.is_file()
+    orig_cg_bytes = cg_path.read_bytes()
+    cg_obj = weekly._load_commit_graph_v1(os.fspath(repo / ".git"))
+    assert cg_obj is not None and cg_obj.total >= 1500
+    assert cg_obj.edge_end > cg_obj.edge_start  # 4-parent octopus EDGE chunk verified!
+
+    monkeypatch.setattr(weekly, "ROOT", repo)
+    monkeypatch.setattr(weekly, "PLUGIN", repo / ".claude-plugin" / "plugin.json")
+
+    git_calls: list[tuple[str, ...]] = []
+    real_git = weekly.git
+
+    def counting_git(*args: str, **kwargs):
+        git_calls.append(args)
+        return real_git(*args, **kwargs)
+
+    monkeypatch.setattr(weekly, "git", counting_git)
+
+    def _forced_cli_outcome():
+        with pytest.MonkeyPatch.context() as mp_cli:
+            mp_cli.setattr(weekly, "_resolve_git_dirs", lambda _root: None)
+            mp_cli.setattr(weekly, "git", real_git)
+            try:
+                return ("ok", weekly.plan(False))
+            except ValueError as exc:
+                return ("err", str(exc))
+
+    # 1. 1,500-commit merge DAG WITH `commit-graph`: 0 git spawns, exact CLI parity, < 2000.0 ms!
+    res_cg, cg_ms = _best_of_ms(lambda: weekly.plan(False), repeats=3)
+    assert git_calls == []
+    assert cg_ms < 2000.0
+    assert ("ok", res_cg) == _forced_cli_outcome()
+    assert res_cg == {
+        "action": "skip",
+        "version": "1.2.3",
+        "baseline": "skills-v1.2.3",
+    }
+
+    # 2. `-300s` clock-skewed crisscross merge (`first-parent` NOT descended from tag, `second-parent`
+    # descended from tag with `-300s` committer timestamp): exact parity WITH and WITHOUT `commit-graph`!
+    (heads_dir / "main").write_text(f"{skew_head_sha}\n", encoding="utf-8")
+    expected_skew = _forced_cli_outcome()
+    assert expected_skew == (
+        "ok",
+        {
+            "action": "publish",
+            "version": "1.2.4",
+            "bump": True,
+            "commit": True,
+            "baseline": "skills-v1.2.3",
+        },
+    )
+    git_calls.clear()
+    assert ("ok", weekly.plan(False)) == expected_skew
+    assert git_calls == []
+
+    cg_path.unlink()
+    assert ("ok", weekly.plan(False)) == expected_skew
+    assert git_calls == []
+    cg_path.write_bytes(orig_cg_bytes)
+    (heads_dir / "main").write_text(f"{main_tip_sha}\n", encoding="utf-8")
+
+    # 3. Diverged non-ancestor `skills-v2.0.0` tags (both `h_gen < t_gen` O(1) generation reject
+    # AND `h_gen > t_gen` low-generation side branch!) WITH and WITHOUT `commit-graph`: 0 spawns!
+    for div_sha in (div_hi_sha, div_low_sha):
+        (tags_dir / "skills-v2.0.0").write_text(f"{div_sha}\n", encoding="utf-8")
+        cli_expected = _forced_cli_outcome()
+        assert cli_expected[0] == "err"
+
+        # 3a. With `commit-graph`:
+        git_calls.clear()
+
+        def _run_div_cg():
+            with pytest.raises(ValueError) as exc_info:
+                weekly.plan(False)
+            return str(exc_info.value)
+
+        err_cg, div_cg_ms = _best_of_ms(_run_div_cg, repeats=3)
+        assert err_cg == cli_expected[1]
+        assert git_calls == []
+        assert div_cg_ms < 2000.0
+
+        # 3b. Without `commit-graph` (Bidirectional `FROM_TAG` DAG Stale-Painting across 1,500 packed commits!):
+        cg_path.unlink()
+        git_calls.clear()
+        err_nocg, div_nocg_ms = _best_of_ms(_run_div_cg, repeats=3)
+        assert err_nocg == cli_expected[1]
+        assert git_calls == []
+        assert div_nocg_ms < 2000.0
+        cg_path.write_bytes(orig_cg_bytes)
+
+    (tags_dir / "skills-v2.0.0").unlink()
+
+    # 4. Corrupt `commit-graph` (bad magic, truncation, and mid-file bit-flip breaking SHA-1 trailer)
+    # all return `None` fail-closed from `_load_commit_graph_v1` and fall back cleanly!
+    mut_mid = bytearray(orig_cg_bytes)
+    mut_mid[len(mut_mid) // 2] ^= 0xFF
+    for corrupt_bytes in (
+        b"BAD!" + orig_cg_bytes[4:],
+        orig_cg_bytes[:-12],
+        bytes(mut_mid),
+    ):
+        cg_path.write_bytes(corrupt_bytes)
+        assert weekly._load_commit_graph_v1(os.fspath(repo / ".git")) is None
+        git_calls.clear()
+        assert weekly.plan(False) == res_cg
+        assert git_calls == []
+    cg_path.write_bytes(orig_cg_bytes)
+
+    # 5. Brand-new loose commits layered ABOVE `commit-graph` (`HEAD` absent from `commit-graph`,
+    # merging a loose non-ancestor side commit with `main_tip_sha` which IS in `commit-graph`): 0 spawns!
+    tip_meta = weekly._load_commit_graph_v1(
+        os.fspath(repo / ".git")
+    ).commit_meta_by_oid(main_tip_sha)
+    assert tip_meta is not None
+    tip_tree_oid = tip_meta[0]
+    loose_above = _write_loose_git_object(
+        repo / ".git",
+        b"commit",
+        f"tree {tip_tree_oid}\nparent {div_low_sha}\nparent {main_tip_sha}\nauthor ".encode(
+            "ascii"
+        )
+        + _FAST_IMPORT_IDENT
+        + b"\ncommitter "
+        + _FAST_IMPORT_IDENT
+        + b"\n\nnew loose merge commit above commit-graph\n",
+    )
+    assert (
+        weekly._load_commit_graph_v1(os.fspath(repo / ".git")).lookup_oid(loose_above)
+        == -1
+    )
+    (heads_dir / "main").write_text(f"{loose_above}\n", encoding="utf-8")
+    git_calls.clear()
+    res_loose_above, loose_ms = _best_of_ms(lambda: weekly.plan(False), repeats=3)
+    assert git_calls == []
+    assert loose_ms < 2000.0
+    assert ("ok", res_loose_above) == _forced_cli_outcome()
+
+
+def test_recursive_merkle_path_trie_nested_release_paths_zero_spawn_and_cli_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Verify path-trie eligibility rejects empty, absolute, trailing-slash, traversal, and glob pathspecs.
+    assert weekly._can_fast_diff_release_paths(
+        ("skills/neatlogs-py", ".claude-plugin/plugin.json", "README.md")
+    )
+    for rejected in (
+        (),
+        ("",),
+        ("/skills/neatlogs-py",),
+        ("skills/neatlogs-py/",),
+        ("skills//neatlogs-py",),
+        ("./skills/neatlogs-py",),
+        ("skills/./neatlogs-py",),
+        ("skills/../contracts",),
+        ("skills/neatlogs-*",),
+        (":(exclude)skills/neatlogs-py",),
+        ("skills\\neatlogs-py",),
+    ):
+        assert not weekly._can_fast_diff_release_paths(rejected), rejected
+
+    empty_tpl = tmp_path / "empty_tpl"
+    empty_tpl.mkdir()
+    repo = tmp_path / "nested_trie_repo"
+    repo.mkdir()
+    subprocess.run(
+        ["git", "init", "--quiet", f"--template={empty_tpl}", "-b", "main"],
+        cwd=repo,
+        check=True,
+        timeout=30,
+    )
+
+    # Baseline commit WITHOUT any `skills/` directory at all (`skills` absent in baseline tag!).
+    base_no_skills = {
+        k: v
+        for k, v in _version_group_payloads("1.2.3").items()
+        if not k.startswith("skills/")
+    }
+    py_md = b"---\nname: neatlogs-py\ndescription: Py skill.\n---\n# Py\n"
+    ts_md = b"---\nname: neatlogs-ts\ndescription: TS skill.\n---\n# TS\n"
+    updated_plugin_json = (
+        json.dumps(
+            {
+                "name": "neatlogs",
+                "description": "Updated plugin description.",
+                "version": "1.2.3",
+                "skills": "./skills",
+            },
+            indent=2,
+        )
+        + "\n"
+    ).encode("utf-8")
+    updated_mp_json = (
+        json.dumps(
+            {
+                "name": "neatlogs",
+                "description": "Updated sibling marketplace only.",
+                "plugins": [
+                    {"name": "neatlogs-skills", "source": ".", "version": "1.2.3"}
+                ],
+            },
+            indent=2,
+        )
+        + "\n"
+    ).encode("utf-8")
+
+    stream = b"".join(
+        [
+            # Mark 1: baseline v1.2.3 with NO `skills/` directory at all.
+            _fi_commit("refs/heads/main", 1, "base without skills dir", base_no_skills),
+            _fi_tag("skills-v1.2.3", 1, "Skills 1.2.3"),
+            # Mark 2: newly add `skills/` containing ONLY sibling `skills/neatlogs-ts` -> skip!
+            _fi_commit(
+                "refs/heads/_c_new_skills_ts_only",
+                2,
+                "feat: add skills dir with neatlogs-ts only",
+                {"skills/neatlogs-ts/SKILL.md": ts_md},
+                from_mark=1,
+            ),
+            # Mark 3: newly add `skills/` containing watched `skills/neatlogs-py` -> publish!
+            _fi_commit(
+                "refs/heads/_c_new_skills_with_py",
+                3,
+                "feat: add neatlogs-py",
+                {"skills/neatlogs-py/SKILL.md": py_md},
+                from_mark=2,
+            ),
+            # Mark 4: baseline v1.2.4 where BOTH `skills/neatlogs-py` and `skills/neatlogs-ts` exist.
+            _fi_commit(
+                "refs/heads/_c_both_base",
+                4,
+                "release 1.2.4",
+                {
+                    **_version_group_payloads("1.2.4"),
+                    "skills/neatlogs-py/SKILL.md": py_md,
+                    "skills/neatlogs-ts/SKILL.md": ts_md,
+                },
+                from_mark=3,
+            ),
+            # Mark 5: modify ONLY sibling `skills/neatlogs-ts` + `.claude-plugin/marketplace.json` -> skip!
+            _fi_commit(
+                "refs/heads/_c_sibling_only",
+                5,
+                "feat: update neatlogs-ts and marketplace only",
+                {
+                    "skills/neatlogs-ts/SKILL.md": ts_md + b"\nMore TS docs\n",
+                    ".claude-plugin/marketplace.json": (
+                        updated_mp_json.replace(b'"1.2.3"', b'"1.2.4"')
+                    ),
+                },
+                from_mark=4,
+            ),
+            # Mark 6: modify watched `skills/neatlogs-py` -> publish!
+            _fi_commit(
+                "refs/heads/_c_watched_py",
+                6,
+                "feat: update neatlogs-py",
+                {"skills/neatlogs-py/SKILL.md": py_md + b"\nMore Py docs\n"},
+                from_mark=4,
+            ),
+            # Mark 7: modify watched `.claude-plugin/plugin.json` -> publish!
+            _fi_commit(
+                "refs/heads/_c_watched_plugin_json",
+                7,
+                "feat: update plugin.json metadata",
+                {
+                    ".claude-plugin/plugin.json": (
+                        updated_plugin_json.replace(b'"1.2.3"', b'"1.2.4"')
+                    )
+                },
+                from_mark=4,
+            ),
+            # Mark 8: baseline where `skills` was a regular file `100644`, followed by mark 9 turning `skills` into a dir!
+            _fi_commit(
+                "refs/heads/_c_file_skills_base",
+                8,
+                "skills as regular file",
+                {**base_no_skills, "skills": b"plain file\n"},
+            ),
+        ]
+    )
+    subprocess.run(
+        ["git", "fast-import", "--quiet", "--date-format=raw"],
+        cwd=repo,
+        input=stream,
+        check=True,
+        timeout=30,
+    )
+
+    heads = repo / ".git" / "refs" / "heads"
+    tags = repo / ".git" / "refs" / "tags"
+    shas = {
+        p.name: p.read_text(encoding="utf-8").strip()
+        for p in heads.iterdir()
+        if p.is_file()
+    }
+    subprocess.run(
+        ["git", "repack", "-a", "-d", "-q"],
+        cwd=repo,
+        check=True,
+        timeout=30,
+    )
+
+    nested_paths = ("skills/neatlogs-py", ".claude-plugin/plugin.json")
+    monkeypatch.setattr(weekly, "ROOT", repo)
+    monkeypatch.setattr(weekly, "PLUGIN", repo / ".claude-plugin" / "plugin.json")
+    monkeypatch.setattr(weekly, "RELEASE_PATHS", nested_paths)
+
+    git_calls: list[tuple[str, ...]] = []
+    real_git = weekly.git
+
+    def counting_git(*args: str, **kwargs):
+        git_calls.append(args)
+        return real_git(*args, **kwargs)
+
+    monkeypatch.setattr(weekly, "git", counting_git)
+
+    def _cli_plan() -> dict:
+        with pytest.MonkeyPatch.context() as mp_cli:
+            mp_cli.setattr(weekly, "_resolve_git_dirs", lambda _root: None)
+            mp_cli.setattr(weekly, "git", real_git)
+            return weekly.plan(False)
+
+    # Case A: Newly added `skills/` dir containing ONLY `skills/neatlogs-ts` -> action == "skip" (0 spawns)!
+    _write_version_group_files(repo, version="1.2.3")
+    (heads / "main").write_text(f"{shas['_c_new_skills_ts_only']}\n", encoding="utf-8")
+    git_calls.clear()
+    res_a, ms_a = _best_of_ms(lambda: weekly.plan(False), repeats=3)
+    assert git_calls == []
+    assert ms_a < 2000.0
+    assert res_a == _cli_plan()
+    assert res_a["action"] == "skip"
+
+    # Case B: Newly added `skills/` dir containing `skills/neatlogs-py` -> action == "publish" (0 spawns)!
+    (heads / "main").write_text(f"{shas['_c_new_skills_with_py']}\n", encoding="utf-8")
+    git_calls.clear()
+    res_b = weekly.plan(False)
+    assert git_calls == []
+    assert res_b == _cli_plan()
+    assert res_b["action"] == "publish"
+
+    # Advance baseline tag to skills-v1.2.4 (`_c_both_base`).
+    (tags / "skills-v1.2.4").write_text(f"{shas['_c_both_base']}\n", encoding="utf-8")
+    _write_version_group_files(repo, version="1.2.4")
+
+    # Case C: Changed sibling `skills/neatlogs-ts` and `.claude-plugin/marketplace.json` -> action == "skip" (0 spawns)!
+    (heads / "main").write_text(f"{shas['_c_sibling_only']}\n", encoding="utf-8")
+    git_calls.clear()
+    res_c, ms_c = _best_of_ms(lambda: weekly.plan(False), repeats=3)
+    assert git_calls == []
+    assert ms_c < 2000.0
+    assert res_c == _cli_plan()
+    assert res_c["action"] == "skip"
+
+    # Case D: Changed watched `skills/neatlogs-py` -> action == "publish" (0 spawns)!
+    (heads / "main").write_text(f"{shas['_c_watched_py']}\n", encoding="utf-8")
+    git_calls.clear()
+    res_d = weekly.plan(False)
+    assert git_calls == []
+    assert res_d == _cli_plan()
+    assert res_d["action"] == "publish"
+
+    # Case E: Changed watched `.claude-plugin/plugin.json` -> action == "publish" (0 spawns)!
+    (heads / "main").write_text(
+        f"{shas['_c_watched_plugin_json']}\n", encoding="utf-8"
+    )
+    git_calls.clear()
+    res_e = weekly.plan(False)
+    assert git_calls == []
+    assert res_e == _cli_plan()
+    assert res_e["action"] == "publish"
+
+    # Case F: Non-tree regular file `skills` (`100644`) turning into directory `skills/` (`40000`)
+    # at intermediate trie node cleanly delegates to `git diff-tree -r --quiet` with `-r`!
+    (tags / "skills-v1.2.4").unlink()
+    _write_version_group_files(repo, version="1.2.3")
+    (tags / "skills-v1.2.3").write_text(
+        f"{shas['_c_file_skills_base']}\n", encoding="utf-8"
+    )
+    file_to_dir_commit = _write_loose_git_object(
+        repo / ".git",
+        b"commit",
+        f"tree {weekly._peel_oid_to_commit(os.fspath(repo / '.git'), shas['_c_new_skills_ts_only'], pack_store=weekly._FastPackStore(os.fspath(repo / '.git')))[1][0]}\n"
+        f"parent {shas['_c_file_skills_base']}\nauthor ".encode("ascii")
+        + _FAST_IMPORT_IDENT
+        + b"\ncommitter "
+        + _FAST_IMPORT_IDENT
+        + b"\n\nreplace file skills with dir skills/neatlogs-ts\n",
+    )
+    (heads / "main").write_text(f"{file_to_dir_commit}\n", encoding="utf-8")
+    git_calls.clear()
+    res_f = weekly.plan(False)
+    assert res_f == _cli_plan()
+    assert res_f["action"] == "skip"
+    assert len(git_calls) == 1 and git_calls[0][:3] == ("diff-tree", "-r", "--quiet")
+
+
+def test_versions_wave7_multi_top_array_tail_single_parse_and_mid_file_corruption_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vdir = tmp_path / "w7_versions"
+    vdir.mkdir()
+
+    mp_doc = {
+        "name": "neatlogs",
+        "plugins": [
+            {
+                "name": f"plugin-{idx:04d}",
+                "description": "p" * 160,
+                "version": "1.0.0",
+            }
+            for idx in range(600)
+        ],
+        "bundles": [{"name": "bundle-a", "version": "9.9.9"}],
+        "categories": [{"name": "cat-a", "version": "8.8.8"}],
+    }
+    sm_doc = {
+        "name": "launch-support",
+        "skills_version": "1.0.0",
+        "matrix": [f"row-{idx:04d}-" + ("m" * 160) for idx in range(700)],
+    }
+
+    mp_path = vdir / "marketplace.json"
+    sm_path = vdir / "support.json"
+    mp_raw = (json.dumps(mp_doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    sm_raw = (json.dumps(sm_doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    assert len(mp_raw) > 65536 and len(sm_raw) > 65536
+    mp_path.write_bytes(mp_raw)
+    sm_path.write_bytes(sm_raw)
+
+    monkeypatch.setitem(
+        versions.VERSION_GROUPS,
+        "w7_grp",
+        {
+            "marketplace.json": ("plugins", "*", "version"),
+            "support.json": ("skills_version",),
+        },
+    )
+
+    # 1. Disk-only `set_group_version` (`payloads=None`) on >64 KiB multi-top-array JSON:
+    # trailing `"bundles"` (`9.9.9`) and `"categories"` (`8.8.8`) stay untouched & bytes are canonical!
+    _, bump_ms = _best_of_ms(
+        lambda: versions.set_group_version(vdir, "w7_grp", "1.0.1"),
+        repeats=3,
+    )
+    assert bump_ms < 2000.0
+    for item in mp_doc["plugins"]:
+        item["version"] = "1.0.1"
+    sm_doc["skills_version"] = "1.0.1"
+    assert mp_path.read_bytes() == (
+        json.dumps(mp_doc, indent=2, ensure_ascii=False) + "\n"
+    ).encode("utf-8")
+    assert sm_path.read_bytes() == (
+        json.dumps(sm_doc, indent=2, ensure_ascii=False) + "\n"
+    ).encode("utf-8")
+
+    # 2. Mid-file JSON syntax corruption in EITHER `mp_path` or `sm_path` ALWAYS raises
+    # `json.JSONDecodeError` across `set_group_version` (both bump AND same-version no-op!) and `group_versions`!
+    good_mp = mp_path.read_bytes()
+    good_sm = sm_path.read_bytes()
+
+    mid_mp = good_mp.index(b"\n", len(good_mp) // 2) + 1
+    mp_path.write_bytes(good_mp[:mid_mp] + b"<<<CORRUPT_SYNTAX>>>\n" + good_mp[mid_mp:])
+    with pytest.raises(json.JSONDecodeError):
+        versions.set_group_version(vdir, "w7_grp", "1.0.2")
+    with pytest.raises(json.JSONDecodeError):
+        versions.set_group_version(vdir, "w7_grp", "1.0.1")
+    with pytest.raises(json.JSONDecodeError):
+        versions.group_versions(vdir, "w7_grp")
+    mp_path.write_bytes(good_mp)
+
+    mid_sm = good_sm.index(b"\n", len(good_sm) // 2) + 1
+    sm_path.write_bytes(good_sm[:mid_sm] + b"<<<CORRUPT_SYNTAX>>>\n" + good_sm[mid_sm:])
+    with pytest.raises(json.JSONDecodeError):
+        versions.set_group_version(vdir, "w7_grp", "1.0.2")
+    with pytest.raises(json.JSONDecodeError):
+        versions.set_group_version(vdir, "w7_grp", "1.0.1")
+    with pytest.raises(json.JSONDecodeError):
+        versions.group_versions(vdir, "w7_grp")
+
+
+
 
 

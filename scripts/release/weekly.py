@@ -69,9 +69,18 @@ _OBJ_REF_DELTA = 7
 _MAX_SYMREF_HOPS = 8
 _MAX_TAG_PEEL_HOPS = 8
 _MAX_ANCESTOR_BFS_COMMITS = 128
+_MAX_PACKED_ANCESTOR_COMMITS = 32768
 _MAX_PACK_OBJECT_BYTES = 262144
 _MAX_DELTA_CHAIN_DEPTH = 64
-_IDX_IN_MEMORY_MAX_BYTES = 1048576
+_IDX_IN_MEMORY_MAX_BYTES = 16777216
+_CGPH_MAGIC = b"CGPH"
+_CG_PARENT_NONE = 0x70000000
+_CG_EXTRA_EDGE_MASK = 0x80000000
+_CG_PARENT_VALUE_MASK = 0x7FFFFFFF
+_COMMIT_GRAPH_MAX_BYTES = 67108864
+_ANC_HEAD_QUEUED = 1
+_ANC_FROM_TAG = 2
+_ANC_HEAD_EXPANDED = 4
 _PACK_READAHEAD_WINDOW_BYTES = 32768
 _PACK_COMMIT_HEADER_PROBE_BYTES = 512
 _COMMIT_STREAM_CHUNK_BYTES = 4096
@@ -2204,12 +2213,264 @@ def _verify_packed_commit_oid(
     return False
 
 
+class _CommitGraphV1:
+    """Zero-spawn verified Git `CGPH` v1 (`SHA-1`, `base_graphs == 0`) commit-graph reader."""
+
+    __slots__ = (
+        "buf",
+        "total",
+        "fanout",
+        "oidl_start",
+        "cdat_start",
+        "edge_start",
+        "edge_end",
+    )
+
+    def __init__(
+        self,
+        buf: bytes,
+        total: int,
+        fanout: tuple[int, ...],
+        oidl_start: int,
+        cdat_start: int,
+        edge_start: int,
+        edge_end: int,
+    ) -> None:
+        self.buf = buf
+        self.total = total
+        self.fanout = fanout
+        self.oidl_start = oidl_start
+        self.cdat_start = cdat_start
+        self.edge_start = edge_start
+        self.edge_end = edge_end
+
+    def find_oid_index(self, raw_oid: bytes) -> int:
+        first = raw_oid[0]
+        lo = 0 if first == 0 else self.fanout[first - 1]
+        hi = self.fanout[first]
+        left, right = lo, hi - 1
+        oidl_off = self.oidl_start
+        buf = self.buf
+        while left <= right:
+            mid = (left + right) >> 1
+            pos = oidl_off + mid * 20
+            cand = buf[pos : pos + 20]
+            if cand == raw_oid:
+                return mid
+            if cand < raw_oid:
+                left = mid + 1
+            else:
+                right = mid - 1
+        return -1
+
+    def lookup_oid(self, oid_hex: str) -> int:
+        if len(oid_hex) != 40:
+            return -1
+        try:
+            raw_oid = bytes.fromhex(oid_hex)
+        except ValueError:
+            return -1
+        return self.find_oid_index(raw_oid)
+
+    def parent_indices(self, idx: int) -> tuple[int, ...] | None:
+        total = self.total
+        if idx < 0 or idx >= total:
+            return None
+        p1, p2 = struct.unpack_from(">2I", self.buf, self.cdat_start + idx * 36 + 20)
+        if p1 == _CG_PARENT_NONE:
+            return () if p2 == _CG_PARENT_NONE else None
+        if p1 >= total:
+            return None
+        if p2 == _CG_PARENT_NONE:
+            return (p1,)
+        if (p2 & _CG_EXTRA_EDGE_MASK) == 0:
+            return (p1, p2) if p2 < total else None
+
+        edge_start = self.edge_start
+        edge_end = self.edge_end
+        if edge_end <= edge_start:
+            return None
+        pos = edge_start + (p2 & _CG_PARENT_VALUE_MASK) * 4
+        if pos < edge_start or pos + 4 > edge_end:
+            return None
+        parents = [p1]
+        buf = self.buf
+        while pos + 4 <= edge_end:
+            word = struct.unpack_from(">I", buf, pos)[0]
+            pos += 4
+            ep = word & _CG_PARENT_VALUE_MASK
+            if ep >= total:
+                return None
+            parents.append(ep)
+            if word & _CG_EXTRA_EDGE_MASK:
+                return tuple(parents)
+        return None
+
+    def commit_meta_by_oid(self, oid_hex: str) -> tuple[str, tuple[str, ...]] | None:
+        idx = self.lookup_oid(oid_hex)
+        if idx < 0:
+            return None
+        p_idxs = self.parent_indices(idx)
+        if p_idxs is None:
+            return None
+        rec_off = self.cdat_start + idx * 36
+        buf = self.buf
+        tree_hex = buf[rec_off : rec_off + 20].hex()
+        oidl_off = self.oidl_start
+        parents = tuple(
+            buf[oidl_off + p * 20 : oidl_off + (p + 1) * 20].hex() for p in p_idxs
+        )
+        return tree_hex, parents
+
+    def is_ancestor_idx(self, tag_idx: int, head_idx: int) -> bool | None:
+        total = self.total
+        if tag_idx < 0 or tag_idx >= total or head_idx < 0 or head_idx >= total:
+            return None
+        if tag_idx == head_idx:
+            return True
+        buf = self.buf
+        cdat_off = self.cdat_start
+        t_gen = struct.unpack_from(">I", buf, cdat_off + tag_idx * 36 + 28)[0] >> 2
+        h_gen = struct.unpack_from(">I", buf, cdat_off + head_idx * 36 + 28)[0] >> 2
+        if t_gen > 0 and h_gen > 0 and h_gen < t_gen:
+            return False
+
+        visited: set[int] = {head_idx}
+        stack: list[int] = [head_idx]
+        while stack:
+            cur = stack.pop()
+            p_idxs = self.parent_indices(cur)
+            if p_idxs is None:
+                return None
+            for p in p_idxs:
+                if p == tag_idx:
+                    return True
+            for p in reversed(p_idxs):
+                if p in visited:
+                    continue
+                visited.add(p)
+                if t_gen > 0:
+                    p_gen = (
+                        struct.unpack_from(">I", buf, cdat_off + p * 36 + 28)[0] >> 2
+                    )
+                    if p_gen > 0 and p_gen < t_gen:
+                        continue
+                stack.append(p)
+        return False
+
+    def is_ancestor(self, tag_commit: str, head_commit: str) -> bool | None:
+        t_idx = self.lookup_oid(tag_commit)
+        if t_idx < 0:
+            return None
+        h_idx = self.lookup_oid(head_commit)
+        if h_idx < 0:
+            return None
+        return self.is_ancestor_idx(t_idx, h_idx)
+
+
+def _load_commit_graph_v1(common_dir: str) -> _CommitGraphV1 | None:
+    """Parse & SHA-1-verify `.git/objects/info/commit-graph` (`CGPH` v1); return `None` fail-closed."""
+    cg_path = os.path.join(common_dir, "objects", "info", "commit-graph")
+    fd = -1
+    try:
+        fd = os.open(cg_path, os.O_RDONLY | _O_BINARY)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size < 64 or st.st_size > _COMMIT_GRAPH_MAX_BYTES:
+            return None
+        buf = _pread_exact(fd, st.st_size, 0)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    if buf is None or len(buf) < 64 or buf[:4] != _CGPH_MAGIC:
+        return None
+    version = buf[4]
+    hash_version = buf[5]
+    num_chunks = buf[6]
+    base_graphs = buf[7]
+    if version != 1 or hash_version != 1 or num_chunks < 3 or base_graphs != 0:
+        return None
+
+    trailer_off = len(buf) - 20
+    table_end = 8 + (num_chunks + 1) * 12
+    if table_end > trailer_off:
+        return None
+
+    table_entries: list[tuple[bytes, int]] = []
+    for idx in range(num_chunks + 1):
+        pos = 8 + idx * 12
+        cid = buf[pos : pos + 4]
+        coff = struct.unpack_from(">Q", buf, pos + 4)[0]
+        table_entries.append((cid, coff))
+
+    if table_entries[0][1] < table_end:
+        return None
+    term_id, term_off = table_entries[num_chunks]
+    if term_id != b"\x00\x00\x00\x00" or term_off != trailer_off:
+        return None
+
+    chunks: dict[bytes, tuple[int, int]] = {}
+    for idx in range(num_chunks):
+        cid, c_start = table_entries[idx]
+        _, c_end = table_entries[idx + 1]
+        if cid == b"\x00\x00\x00\x00" or c_end < c_start or cid in chunks:
+            return None
+        chunks[cid] = (c_start, c_end)
+
+    if b"OIDF" not in chunks or b"OIDL" not in chunks or b"CDAT" not in chunks:
+        return None
+
+    oidf_start, oidf_end = chunks[b"OIDF"]
+    if oidf_end - oidf_start != 1024:
+        return None
+    fanout = struct.unpack_from(">256I", buf, oidf_start)
+    prev = 0
+    for count_val in fanout:
+        if count_val < prev:
+            return None
+        prev = count_val
+    total = fanout[255]
+
+    oidl_start, oidl_end = chunks[b"OIDL"]
+    cdat_start, cdat_end = chunks[b"CDAT"]
+    if (oidl_end - oidl_start) != total * 20 or (cdat_end - cdat_start) != total * 36:
+        return None
+
+    edge_start = 0
+    edge_end = 0
+    if b"EDGE" in chunks:
+        edge_start, edge_end = chunks[b"EDGE"]
+        if ((edge_end - edge_start) & 3) != 0:
+            return None
+
+    import hashlib
+
+    if hashlib.sha1(memoryview(buf)[:trailer_off]).digest() != buf[trailer_off:]:
+        return None
+
+    return _CommitGraphV1(
+        buf=buf,
+        total=total,
+        fanout=fanout,
+        oidl_start=oidl_start,
+        cdat_start=cdat_start,
+        edge_start=edge_start,
+        edge_end=edge_end,
+    )
+
+
 def _peel_oid_to_commit(
     common_dir: str,
     oid: str,
     *,
     pack_store: _FastPackStore,
     known_commit: tuple[str, tuple[str, tuple[str, ...]]] | None = None,
+    commit_graph: _CommitGraphV1 | None = None,
 ) -> tuple[str, tuple[str, tuple[str, ...]]] | None:
     """Peel loose or packed `oid` across up to 8 tag hops to `(commit_oid, (tree_oid, parents))`."""
     cur_oid = oid
@@ -2226,6 +2487,10 @@ def _peel_oid_to_commit(
             with open(obj_path, "rb") as fh:
                 raw = fh.read(_LOOSE_HEADER_READ_BYTES)
         except FileNotFoundError:
+            if commit_graph is not None:
+                cg_meta = commit_graph.commit_meta_by_oid(cur_oid)
+                if cg_meta is not None:
+                    return cur_oid, cg_meta
             step = pack_store.peel_step(cur_oid)
             if step is None:
                 return None
@@ -2301,27 +2566,218 @@ def _read_commit_meta(
     return pack_store.read_commit_meta(oid)
 
 
+def _is_ancestor_packed_bidirectional(
+    common_dir: str,
+    pack_store: _FastPackStore,
+    tag_commit: str,
+    head_commit: str,
+    head_parents: tuple[str, ...],
+    *,
+    commit_graph: _CommitGraphV1 | None = None,
+) -> bool | None:
+    """First-parent-first + Bidirectional `FROM_TAG` DAG stale-paint walk (`<= 32,768` commits)."""
+    tag_cg_idx = commit_graph.lookup_oid(tag_commit) if commit_graph is not None else -1
+    marks: dict[str, int] = {
+        head_commit: _ANC_HEAD_EXPANDED,
+        tag_commit: _ANC_FROM_TAG,
+    }
+    parents_cache: dict[str, tuple[str, ...]] = {head_commit: head_parents}
+    head_stack: list[str] = []
+    tag_queue: deque[str] = deque([tag_commit])
+    active_head = 0
+
+    for parent in reversed(head_parents):
+        if parent == tag_commit:
+            return True
+        if commit_graph is not None and tag_cg_idx >= 0:
+            p_cg_idx = commit_graph.lookup_oid(parent)
+            if p_cg_idx >= 0:
+                cg_res = commit_graph.is_ancestor_idx(tag_cg_idx, p_cg_idx)
+                if cg_res is True:
+                    return True
+                if cg_res is False:
+                    marks[parent] = _ANC_HEAD_EXPANDED
+                    parents_cache[parent] = ()
+                    continue
+        p_st = marks.get(parent, 0)
+        if p_st & (_ANC_FROM_TAG | _ANC_HEAD_QUEUED | _ANC_HEAD_EXPANDED):
+            continue
+        marks[parent] = p_st | _ANC_HEAD_QUEUED
+        head_stack.append(parent)
+        active_head += 1
+
+    prefer_pack = not os.path.exists(
+        f"{common_dir}/objects/{head_commit[:2]}/{head_commit[2:]}"
+    )
+
+    def _read_parents(oid: str) -> tuple[str, ...] | None:
+        nonlocal prefer_pack
+        if commit_graph is not None:
+            cg_meta = commit_graph.commit_meta_by_oid(oid)
+            if cg_meta is not None:
+                return cg_meta[1]
+        if prefer_pack:
+            meta = pack_store.read_commit_meta(oid)
+            if meta is None:
+                meta = _read_loose_commit_meta(common_dir, oid)
+        else:
+            meta = _read_loose_commit_meta(common_dir, oid)
+            if meta is None:
+                meta = pack_store.read_commit_meta(oid)
+                if meta is not None:
+                    prefer_pack = True
+        return meta[1] if meta is not None else None
+
+    def _paint_from_tag(start_oid: str) -> None:
+        nonlocal active_head
+        paint_stack = [start_oid]
+        while paint_stack:
+            cur_t = paint_stack.pop()
+            st = marks.get(cur_t, 0)
+            if st & _ANC_FROM_TAG:
+                continue
+            if st & _ANC_HEAD_QUEUED:
+                active_head -= 1
+            marks[cur_t] = st | _ANC_FROM_TAG
+            if st & _ANC_HEAD_EXPANDED:
+                for gp in parents_cache.get(cur_t, ()):
+                    if not (marks.get(gp, 0) & _ANC_FROM_TAG):
+                        paint_stack.append(gp)
+            else:
+                tag_queue.append(cur_t)
+
+    head_inspected = 1
+    tag_inspected = 0
+    complete_graph = True
+
+    while active_head > 0 and head_stack:
+        if head_inspected >= _MAX_PACKED_ANCESTOR_COMMITS:
+            complete_graph = False
+            break
+
+        curr_h: str | None = None
+        while head_stack:
+            cand_h = head_stack.pop()
+            st_h = marks[cand_h]
+            if st_h & _ANC_FROM_TAG:
+                marks[cand_h] = st_h & ~_ANC_HEAD_QUEUED
+                continue
+            active_head -= 1
+            marks[cand_h] = (st_h & ~_ANC_HEAD_QUEUED) | _ANC_HEAD_EXPANDED
+            curr_h = cand_h
+            break
+
+        if curr_h is None:
+            break
+
+        if commit_graph is not None and tag_cg_idx >= 0:
+            c_cg_idx = commit_graph.lookup_oid(curr_h)
+            if c_cg_idx >= 0:
+                cg_res = commit_graph.is_ancestor_idx(tag_cg_idx, c_cg_idx)
+                if cg_res is True:
+                    return True
+                if cg_res is False:
+                    parents_cache[curr_h] = ()
+                    continue
+
+        h_parents = _read_parents(curr_h)
+        if h_parents is None:
+            marks[curr_h] &= ~_ANC_HEAD_EXPANDED
+            complete_graph = False
+            continue
+
+        head_inspected += 1
+        parents_cache[curr_h] = h_parents
+        for parent in reversed(h_parents):
+            if parent == tag_commit:
+                return True
+            if commit_graph is not None and tag_cg_idx >= 0:
+                p_cg_idx = commit_graph.lookup_oid(parent)
+                if p_cg_idx >= 0:
+                    cg_res = commit_graph.is_ancestor_idx(tag_cg_idx, p_cg_idx)
+                    if cg_res is True:
+                        return True
+                    if cg_res is False:
+                        marks[parent] = marks.get(parent, 0) | _ANC_HEAD_EXPANDED
+                        parents_cache[parent] = ()
+                        continue
+            p_st = marks.get(parent, 0)
+            if p_st & (_ANC_FROM_TAG | _ANC_HEAD_QUEUED | _ANC_HEAD_EXPANDED):
+                continue
+            marks[parent] = p_st | _ANC_HEAD_QUEUED
+            head_stack.append(parent)
+            active_head += 1
+
+        # Interleave FROM_TAG stale-painting (1:1 for first 256 tag ancestors, 1:8 thereafter).
+        if (
+            active_head > 0
+            and tag_queue
+            and (tag_inspected < 256 or (head_inspected & 7) == 0)
+        ):
+            curr_t = tag_queue.popleft()
+            t_parents = parents_cache.get(curr_t)
+            if t_parents is None:
+                t_parents = _read_parents(curr_t)
+                if t_parents is not None:
+                    tag_inspected += 1
+            if t_parents is not None:
+                for tp in t_parents:
+                    if not (marks.get(tp, 0) & _ANC_FROM_TAG):
+                        _paint_from_tag(tp)
+
+    if complete_graph and active_head == 0:
+        return False
+    return None
+
+
 def _is_ancestor_bfs(
     common_dir: str,
     pack_store: _FastPackStore,
     tag_commit: str,
     head_commit: str,
     head_parents: tuple[str, ...],
+    *,
+    commit_graph: _CommitGraphV1 | None = None,
 ) -> bool | None:
-    """Bounded BFS (`<= 128` loose/packed commits) proving ancestry (`True`) or non-ancestry (`False`)."""
+    """Bounded ancestry walk (`<= 128` loose or `<= 32,768` packed bidirectional DAG walk)."""
     if tag_commit in head_parents:
         return True
 
+    has_packs = pack_store._ensure_loaded() and bool(pack_store._packs)
+    if has_packs and _MAX_ANCESTOR_BFS_COMMITS == 128:
+        return _is_ancestor_packed_bidirectional(
+            common_dir,
+            pack_store,
+            tag_commit,
+            head_commit,
+            head_parents,
+            commit_graph=commit_graph,
+        )
+
+    tag_cg_idx = (
+        commit_graph.lookup_oid(tag_commit)
+        if (commit_graph is not None and _MAX_ANCESTOR_BFS_COMMITS == 128)
+        else -1
+    )
     visited: set[str] = {head_commit}
     queue: deque[str] = deque()
     for parent in head_parents:
         if parent not in visited:
+            if commit_graph is not None and tag_cg_idx >= 0:
+                p_cg_idx = commit_graph.lookup_oid(parent)
+                if p_cg_idx >= 0:
+                    cg_res = commit_graph.is_ancestor_idx(tag_cg_idx, p_cg_idx)
+                    if cg_res is True:
+                        return True
+                    if cg_res is False:
+                        visited.add(parent)
+                        continue
             visited.add(parent)
             queue.append(parent)
 
     inspected = 1
     complete_graph = True
-    prefer_pack = pack_store._initialized and pack_store._valid and bool(pack_store._packs) and not os.path.exists(
+    prefer_pack = has_packs and not os.path.exists(
         f"{common_dir}/objects/{head_commit[:2]}/{head_commit[2:]}"
     )
     while queue:
@@ -2348,6 +2804,15 @@ def _is_ancestor_bfs(
             if parent == tag_commit:
                 return True
             if parent not in visited:
+                if commit_graph is not None and tag_cg_idx >= 0:
+                    p_cg_idx = commit_graph.lookup_oid(parent)
+                    if p_cg_idx >= 0:
+                        cg_res = commit_graph.is_ancestor_idx(tag_cg_idx, p_cg_idx)
+                        if cg_res is True:
+                            return True
+                        if cg_res is False:
+                            visited.add(parent)
+                            continue
                 visited.add(parent)
                 queue.append(parent)
 
@@ -2357,12 +2822,21 @@ def _is_ancestor_bfs(
 
 
 def _can_fast_diff_release_paths(paths: tuple[str, ...]) -> bool:
-    return all(
-        p not in ("", ".", "..")
-        and not p.startswith(":")
-        and not any(ch in p for ch in "/?*[]")
-        for p in paths
-    )
+    if not paths:
+        return False
+    for p in paths:
+        if (
+            not p
+            or p.startswith(("/", ":"))
+            or p.endswith("/")
+            or "\\" in p
+            or "\x00" in p
+            or any(ch in p for ch in "?*[]")
+        ):
+            return False
+        if any(seg in ("", ".", "..") for seg in p.split("/")):
+            return False
+    return True
 
 
 def _parse_tree_body_subset(
@@ -2443,6 +2917,90 @@ def _read_root_tree_subset(
     return _parse_tree_body_subset(packed_body, wanted)
 
 
+_TREE_MODE_DIR = b"40000"
+
+
+def _build_release_paths_trie(
+    release_paths: tuple[str, ...],
+) -> dict[bytes, object]:
+    """Build a POSIX byte-segment path trie (`None` = terminal watched entry/subtree)."""
+    trie: dict[bytes, object] = {}
+    for path_str in release_paths:
+        segs = [seg.encode("utf-8") for seg in path_str.split("/")]
+        cur: dict[bytes, object] = trie
+        subsumed = False
+        for seg in segs[:-1]:
+            existing = cur.get(seg)
+            if existing is None and seg in cur:
+                subsumed = True
+                break
+            if isinstance(existing, dict):
+                cur = existing
+            else:
+                nxt: dict[bytes, object] = {}
+                cur[seg] = nxt
+                cur = nxt
+        if not subsumed:
+            cur[segs[-1]] = None
+    return trie
+
+
+def _diff_tree_trie(
+    common_dir: str,
+    pack_store: _FastPackStore,
+    tree_a: str | None,
+    tree_b: str | None,
+    trie: dict[bytes, object],
+    depth: int = 0,
+) -> bool | None:
+    """Recursively diff two Merkle tree OIDs (`None` = empty virtual tree) across `trie`."""
+    if tree_a == tree_b:
+        return False
+    if depth > 64:
+        return None
+    wanted = frozenset(trie)
+    if tree_a is None:
+        entries_a: dict[bytes, tuple[bytes, bytes]] | None = {}
+    else:
+        entries_a = _read_root_tree_subset(common_dir, pack_store, tree_a, wanted)
+        if entries_a is None:
+            return None
+
+    if tree_b is None:
+        entries_b: dict[bytes, tuple[bytes, bytes]] | None = {}
+    else:
+        entries_b = _read_root_tree_subset(common_dir, pack_store, tree_b, wanted)
+        if entries_b is None:
+            return None
+
+    for name_b, sub_trie in trie.items():
+        ent_a = entries_a.get(name_b)
+        ent_b = entries_b.get(name_b)
+        if ent_a == ent_b:
+            continue
+        if sub_trie is None:
+            return True
+        if (ent_a is not None and ent_a[0] != _TREE_MODE_DIR) or (
+            ent_b is not None and ent_b[0] != _TREE_MODE_DIR
+        ):
+            return None
+        child_a = ent_a[1].hex() if ent_a is not None else None
+        child_b = ent_b[1].hex() if ent_b is not None else None
+        sub_changed = _diff_tree_trie(
+            common_dir,
+            pack_store,
+            child_a,
+            child_b,
+            sub_trie,  # type: ignore[arg-type]
+            depth + 1,
+        )
+        if sub_changed is None:
+            return None
+        if sub_changed:
+            return True
+    return False
+
+
 def _diff_root_trees(
     common_dir: str,
     pack_store: _FastPackStore,
@@ -2453,14 +3011,17 @@ def _diff_root_trees(
     """Return `False` if unchanged, `True` if changed, or `None` to fall back to `git`."""
     if tag_tree == head_tree:
         return False
-    wanted = frozenset(p.encode("utf-8") for p in release_paths)
-    tag_entries = _read_root_tree_subset(common_dir, pack_store, tag_tree, wanted)
-    if tag_entries is None:
-        return None
-    head_entries = _read_root_tree_subset(common_dir, pack_store, head_tree, wanted)
-    if head_entries is None:
-        return None
-    return tag_entries != head_entries
+    if all("/" not in p for p in release_paths):
+        wanted = frozenset(p.encode("utf-8") for p in release_paths)
+        tag_entries = _read_root_tree_subset(common_dir, pack_store, tag_tree, wanted)
+        if tag_entries is None:
+            return None
+        head_entries = _read_root_tree_subset(common_dir, pack_store, head_tree, wanted)
+        if head_entries is None:
+            return None
+        return tag_entries != head_entries
+    trie = _build_release_paths_trie(release_paths)
+    return _diff_tree_trie(common_dir, pack_store, tag_tree, head_tree, trie)
 
 
 def _resolve_release_tag_state(
@@ -2507,6 +3068,12 @@ def _resolve_release_tag_state(
 
             if dirs is not None:
                 pack_store = _FastPackStore(common_dir)
+                has_history_overrides = os.path.exists(
+                    os.path.join(common_dir, "shallow")
+                ) or os.path.exists(os.path.join(common_dir, "info", "grafts"))
+                commit_graph: _CommitGraphV1 | None = None
+                if not has_history_overrides and pack_store._ensure_loaded():
+                    commit_graph = _load_commit_graph_v1(common_dir)
                 try:
                     with _PackedRefsReader(common_dir) as packed_reader:
                         packed_tags_buf = packed_reader.skill_tags_buffer()
@@ -2557,6 +3124,7 @@ def _resolve_release_tag_state(
                                     common_dir,
                                     head_resolved[0],
                                     pack_store=pack_store,
+                                    commit_graph=commit_graph,
                                 )
                                 if head_peeled is not None:
                                     head_commit, head_meta = head_peeled
@@ -2574,6 +3142,7 @@ def _resolve_release_tag_state(
                                                 packed_peeled_oid,
                                                 pack_store=pack_store,
                                                 known_commit=head_peeled,
+                                                commit_graph=commit_graph,
                                             )
                                         elif len(best_packed_oid) == 40:
                                             tag_peeled = _peel_oid_to_commit(
@@ -2581,6 +3150,7 @@ def _resolve_release_tag_state(
                                                 best_packed_oid,
                                                 pack_store=pack_store,
                                                 known_commit=head_peeled,
+                                                commit_graph=commit_graph,
                                             )
                                 else:
                                     tag_resolved = _resolve_ref_to_oid(
@@ -2595,6 +3165,7 @@ def _resolve_release_tag_state(
                                             tag_resolved[0],
                                             pack_store=pack_store,
                                             known_commit=head_peeled,
+                                            commit_graph=commit_graph,
                                         )
                                 if tag_peeled is not None:
                                     tag_commit, tag_meta = tag_peeled
@@ -2605,6 +3176,7 @@ def _resolve_release_tag_state(
                     tag_commit = None
                     head_meta = None
                     tag_meta = None
+                    commit_graph = None
 
         if best_parts is None:
             versions: list[tuple[tuple[int, int, int], str]] = []
@@ -2650,9 +3222,18 @@ def _resolve_release_tag_state(
             and not os.path.exists(os.path.join(dirs[1], "shallow"))
             and not os.path.exists(os.path.join(dirs[1], "info", "grafts"))
         ):
-            anc_result = _is_ancestor_bfs(
-                dirs[1], pack_store, tag_commit, head_commit, head_meta[1]
-            )
+            active_cg = commit_graph if _MAX_ANCESTOR_BFS_COMMITS == 128 else None
+            if active_cg is not None:
+                anc_result = active_cg.is_ancestor(tag_commit, head_commit)
+            if anc_result is None:
+                anc_result = _is_ancestor_bfs(
+                    dirs[1],
+                    pack_store,
+                    tag_commit,
+                    head_commit,
+                    head_meta[1],
+                    commit_graph=active_cg,
+                )
 
         if anc_result is False:
             raise ValueError(f"latest release tag {tag} is not an ancestor of HEAD")
@@ -2736,7 +3317,10 @@ def plan(apply: bool) -> dict:
             if changed is None:
                 diff_cmd = (
                     ("diff-tree", "--quiet")
-                    if _can_fast_diff_release_paths(RELEASE_PATHS)
+                    if (
+                        _can_fast_diff_release_paths(RELEASE_PATHS)
+                        and all("/" not in p for p in RELEASE_PATHS)
+                    )
                     else ("diff-tree", "-r", "--quiet")
                 )
                 diff = git(

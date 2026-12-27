@@ -288,7 +288,16 @@ def _is_plain_json_str(value: str) -> bool:
     return True
 
 
-def _has_noncanonical_spacing(buf: bytes) -> bool:
+_SPACING_FILTER_KEEP = frozenset(b' \n,:"[]{}0123456789el')
+_SPACING_FILTER_DELETE = bytes(
+    b for b in range(256) if b not in _SPACING_FILTER_KEEP
+)
+_RE_SPACING_LBRACK = re.compile(rb'\["')
+_RE_SPACING_LBRACE = re.compile(rb'\{"')
+_RE_SPACING_COLON = re.compile(rb':(?:\n|  |"|\[|\{)')
+
+
+def _has_noncanonical_spacing_exact(buf: bytes) -> bool:
     return (
         b" \n" in buf
         or b" ,\n" in buf
@@ -303,6 +312,69 @@ def _has_noncanonical_spacing(buf: bytes) -> bool:
         or b'["' in buf
         or b'{"' in buf
     )
+
+
+def _has_noncanonical_spacing(buf: bytes) -> bool:
+    if len(buf) > 16384:
+        shrunk = buf.translate(None, _SPACING_FILTER_DELETE)
+        if not (
+            _RE_SPACING_COLON.search(shrunk) is not None
+            or _RE_SPACING_LBRACK.search(shrunk) is not None
+            or _RE_SPACING_LBRACE.search(shrunk) is not None
+            or b" \n" in shrunk
+            or b" ,\n" in shrunk
+            or b'\n "' in shrunk
+            or b'\n   "' in shrunk
+            or b'\n     "' in shrunk
+        ):
+            return False
+    return _has_noncanonical_spacing_exact(buf)
+
+
+def _top_level_keys_unique_in_order(raw: bytes, data: dict) -> bool:
+    """Verify `raw` partitions top-level depth-1 keys in exact `tuple(data)` order with 0 duplicates."""
+    pos = 1
+    total_top = len(data)
+    if total_top == 0:
+        return False
+    for idx, (tk, tv) in enumerate(data.items()):
+        if type(tk) is not str or not _is_plain_json_str(tk):
+            return False
+        prefix = b'\n  "' + tk.encode("utf-8") + b'": '
+        if not raw.startswith(prefix, pos):
+            return False
+        pos += len(prefix)
+        has_next = idx + 1 < total_top
+        if isinstance(tv, list) and tv:
+            if raw[pos : pos + 2] != b"[\n":
+                return False
+            close_pos = raw.find(b"\n  ]", pos + 1)
+            if close_pos < 0:
+                return False
+            pos = close_pos + 4
+            if has_next:
+                if raw[pos : pos + 1] != b",":
+                    return False
+                pos += 1
+        elif isinstance(tv, dict) and tv:
+            if raw[pos : pos + 2] != b"{\n":
+                return False
+            close_pos = raw.find(b"\n  }", pos + 1)
+            if close_pos < 0:
+                return False
+            pos = close_pos + 4
+            if has_next:
+                if raw[pos : pos + 1] != b",":
+                    return False
+                pos += 1
+        else:
+            nl_pos = raw.find(b"\n", pos)
+            if nl_pos < 0:
+                return False
+            if has_next and raw[nl_pos - 1 : nl_pos] != b",":
+                return False
+            pos = nl_pos
+    return pos == len(raw) - 3 and raw[pos:] == b"\n}\n"
 
 
 def _try_surgical_splice(
@@ -351,6 +423,8 @@ def _try_surgical_splice(
         sec_start = 1
         sec_end = raw_len - 2
     elif keys[0] != "*":
+        if keys[0] not in data:
+            return None
         k0_b = keys[0].encode("utf-8")
         open_ch = b"[" if keys[1] == "*" else b"{"
         close_seq = b"\n  ]" if keys[1] == "*" else b"\n  }"
@@ -359,19 +433,31 @@ def _try_surgical_splice(
         if first_hdr < 0:
             return None
         sec_start = first_hdr + len(hdr) - 1
-        cand_end = raw_len - 2 - len(close_seq)
-        if (
-            data
-            and tuple(data)[-1] == keys[0]
-            and cand_end > sec_start
-            and raw[cand_end : raw_len - 2] == close_seq
-        ):
-            sec_end = cand_end
+        top_keys = list(data)
+        idx0 = top_keys.index(keys[0])
+        cand_end = raw_len - 3 - len(close_seq)
+        if idx0 + 1 == len(top_keys):
+            if cand_end > sec_start and raw[cand_end : raw_len - 3] == close_seq:
+                sec_end = cand_end
+            else:
+                sec_end = raw.find(close_seq, sec_start + 1)
+                if sec_end < 0:
+                    return None
         else:
-            sec_end = raw.find(close_seq, sec_start + 1)
-            if sec_end < 0:
+            next_k = top_keys[idx0 + 1]
+            if type(next_k) is not str or not _is_plain_json_str(next_k):
                 return None
-        if raw.find(hdr, sec_start, sec_end) >= 0 or raw.find(hdr, sec_end) >= 0:
+            next_hdr = close_seq + b',\n  "' + next_k.encode("utf-8") + b'": '
+            sec_end = raw.rfind(next_hdr, sec_start + 1)
+            if sec_end < 0:
+                sec_end = raw.find(close_seq, sec_start + 1)
+                if sec_end < 0:
+                    return None
+        if (
+            raw.find(close_seq, sec_start + 1, sec_end) >= 0
+            or raw.find(hdr, sec_start, sec_end) >= 0
+            or raw.find(hdr, sec_end) >= 0
+        ):
             return None
     else:
         return None
@@ -430,7 +516,27 @@ def _try_surgical_splice(
     if len(spliced) != expected_spliced_len:
         return None
 
-    if verify_full_loads:
+    algebraic_verified = False
+    if not verify_full_loads:
+        if n_keys == 1 and slot_count == 1:
+            algebraic_verified = _top_level_keys_unique_in_order(raw, data)
+        elif (
+            n_keys == 3
+            and keys[0] != "*"
+            and keys[1] == "*"
+            and keys[2] != "*"
+            and isinstance(data.get(keys[0]), list)
+            and len(data[keys[0]]) == slot_count
+            and all(
+                type(item) is dict and leaf_key in item
+                for item in data[keys[0]]
+            )
+            and raw.count(b"\n    {\n", sec_start, scan_end) == slot_count
+            and _top_level_keys_unique_in_order(raw, data)
+        ):
+            algebraic_verified = True
+
+    if verify_full_loads or not algebraic_verified:
         try:
             parsed_spliced = json.loads(spliced)
         except ValueError:
@@ -521,7 +627,7 @@ def set_group_version(
                     uniform_old,
                     version,
                     slot_count,
-                    verify_full_loads=True,
+                    verify_full_loads=(len(raw_disk) <= 65536),
                 )
             if out_bytes is None:
                 out_bytes = (

@@ -94,10 +94,14 @@ _ZIP64_SIZE_LIMIT = 0xFFFFFFFF
 
 _TARGETED_OUT_PROBE_MAX = 128
 _MEMO_MAX_ITEM_BYTES = 1_048_576
+_VERIFY_MEMO_MAX_ITEM_BYTES = 25_165_824
 _MEMO_MAX_SEEN_KEYS = 8192
 _MEMO_MAX_ENTRIES = 2048
 _MEMO_MAX_TOTAL_BYTES = 33_554_432
+_PARALLEL_DEFLATE_MIN_FILE_BYTES = 65_536
+_PARALLEL_DEFLATE_MIN_TOTAL_BYTES = 524_288
 _MEMO_LOCK = threading.Lock()
+_VERIFY_MEMO_LOCK = threading.Lock()
 _DEFLATE_SEEN_ONCE: set[tuple[int, int]] = set()
 _DEFLATE_MEMO: dict[tuple[int, int], tuple[bytes, bytes]] = {}
 _DEFLATE_MEMO_BYTES: list[int] = [0]
@@ -607,14 +611,103 @@ def _encode_pkzip_zip64_fallback(
     return buf.getvalue()
 
 
+def _deflate_raw_cached(data: bytes) -> tuple[int, bytes]:
+    """Compute `(crc32, raw_deflate_level6)` releasing the GIL, with 2-hit bounded memoization."""
+    uncomp_size = len(data)
+    crc = zlib.crc32(data) & 0xFFFFFFFF
+    memo_key = (uncomp_size, crc)
+    deflate_memo = _DEFLATE_MEMO
+    hit = deflate_memo.get(memo_key)
+    if hit is not None and hit[0] == data:
+        return crc, hit[1]
+
+    comp_data = zlib.compress(data, 6, wbits=-15)
+    if uncomp_size <= _MEMO_MAX_ITEM_BYTES:
+        with _MEMO_LOCK:
+            if memo_key in _DEFLATE_SEEN_ONCE:
+                if memo_key not in deflate_memo:
+                    added_bytes = uncomp_size + len(comp_data)
+                    if (
+                        len(deflate_memo) >= _MEMO_MAX_ENTRIES
+                        or _DEFLATE_MEMO_BYTES[0] + added_bytes
+                        > _MEMO_MAX_TOTAL_BYTES
+                    ):
+                        deflate_memo.clear()
+                        _DEFLATE_SEEN_ONCE.clear()
+                        _DEFLATE_MEMO_BYTES[0] = 0
+                    deflate_memo[memo_key] = (data, comp_data)
+                    _DEFLATE_MEMO_BYTES[0] += added_bytes
+            else:
+                if len(_DEFLATE_SEEN_ONCE) >= _MEMO_MAX_SEEN_KEYS:
+                    _DEFLATE_SEEN_ONCE.clear()
+                _DEFLATE_SEEN_ONCE.add(memo_key)
+    return crc, comp_data
+
+
 def _encode_pkzip_archive(
     raw_entries: list[tuple[str, bytes | None, int]],
     zip_dt: tuple[int, int, int, int, int, int],
+    *,
+    deflate_workers: int = 1,
 ) -> bytes:
     """GIL-releasing PKZIP encoder bit-identical to stdlib zipfile (deflate level 6)."""
     entry_count = len(raw_entries)
     if entry_count >= _ZIP64_COUNT_LIMIT:
         return _encode_pkzip_zip64_fallback(raw_entries, zip_dt)
+
+    precomputed: dict[int, tuple[int, bytes]] | None = None
+    if deflate_workers > 1 and entry_count >= 2:
+        large_indices: list[int] = []
+        large_total = 0
+        for idx, (_arc, data, _attr) in enumerate(raw_entries):
+            if data is not None:
+                dlen = len(data)
+                if _PARALLEL_DEFLATE_MIN_FILE_BYTES <= dlen < _ZIP64_SIZE_LIMIT:
+                    large_indices.append(idx)
+                    large_total += dlen
+        if (
+            len(large_indices) >= 2
+            and large_total >= _PARALLEL_DEFLATE_MIN_TOTAL_BYTES
+        ):
+            precomputed = {}
+            n_large = len(large_indices)
+            n_workers = min(deflate_workers, n_large)
+            next_slot = itertools.count(0)
+            worker_errors: list[BaseException] = []
+            worker_err_lock = threading.Lock()
+
+            def _deflate_worker() -> None:
+                while not worker_errors:
+                    slot = next(next_slot)
+                    if slot >= n_large:
+                        return
+                    e_idx = large_indices[slot]
+                    payload = raw_entries[e_idx][1]
+                    assert payload is not None
+                    try:
+                        precomputed[e_idx] = _deflate_raw_cached(payload)
+                    except BaseException as exc:
+                        with worker_err_lock:
+                            worker_errors.append(exc)
+                        return
+
+            helper_threads = [
+                threading.Thread(
+                    target=_deflate_worker, name=f"neatlogs-deflate-{w}"
+                )
+                for w in range(n_workers - 1)
+            ]
+            started_helpers: list[threading.Thread] = []
+            try:
+                for th in helper_threads:
+                    th.start()
+                    started_helpers.append(th)
+                _deflate_worker()
+            finally:
+                for th in started_helpers:
+                    th.join()
+            if worker_errors:
+                raise worker_errors[0]
 
     year, month, day, hour, minute, second = zip_dt
     dos_date = ((year - 1980) << 9) | (month << 5) | day
@@ -622,9 +715,6 @@ def _encode_pkzip_archive(
 
     pack_local = _PKZIP_LOCAL_HEADER.pack
     pack_central = _PKZIP_CENTRAL_HEADER.pack
-    zlib_compress = zlib.compress
-    zlib_crc32 = zlib.crc32
-    deflate_memo = _DEFLATE_MEMO
 
     chunks: list[bytes] = []
     cd_chunks: list[bytes] = []
@@ -632,7 +722,7 @@ def _encode_pkzip_archive(
     append_cd = cd_chunks.append
     offset = 0
 
-    for arc_name, data, ext_attr in raw_entries:
+    for entry_idx, (arc_name, data, ext_attr) in enumerate(raw_entries):
         if arc_name.isascii():
             name_bytes = arc_name.encode("ascii")
             flag_bits = 0
@@ -655,32 +745,13 @@ def _encode_pkzip_archive(
             if uncomp_size >= _ZIP64_SIZE_LIMIT:
                 return _encode_pkzip_zip64_fallback(raw_entries, zip_dt)
             method = _PKZIP_METHOD_DEFLATED
-            crc = zlib_crc32(data) & 0xFFFFFFFF
-            memo_key = (uncomp_size, crc)
-            hit = deflate_memo.get(memo_key)
-            if hit is not None and hit[0] == data:
-                comp_data = hit[1]
+            pre_hit = (
+                precomputed.get(entry_idx) if precomputed is not None else None
+            )
+            if pre_hit is not None:
+                crc, comp_data = pre_hit
             else:
-                comp_data = zlib_compress(data, 6, wbits=-15)
-                if uncomp_size <= _MEMO_MAX_ITEM_BYTES:
-                    with _MEMO_LOCK:
-                        if memo_key in _DEFLATE_SEEN_ONCE:
-                            if memo_key not in deflate_memo:
-                                added_bytes = uncomp_size + len(comp_data)
-                                if (
-                                    len(deflate_memo) >= _MEMO_MAX_ENTRIES
-                                    or _DEFLATE_MEMO_BYTES[0] + added_bytes
-                                    > _MEMO_MAX_TOTAL_BYTES
-                                ):
-                                    deflate_memo.clear()
-                                    _DEFLATE_SEEN_ONCE.clear()
-                                    _DEFLATE_MEMO_BYTES[0] = 0
-                                deflate_memo[memo_key] = (data, comp_data)
-                                _DEFLATE_MEMO_BYTES[0] += added_bytes
-                        else:
-                            if len(_DEFLATE_SEEN_ONCE) >= _MEMO_MAX_SEEN_KEYS:
-                                _DEFLATE_SEEN_ONCE.clear()
-                            _DEFLATE_SEEN_ONCE.add(memo_key)
+                crc, comp_data = _deflate_raw_cached(data)
             comp_size = len(comp_data)
             if comp_size >= _ZIP64_SIZE_LIMIT:
                 return _encode_pkzip_zip64_fallback(raw_entries, zip_dt)
@@ -756,6 +827,8 @@ def _build_skill_zip_bytes(
     skill_dir: str,
     skill_id: str,
     zip_dt: tuple[int, int, int, int, int, int],
+    *,
+    deflate_workers: int = 1,
 ) -> tuple[bytes, list[str], bytes]:
     """Walk ``skill_dir`` fail-closed and return (zip_bytes, entry_names, skill_md_bytes)."""
     if not skill_id.isascii():
@@ -868,8 +941,16 @@ def _build_skill_zip_bytes(
     if skill_md_bytes is None:
         raise PackagingError(f"missing regular SKILL.md in {skill_dir}")
 
-    zip_bytes = _encode_pkzip_archive(raw_entries, zip_dt)
+    if deflate_workers > 1 and _encode_pkzip_archive is _ORIG_ENCODE_PKZIP_ARCHIVE:
+        zip_bytes = _encode_pkzip_archive(
+            raw_entries, zip_dt, deflate_workers=deflate_workers
+        )
+    else:
+        zip_bytes = _encode_pkzip_archive(raw_entries, zip_dt)
     return zip_bytes, entry_names, skill_md_bytes
+
+
+_ORIG_BUILD_SKILL_ZIP_BYTES = _build_skill_zip_bytes
 
 
 def _pread_all_fd(fd: int, expected_len: int) -> bytes:
@@ -1196,8 +1277,11 @@ def _verify_persisted_zip_bytes(
                 raise PackagingError(
                     f"CRC-32 verification failed for {entry_name!r} in {tmp_path}"
                 )
-            if c_uncomp_size <= _MEMO_MAX_ITEM_BYTES:
-                with _MEMO_LOCK:
+            if (
+                c_uncomp_size <= _VERIFY_MEMO_MAX_ITEM_BYTES
+                and comp_len <= _VERIFY_MEMO_MAX_ITEM_BYTES
+            ):
+                with _VERIFY_MEMO_LOCK:
                     if vkey in _VERIFY_SEEN_ONCE:
                         if vkey not in verify_memo:
                             comp_bytes = disk_bytes[data_start:data_end]
@@ -1799,7 +1883,6 @@ def package_skills(
     can_warm_cd_skip = (
         can_warm_skip and _encode_pkzip_archive is _ORIG_ENCODE_PKZIP_ARCHIVE
     )
-    now_ns = time.time_ns()
 
     existing_regular_zip_stats: dict[str, os.stat_result] = {}
     if skills_file is not None and len(skill_ids) <= _TARGETED_OUT_PROBE_MAX:
@@ -1852,6 +1935,8 @@ def package_skills(
                         except OSError:
                             pass
 
+    now_ns = time.time_ns()
+    per_skill_deflate_workers = min(jobs, 4) if jobs > 1 else 1
     pid = os.getpid()
     seq_counter = itertools.count(1)
     stage_lock = threading.Lock()
@@ -1869,8 +1954,7 @@ def package_skills(
         if (
             can_warm_cd_skip
             and existing_zst is not None
-            and (now_ns - existing_zst.st_mtime_ns) >= 1_000_000_000
-            and (existing_zst.st_ctime_ns % 1_000_000_000) != 0
+            and existing_zst.st_mtime_ns <= now_ns
         ):
             warm_ok, warm_desc = _try_warm_cd_causality_skip(
                 skill_folder,
@@ -1883,11 +1967,22 @@ def package_skills(
             if warm_ok:
                 return skill_id, None, final_zip_path, warm_desc
 
-        zip_bytes, entry_names, skill_md_bytes = _build_skill_zip_bytes(
-            skill_folder,
-            skill_id,
-            zip_dt,
-        )
+        if (
+            per_skill_deflate_workers > 1
+            and _build_skill_zip_bytes is _ORIG_BUILD_SKILL_ZIP_BYTES
+        ):
+            zip_bytes, entry_names, skill_md_bytes = _build_skill_zip_bytes(
+                skill_folder,
+                skill_id,
+                zip_dt,
+                deflate_workers=per_skill_deflate_workers,
+            )
+        else:
+            zip_bytes, entry_names, skill_md_bytes = _build_skill_zip_bytes(
+                skill_folder,
+                skill_id,
+                zip_dt,
+            )
         description = (
             extract_skill_description(skill_md_bytes, skill_id)
             if menu_out is not None
