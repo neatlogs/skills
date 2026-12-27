@@ -5692,3 +5692,995 @@ def test_qr9_f1_lean_core_oneof_nullable_allof_if_then_required_and_contains_par
             assert [e.validator for e in lean_v.iter_errors(sample)] == [
                 e.validator for e in stock_v.iter_errors(sample)
             ]
+
+
+def test_wave10b_full_coverage_meta_validator_format_checker_monkeypatch_and_recursion_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from decimal import Decimal, InvalidOperation
+    from fractions import Fraction
+    from jsonschema import FormatChecker
+
+    ext_mod = VALIDATOR._load_schema_ext()
+
+    # 1. Valid schemas across all 7 Draft 2020-12 vocabularies previously rejected by strict compiler meta-check
+    valid_meta_schemas: list[object] = [
+        {
+            "$schema": "https://custom.example.org/2020-12/dialect",
+            "$vocabulary": {
+                "https://json-schema.org/draft/2020-12/vocab/core": True,
+                "https://custom.example.org/vocab/ext": False,
+            },
+            "$id": "https://custom.example.org/root.json#",
+            "$anchor": "root_node",
+            "$dynamicAnchor": "dyn_root",
+            "$recursiveAnchor": "rec_root",
+            "$comment": "all 7 vocabularies",
+            "title": "Meta title",
+            "description": "Meta desc",
+            "default": {"x": 1},
+            "deprecated": True,
+            "readOnly": False,
+            "writeOnly": False,
+            "examples": [1, "two"],
+            "format": "custom-fmt",
+            "contentEncoding": "base64",
+            "contentMediaType": "application/json",
+            "contentSchema": {"type": "object"},
+            "type": ["object", "array", "number", "string", "boolean", "null"],
+            "minimum": Decimal("-1.5"),
+            "maximum": float("inf"),
+            "exclusiveMinimum": float("-inf"),
+            "exclusiveMaximum": Fraction(9, 2),
+            "multipleOf": Decimal("0.25"),
+            "minLength": 0,
+            "maxLength": 16.0,
+            "minItems": 0.0,
+            "maxItems": 10,
+            "minContains": 1.0,
+            "maxContains": 5.0,
+            "minProperties": 0,
+            "maxProperties": 100.0,
+            "uniqueItems": True,
+            "required": ["a"],
+            "dependentRequired": {"a": ["b"]},
+            "dependentSchemas": {"b": {"minimum": float("nan")}},
+            "properties": {
+                "a": {"$ref": "has spaces #frag"},
+                "b": {"$dynamicRef": "relative ref with spaces"},
+                "c": {"$recursiveRef": "#rec target"},
+                "d": {"multipleOf": float("nan")},
+                "e": {"multipleOf": float("inf")},
+                "f": {"minimum": 1 + 2j},
+            },
+            "definitions": {"Legacy": {"type": "integer"}},
+            "dependencies": {
+                "a": ["b", "c"],
+                "d": {"properties": {"e": {"type": "string"}}},
+            },
+        },
+        {"$id": "plain-id-without-scheme"},
+        {"$schema": "plain-schema-string"},
+        {"$vocabulary": {"not a uri": True, "": False}},
+    ]
+    for sc_ok in valid_meta_schemas:
+        Draft202012Validator.check_schema(sc_ok)
+        assert ext_mod._fast_is_valid_draft202012_meta_for_check(sc_ok) is True
+        VALIDATOR._fast_check_schema(sc_ok)
+
+    # Compiler's finite-float guard stays untouched so compiled closures never divide float / Decimal
+    assert VALIDATOR._compile_fast_draft202012({"multipleOf": Decimal("0.5")}) is None
+    assert VALIDATOR._compile_fast_draft202012({"minimum": float("inf")}) is None
+    fv_dec_mult = VALIDATOR._FastDraft202012Validator({"multipleOf": Decimal("0.5")})
+    sv_dec_mult = Draft202012Validator({"multipleOf": Decimal("0.5")})
+    for num_probe in (1.5, 1.25, Decimal("1.5"), Decimal("1.25"), "str"):
+        _assert_full_validator_parity(fv_dec_mult, sv_dec_mult, num_probe)
+
+    # 2. Invalid schemas and non-SchemaError exceptions (InvalidOperation on Decimal NaN, TypeError on complex <= 0)
+    for exc_schema, exc_cls in (
+        ({"multipleOf": Decimal("NaN")}, InvalidOperation),
+        ({"multipleOf": Decimal("sNaN")}, InvalidOperation),
+        ({"multipleOf": 1 + 2j}, TypeError),
+    ):
+        assert ext_mod._fast_is_valid_draft202012_meta_for_check(exc_schema) is False
+        with pytest.raises(exc_cls):
+            Draft202012Validator.check_schema(exc_schema)
+        with pytest.raises(exc_cls):
+            VALIDATOR._fast_check_schema(exc_schema)
+
+    invalid_meta_cases: list[object] = [
+        {"$vocabulary": "not-a-dict"},
+        {"$vocabulary": {"https://example.com/v": 1}},
+        {"$vocabulary": {123: True}},
+        {"$schema": 123},
+        {"$ref": 123},
+        {"$dynamicRef": None},
+        {"$recursiveRef": []},
+        {"$id": "https://example.com/a#non_empty_frag"},
+        {"multipleOf": Decimal("0")},
+        {"multipleOf": Decimal("-0.25")},
+        {"multipleOf": Fraction(0, 1)},
+        {"multipleOf": float("-inf")},
+        {"multipleOf": True},
+        {"minimum": False},
+        {"minLength": Decimal("2")},
+        {"maxLength": Decimal("2.0")},
+        {"minItems": Fraction(2, 1)},
+        {"maxItems": float("inf")},
+        {"minProperties": float("nan")},
+        {"maxContains": True},
+    ]
+    for bad_sc in invalid_meta_cases:
+        assert ext_mod._fast_is_valid_draft202012_meta_for_check(bad_sc) is False
+        with pytest.raises(SchemaError) as stock_exc:
+            Draft202012Validator.check_schema(bad_sc)
+        with pytest.raises(SchemaError) as fast_exc:
+            VALIDATOR._fast_check_schema(bad_sc)
+        assert fast_exc.value.message == stock_exc.value.message
+        assert list(fast_exc.value.absolute_path) == list(stock_exc.value.absolute_path)
+        assert list(fast_exc.value.absolute_schema_path) == list(
+            stock_exc.value.absolute_schema_path
+        )
+
+    # 3. FormatChecker awareness when custom "uri" / "uri-reference" checkers are registered
+    custom_fc = FormatChecker()
+    for fmt_k, fmt_entry in Draft202012Validator.FORMAT_CHECKER.checkers.items():
+        custom_fc.checkers[fmt_k] = fmt_entry
+
+    @custom_fc.checks("uri")
+    def _strict_uri(val: object) -> bool:
+        return not isinstance(val, str) or (
+            "://" in val and not any(ch.isspace() for ch in val)
+        )
+
+    @custom_fc.checks("uri-reference")
+    def _strict_uri_ref(val: object) -> bool:
+        return not isinstance(val, str) or not any(ch.isspace() for ch in val)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Draft202012Validator, "FORMAT_CHECKER", custom_fc)
+        for bad_uri_sc in (
+            {"$schema": "not-a-uri"},
+            {"$vocabulary": {"not-a-uri": True}},
+            {"$ref": "bad ref with spaces"},
+            {"$id": "bad id with spaces"},
+        ):
+            assert ext_mod._fast_is_valid_draft202012_meta_for_check(bad_uri_sc) is False
+            with pytest.raises(SchemaError) as stock_u:
+                Draft202012Validator.check_schema(bad_uri_sc)
+            with pytest.raises(SchemaError) as fast_u:
+                VALIDATOR._fast_check_schema(bad_uri_sc)
+            assert fast_u.value.message == stock_u.value.message
+        good_uri_sc = {
+            "$schema": "https://example.com/meta",
+            "$id": "https://example.com/s.json",
+            "$ref": "#/$defs/A",
+            "$defs": {"A": {"type": "string"}},
+        }
+        assert ext_mod._fast_is_valid_draft202012_meta_for_check(good_uri_sc) is True
+        VALIDATOR._fast_check_schema(good_uri_sc)
+
+    # 4. Depth > 64 cap & cyclic Python dict schema RecursionError parity
+    deep_70: dict[str, object] = {"type": "string"}
+    for _ in range(70):
+        deep_70 = {"not": deep_70}
+    assert ext_mod._fast_is_valid_draft202012_meta_for_check(deep_70) is False
+    VALIDATOR._fast_check_schema(deep_70)
+
+    cyclic_meta: dict[str, object] = {}
+    cyclic_meta["not"] = cyclic_meta
+    assert ext_mod._fast_is_valid_draft202012_meta_for_check(cyclic_meta) is False
+    with pytest.raises(RecursionError):
+        Draft202012Validator.check_schema(cyclic_meta)
+    with pytest.raises(RecursionError):
+        VALIDATOR._fast_check_schema(cyclic_meta)
+
+    # 5. Monkeypatch guards (_fast_is_valid_draft202012_schema, Draft202012Validator) + W7-F4 insurance
+    stock_calls: list[object] = []
+    orig_run_stock = ext_mod._run_stock_check_schema
+
+    def _spy_run_stock(v_cls, target: object) -> None:
+        stock_calls.append(target)
+        orig_run_stock(v_cls, target)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(VALIDATOR, "_fast_is_valid_draft202012_schema", lambda _s: False)
+        mp.setattr(VALIDATOR, "_prune_valid_subschemas", lambda _s: {})
+        mp.setattr(VALIDATOR, "_run_stock_check_schema", _spy_run_stock)
+        broken_w7 = {"type": "not-a-valid-type"}
+        with pytest.raises(SchemaError):
+            VALIDATOR._fast_check_schema(broken_w7)
+        # W7-F4: pruned target ({}) passed first call, then second insurance call caught original schema!
+        assert len(stock_calls) == 2
+        assert stock_calls[0] == {} and stock_calls[1] is broken_w7
+
+    patched_cls_calls: list[object] = []
+
+    class _PatchedValidatorCls:
+        @classmethod
+        def check_schema(cls, target: object) -> None:
+            patched_cls_calls.append(target)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(VALIDATOR, "Draft202012Validator", _PatchedValidatorCls)
+        VALIDATOR._fast_check_schema({"type": "string"})
+    assert len(patched_cls_calls) >= 1
+
+    # 6. CI-safe < 2000.0 ms benchmark on 2,000-subschema custom $vocabulary / $schema / Decimal schema
+    sc_2k_meta = {
+        "$schema": "https://custom.example.org/2020-12/schema",
+        "$vocabulary": {"https://json-schema.org/draft/2020-12/vocab/core": True},
+        "type": "object",
+        "properties": {
+            f"p_{i}": {"type": "number", "minimum": Decimal("0.5"), "multipleOf": Decimal("0.25")}
+            for i in range(1_500)
+        },
+        "$defs": {
+            f"D_{i}": {"type": "string", "$ref": "#/$defs/ space target "}
+            for i in range(500)
+        },
+    }
+    assert _best_of_ms(lambda: VALIDATOR._fast_check_schema(sc_2k_meta), repeats=3) < 2000.0
+
+
+def test_wave10b_root_recursive_memo_active_self_cycle_mid_iter_mutation_and_zero_reeval_descent() -> None:
+    import gc
+    import weakref
+
+    # 1. Root-recursive ($ref: "#" and $dynamicRef: "#root") parity on 5-level DAG + speed on 25-level DAG
+    for sc_root_rec in (
+        {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": ["v"],
+            "properties": {
+                "v": {"type": "integer", "minimum": 0},
+                "l": {"$ref": "#"},
+                "r": {"$ref": "#"},
+            },
+            "additionalProperties": False,
+        },
+        {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$dynamicAnchor": "root",
+            "type": "object",
+            "required": ["v"],
+            "properties": {
+                "v": {"type": "integer", "minimum": 0},
+                "l": {"$dynamicRef": "#root"},
+                "r": {"$dynamicRef": "#root"},
+            },
+            "additionalProperties": False,
+        },
+    ):
+        fv_r = VALIDATOR._FastDraft202012Validator(sc_root_rec)
+        sv_r = Draft202012Validator(sc_root_rec)
+        assert callable(fv_r._fast_fn)
+
+        # 5-level shared DAG parity against stock jsonschema
+        ok_5: dict[str, object] = {"v": 1}
+        bad_5: dict[str, object] = {"v": -1}
+        for _ in range(5):
+            ok_5 = {"v": 1, "l": ok_5, "r": ok_5}
+            bad_5 = {"v": 1, "l": ok_5, "r": bad_5}
+        _assert_full_validator_parity(fv_r, sv_r, ok_5)
+        _assert_full_validator_parity(fv_r, sv_r, bad_5)
+
+        # 25-level shared DAG (2^25 = 33.5M virtual paths; DO NOT run stock jsonschema on > 8 levels!)
+        ok_25: dict[str, object] = {"v": 1}
+        bad_25: dict[str, object] = {"v": -9}
+        for _ in range(25):
+            ok_25 = {"v": 1, "l": ok_25, "r": ok_25}
+            bad_25 = {"v": 1, "l": ok_25, "r": bad_25}
+        assert fv_r.is_valid(ok_25) is True
+        assert fv_r.is_valid(bad_25) is False
+        errs_25 = list(fv_r.iter_errors(bad_25))
+        assert len(errs_25) == 1 and errs_25[0].validator == "minimum"
+        assert fv_r._fallback_validator is None
+        assert _best_of_ms(lambda: fv_r.is_valid(ok_25), repeats=3) < 2000.0
+        assert _best_of_ms(lambda: list(fv_r.iter_errors(bad_25)), repeats=3) < 2000.0
+
+        # Zero object retention in _SchemaMemoTLS after validation & localization
+        w_ok = weakref.ref(sys.intern("dummy") if False else type("_Box", (), {})())
+        del w_ok
+        ephemeral = {"v": 1, "l": {"v": 2}, "r": {"v": -1}}
+
+        class _TrackableDict(dict):
+            pass
+
+        td = _TrackableDict(ephemeral)
+        w_td = weakref.ref(td)
+        assert fv_r.is_valid(td) is False
+        assert len(list(fv_r.iter_errors(td))) == 1
+        del td
+        gc.collect()
+        assert w_td() is None
+
+    # 2. Active unguarded self-cycles MUST still raise RecursionError identically to stock!
+    for sc_cycle, cycle_probe in (
+        (
+            {"type": "array", "items": True, "unevaluatedItems": False, "$ref": "#"},
+            [1],
+        ),
+        ({"$ref": "#"}, {"a": 1}),
+    ):
+        fv_cyc = VALIDATOR._FastDraft202012Validator(sc_cycle)
+        sv_cyc = Draft202012Validator(sc_cycle)
+        with pytest.raises(RecursionError):
+            sv_cyc.is_valid(cycle_probe)
+        with pytest.raises(RecursionError):
+            fv_cyc.is_valid(cycle_probe)
+        with pytest.raises(RecursionError):
+            list(fv_cyc.iter_errors(cycle_probe))
+
+    # 3. Mid-iteration instance mutation during iter_errors stays exact via memo_tls.gen increments
+    sc_mut = {
+        "type": "object",
+        "properties": {
+            "v": {"type": "integer", "minimum": 0},
+            "first": {"$ref": "#"},
+            "second": {"$ref": "#"},
+        },
+    }
+    fv_mut = VALIDATOR._FastDraft202012Validator(sc_mut)
+    sv_mut = Draft202012Validator(sc_mut)
+    shared_sub = {"v": 10}  # initially valid when evaluated during first error!
+    doc_mut = {"v": 1, "first": {"v": -5, "second": shared_sub}, "second": shared_sub}
+    shared_sub_s = {"v": 10}
+    doc_mut_s = {"v": 1, "first": {"v": -5, "second": shared_sub_s}, "second": shared_sub_s}
+    gen = fv_mut.iter_errors(doc_mut)
+    sgen = sv_mut.iter_errors(doc_mut_s)
+    err1 = next(gen)
+    serr1 = next(sgen)
+    assert list(err1.path) == list(serr1.path) == ["first", "v"]
+    # Mutate shared_sub in-place from valid -> invalid BEFORE resuming generator!
+    shared_sub["v"] = -99
+    shared_sub_s["v"] = -99
+    err2 = next(gen)
+    serr2 = next(sgen)
+    assert list(err2.path) == list(serr2.path) == ["first", "second", "v"]
+    err3 = next(gen)
+    serr3 = next(sgen)
+    assert list(err3.path) == list(serr3.path) == ["second", "v"] and err3.instance == -99
+    assert list(gen) == list(sgen) == []
+
+    # 4. Zero re-evaluation error descent across properties (<8 & >=8), patternProperties (<8 & >=8),
+    #    dependentSchemas (<8 & >=8), items, and pure $ref/$dynamicRef + 200-level linear chain perf
+    for n_width in (4, 12):
+        sc_descent = {
+            "$dynamicAnchor": "droot",
+            "type": "object",
+            "properties": {
+                f"p_{i}": {"$ref": "#/$defs/Leaf"} for i in range(n_width)
+            },
+            "patternProperties": {
+                f"^pat_{i}_": {"$dynamicRef": "#dleaf"} for i in range(n_width)
+            },
+            "dependentSchemas": {
+                f"dep_{i}": {
+                    "properties": {f"dep_{i}": {"type": "integer", "minimum": 10}}
+                }
+                for i in range(n_width)
+            },
+            "$defs": {
+                "Leaf": {
+                    "$dynamicAnchor": "dleaf",
+                    "type": "array",
+                    "items": {"type": "object", "required": ["ok"], "properties": {"ok": {"type": "boolean"}}},
+                }
+            },
+        }
+        fv_d = VALIDATOR._FastDraft202012Validator(sc_descent)
+        sv_d = Draft202012Validator(sc_descent)
+        probe_d = {
+            "p_0": [{"ok": True}, {"ok": "nope"}],
+            "p_1": [{"ok": True}],
+            "pat_0_x": [{"ok": 123}],
+            "pat_1_x": [{"ok": False}],
+            "dep_0": 3,
+            "dep_1": 25,
+        }
+        _assert_full_validator_parity(fv_d, sv_d, probe_d)
+        assert fv_d._fallback_validator is None
+
+    fv_chain = VALIDATOR._FastDraft202012Validator(
+        {
+            "type": "object",
+            "properties": {"v": {"type": "integer", "minimum": 0}, "next": {"$ref": "#"}},
+        }
+    )
+    chain_200: dict[str, object] = {"v": -1}
+    for _ in range(200):
+        chain_200 = {"v": 1, "next": chain_200}
+    errs_chain = list(fv_chain.iter_errors(chain_200))
+    assert len(errs_chain) == 1 and len(errs_chain[0].path) == 201
+    assert _best_of_ms(lambda: list(fv_chain.iter_errors(chain_200)), repeats=3) < 2000.0
+
+
+def test_wave10b_weak_localizer_cache_zero_validator_leak_lazy_anchors_2nd_ref_promotion_and_wide_props(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gc
+    import weakref
+    import jsonschema.validators as jsv
+
+    ext_mod = VALIDATOR._load_schema_ext()
+
+    # 1. Warm _get_fast_validator(sc_5k).iter_errors(bad_doc) hits WeakKeyDictionary localizer cache
+    #    with zero _FastDraft202012Validator instance retention
+    sc_5k = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["p_0"],
+        "properties": {
+            f"p_{i}": {
+                "type": "object",
+                "required": ["x"],
+                "properties": {"x": {"type": "integer", "minimum": 0}},
+                "additionalProperties": False,
+            }
+            for i in range(5_000)
+        },
+    }
+    bad_5k = {"p_0": {"x": -1}}
+    ok_5k = {"p_0": {"x": 7}, "p_4999": {"x": 3}}
+
+    v_first = VALIDATOR._get_fast_validator(sc_5k, raw_digest="w10b_sc_5k_raw")
+    fast_fn_ref = v_first._fast_fn
+    assert callable(fast_fn_ref)
+    assert v_first.is_valid(ok_5k) is True
+    errs_first = list(v_first.iter_errors(bad_5k))
+    assert len(errs_first) == 1 and list(errs_first[0].path) == ["p_0", "x"]
+    assert fast_fn_ref in ext_mod._COMPILED_LOCALIZER_CACHE
+
+    # Validator instance must NOT be retained by _COMPILED_LOCALIZER_CACHE!
+    class _ValidatorSlotSentinel:
+        pass
+
+    slot_sentinel = _ValidatorSlotSentinel()
+    v_first._fallback_validator = slot_sentinel
+    w_sentinel = weakref.ref(slot_sentinel)
+    del slot_sentinel
+    del v_first
+    gc.collect()
+    assert w_sentinel() is None
+    assert fast_fn_ref in ext_mod._COMPILED_LOCALIZER_CACHE
+
+    build_calls: list[int] = []
+    orig_build_core = ext_mod._build_schema_localizer_core
+
+    def _spy_build_core(*args, **kwargs):
+        build_calls.append(1)
+        return orig_build_core(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ext_mod, "_build_schema_localizer_core", _spy_build_core)
+        for _ in range(20):
+            errs_warm = list(
+                VALIDATOR._get_fast_validator(
+                    sc_5k, raw_digest="w10b_sc_5k_raw"
+                ).iter_errors(bad_5k)
+            )
+            assert len(errs_warm) == 1 and errs_warm[0].validator == "minimum"
+        assert build_calls == []
+        warm_ms = _best_of_ms(
+            lambda: list(
+                VALIDATOR._get_fast_validator(
+                    sc_5k, raw_digest="w10b_sc_5k_raw"
+                ).iter_errors(bad_5k)
+            ),
+            repeats=5,
+        )
+        assert warm_ms < 2000.0
+
+    # Cold 5,000-property wide object compile + localize (both open and closed)
+    sc_5k_open = {
+        "type": "object",
+        "properties": sc_5k["properties"],
+    }
+    _assert_full_validator_parity(
+        VALIDATOR._FastDraft202012Validator(sc_5k_open),
+        Draft202012Validator(sc_5k_open),
+        bad_5k,
+    )
+    assert (
+        _best_of_ms(
+            lambda: list(
+                VALIDATOR._FastDraft202012Validator(sc_5k).iter_errors(bad_5k)
+            ),
+            repeats=3,
+        )
+        < 2000.0
+    )
+
+    # 8-thread concurrent lazy wide-property validation & localization on shared cached localizer
+    barrier = threading.Barrier(8)
+    thread_errs: list[BaseException] = []
+
+    def _worker_5k(tid: int) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            for j in range(40):
+                k_name = f"p_{(tid * 100 + j) % 5000}"
+                v_t = VALIDATOR._get_fast_validator(
+                    sc_5k, raw_digest="w10b_sc_5k_raw"
+                )
+                assert v_t.is_valid({"p_0": {"x": 1}, k_name: {"x": j}}) is True
+                e_t = list(v_t.iter_errors({"p_0": {"x": 1}, k_name: {"x": -1}}))
+                assert len(e_t) == 1 and list(e_t[0].path) == [k_name, "x"]
+        except BaseException as exc:  # pragma: no cover
+            thread_errs.append(exc)
+
+    threads = [threading.Thread(target=_worker_5k, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+    assert thread_errs == []
+
+    # 2. Untouched wide property with unbundled external $ref / unsupported keyword preserves callable-vs-None parity offline
+    def _forbidden_urlopen(req_or_url, *args, **kwargs):
+        raise AssertionError(f"unexpected network call: {req_or_url!r}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _forbidden_urlopen)
+    monkeypatch.setattr(jsv, "urlopen", _forbidden_urlopen, raising=False)
+
+    for bad_tail_prop in (
+        {"$ref": "external-unbundled.schema.json"},
+        {"$recursiveRef": "#"},
+        {"$id": "https://example.com/nested-subresource.json", "type": "string"},
+    ):
+        for ap_mode in (True, False):
+            wide_props = {f"p_{i}": {"type": "integer"} for i in range(64)}
+            wide_props["p_63_untouched"] = bad_tail_prop
+            sc_wide_bail = {
+                "$id": "https://schemas.neatlogs.com/v2/wide-bail.json",
+                "type": "object",
+                "properties": wide_props,
+                "additionalProperties": ap_mode,
+            }
+            assert VALIDATOR._compile_fast_draft202012(sc_wide_bail) is None
+
+    # 3. Lazy anchor indexing (zero _index_schema_anchors_and_ids calls on JSON-pointer-only schemas)
+    anchor_idx_calls: list[int] = []
+    orig_idx_anchors = ext_mod._index_schema_anchors_and_ids
+
+    def _spy_idx_anchors(root_s: dict):
+        anchor_idx_calls.append(1)
+        return orig_idx_anchors(root_s)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ext_mod, "_index_schema_anchors_and_ids", _spy_idx_anchors)
+        sc_ptr_only = {
+            "type": "object",
+            "properties": {"a": {"$ref": "#/$defs/Item"}, "b": {"$ref": "#"}},
+            "$defs": {"Item": {"type": "integer", "minimum": 0}},
+        }
+        fv_ptr = VALIDATOR._FastDraft202012Validator(sc_ptr_only)
+        assert fv_ptr.is_valid({"a": 1, "b": {"a": 2}}) is True
+        assert len(list(fv_ptr.iter_errors({"a": -1}))) == 1
+        assert anchor_idx_calls == []
+
+    # 4. 2nd-reference _memo_def slot promotion on 6-def (stock parity) & 44-def (fast O(N)) 4-way oneOf DAG
+    def _make_oneof_dag(n_defs: int) -> dict[str, object]:
+        defs: dict[str, object] = {}
+        for i in range(n_defs):
+            if i >= n_defs - 4:
+                defs[f"d_{i}"] = {
+                    "type": "object",
+                    "required": ["leaf", "v"],
+                    "properties": {
+                        "leaf": {"const": f"L_{i}"},
+                        "v": {"type": "integer", "minimum": 1},
+                    },
+                }
+            else:
+                defs[f"d_{i}"] = {
+                    "oneOf": [
+                        {"$ref": f"#/$defs/d_{i + 1}"},
+                        {"$ref": f"#/$defs/d_{i + 2}"},
+                        {"$ref": f"#/$defs/d_{i + 3}"},
+                        {"$ref": f"#/$defs/d_{i + 4}"},
+                    ]
+                }
+        return {
+            "type": "object",
+            "required": ["dag", "score"],
+            "properties": {
+                "dag": {"$ref": "#/$defs/d_0"},
+                "score": {"type": "integer", "minimum": 0},
+            },
+            "$defs": defs,
+        }
+
+    sc_dag8 = _make_oneof_dag(8)
+    for p8 in (
+        {"dag": {"leaf": "L_7", "v": 5}, "score": 1},
+        {"dag": {"leaf": "L_7", "v": 0}, "score": 1},
+        {"dag": {"leaf": "L_7", "v": 5}, "score": -1},
+    ):
+        _assert_full_validator_parity(
+            VALIDATOR._FastDraft202012Validator(sc_dag8),
+            Draft202012Validator(sc_dag8),
+            p8,
+        )
+
+    # Never call stock Draft202012Validator.iter_errors on > 8-level oneOf diamond DAGs!
+    sc_dag45 = _make_oneof_dag(45)
+    fv_dag45 = VALIDATOR._FastDraft202012Validator(sc_dag45)
+    assert callable(fv_dag45._fast_fn)
+    assert fv_dag45.is_valid({"dag": {"leaf": "L_44", "v": 5}, "score": 1}) is True
+    assert fv_dag45.is_valid({"dag": {"leaf": "L_44", "v": 0}, "score": 1}) is False
+    errs_dag45 = list(
+        fv_dag45.iter_errors({"dag": {"leaf": "L_44", "v": 5}, "score": -1})
+    )
+    assert len(errs_dag45) == 1 and list(errs_dag45[0].path) == ["score"]
+    assert fv_dag45._fallback_validator is None
+    assert (
+        _best_of_ms(
+            lambda: list(
+                fv_dag45.iter_errors(
+                    {"dag": {"leaf": "L_44", "v": 5}, "score": -1}
+                )
+            ),
+            repeats=3,
+        )
+        < 2000.0
+    )
+
+
+def test_wave10b_self_uri_refs_unreached_nested_id_inner_draft202012_schema_and_legacy_dependencies() -> None:
+    # 1. Self-URI $ref variants + unreached nested $id in $defs + inner Draft 2020-12 $schema + legacy dependencies
+    for root_id in (
+        "https://schemas.neatlogs.com/v2/bundled-trace.schema.json",
+        "https://schemas.neatlogs.com/v2/bundled-trace.schema.json#",
+    ):
+        sc_bundled = {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": root_id,
+            "$dynamicAnchor": "dyn_root_item",
+            "type": "object",
+            "required": ["full_ptr", "full_anc", "rel_ptr", "dot_rel", "self_root", "dyn_child"],
+            "properties": {
+                "full_ptr": {
+                    "$ref": "https://schemas.neatlogs.com/v2/bundled-trace.schema.json#/$defs/SpanItem"
+                },
+                "full_anc": {
+                    "$ref": "https://schemas.neatlogs.com/v2/bundled-trace.schema.json#span_item_anc"
+                },
+                "rel_ptr": {"$ref": "bundled-trace.schema.json#/$defs/SpanItem"},
+                "dot_rel": {"$ref": "./bundled-trace.schema.json#span_item_anc"},
+                "self_root": {
+                    "anyOf": [
+                        {"type": "null"},
+                        {"$ref": "https://schemas.neatlogs.com/v2/bundled-trace.schema.json"},
+                    ]
+                },
+                "dyn_child": {
+                    "anyOf": [{"type": "null"}, {"$dynamicRef": "#dyn_root_item"}]
+                },
+            },
+            "dependencies": {
+                "full_ptr": ["legacy_dep_ignored_in_2020_12"],
+                "rel_ptr": {"required": ["also_ignored_in_2020_12"]},
+            },
+            "$defs": {
+                "SpanItem": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                    "$anchor": "span_item_anc",
+                    "type": "object",
+                    "required": ["name", "dur_ms"],
+                    "properties": {
+                        "name": {
+                            "$schema": "https://json-schema.org/draft/2020-12/schema",
+                            "type": "string",
+                            "minLength": 1,
+                        },
+                        "dur_ms": {"type": "integer", "minimum": 0},
+                    },
+                    "dependencies": {"name": ["non_existent_legacy_key"]},
+                    "additionalProperties": False,
+                },
+                "UnreachedEmbeddedResource": {
+                    "$id": "https://schemas.neatlogs.com/v2/other-embedded.schema.json",
+                    "$anchor": "span_item_anc",
+                    "$dynamicAnchor": "dyn_root_item",
+                    "type": "string",
+                },
+            },
+            "additionalProperties": False,
+        }
+        fv = VALIDATOR._FastDraft202012Validator(sc_bundled)
+        sv = Draft202012Validator(sc_bundled)
+        assert callable(fv._fast_fn)
+
+        item_ok = {"name": "llm.call", "dur_ms": 12}
+        root_ok = {
+            "full_ptr": item_ok,
+            "full_anc": item_ok,
+            "rel_ptr": item_ok,
+            "dot_rel": item_ok,
+            "self_root": None,
+            "dyn_child": None,
+        }
+        nested_ok = {**root_ok, "self_root": root_ok, "dyn_child": root_ok}
+        for probe in (
+            root_ok,
+            nested_ok,
+            {**root_ok, "full_ptr": {"name": "", "dur_ms": 12}},
+            {**root_ok, "full_anc": {"name": "ok", "dur_ms": -5}},
+            {**root_ok, "rel_ptr": {"name": "ok", "dur_ms": 1, "extra": 1}},
+            {**root_ok, "self_root": {**root_ok, "dot_rel": {"name": 123, "dur_ms": 0}}},
+            {**root_ok, "dyn_child": {"bad": 1}},
+        ):
+            _assert_full_validator_parity(fv, sv, probe)
+        assert fv._fallback_validator is None
+
+    # 2. Intermediate nested $id along JSON pointer & external/query URIs still fail closed to None
+    for sc_bail in (
+        {
+            "$id": "https://schemas.neatlogs.com/v2/root.schema.json",
+            "$ref": "https://schemas.neatlogs.com/v2/other.schema.json#/$defs/A",
+            "$defs": {"A": {"type": "string"}},
+        },
+        {
+            "$id": "https://schemas.neatlogs.com/v2/root.schema.json",
+            "$ref": "https://schemas.neatlogs.com/v2/root.schema.json?ver=2#/$defs/A",
+            "$defs": {"A": {"type": "string"}},
+        },
+        {
+            "$id": "https://schemas.neatlogs.com/v2/root.schema.json",
+            "$ref": "#/$defs/Subres/$defs/Inner",
+            "$defs": {
+                "Subres": {
+                    "$id": "https://schemas.neatlogs.com/v2/sub.schema.json",
+                    "$defs": {"Inner": {"type": "integer"}},
+                }
+            },
+        },
+        {
+            "properties": {
+                "legacy_draft": {
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "type": "string",
+                }
+            }
+        },
+    ):
+        assert VALIDATOR._compile_fast_draft202012(sc_bail) is None
+
+
+def test_wave10b_cached_unevaluated_properties_loc_ref_cache_finish_kw_error_and_differential_fuzz() -> None:
+    import random
+
+    class _HostileKeysDict(dict):
+        def keys(self):  # type: ignore[override]
+            return frozenset(("phantom_key",))
+
+        def items(self):  # type: ignore[override]
+            return [("phantom_key", 1)]
+
+    # 1. Cached unevaluatedProperties plans (stat_pure, stat_pat, compiled dynamic with failing allOf QR-F7,
+    #    multi-error unevaluatedProperties subschema) + _finish_kw_error attribute parity (minContains/maxContains/False/$ref/if)
+    sc_finish_and_up = {
+        "$id": "https://schemas.neatlogs.com/v2/w10b-up.schema.json",
+        "type": "object",
+        "properties": {
+            "arr_min_c": {
+                "type": "array",
+                "contains": {"type": "integer", "minimum": 10},
+                "minContains": 2,
+                "maxContains": 3,
+            },
+            "false_leaf": False,
+            "cond_box": {
+                "if": {"properties": {"mode": {"const": "a"}}, "required": ["mode"]},
+                "then": {"properties": {"a_val": {"type": "integer"}}, "required": ["a_req"]},
+                "else": {"properties": {"b_val": {"type": "string"}}},
+                "unevaluatedProperties": {"type": "string", "minLength": 3, "pattern": "^x_"},
+            },
+            "ref_box": {
+                "$ref": "https://schemas.neatlogs.com/v2/w10b-up.schema.json#/$defs/EvaluatedObj"
+            },
+        },
+        "$defs": {
+            "EvaluatedObj": {
+                "allOf": [
+                    {
+                        "properties": {"from_allof": {"type": "integer"}},
+                        "required": ["must_for_allof"],
+                    }
+                ],
+                "properties": {"known": {"type": "string"}},
+                "patternProperties": {"^p_[0-9]+$": {"type": "integer"}},
+                "unevaluatedProperties": False,
+            }
+        },
+    }
+    fv_up = VALIDATOR._FastDraft202012Validator(sc_finish_and_up)
+    sv_up = Draft202012Validator(sc_finish_and_up)
+    assert callable(fv_up._fast_fn)
+
+    for probe in (
+        {
+            "arr_min_c": [10, 1, 2],  # minContains (1 matched < 2)
+            "false_leaf": "disallowed",  # False schema
+            "cond_box": {"mode": "a", "a_val": 1, "bad_multi": "z"},  # fails a_req + 2 errors on bad_multi!
+            "ref_box": {"known": "ok", "p_1": 2, "from_allof": 5},  # allOf fails must_for_allof -> from_allof unevaluated!
+        },
+        {
+            "arr_min_c": [10, 11, 12, 13],  # maxContains (> 3)
+            "cond_box": {"mode": "b", "b_val": 999, "x_ok": "x_good"},
+            "ref_box": {"known": "ok", "must_for_allof": True, "from_allof": 5, "rogue": 1},
+        },
+        {
+            "ref_box": _HostileKeysDict({"known": "ok", "must_for_allof": True, "rogue": 1}),
+        },
+    ):
+        _assert_full_validator_parity(fv_up, sv_up, probe)
+    assert fv_up._fallback_validator is None
+
+    # OrderedDict where unevaluatedProperties precedes allOf + mid-iteration mutation parity
+    sc_ord_up = OrderedDict(
+        [
+            ("type", "object"),
+            ("properties", OrderedDict([("base", {"type": "integer"})])),
+            ("unevaluatedProperties", False),
+            (
+                "allOf",
+                [
+                    {
+                        "properties": {"m_prop": {"type": "string"}},
+                        "required": ["m_req"],
+                    }
+                ],
+            ),
+        ]
+    )
+    fv_ord_up = VALIDATOR._FastDraft202012Validator(sc_ord_up)
+    sv_ord_up = Draft202012Validator(sc_ord_up)
+    for ord_probe in (
+        {"base": 1, "m_prop": "ok"},  # fails m_req -> m_prop unevaluated, emitted in OrderedDict keyword order!
+        {"base": 1, "m_req": True, "m_prop": "ok", "extra": 9},
+        {"base": "bad", "m_req": True, "m_prop": "ok", "extra": 9},
+    ):
+        _assert_full_validator_parity(fv_ord_up, sv_ord_up, ord_probe)
+    mut_probe: dict[str, object] = {"base": "bad", "m_req": True, "m_prop": "ok"}
+    it_mut = fv_ord_up.iter_errors(mut_probe)
+    first_mut_err = next(it_mut)
+    assert first_mut_err.validator == "type"
+    mut_probe.pop("m_req")
+    rest_mut_errs = list(it_mut)
+    assert [e.validator for e in rest_mut_errs] == ["unevaluatedProperties", "required"]
+
+    # 24-mixin allOf + 12 patternProperties + unevaluatedProperties: false batch localization benchmark
+    sc_mixins_24 = {
+        "type": "object",
+        "allOf": [{"$ref": f"#/$defs/M_{m}"} for m in range(24)],
+        "patternProperties": {
+            f"^tag_{p}_[0-9]+$": {"type": "string"} for p in range(12)
+        },
+        "unevaluatedProperties": False,
+        "$defs": {
+            f"M_{m}": {
+                "type": "object",
+                "properties": {
+                    f"f_{m}_0": {"type": "integer"},
+                    f"f_{m}_1": {"type": "string"},
+                },
+            }
+            for m in range(24)
+        },
+    }
+    fv_m24 = VALIDATOR._FastDraft202012Validator(sc_mixins_24)
+    sv_m24 = Draft202012Validator(sc_mixins_24)
+    bad_m24 = {"f_0_0": 1, "f_5_1": "ok", "tag_3_9": "v", "rogue_key": True}
+    _assert_full_validator_parity(fv_m24, sv_m24, bad_m24)
+    m24_batch_ms = _best_of_ms(
+        lambda: sum(len(list(fv_m24.iter_errors(bad_m24))) for _ in range(400)),
+        repeats=3,
+    )
+    assert m24_batch_ms < 2000.0, f"Win 10B-5 24-mixin unevaluatedProperties regressed: {m24_batch_ms:.2f}ms"
+    assert fv_m24._fallback_validator is None
+
+    # 2. Deterministic differential fuzzing against stock Draft202012Validator (check_schema, is_valid, iter_errors)
+    rng = random.Random(20261227)
+
+    def _gen_leaf(depth: int) -> dict[str, object] | bool:
+        choice = rng.randint(0, 7)
+        if choice == 0:
+            return rng.choice([True, False])
+        if choice == 1:
+            return {"type": "integer", "minimum": rng.choice([-5, 0, 2]), "maximum": 20}
+        if choice == 2:
+            return {"type": "string", "minLength": rng.choice([0, 1, 3]), "pattern": "^[a-z0-9_]*$"}
+        if choice == 3:
+            return {"type": "boolean"}
+        if choice == 4:
+            return {"enum": [None, True, 0, 1, "ok", "alt"]}
+        if choice == 5:
+            return {"type": ["string", "null"], "maxLength": 6}
+        if choice == 6 and depth < 2:
+            return {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "array",
+                "items": _gen_leaf(depth + 1),
+                "maxItems": 4,
+            }
+        return {"type": "number", "multipleOf": rng.choice([0.5, 2])}
+
+    def _gen_val() -> object:
+        c = rng.randint(0, 9)
+        if c == 0:
+            return None
+        if c == 1:
+            return rng.choice([True, False])
+        if c == 2:
+            return rng.choice([-3, 0, 1, 2, 5, 15, 25])
+        if c == 3:
+            return rng.choice([-1.5, 0.0, 0.5, 2.25, 4.0])
+        if c == 4:
+            return rng.choice(["", "a", "ok", "alt", "BAD-CAPS", "long_string_val"])
+        if c == 5:
+            return [_gen_val() for _ in range(rng.randint(0, 3))]
+        return {
+            rng.choice(["k0", "k1", "k2", "p_1", "extra", "child"]): _gen_val()
+            for _ in range(rng.randint(0, 4))
+        }
+
+    for idx in range(60):
+        use_wide = (idx % 6) == 0
+        n_props = 36 if use_wide else rng.randint(2, 5)
+        props: dict[str, object] = {
+            f"k{p}": _gen_leaf(0) for p in range(n_props)
+        }
+        use_self_uri = (idx % 2) == 0
+        root_uri = f"https://schemas.neatlogs.com/fuzz/s_{idx}.schema.json"
+        props["ref_def"] = {
+            "$ref": f"{root_uri}#/$defs/Shared" if use_self_uri else "#/$defs/Shared"
+        }
+        if (idx % 3) == 0:
+            props["child"] = {"anyOf": [{"type": "null"}, {"$ref": "#"}]}
+        sc_fuzz: dict[str, object] = {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": root_uri,
+            "type": "object",
+            "required": ["k0"],
+            "properties": props,
+            "dependencies": {"k0": ["legacy_noop"]},
+            "$defs": {
+                "Shared": {
+                    "$anchor": f"anc_{idx}",
+                    "type": "object",
+                    "properties": {"k0": _gen_leaf(1), "k1": _gen_leaf(1)},
+                    "unevaluatedProperties": rng.choice([False, True, {"type": "string"}]),
+                },
+                "UnreachedSubres": {
+                    "$id": f"https://schemas.neatlogs.com/fuzz/unreached_{idx}.json",
+                    "type": "boolean",
+                },
+            },
+        }
+        if not use_wide and (idx % 2) == 1:
+            sc_fuzz["patternProperties"] = {"^p_": _gen_leaf(1)}
+        sc_fuzz["unevaluatedProperties"] = rng.choice([True, False, {"type": "integer"}])
+        if (idx % 4) == 0:
+            sc_fuzz["allOf"] = [
+                {
+                    "if": {"properties": {"k0": {"type": "string"}}, "required": ["k0"]},
+                    "then": {"properties": {"cond_p": {"type": "integer"}}},
+                }
+            ]
+
+        Draft202012Validator.check_schema(sc_fuzz)
+        VALIDATOR._fast_check_schema(sc_fuzz)
+        fv_z = VALIDATOR._get_fast_validator(sc_fuzz)
+        sv_z = Draft202012Validator(sc_fuzz)
+        assert callable(fv_z._fast_fn), idx
+        for _ in range(8):
+            inst_z = _gen_val()
+            if isinstance(inst_z, dict) and rng.random() < 0.5:
+                inst_z["ref_def"] = _gen_val()
+            _assert_full_validator_parity(fv_z, sv_z, inst_z)
+        assert fv_z._fallback_validator is None
