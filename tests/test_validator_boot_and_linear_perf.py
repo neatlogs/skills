@@ -2588,9 +2588,8 @@ def test_wave7_short_read_eof_loop_unquoted_var_env_cli_and_lstat_root_cache_inv
         sdir = base / "neatlogs-demo"
         (sdir / "references").mkdir(parents=True)
         (sdir / "references" / "target.md").write_text("# Target\n", encoding="utf-8")
-        (sdir / "references" / "sym.md").symlink_to("target.md")
         (sdir / "SKILL.md").write_text(
-            "---\nname: neatlogs-demo\ndescription: Concise.\n---\n\n# Demo\n\nSee [s](references/sym.md).\n",
+            "---\nname: neatlogs-demo\ndescription: Concise.\n---\n\n# Demo\n\nSee [s](../neatlogs-demo/references/target.md).\n",
             encoding="utf-8",
         )
     plugin_skills.mkdir(parents=True)
@@ -4996,3 +4995,130 @@ def test_wave10a_audit_cl10_f1_qr10_f2_qr10_f3_and_lean_lazy_boot_invariants(
     assert VALIDATOR.find_disallowed_cli_040_commands(short_h_two_block) == [
         "neatlogs ping delete"
     ]
+
+
+def test_pytest9_lazy_setattr_undo_fence_dedent_html_links_and_standalone_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    core_mod = sys.modules["_validate_skills_core"]
+
+    # 1. pytest 9.0+ MonkeyPatch.setattr -> MonkeyPatch.undo on unmaterialized PEP 562 lazy attrs
+    core_mod.__dict__.pop("Draft202012Validator", None)
+    VALIDATOR.__dict__.pop("Draft202012Validator", None)
+    core_mod._DELETED_LAZY_ATTRS.discard("Draft202012Validator")
+    core_mod._OVERRIDDEN_LAZY_ATTRS.discard("Draft202012Validator")
+
+    class _DummyValidatorCls:
+        pass
+
+    with pytest.MonkeyPatch.context() as mp_p9:
+        mp_p9.setattr(VALIDATOR, "Draft202012Validator", _DummyValidatorCls)
+        assert VALIDATOR.Draft202012Validator is _DummyValidatorCls
+        assert "Draft202012Validator" in core_mod._OVERRIDDEN_LAZY_ATTRS
+
+    assert "Draft202012Validator" not in core_mod._DELETED_LAZY_ATTRS
+    assert VALIDATOR.Draft202012Validator is Draft202012Validator
+
+    # Also exercise the exact pytest 9 `undo()` -> `delattr(VALIDATOR, name)` frame directly
+    core_mod.__dict__.pop("Draft202012Validator", None)
+    VALIDATOR.__dict__.pop("Draft202012Validator", None)
+    core_mod._DELETED_LAZY_ATTRS.discard("Draft202012Validator")
+    core_mod._OVERRIDDEN_LAZY_ATTRS.discard("Draft202012Validator")
+    setattr(VALIDATOR, "Draft202012Validator", _DummyValidatorCls)
+    assert "Draft202012Validator" in core_mod._OVERRIDDEN_LAZY_ATTRS
+
+    def undo() -> None:
+        delattr(VALIDATOR, "Draft202012Validator")
+
+    undo()
+    assert "Draft202012Validator" not in core_mod._DELETED_LAZY_ATTRS
+    assert "Draft202012Validator" not in core_mod._OVERRIDDEN_LAZY_ATTRS
+    assert VALIDATOR.Draft202012Validator is Draft202012Validator
+
+    # Explicit delattr / MonkeyPatch.delattr still deletes and adds to _DELETED_LAZY_ATTRS
+    with pytest.MonkeyPatch.context() as mp_del:
+        mp_del.setattr(VALIDATOR, "Draft202012Validator", _DummyValidatorCls)
+        mp_del.delattr(VALIDATOR, "Draft202012Validator")
+        assert "Draft202012Validator" in core_mod._DELETED_LAZY_ATTRS
+        assert not hasattr(VALIDATOR, "Draft202012Validator")
+    assert VALIDATOR.Draft202012Validator is Draft202012Validator
+
+    # 2. List-indented code fence line-1 dedent (`nl0` vs `nl0 + 1`)
+    case_dedent_1 = "- a\n  ```sh\n [evil](../../outside.md)\n  ```\n"
+    case_dedent_2 = "1. item\n   ```sh\n  [a](b.md)\n   ```\n"
+    case_dedent_3 = "- a\n  ```sh\n x\n  ```\n[after](b.md)\n"
+    assert VALIDATOR._try_fast_lf_fence_parts(case_dedent_1) is None
+    assert VALIDATOR._try_fast_lf_fence_parts(case_dedent_2) is None
+    assert VALIDATOR._try_fast_lf_fence_parts(case_dedent_3) is None
+    assert VALIDATOR.MARKDOWN_LINK.findall(case_dedent_1) == ["../../outside.md"]
+    assert VALIDATOR.extract_markdown_links(case_dedent_1) == ["../../outside.md"]
+    assert VALIDATOR.MARKDOWN_LINK.findall(case_dedent_2) == ["b.md"]
+    assert VALIDATOR.extract_markdown_links(case_dedent_2) == ["b.md"]
+    assert VALIDATOR.MARKDOWN_LINK.findall(case_dedent_3) == []
+    assert VALIDATOR.extract_markdown_links(case_dedent_3) == []
+
+    # 3. Inline HTML comments, tag attributes, autolinks, CDATA, PIs, and >131 KiB `~~~` fences
+    html_cases = [
+        ("See docs <!-- [old](../../outside.md) --> for details.\n", []),
+        ("See [real](ok.md) <!-- [old](../../outside.md) -->.\n", ["ok.md"]),
+        ('<span title="[a](b.md)">x</span>\n', []),
+        ("<https://example.com/[a](b.md)>\n", []),
+        ("<![CDATA[[a](b.md)]]>\n", []),
+        ("<?pi [a](b.md)?>\n", []),
+    ]
+    big_pad = "Plain prose line without angle brackets.\n" * 3400
+    assert len(big_pad) > 135_000
+    for snippet, expected in html_cases:
+        assert VALIDATOR._try_fast_anchor_conserving_inline_links(snippet) is None
+        assert VALIDATOR._try_fast_split_inline_links(big_pad + snippet) is None
+        assert VALIDATOR.MARKDOWN_LINK.findall(snippet) == expected
+        assert VALIDATOR.extract_markdown_links(snippet) == expected
+        assert VALIDATOR.MARKDOWN_LINK.findall(big_pad + snippet) == expected
+
+    big_tilde = big_pad + "~~~sh\n[hidden](../../outside.md)\n~~~\n[live](ok.md)\n"
+    assert VALIDATOR._try_fast_split_inline_links(big_tilde) is None
+    assert VALIDATOR.MARKDOWN_LINK.findall(big_tilde) == ["ok.md"]
+
+    # 4. Fence dedent boundary enforcement + intra-skill symlink `alias.md -> SKILL.md` rejection
+    repo = tmp_path / "hardening_repo"
+    skills_dir = repo / "skills"
+    plugin_skills = repo / "plugins" / "neatlogs" / "skills"
+    skills_dir.mkdir(parents=True)
+    plugin_skills.mkdir(parents=True)
+    (repo / "outside.md").write_text("# Outside\n", encoding="utf-8")
+
+    sdir = skills_dir / "neatlogs-ts"
+    sdir.mkdir()
+    (sdir / "SKILL.md").write_text(
+        "---\nname: neatlogs-ts\ndescription: Concise.\n---\n\n# TS\n\n"
+        + case_dedent_1,
+        encoding="utf-8",
+    )
+    (sdir / "alias.md").symlink_to("SKILL.md")
+    (plugin_skills / "neatlogs-ts").symlink_to("../../../skills/neatlogs-ts")
+
+    monkeypatch.setattr(VALIDATOR, "ROOT", repo)
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", skills_dir)
+    monkeypatch.setattr(VALIDATOR, "PLUGIN_SKILLS_DIR", plugin_skills)
+
+    sk_errs: list[str] = []
+    VALIDATOR.validate_skill(sdir, sk_errs)
+    assert any(
+        "skills/neatlogs-ts/alias.md: standalone skill packages must not contain symlinks"
+        in e
+        for e in sk_errs
+    ), sk_errs
+    assert any(
+        "escapes its published skill directory" in e for e in sk_errs
+    ), sk_errs
+
+    bd_errs: list[str] = []
+    VALIDATOR.validate_standalone_boundaries(bd_errs)
+    assert any(
+        "skills/neatlogs-ts/alias.md: standalone skill packages must not contain symlinks"
+        in e
+        for e in bd_errs
+    ), bd_errs
+    assert any(
+        "a standalone ZIP would omit ['outside.md']" in e for e in bd_errs
+    ), bd_errs

@@ -47,11 +47,95 @@ jobs:
           version=$(jq -r .version "$RUNNER_TEMP/release-plan.json")
           commit=$(jq -r '.commit // false' "$RUNNER_TEMP/release-plan.json")
           retry=false
-          # A previous run may have created the tag but failed before uploading
-          # the GitHub Release. Retry that exact version without bumping again;
-          # fail closed on non-404 API, auth, or network errors.
-          if [[ "$action" == skip ]]; then
-            if ! release_err=$(gh release view "skills-v${version}" 2>&1 >/dev/null); then
+          # A previous run may have created the tag, left a draft/prerelease, or
+          # failed mid-upload before publishing all assets. Retry that exact
+          # version without bumping again; fail closed on non-404 API, auth, or
+          # network errors.
+          if [[ "$action" == skip && -n "$version" && "$version" != null ]]; then
+            if release_json=$(gh release view "skills-v${version}" --json isDraft,isPrerelease,assets 2>"$RUNNER_TEMP/release-view.err"); then
+              release_state=$(RELEASE_JSON="$release_json" RELEASE_TAG="refs/tags/skills-v${version}" python - <<'PY'
+          import json
+          import os
+          import subprocess
+
+          tag_ref = os.environ["RELEASE_TAG"]
+          ls_proc = subprocess.run(
+              ["git", "ls-tree", "-r", "-z", tag_ref, "--", "skills"],
+              capture_output=True,
+              check=True,
+          )
+          standalone_ids: set[str] = set()
+          for rec in ls_proc.stdout.split(b"\0"):
+              if not rec:
+                  continue
+              meta, sep, raw_path = rec.partition(b"\t")
+              if not sep:
+                  continue
+              meta_parts = meta.decode("ascii", "replace").split()
+              if len(meta_parts) != 3:
+                  continue
+              mode, obj_type, _oid = meta_parts
+              if obj_type != "blob" or mode not in ("100644", "100755"):
+                  continue
+              parts = raw_path.decode("utf-8", "surrogateescape").split("/")
+              if (
+                  len(parts) == 3
+                  and parts[0] == "skills"
+                  and parts[1]
+                  and parts[2] == "SKILL.md"
+              ):
+                  standalone_ids.add(parts[1])
+
+          expected_zips = len(standalone_ids)
+          data = json.loads(os.environ["RELEASE_JSON"])
+          if not isinstance(data, dict):
+              raise ValueError("unexpected gh release view payload")
+          assets = data.get("assets")
+          if (
+              expected_zips <= 0
+              or data.get("isDraft") is not False
+              or data.get("isPrerelease") is not False
+              or not isinstance(assets, list)
+          ):
+              print("incomplete")
+          else:
+              has_menu = any(
+                  isinstance(a, dict)
+                  and a.get("name") == "skill-menu.json"
+                  and type(a.get("size")) is int
+                  and a["size"] > 0
+                  for a in assets
+              )
+              zip_assets = [
+                  a
+                  for a in assets
+                  if isinstance(a, dict)
+                  and isinstance(a.get("name"), str)
+                  and a["name"].endswith(".zip")
+              ]
+              nonzero_zip_names = {
+                  a["name"]
+                  for a in zip_assets
+                  if type(a.get("size")) is int and a["size"] > 0
+              }
+              expected_zip_names = {f"{sid}.zip" for sid in standalone_ids}
+              if (
+                  has_menu
+                  and len(zip_assets) == expected_zips
+                  and len(nonzero_zip_names) == expected_zips
+                  and nonzero_zip_names == expected_zip_names
+              ):
+                  print("healthy")
+              else:
+                  print("incomplete")
+          PY
+              )
+              if [[ "$release_state" != healthy ]]; then
+                action=publish
+                retry=true
+              fi
+            else
+              release_err=$(cat "$RUNNER_TEMP/release-view.err")
               if grep -qiE 'release not found|HTTP 404|\(404\)' <<< "$release_err"; then
                 action=publish
                 retry=true
@@ -94,6 +178,13 @@ jobs:
           fi
           python scripts/validate-skills.py
           python -m pytest -q
+          rm -rf "$RUNNER_TEMP/preflight-dist"
+          if [[ -f scripts/package-skills.py ]]; then
+            python scripts/package-skills.py --out-dir "$RUNNER_TEMP/preflight-dist" --menu-out "$RUNNER_TEMP/preflight-dist/skill-menu.json" --version "${{ steps.plan.outputs.version }}"
+          else
+            python "$RUNNER_TEMP/package-skills.py" --out-dir "$RUNNER_TEMP/preflight-dist" --menu-out "$RUNNER_TEMP/preflight-dist/skill-menu.json" --version "${{ steps.plan.outputs.version }}"
+          fi
+          rm -rf "$RUNNER_TEMP/preflight-dist"
 
       - name: Create a repository-scoped release token
         if: steps.plan.outputs.action == 'publish'
@@ -186,6 +277,8 @@ jobs:
           tag_name: skills-v${{ steps.plan.outputs.version }}
           name: Skills v${{ steps.plan.outputs.version }}
           body: Auto-published NeatLogs skill packages for coding agents
+          draft: false
+          prerelease: false
           files: |
             skills/*.zip
             skills/skill-menu.json

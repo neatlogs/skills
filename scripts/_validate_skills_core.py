@@ -92,15 +92,368 @@ _MD_INLINE_SCAN_TOKEN_RE = _LazyRegex(
 _MD_PARA_BREAK_RE = _LazyRegex(r"\r?\n[ \t]*\r?\n")
 
 
+def _compute_run_paren_matches(
+    text: str, start: int, n: int
+) -> tuple[int, dict[int, int]]:
+    """Map balanced `(` -> `)` across one contiguous non-whitespace run `[start .. run_end)`."""
+    stack: list[int] = []
+    matches: dict[int, int] = {}
+    i = start
+    while i < n:
+        ch = text[i]
+        if ch <= " " or ch == "\x7f":
+            break
+        if ch == "\\" and i + 1 < n and text[i + 1] > " ":
+            i += 2
+            continue
+        if ch == "(":
+            stack.append(i)
+        elif ch == ")" and stack:
+            matches[stack.pop()] = i
+        i += 1
+    if i == n:
+        for dead_idx in stack:
+            matches[dead_idx] = -1
+    elif len(stack) > 1:
+        for dead_idx in stack[:-1]:
+            matches[dead_idx] = -1
+    return i, matches
+
+
+def _skip_optional_link_ws(text: str, pos: int, n: int) -> int:
+    seen_nl = False
+    while pos < n:
+        ch = text[pos]
+        if ch == " " or ch == "\t":
+            pos += 1
+        elif not seen_nl and ch == "\n":
+            seen_nl = True
+            pos += 1
+        elif not seen_nl and ch == "\r":
+            seen_nl = True
+            pos += 2 if (pos + 1 < n and text[pos + 1] == "\n") else 1
+        else:
+            break
+    return pos
+
+
 def _parse_inline_link_target(
     text: str,
     open_paren_idx: int,
     n: int,
     state: list[object],
 ) -> tuple[str, int] | None:
-    return _load_lazy_helpers()._parse_inline_link_target(
-        text, open_paren_idx, n, state
-    )
+    pos = _skip_optional_link_ws(text, open_paren_idx + 1, n)
+    if pos >= n or text[pos] == ")":
+        return None
+
+    ch0 = text[pos]
+    if ch0 == "<":
+        i = pos + 1
+        while i < n:
+            c = text[i]
+            if c == "\\" and i + 1 < n and text[i + 1] not in ("\r", "\n"):
+                i += 2
+                continue
+            if c == ">":
+                dest = text[pos + 1 : i]
+                after_dest = i + 1
+                break
+            if c == "<" or c == "\r" or c == "\n":
+                return None
+            i += 1
+        else:
+            return None
+    else:
+        paren_run_end: int = state[0]  # type: ignore[assignment]
+        paren_matches: dict[int, int] = state[1]  # type: ignore[assignment]
+        if open_paren_idx < paren_run_end and pos == open_paren_idx + 1:
+            cached_close = paren_matches.get(open_paren_idx)
+            if cached_close is not None:
+                if cached_close < 0 or cached_close == pos:
+                    return None
+                return (text[pos:cached_close], cached_close)
+            dest = text[pos:paren_run_end]
+            after_dest = paren_run_end
+        else:
+            i = pos
+            depth = 0
+            saw_nested_open = False
+            while i < n:
+                c = text[i]
+                if c <= " " or c == "\x7f":
+                    break
+                if c == "\\" and i + 1 < n and text[i + 1] > " ":
+                    i += 2
+                    continue
+                if c == "(":
+                    saw_nested_open = True
+                    depth += 1
+                elif c == ")":
+                    if depth == 0:
+                        if i == pos:
+                            return None
+                        return (text[pos:i], i)
+                    depth -= 1
+                i += 1
+
+            if depth != 0:
+                if saw_nested_open and pos == open_paren_idx + 1 and i > paren_run_end:
+                    run_end, matches = _compute_run_paren_matches(
+                        text, open_paren_idx, n
+                    )
+                    state[0] = run_end
+                    state[1] = matches
+                    cached_close = matches.get(open_paren_idx)
+                    if cached_close is not None:
+                        if cached_close < 0 or cached_close == pos:
+                            return None
+                        return (text[pos:cached_close], cached_close)
+                    dest = text[pos:run_end]
+                    after_dest = run_end
+                else:
+                    return None
+            else:
+                if i == pos:
+                    return None
+                dest = text[pos:i]
+                after_dest = i
+
+    if after_dest < n and text[after_dest] == ")":
+        return (dest, after_dest)
+    if after_dest >= n or text[after_dest] not in (" ", "\t", "\r", "\n"):
+        return None
+    ws_after = _skip_optional_link_ws(text, after_dest, n)
+    if ws_after >= n:
+        return None
+    if text[ws_after] == ")":
+        return (dest, ws_after)
+
+    q = text[ws_after]
+    if q not in ('"', "'", "("):
+        return None
+    close_q = ")" if q == "(" else q
+    dead_title_ends: dict[str, int] = state[2]  # type: ignore[assignment]
+    if ws_after < dead_title_ends.get(q, -1):
+        return None
+
+    ti = ws_after + 1
+    at_line_start_ws = False
+    while ti < n:
+        tc = text[ti]
+        if tc == "\\" and ti + 1 < n:
+            at_line_start_ws = False
+            ti += 2
+            continue
+        if tc == close_q:
+            end_ws = _skip_optional_link_ws(text, ti + 1, n)
+            if end_ws < n and text[end_ws] == ")":
+                return (dest, end_ws)
+            return None
+        if q == "(" and tc == "(":
+            return None
+        if tc == "\n":
+            if at_line_start_ws:
+                dead_title_ends[q] = ti
+                return None
+            at_line_start_ws = True
+            ti += 1
+            continue
+        if tc == "\r":
+            if at_line_start_ws:
+                dead_title_ends[q] = ti
+                return None
+            at_line_start_ws = True
+            ti += 2 if (ti + 1 < n and text[ti + 1] == "\n") else 1
+            continue
+        if tc != " " and tc != "\t":
+            at_line_start_ws = False
+        ti += 1
+
+    dead_title_ends[q] = n
+    return None
+
+
+def _is_image_bracket_opener(text: str, open_b: int) -> bool:
+    if open_b <= 0 or text[open_b - 1] != "!":
+        return False
+    bs = 0
+    k = open_b - 2
+    while k >= 0 and text[k] == "\\":
+        bs += 1
+        k -= 1
+    return (bs & 1) == 0
+
+
+def _scan_inline_markdown_links_slow(
+    text: str,
+    last_anchor: int,
+    *,
+    _block_breaks_marked: bool,
+) -> tuple[str, ...]:
+    if last_anchor > 131_072:
+        fast_res = _try_fast_split_inline_links(text)
+        if fast_res is not None:
+            return fast_res
+    if not _block_breaks_marked and (
+        "\n" in text or "\r" in text or _has_exotic_linebreaks(text)
+    ):
+        text = _strip_fenced_code_blocks_linewise(
+            text, _mark_block_breaks=True
+        )
+        last_anchor = text.rfind("](")
+        if last_anchor == -1:
+            return ()
+    n = len(text)
+    results: list[str] = []
+    bracket_stack: list[int] = []
+    min_non_image_open_pos = -1
+    state: list[object] = [0, {}, {}]
+    dead_ticks: dict[int, int] = {}
+    para_end = -1
+    checked_anchor = -1
+    pos = 0
+    has_cr_scan = "\r" in text
+    search_tok = _MD_INLINE_SCAN_TOKEN_RE.search
+    para_break_re = _MD_PARA_BREAK_RE
+    parse_target_fn = _parse_inline_link_target
+    while pos <= last_anchor:
+        if not bracket_stack and pos > checked_anchor:
+            anchor = text.find("](", pos)
+            if anchor == -1:
+                break
+            checked_anchor = anchor
+            pb_lf = text.rfind("\n\n", pos, anchor)
+            if pb_lf != -1 and pb_lf > 0 and text[pb_lf - 1] in ("\\", "\r"):
+                pb_lf = -1
+            pb_crlf = text.rfind("\r\n\r\n", pos, anchor) if has_cr_scan else -1
+            if pb_crlf != -1 and pb_crlf > 0 and text[pb_crlf - 1] == "\\":
+                pb_crlf = -1
+            if pb_crlf > pb_lf:
+                pos = pb_crlf + 4
+            elif pb_lf != -1:
+                pos = pb_lf + 2
+            first_b = text.find("[", pos, anchor)
+            p_guard = pos - 1 if pos > 0 else 0
+            if first_b == -1:
+                if text.find("`", pos, anchor) == -1 or (
+                    text.find("``", pos, anchor) == -1
+                    and text.find("<", pos, anchor) == -1
+                    and text.find("\\`", p_guard, anchor) == -1
+                    and (text.count("`", pos, anchor) & 1) == 0
+                    and para_break_re.search(text, pos, anchor) is None
+                ):
+                    pos = anchor + 2
+                    continue
+            elif (
+                text.find("[", first_b + 1, anchor) == -1
+                and text.find("<", pos, anchor) == -1
+                and (
+                    first_b == 0
+                    or (text[first_b - 1] != "!" and text[first_b - 1] != "\\")
+                )
+                and text.find("\n", first_b + 1, anchor) == -1
+                and text.find("\r", first_b + 1, anchor) == -1
+                and (
+                    text.find("`", pos, first_b) == -1
+                    or (
+                        text.find("``", pos, first_b) == -1
+                        and text.find("\\`", p_guard, first_b) == -1
+                        and (text.count("`", pos, first_b) & 1) == 0
+                        and para_break_re.search(text, pos, first_b) is None
+                    )
+                )
+            ):
+                lbl_ok = (
+                    text.find("`", first_b + 1, anchor) == -1
+                    and text.find("]", first_b + 1, anchor) == -1
+                    and (anchor == first_b + 1 or text[anchor - 1] != "\\")
+                ) or (
+                    anchor - first_b >= 4
+                    and text[first_b + 1] == "`"
+                    and text[anchor - 1] == "`"
+                    and text.find("`", first_b + 2, anchor - 1) == -1
+                )
+                if lbl_ok:
+                    parsed = parse_target_fn(text, anchor + 1, n, state)
+                    if parsed is not None:
+                        results.append(parsed[0])
+                        min_non_image_open_pos = parsed[1] + 1
+                        pos = parsed[1] + 1
+                        continue
+                    pos = anchor + 2
+                    continue
+
+        m = search_tok(text, pos)
+        if m is None:
+            break
+        tok = m.group(0)
+        t_start = m.start()
+        c0 = tok[0]
+        if c0 == "`":
+            t_end = m.end()
+            t_len = t_end - t_start
+            if t_start >= para_end:
+                pm = para_break_re.search(text, t_end)
+                para_end = pm.start() if pm is not None else n
+                dead_ticks.clear()
+            if t_end <= dead_ticks.get(t_len, -1):
+                pos = t_end
+                continue
+            scan_b = t_end
+            close_b = -1
+            while scan_b < para_end:
+                cand = text.find(tok, scan_b, para_end)
+                if cand == -1:
+                    break
+                end_cand = cand + t_len
+                if (cand == 0 or text[cand - 1] != "`") and (
+                    end_cand >= n or text[end_cand] != "`"
+                ):
+                    close_b = end_cand
+                    break
+                while end_cand < n and text[end_cand] == "`":
+                    end_cand += 1
+                scan_b = end_cand
+            if close_b != -1:
+                pos = close_b
+            else:
+                dead_ticks[t_len] = para_end
+                pos = t_end
+            continue
+        if c0 == "[":
+            t_end = m.end()
+            if t_end - t_start == 1:
+                bracket_stack.append(t_start)
+            else:
+                bracket_stack.extend(range(t_start, t_end))
+            pos = t_end
+            continue
+        if c0 == "]":
+            if not bracket_stack:
+                pos = t_start + 1
+                continue
+            open_b = bracket_stack.pop()
+            is_img = _is_image_bracket_opener(text, open_b)
+            if (is_img or open_b >= min_non_image_open_pos) and (
+                t_start + 1 < n and text[t_start + 1] == "("
+            ):
+                parsed = parse_target_fn(text, t_start + 1, n, state)
+                if parsed is not None:
+                    dest, close_p = parsed
+                    results.append(dest)
+                    if not is_img:
+                        min_non_image_open_pos = close_p + 1
+                    pos = close_p + 1
+                    continue
+            pos = t_start + 1
+            continue
+        if c0 == "\\" or c0 == "<":
+            pos = m.end()
+            continue
+        bracket_stack.clear()
+        pos = m.end()
+    return tuple(results)
 
 
 def _has_inline_link_marker(text: str) -> bool:
@@ -168,7 +521,7 @@ def _try_fast_anchor_conserving_inline_links(
     tot = out.count("](")
     if tot == 0:
         return ()
-    if "```" in out or "~~~" in out or _has_exotic_linebreaks(out):
+    if "<" in out or "```" in out or "~~~" in out or _has_exotic_linebreaks(out):
         return None
     if "\\" in out and (
         "\\[" in out
@@ -181,8 +534,6 @@ def _try_fast_anchor_conserving_inline_links(
         return None
     if "`" in out:
         if "``" in out or "\x01" in out:
-            return None
-        if "<" in out and _INLINE_HTML_OR_AUTOLINK_BT_RE.search(out) is not None:
             return None
         scan_str = _ANY_SINGLE_LINE_INLINE_BT_RE.sub("\x01", out)
         if "`" in scan_str:
@@ -241,7 +592,7 @@ def _scan_inline_markdown_links(
     fast_ac = _try_fast_anchor_conserving_inline_links(text)
     if fast_ac is not None:
         return fast_ac
-    return _load_lazy_helpers()._scan_inline_markdown_links_slow(
+    return _scan_inline_markdown_links_slow(
         text,
         last_anchor,
         _block_breaks_marked=_block_breaks_marked,
@@ -2991,7 +3342,7 @@ def _try_fast_lf_fence_parts(
                 nl_last = len(od) - c_close - 1
                 if (
                     nl0 < nl_last
-                    and _DEDENT_BELOW_RES[c_open].search(od, nl0 + 1, nl_last)  # type: ignore[union-attr]
+                    and _DEDENT_BELOW_RES[c_open].search(od, nl0, nl_last)  # type: ignore[union-attr]
                     is not None
                 ):
                     return None
@@ -7339,18 +7690,23 @@ def validate_skill(skill_dir: Path, errors: list[str]) -> str | None:
         path_label = (
             f"{skill_rel_prefix}/{rel_posix}" if skill_rel_prefix else rel_posix
         )
-        if is_sym and not all_symlinks_internal:
-            tree_cacheable = False
-            sym_info = symlink_resolved.get(rel_posix)
-            if sym_info is not None:
-                sym_ok = sym_info[1]
-            else:
-                sym_ok = _safe_resolve(skill_dir / rel_posix).is_relative_to(
-                    _get_skill_root()
-                )
-            if not sym_ok:
+        if is_sym:
+            if not all_symlinks_internal:
+                tree_cacheable = False
+                sym_info = symlink_resolved.get(rel_posix)
+                if sym_info is not None:
+                    sym_ok = sym_info[1]
+                else:
+                    sym_ok = _safe_resolve(skill_dir / rel_posix).is_relative_to(
+                        _get_skill_root()
+                    )
+                if not sym_ok:
+                    errors.append(
+                        f"{path_label}: symlink escapes its published skill directory"
+                    )
+            if not is_plugin_only:
                 errors.append(
-                    f"{path_label}: symlink escapes its published skill directory"
+                    f"{path_label}: standalone skill packages must not contain symlinks"
                 )
         if not is_f:
             continue
@@ -7864,17 +8220,13 @@ _LAZY_HELPER_ATTRS: frozenset[str] = frozenset(
         "_backticks_clean_before_link",
         "_build_doctor_donor_status_reps",
         "_build_lean_closed_obj_jit",
-        "_compute_run_paren_matches",
         "_is_finite_json_value",
-        "_is_image_bracket_opener",
         "_is_status_only_doctor_contains_pred",
         "_is_valid_canonical_v2_attributes",
         "_is_valid_canonical_v2_header",
-        "_scan_inline_markdown_links_slow",
         "_schema_allows_doctor_v2_checks_fastpath",
         "_schema_allows_v2_middle_attr_fastpath",
         "_schema_allows_v2_prefix_tail_fastpath",
-        "_skip_optional_link_ws",
         "_strict_no_dup_json_dict",
         "_try_doctor_donor_fastpath",
         "_try_v2_donor_fastpath",
@@ -8016,6 +8368,8 @@ _LAZY_MODULE_ATTRS: frozenset[str] = (
     | _LAZY_HELPER_ATTRS
 )
 _DELETED_LAZY_ATTRS: set[str] = set()
+_OVERRIDDEN_LAZY_ATTRS: set[str] = set()
+_PRE_DELATTR_OVERRIDDEN_LAZY_ATTRS: set[str] = set()
 
 
 def _load_lazy_helpers():
@@ -11104,8 +11458,10 @@ def validate_publishing_workflow(errors: list[str]) -> None:
         "git rev-parse --verify",
         "Existing ${tag} points to another commit",
         "gh release view",
+        'gh release view "skills-v${version}" --json isDraft,isPrerelease,assets',
         "python scripts/validate-skills.py",
         "python -m pytest -q",
+        'python scripts/package-skills.py --out-dir "$RUNNER_TEMP/preflight-dist" --menu-out "$RUNNER_TEMP/preflight-dist/skill-menu.json" --version "${{ steps.plan.outputs.version }}"',
         "python scripts/validate-skills.py --list-standalone",
     ):
         if required not in workflow:
@@ -11260,6 +11616,7 @@ def _links_outside_from_dir(
     *,
     _lazy_roots: list[Path | None] | None = None,
     _nonsym_name: str | None = None,
+    _out_symlinks: list[str] | None = None,
 ) -> set[str]:
     md_files: list[tuple[str, str]] = []
     symlink_rel_paths: set[str] = set()
@@ -11296,6 +11653,8 @@ def _links_outside_from_dir(
             _scan_dir(sub_abs, sub_rel)
 
     _scan_dir(abs_skill_dir, "")
+    if _out_symlinks is not None and symlink_rel_paths:
+        _out_symlinks.extend(sorted(symlink_rel_paths))
     if not md_files:
         return set()
 
@@ -11505,6 +11864,16 @@ def validate_standalone_boundaries(errors: list[str]) -> None:
         out_path_map = ctx.outside_md_links_by_root
         for name in ctx.get_standalone_skills():
             r_str = root_strs.get(name)
+            v_hit_s = (
+                ctx.get_or_walk_vfs_str(r_str)
+                if r_str is not None
+                else None
+            )
+            if v_hit_s is not None and v_hit_s.symlink_rel_paths:
+                for sym_rel in sorted(v_hit_s.symlink_rel_paths):
+                    errors.append(
+                        f"skills/{name}/{sym_rel}: standalone skill packages must not contain symlinks"
+                    )
             cached = out_str_map.get(r_str) if r_str is not None else None
             if cached is None and out_path_map and r_str is not None:
                 cached = out_path_map.get(Path(r_str))
@@ -11552,6 +11921,7 @@ def validate_standalone_boundaries(errors: list[str]) -> None:
         lazy_roots: list[Path | None] = [None, None]
         skill_items.sort(key=lambda item: item[0])
         for name, entry_path in skill_items:
+            found_syms: list[str] = []
             outside = _links_outside_from_dir(
                 entry_path,
                 None,
@@ -11559,14 +11929,26 @@ def validate_standalone_boundaries(errors: list[str]) -> None:
                 None,
                 _lazy_roots=lazy_roots,
                 _nonsym_name=name,
+                _out_symlinks=found_syms,
             )
+            for sym_rel in found_syms:
+                errors.append(
+                    f"skills/{name}/{sym_rel}: standalone skill packages must not contain symlinks"
+                )
             if outside:
                 errors.append(
                     f"skills/{name}: a standalone ZIP would omit {sorted(outside)}; bundle what it needs"
                 )
         return
     for name in standalone_skills():
-        outside = links_outside(SKILLS_DIR / name)
+        s_dir = SKILLS_DIR / name
+        v_fb = _walk_skill_vfs(s_dir)
+        if v_fb is not None and v_fb.symlink_rel_paths:
+            for sym_rel in sorted(v_fb.symlink_rel_paths):
+                errors.append(
+                    f"skills/{name}/{sym_rel}: standalone skill packages must not contain symlinks"
+                )
+        outside = links_outside(s_dir)
         if outside:
             errors.append(
                 f"skills/{name}: a standalone ZIP would omit {sorted(outside)}; bundle what it needs"
@@ -12331,10 +12713,31 @@ def _sync_derived_policy_tables_and_caches(name: str) -> None:
     _doctor_guidance_errors_cached.cache_clear()
 
 
+def _called_from_monkeypatch_undo() -> bool:
+    frame = sys._getframe(1)
+    while frame is not None:
+        if frame.f_code.co_name == "undo":
+            return True
+        frame = frame.f_back
+    return False
+
+
 class _CoreSyncModule(types.ModuleType):
     """Synchronizes direct attribute mutations on _validate_skills_core to all live proxies."""
 
     def __setattr__(self, name: str, value: object) -> None:
+        if name in _LAZY_MODULE_ATTRS:
+            if name not in self.__dict__ and name not in _DELETED_LAZY_ATTRS:
+                _OVERRIDDEN_LAZY_ATTRS.add(name)
+                _PRE_DELATTR_OVERRIDDEN_LAZY_ATTRS.discard(name)
+            elif (
+                name in _PRE_DELATTR_OVERRIDDEN_LAZY_ATTRS
+                and _called_from_monkeypatch_undo()
+            ):
+                _OVERRIDDEN_LAZY_ATTRS.add(name)
+                _PRE_DELATTR_OVERRIDDEN_LAZY_ATTRS.discard(name)
+            elif not _called_from_monkeypatch_undo():
+                _PRE_DELATTR_OVERRIDDEN_LAZY_ATTRS.discard(name)
         _DELETED_LAZY_ATTRS.discard(name)
         super().__setattr__(name, value)
         if name not in _PROXY_OWN_DUNDERS:
@@ -12351,7 +12754,14 @@ class _CoreSyncModule(types.ModuleType):
         if in_dict:
             super().__delattr__(name)
         if name in _LAZY_MODULE_ATTRS:
-            _DELETED_LAZY_ATTRS.add(name)
+            if name in _OVERRIDDEN_LAZY_ATTRS and _called_from_monkeypatch_undo():
+                _OVERRIDDEN_LAZY_ATTRS.discard(name)
+                _PRE_DELATTR_OVERRIDDEN_LAZY_ATTRS.discard(name)
+            else:
+                if name in _OVERRIDDEN_LAZY_ATTRS:
+                    _PRE_DELATTR_OVERRIDDEN_LAZY_ATTRS.add(name)
+                _OVERRIDDEN_LAZY_ATTRS.discard(name)
+                _DELETED_LAZY_ATTRS.add(name)
         if name not in _PROXY_OWN_DUNDERS:
             for proxy in list(_LIVE_PROXIES):
                 proxy.__dict__.pop(name, None)

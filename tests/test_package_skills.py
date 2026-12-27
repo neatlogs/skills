@@ -2826,3 +2826,118 @@ def test_w10c_content_addressed_zip_sha256_memo_8mb_single_flight_and_empty_memo
     PACKAGER._ZIP_VERIFIED_MEMO.clear()
     assert len(PACKAGER._CANONICAL_ZIP_SHA256_MEMO) == 0
     assert len(PACKAGER._CANONICAL_ZIP_SHA256_MEMO_OLD) == 0
+
+
+def test_publish_workflow_preflight_packaging_and_partial_draft_release_retry(
+    tmp_path: Path,
+) -> None:
+    import json
+    import subprocess
+    import textwrap
+
+    publish_wf = (ROOT / ".github" / "workflows" / "publish-skills.yml").read_text(
+        encoding="utf-8"
+    )
+
+    # 1. Preflight package-skills.py runs inside "Validate release inputs" BEFORE token creation & git tag push.
+    val_idx = publish_wf.index("- name: Validate release inputs")
+    tok_idx = publish_wf.index("- name: Create a repository-scoped release token")
+    tag_idx = publish_wf.index("- name: Commit version and tag exact release source")
+    assert val_idx < tok_idx < tag_idx
+    val_block = publish_wf[val_idx:tok_idx]
+    assert (
+        'python scripts/package-skills.py --out-dir "$RUNNER_TEMP/preflight-dist" '
+        '--menu-out "$RUNNER_TEMP/preflight-dist/skill-menu.json" '
+        '--version "${{ steps.plan.outputs.version }}"' in val_block
+    )
+    assert 'rm -rf "$RUNNER_TEMP/preflight-dist"' in val_block
+
+    # 2. Extract and run the inline Python release-completeness check from "Plan the daily release".
+    assert (
+        'gh release view "skills-v${version}" --json isDraft,isPrerelease,assets'
+        in publish_wf
+    )
+    py_start = publish_wf.index("python - <<'PY'\n") + len("python - <<'PY'\n")
+    py_end = publish_wf.index("\n          PY\n", py_start)
+    py_script = textwrap.dedent(publish_wf[py_start:py_end])
+
+    git_repo = tmp_path / "tag_repo"
+    (git_repo / "skills" / "alpha").mkdir(parents=True)
+    (git_repo / "skills" / "beta").mkdir(parents=True)
+    (git_repo / "skills" / "sym-manifest").mkdir(parents=True)
+    (git_repo / "skills" / "alpha" / "SKILL.md").write_text("# A\n", encoding="utf-8")
+    (git_repo / "skills" / "beta" / "SKILL.md").write_text("# B\n", encoding="utf-8")
+    (git_repo / "outside.md").write_text("# Out\n", encoding="utf-8")
+    os.symlink("../../outside.md", git_repo / "skills" / "sym-manifest" / "SKILL.md")
+
+    for cmd in (
+        ["git", "init", "-q"],
+        ["git", "config", "user.email", "test@example.com"],
+        ["git", "config", "user.name", "Test"],
+        ["git", "add", "."],
+        ["git", "commit", "-qm", "init"],
+        ["git", "tag", "skills-v1.2.3"],
+    ):
+        subprocess.run(cmd, cwd=git_repo, check=True)
+
+    def _eval_release(payload: dict) -> str:
+        env = dict(os.environ)
+        env["RELEASE_TAG"] = "refs/tags/skills-v1.2.3"
+        env["RELEASE_JSON"] = json.dumps(payload)
+        proc = subprocess.run(
+            [sys.executable, "-c", py_script],
+            cwd=git_repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    healthy_assets = [
+        {"name": "skill-menu.json", "size": 128},
+        {"name": "alpha.zip", "size": 512},
+        {"name": "beta.zip", "size": 640},
+    ]
+    assert (
+        _eval_release(
+            {"isDraft": False, "isPrerelease": False, "assets": healthy_assets}
+        )
+        == "healthy"
+    )
+    # Draft, prerelease, missing/0-byte skill-menu.json, missing/0-byte/extra/wrong .zip all trigger retry!
+    for incomplete_payload in (
+        {"isDraft": True, "isPrerelease": False, "assets": healthy_assets},
+        {"isDraft": False, "isPrerelease": True, "assets": healthy_assets},
+        {"isDraft": False, "isPrerelease": False, "assets": healthy_assets[1:]},
+        {
+            "isDraft": False,
+            "isPrerelease": False,
+            "assets": [{"name": "skill-menu.json", "size": 0}, *healthy_assets[1:]],
+        },
+        {"isDraft": False, "isPrerelease": False, "assets": healthy_assets[:2]},
+        {
+            "isDraft": False,
+            "isPrerelease": False,
+            "assets": [
+                healthy_assets[0],
+                healthy_assets[1],
+                {"name": "beta.zip", "size": 0},
+            ],
+        },
+        {
+            "isDraft": False,
+            "isPrerelease": False,
+            "assets": [*healthy_assets, {"name": "extra.zip", "size": 100}],
+        },
+        {
+            "isDraft": False,
+            "isPrerelease": False,
+            "assets": [
+                healthy_assets[0],
+                healthy_assets[1],
+                {"name": "wrong.zip", "size": 640},
+            ],
+        },
+    ):
+        assert _eval_release(incomplete_payload) == "incomplete"

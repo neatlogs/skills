@@ -272,7 +272,7 @@ def _backticks_clean_before_link(
 
 def _try_fast_split_inline_links(out: str) -> tuple[str, ...] | None:
     """Fast C `split('](')` inline link extractor for oversized LF/CRLF prose (`> 131,072` chars)."""
-    if "```" in out or _core._has_exotic_linebreaks(out):
+    if "<" in out or "```" in out or "~~~" in out or _core._has_exotic_linebreaks(out):
         return None
     if "\\" in out and (
         "\\[" in out

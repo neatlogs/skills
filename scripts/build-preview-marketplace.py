@@ -20,6 +20,9 @@ PREVIEW = ROOT / "preview"
 
 _MARKER_NAME = ".neatlogs-preview"
 _MARKER_BYTES = b"built by scripts/build-preview-marketplace.py\n"
+_MARKER_FP_MAGIC = b"#fp1\n"
+_MARKER_MAX_BYTES = 16_777_216
+_FP_STRUCTS = None
 _COPY_CHUNK_BYTES = 1_048_576
 _SEP = os.sep
 _O_BINARY = getattr(os, "O_BINARY", 0)
@@ -165,6 +168,7 @@ _BULK_CLONE_ATTRLIST: bytes = b""
 _FILE_CLONE_ATTRLIST: bytes = b""
 _BULK_HDR_UNPACK = None
 _BULK_U32_UNPACK = None
+_BULK_U64_UNPACK = None
 _BULK_SIZE_UNPACK = None
 _BULK_SIZE_CLONE_UNPACK = None
 _FILE_CLONE_UNPACK = None
@@ -423,7 +427,7 @@ def _bind_darwin_clonefile():
 
 def _bind_darwin_getattrlistbulk():
     global _BULK_ATTRLIST, _BULK_CLONE_ATTRLIST, _FILE_CLONE_ATTRLIST
-    global _BULK_HDR_UNPACK, _BULK_U32_UNPACK, _BULK_SIZE_UNPACK
+    global _BULK_HDR_UNPACK, _BULK_U32_UNPACK, _BULK_U64_UNPACK, _BULK_SIZE_UNPACK
     global _BULK_SIZE_CLONE_UNPACK, _FILE_CLONE_UNPACK
     lib = _get_darwin_libsystem()
     if lib is None or _CTYPES_MOD is None:
@@ -448,7 +452,7 @@ def _bind_darwin_getattrlistbulk():
             0,
             _ATTR_DIR_ENTRYCOUNT,
             _ATTR_FILE_DATALENGTH,
-            0,
+            _ATTR_CMNEXT_CLONEID,
         )
         _BULK_CLONE_ATTRLIST = struct.pack(
             "=HHIIIII",
@@ -472,6 +476,7 @@ def _bind_darwin_getattrlistbulk():
         )
         _BULK_HDR_UNPACK = struct.Struct("=6IiIiI4qIQ").unpack_from
         _BULK_U32_UNPACK = struct.Struct("=I").unpack_from
+        _BULK_U64_UNPACK = struct.Struct("=Q").unpack_from
         _BULK_SIZE_UNPACK = struct.Struct("=q").unpack_from
         _BULK_SIZE_CLONE_UNPACK = struct.Struct("=qQ").unpack_from
         _FILE_CLONE_UNPACK = struct.Struct("=6IiI2qIQqQ").unpack_from
@@ -623,7 +628,7 @@ def _get_compare_buffers(
 def _bulk_scan_dir_darwin(
     dir_path: str,
     known_empty: bool = False,
-) -> dict[bytes, tuple[int, int, int, int, int, int, int, int]] | None:
+) -> dict[bytes, tuple[int, int, int, int, int, int, int, int, int]] | None:
     """Read all directory entries + lstat metadata in bulk via Darwin getattrlistbulk(2).
 
     Keyed by raw C filename ``bytes`` so unchanged files perform zero ``os.fsdecode`` calls.
@@ -640,12 +645,14 @@ def _bulk_scan_dir_darwin(
     raw_buf, mv = _get_bulk_buffer()
     unpack_hdr = _BULK_HDR_UNPACK
     unpack_u32 = _BULK_U32_UNPACK
+    unpack_u64 = _BULK_U64_UNPACK
     unpack_size = _BULK_SIZE_UNPACK
     attrlist_bytes = _BULK_ATTRLIST
     expected_cmn = _EXPECTED_BULK_CMN
     objtype_map = _OBJTYPE_TO_IFMT
     buf_limit = _BULK_BUF_SIZE
-    entries: dict[bytes, tuple[int, int, int, int, int, int, int, int]] = {}
+    use_clone_id = _get_darwin_clonefile() is not None
+    entries: dict[bytes, tuple[int, int, int, int, int, int, int, int, int]] = {}
 
     try:
         while True:
@@ -673,7 +680,7 @@ def _bulk_scan_dir_darwin(
                     _rv,
                     ret_dir,
                     ret_file,
-                    _rfk,
+                    ret_fork,
                     name_off,
                     name_len,
                     devid,
@@ -712,6 +719,20 @@ def _bulk_scan_dir_darwin(
                 else:
                     size = 0
 
+                if ret_fork & _ATTR_CMNEXT_CLONEID:
+                    if off + 8 > rec_end:
+                        return None
+                    clone_id = (
+                        unpack_u64(mv, off)[0]
+                        if (use_clone_id and objtype == _VREG and size > 0)
+                        else 0
+                    )
+                    off += 8
+                    apfs_proven = True
+                    _APFS_DEVIDS.add(devid)
+                else:
+                    clone_id = 0
+
                 ns_start = pos + 24 + name_off
                 ns_end = ns_start + name_len
                 if name_len == 0 or ns_start < off or ns_end > rec_end:
@@ -734,6 +755,7 @@ def _bulk_scan_dir_darwin(
                         m_sec * 1_000_000_000 + m_nsec,
                         c_sec * 1_000_000_000 + c_nsec,
                         entrycnt,
+                        clone_id,
                     )
                 pos = rec_end
 
@@ -1596,6 +1618,47 @@ def _atomic_replace_regular(
     unmasked: list[int],
 ) -> None:
     src_mode = stat.S_IMODE(src_st.st_mode)
+    if _can_use_clonefile():
+        try:
+            clone_src = os.path.realpath(src_path)
+        except OSError:
+            clone_src = ""
+        if clone_src:
+            pid = os.getpid()
+            safe_name = name[:180]
+            tmp_clone = os.path.join(
+                dst_dir, f".neatlogs-tmp-{pid}-c-{safe_name}"
+            )
+            attempt_c = 0
+            while os.path.lexists(tmp_clone):
+                attempt_c += 1
+                tmp_clone = os.path.join(
+                    dst_dir, f".neatlogs-tmp-{pid}-c{attempt_c}-{safe_name}"
+                )
+            if _try_clonefile_nofollow(clone_src, tmp_clone):
+                try:
+                    tst = os.lstat(tmp_clone)
+                    if not stat.S_ISREG(tst.st_mode):
+                        _unlink_force(tmp_clone, dst_dir)
+                    else:
+                        if stat.S_IMODE(tst.st_mode) != src_mode:
+                            os.chmod(tmp_clone, src_mode)
+                        if tst.st_mtime_ns != src_st.st_mtime_ns:
+                            os.utime(
+                                tmp_clone,
+                                ns=(src_st.st_atime_ns, src_st.st_mtime_ns),
+                            )
+                        if replace_existing_dir:
+                            _rmtree(dst_path)
+                        os.replace(tmp_clone, dst_path)
+                        return
+                except BaseException:
+                    try:
+                        os.unlink(tmp_clone)
+                    except OSError:
+                        pass
+                    raise
+
     fd_in = os.open(src_path, os.O_RDONLY | _O_BINARY)
     try:
         fd_out, tmp_path = _open_exclusive_tmp(
@@ -2562,6 +2625,7 @@ def _check_warm_file_pair(
     src_clone_id: int = 0,
     dst_clone_id: int = 0,
     try_single_clone_id: bool = True,
+    dst_fp_ok: bool = False,
 ) -> bool:
     if (
         src_mtime_ns != dst_mtime_ns
@@ -2573,9 +2637,41 @@ def _check_warm_file_pair(
         link_ctime_ns if link_ctime_ns > src_ctime_ns else src_ctime_ns
     )
     if (
+        (src_clone_id == 0 or dst_clone_id == 0)
+        and try_single_clone_id
+        and src_size > 0
+        and src_dev == dst_dev
+        and _get_darwin_clonefile() is not None
+    ):
+        if src_clone_id == 0:
+            src_clone_id = _query_single_file_clone_id_darwin(
+                src_path,
+                src_dev,
+                src_ino,
+                src_mode,
+                src_size,
+                src_mtime_ns,
+                follow_symlinks=True,
+            )
+        if src_clone_id > 0 and dst_clone_id == 0:
+            dst_clone_id = _query_single_file_clone_id_darwin(
+                dst_path,
+                dst_dev,
+                dst_ino,
+                dst_mode,
+                dst_size,
+                dst_mtime_ns,
+                follow_symlinks=False,
+            )
+
+    has_any_clone_id = src_clone_id > 0 or dst_clone_id > 0
+    clone_matched = src_clone_id > 0 and src_clone_id == dst_clone_id
+
+    if (
         (now_ns - src_mtime_ns) >= 1_000_000_000
         and eff_src_ctime_ns < dst_ctime_ns
         and (dst_ctime_ns % 1_000_000_000) != 0
+        and (clone_matched if has_any_clone_id else dst_fp_ok)
     ):
         return True
 
@@ -2599,47 +2695,29 @@ def _check_warm_file_pair(
         if can_memo
         else None
     )
-    if pair_key is not None and len(_WARM_PAIR_MEMO) > 0 and _WARM_PAIR_MEMO.contains(pair_key):
+    if (
+        pair_key is not None
+        and (not has_any_clone_id or clone_matched)
+        and len(_WARM_PAIR_MEMO) > 0
+        and _WARM_PAIR_MEMO.contains(pair_key)
+    ):
         return True
 
     can_heal = (
         (now_ns - eff_src_ctime_ns) >= 1_000_000_000
         and (now_ns - src_mtime_ns) >= 1_000_000_000
     )
-    if can_memo and src_size > 0 and src_dev == dst_dev:
-        if src_clone_id == 0 and try_single_clone_id:
-            s_cid = _query_single_file_clone_id_darwin(
-                src_path,
-                src_dev,
-                src_ino,
-                src_mode,
-                src_size,
-                src_mtime_ns,
-                follow_symlinks=True,
-            )
-            if s_cid > 0:
-                d_cid = _query_single_file_clone_id_darwin(
-                    dst_path,
-                    dst_dev,
-                    dst_ino,
-                    dst_mode,
-                    dst_size,
-                    dst_mtime_ns,
-                    follow_symlinks=False,
+    if can_memo and clone_matched:
+        if can_heal:
+            if deferred_ops is not None:
+                deferred_ops.append(
+                    ("heal", dst_path, dst_atime_ns, dst_mtime_ns, pair_key)
                 )
-                src_clone_id = s_cid
-                dst_clone_id = d_cid
-        if src_clone_id > 0 and src_clone_id == dst_clone_id:
-            if can_heal:
-                if deferred_ops is not None:
-                    deferred_ops.append(
-                        ("heal", dst_path, dst_atime_ns, dst_mtime_ns, pair_key)
-                    )
-                else:
-                    _apply_heal_dst_ctime(
-                        dst_path, dst_atime_ns, dst_mtime_ns, pair_key
-                    )
-            return True
+            else:
+                _apply_heal_dst_ctime(
+                    dst_path, dst_atime_ns, dst_mtime_ns, pair_key
+                )
+        return True
 
     need_atime = (
         can_heal and dst_atime_ns is None and os.utime is _ORIG_OS_UTIME
@@ -2669,6 +2747,8 @@ def _warm_file_unchanged(
     now_ns: int,
     link_ctime_ns: int = 0,
     deferred_ops: list[tuple[object, ...]] | None = None,
+    *,
+    dst_fp_ok: bool = False,
 ) -> bool:
     return _check_warm_file_pair(
         src_path,
@@ -2689,6 +2769,7 @@ def _warm_file_unchanged(
         now_ns,
         link_ctime_ns,
         deferred_ops,
+        dst_fp_ok=dst_fp_ok,
     )
 
 
@@ -2702,11 +2783,26 @@ def _sync_file_entry_warm(
     now_ns: int,
     link_ctime_ns: int = 0,
     deferred_ops: list[tuple[object, ...]] | None = None,
+    *,
+    rel_bytes: bytes | None = None,
+    prev_fp: dict[bytes, tuple[int, int, int]] | None = None,
+    fp_state: list[int] | None = None,
 ) -> None:
     dst_is_dir = False
     if dst_entry is not None:
         if dst_entry.is_file(follow_symlinks=False):
             dst_st = dst_entry.stat(follow_symlinks=False)
+            fp_ent = (
+                prev_fp.get(rel_bytes)
+                if (prev_fp is not None and rel_bytes is not None)
+                else None
+            )
+            fp_ok = (
+                fp_ent is not None
+                and fp_ent[0] == dst_st.st_ino
+                and fp_ent[1] == dst_st.st_ctime_ns
+                and fp_ent[2] == dst_st.st_size
+            )
             if _warm_file_unchanged(
                 src_path,
                 src_st,
@@ -2715,11 +2811,19 @@ def _sync_file_entry_warm(
                 now_ns,
                 link_ctime_ns,
                 deferred_ops,
+                dst_fp_ok=fp_ok,
             ):
+                if fp_state is not None:
+                    fp_state[1] += 1
+                    if not fp_ok:
+                        fp_state[0] = 1
                 return
         elif dst_entry.is_dir(follow_symlinks=False):
             dst_is_dir = True
 
+    if fp_state is not None:
+        fp_state[0] = 1
+        fp_state[1] += 1
     _atomic_replace_regular(
         src_path,
         src_st,
@@ -2738,6 +2842,10 @@ def _sync_single_file_dir_warm(
     unmasked: list[int],
     now_ns: int,
     deferred_ops: list[tuple[object, ...]] | None = None,
+    *,
+    rel_bytes: bytes | None = None,
+    prev_fp: dict[bytes, tuple[int, int, int]] | None = None,
+    fp_state: list[int] | None = None,
 ) -> None:
     target_entry: os.DirEntry[str] | None = None
     stale_dirs: list[str] = []
@@ -2772,8 +2880,13 @@ def _sync_single_file_dir_warm(
         now_ns,
         link_ctime_ns,
         deferred_ops,
+        rel_bytes=rel_bytes,
+        prev_fp=prev_fp,
+        fp_state=fp_state,
     )
 
+    if (stale_files or stale_dirs) and fp_state is not None:
+        fp_state[0] = 1
     for path in stale_files:
         _unlink_force(path, dst_dir)
     for path in stale_dirs:
@@ -2793,6 +2906,9 @@ def _diff_plugin_dir_warm_ro(
     use_bulk: bool = True,
     src_known_empty: bool = False,
     dst_known_empty: bool = False,
+    rel_prefix_b: bytes = b"",
+    prev_fp: dict[bytes, tuple[int, int, int]] | None = None,
+    fp_state: list[int] | None = None,
 ) -> None:
     """Read-only worker diff for warm skill subtrees producing deterministic main-thread ops."""
     sep = _SEP
@@ -2800,6 +2916,7 @@ def _diff_plugin_dir_warm_ro(
     s_isdir = stat.S_ISDIR
     s_isreg = stat.S_ISREG
     fsdecode = os.fsdecode
+    fsencode = os.fsencode
 
     if use_bulk:
         dst_bulk = _bulk_scan_dir_darwin(dst_dir, dst_known_empty)
@@ -2811,17 +2928,20 @@ def _diff_plugin_dir_warm_ro(
         if dst_bulk is not None and src_bulk is not None:
             pop_dst_bulk = dst_bulk.pop
             subdirs_warm_b: list[
-                tuple[str, str, frozenset[tuple[int, int]], int, int, bool, bool]
+                tuple[
+                    str,
+                    str,
+                    frozenset[tuple[int, int]],
+                    int,
+                    int,
+                    bool,
+                    bool,
+                    bytes,
+                ]
             ] = []
             subdirs_new_b: list[
                 tuple[str, str, str, bool, frozenset[tuple[int, int]]]
             ] = []
-            clone_maps_state = 0
-            src_clones: dict[bytes, tuple[int, int, int, int, int, int]] | None = None
-            dst_clones: dict[bytes, tuple[int, int, int, int, int, int]] | None = None
-            can_lazy_clone = (
-                os.open is _ORIG_OS_OPEN and os.read is _ORIG_OS_READ
-            )
 
             for raw_name, src_info in src_bulk.items():
                 if raw_name == b"evals":
@@ -2846,59 +2966,36 @@ def _diff_plugin_dir_warm_ro(
                                 if dir_link_ctime_ns > src_ctime_ns
                                 else src_ctime_ns
                             )
+                            if src_info[2] == dst_info[2]:
+                                s_cid = src_info[8]
+                                d_cid = dst_info[8]
+                            else:
+                                s_cid = 0
+                                d_cid = 0
+                            fp_ent = (
+                                prev_fp.get(rel_prefix_b + raw_name)
+                                if prev_fp is not None
+                                else None
+                            )
+                            fp_ok = (
+                                fp_ent is not None
+                                and fp_ent[0] == dst_info[3]
+                                and fp_ent[1] == dst_ctime_ns
+                                and fp_ent[2] == src_size
+                            )
+                            has_cid = s_cid > 0 or d_cid > 0
+                            cid_ok = s_cid > 0 and s_cid == d_cid
                             if (
                                 (now_ns - src_mtime_ns) >= 1_000_000_000
                                 and eff_src_ctime_ns < dst_ctime_ns
                                 and (dst_ctime_ns % 1_000_000_000) != 0
+                                and (cid_ok if has_cid else fp_ok)
                             ):
+                                if fp_state is not None:
+                                    fp_state[1] += 1
+                                    if not fp_ok:
+                                        fp_state[0] = 1
                                 continue
-                            s_cid = 0
-                            d_cid = 0
-                            if (
-                                can_lazy_clone
-                                and src_size > 0
-                                and src_info[2] == dst_info[2]
-                            ):
-                                if clone_maps_state == 0:
-                                    src_clones = _bulk_scan_dir_cloneids_darwin(
-                                        src_dir
-                                    )
-                                    dst_clones = (
-                                        _bulk_scan_dir_cloneids_darwin(dst_dir)
-                                        if src_clones is not None
-                                        else None
-                                    )
-                                    clone_maps_state = (
-                                        1
-                                        if (
-                                            src_clones is not None
-                                            and dst_clones is not None
-                                        )
-                                        else -1
-                                    )
-                                if (
-                                    clone_maps_state == 1
-                                    and src_clones is not None
-                                    and dst_clones is not None
-                                ):
-                                    sc_ent = src_clones.get(raw_name)
-                                    dc_ent = dst_clones.get(raw_name)
-                                    if (
-                                        sc_ent is not None
-                                        and dc_ent is not None
-                                        and sc_ent[0] == src_info[2]
-                                        and sc_ent[1] == src_info[3]
-                                        and sc_ent[2] == src_mode
-                                        and sc_ent[3] == src_size
-                                        and sc_ent[4] == src_mtime_ns
-                                        and dc_ent[0] == dst_info[2]
-                                        and dc_ent[1] == dst_info[3]
-                                        and dc_ent[2] == dst_info[1]
-                                        and dc_ent[3] == dst_info[4]
-                                        and dc_ent[4] == dst_info[5]
-                                    ):
-                                        s_cid = sc_ent[5]
-                                        d_cid = dc_ent[5]
                             name = fsdecode(raw_name)
                             if _check_warm_file_pair(
                                 f"{src_dir}{sep}{name}",
@@ -2922,8 +3019,16 @@ def _diff_plugin_dir_warm_ro(
                                 src_clone_id=s_cid,
                                 dst_clone_id=d_cid,
                                 try_single_clone_id=False,
+                                dst_fp_ok=fp_ok,
                             ):
+                                if fp_state is not None:
+                                    fp_state[1] += 1
+                                    if not fp_ok:
+                                        fp_state[0] = 1
                                 continue
+                            if fp_state is not None:
+                                fp_state[0] = 1
+                                fp_state[1] += 1
                             ops.append(
                                 (
                                     "replace_file",
@@ -2943,6 +3048,9 @@ def _diff_plugin_dir_warm_ro(
                                 )
                             )
                             continue
+                    if fp_state is not None:
+                        fp_state[0] = 1
+                        fp_state[1] += 1
                     name = fsdecode(raw_name)
                     ops.append(
                         (
@@ -2982,9 +3090,12 @@ def _diff_plugin_dir_warm_ro(
                                 dir_link_ctime_ns,
                                 src_info[7] == 0,
                                 dst_info[7] == 0,
+                                rel_prefix_b + raw_name + b"/",
                             )
                         )
                     else:
+                        if fp_state is not None:
+                            fp_state[0] = 1
                         name = fsdecode(raw_name)
                         subdirs_new_b.append(
                             (
@@ -3022,9 +3133,12 @@ def _diff_plugin_dir_warm_ro(
                                     entry_link_ctime_ns,
                                     False,
                                     dst_info[7] == 0,
+                                    rel_prefix_b + raw_name + b"/",
                                 )
                             )
                         else:
+                            if fp_state is not None:
+                                fp_state[0] = 1
                             subdirs_new_b.append(
                                 (
                                     src_path,
@@ -3037,6 +3151,17 @@ def _diff_plugin_dir_warm_ro(
                     elif s_isreg(mode):
                         dst_path = f"{dst_dir}{sep}{name}"
                         if dst_info is not None and dst_info[0] == _VREG:
+                            fp_ent = (
+                                prev_fp.get(rel_prefix_b + raw_name)
+                                if prev_fp is not None
+                                else None
+                            )
+                            fp_ok = (
+                                fp_ent is not None
+                                and fp_ent[0] == dst_info[3]
+                                and fp_ent[1] == dst_info[6]
+                                and fp_ent[2] == dst_info[4]
+                            )
                             if _check_warm_file_pair(
                                 src_path,
                                 src_st.st_dev,
@@ -3056,8 +3181,21 @@ def _diff_plugin_dir_warm_ro(
                                 now_ns,
                                 entry_link_ctime_ns,
                                 ops,
+                                dst_clone_id=(
+                                    dst_info[8]
+                                    if src_st.st_dev == dst_info[2]
+                                    else 0
+                                ),
+                                dst_fp_ok=fp_ok,
                             ):
+                                if fp_state is not None:
+                                    fp_state[1] += 1
+                                    if not fp_ok:
+                                        fp_state[0] = 1
                                 continue
+                        if fp_state is not None:
+                            fp_state[0] = 1
+                            fp_state[1] += 1
                         ops.append(
                             (
                                 "replace_file",
@@ -3087,6 +3225,7 @@ def _diff_plugin_dir_warm_ro(
                 child_link_ctime_ns,
                 c_src_empty,
                 c_dst_empty,
+                child_rel_b,
             ) in subdirs_warm_b:
                 _diff_plugin_dir_warm_ro(
                     child_src,
@@ -3099,6 +3238,9 @@ def _diff_plugin_dir_warm_ro(
                     use_bulk=use_bulk,
                     src_known_empty=c_src_empty,
                     dst_known_empty=c_dst_empty,
+                    rel_prefix_b=child_rel_b,
+                    prev_fp=prev_fp,
+                    fp_state=fp_state,
                 )
 
             for (
@@ -3108,6 +3250,8 @@ def _diff_plugin_dir_warm_ro(
                 had_prev_non_dir,
                 next_ancestors,
             ) in subdirs_new_b:
+                if fp_state is not None:
+                    fp_state[0] = 1
                 ops.append(
                     (
                         "new_subdir",
@@ -3120,6 +3264,8 @@ def _diff_plugin_dir_warm_ro(
                     )
                 )
 
+            if dst_bulk and fp_state is not None:
+                fp_state[0] = 1
             for stale_raw, stale_info in dst_bulk.items():
                 stale_name = fsdecode(stale_raw)
                 stale_path = f"{dst_dir}{sep}{stale_name}"
@@ -3145,6 +3291,7 @@ def _diff_plugin_dir_warm_ro(
             int | None,
             frozenset[int],
             int,
+            bytes,
         ]
     ] = []
     subdirs_new: list[
@@ -3163,6 +3310,7 @@ def _diff_plugin_dir_warm_ro(
             if name == "evals":
                 continue
             dst_entry = pop_dst(name, None)
+            raw_n = fsencode(name)
 
             if src_entry.is_file(follow_symlinks=False):
                 src_st = src_entry.stat(follow_symlinks=False)
@@ -3170,6 +3318,17 @@ def _diff_plugin_dir_warm_ro(
                     follow_symlinks=False
                 ):
                     dst_st = dst_entry.stat(follow_symlinks=False)
+                    fp_ent = (
+                        prev_fp.get(rel_prefix_b + raw_n)
+                        if prev_fp is not None
+                        else None
+                    )
+                    fp_ok = (
+                        fp_ent is not None
+                        and fp_ent[0] == dst_st.st_ino
+                        and fp_ent[1] == dst_st.st_ctime_ns
+                        and fp_ent[2] == dst_st.st_size
+                    )
                     if _warm_file_unchanged(
                         src_entry.path,
                         src_st,
@@ -3178,8 +3337,16 @@ def _diff_plugin_dir_warm_ro(
                         now_ns,
                         dir_link_ctime_ns,
                         ops,
+                        dst_fp_ok=fp_ok,
                     ):
+                        if fp_state is not None:
+                            fp_state[1] += 1
+                            if not fp_ok:
+                                fp_state[0] = 1
                         continue
+                if fp_state is not None:
+                    fp_state[0] = 1
+                    fp_state[1] += 1
                 ops.append(
                     (
                         "replace_file",
@@ -3228,9 +3395,12 @@ def _diff_plugin_dir_warm_ro(
                             child_dev,
                             next_inos,
                             dir_link_ctime_ns,
+                            rel_prefix_b + raw_n + b"/",
                         )
                     )
                 else:
+                    if fp_state is not None:
+                        fp_state[0] = 1
                     subdirs_new.append(
                         (
                             src_entry.path,
@@ -3268,9 +3438,12 @@ def _diff_plugin_dir_warm_ro(
                                 src_st.st_dev,
                                 next_inos,
                                 eff_link_ctime,
+                                rel_prefix_b + raw_n + b"/",
                             )
                         )
                     else:
+                        if fp_state is not None:
+                            fp_state[0] = 1
                         subdirs_new.append(
                             (
                                 src_entry.path,
@@ -3285,6 +3458,17 @@ def _diff_plugin_dir_warm_ro(
                         follow_symlinks=False
                     ):
                         dst_st = dst_entry.stat(follow_symlinks=False)
+                        fp_ent = (
+                            prev_fp.get(rel_prefix_b + raw_n)
+                            if prev_fp is not None
+                            else None
+                        )
+                        fp_ok = (
+                            fp_ent is not None
+                            and fp_ent[0] == dst_st.st_ino
+                            and fp_ent[1] == dst_st.st_ctime_ns
+                            and fp_ent[2] == dst_st.st_size
+                        )
                         if _warm_file_unchanged(
                             src_entry.path,
                             src_st,
@@ -3293,8 +3477,16 @@ def _diff_plugin_dir_warm_ro(
                             now_ns,
                             eff_link_ctime,
                             ops,
+                            dst_fp_ok=fp_ok,
                         ):
+                            if fp_state is not None:
+                                fp_state[1] += 1
+                                if not fp_ok:
+                                    fp_state[0] = 1
                             continue
+                    if fp_state is not None:
+                        fp_state[0] = 1
+                        fp_state[1] += 1
                     ops.append(
                         (
                             "replace_file",
@@ -3333,9 +3525,12 @@ def _diff_plugin_dir_warm_ro(
                                 src_st.st_dev,
                                 next_inos,
                                 dir_link_ctime_ns,
+                                rel_prefix_b + raw_n + b"/",
                             )
                         )
                     else:
+                        if fp_state is not None:
+                            fp_state[0] = 1
                         subdirs_new.append(
                             (
                                 src_entry.path,
@@ -3350,6 +3545,17 @@ def _diff_plugin_dir_warm_ro(
                         follow_symlinks=False
                     ):
                         dst_st = dst_entry.stat(follow_symlinks=False)
+                        fp_ent = (
+                            prev_fp.get(rel_prefix_b + raw_n)
+                            if prev_fp is not None
+                            else None
+                        )
+                        fp_ok = (
+                            fp_ent is not None
+                            and fp_ent[0] == dst_st.st_ino
+                            and fp_ent[1] == dst_st.st_ctime_ns
+                            and fp_ent[2] == dst_st.st_size
+                        )
                         if _warm_file_unchanged(
                             src_entry.path,
                             src_st,
@@ -3358,8 +3564,16 @@ def _diff_plugin_dir_warm_ro(
                             now_ns,
                             dir_link_ctime_ns,
                             ops,
+                            dst_fp_ok=fp_ok,
                         ):
+                            if fp_state is not None:
+                                fp_state[1] += 1
+                                if not fp_ok:
+                                    fp_state[0] = 1
                             continue
+                    if fp_state is not None:
+                        fp_state[0] = 1
+                        fp_state[1] += 1
                     ops.append(
                         (
                             "replace_file",
@@ -3384,6 +3598,7 @@ def _diff_plugin_dir_warm_ro(
         child_dev,
         next_inos,
         child_link_ctime_ns,
+        child_rel_b,
     ) in subdirs_warm:
         _diff_plugin_dir_warm_ro(
             child_src,
@@ -3395,9 +3610,14 @@ def _diff_plugin_dir_warm_ro(
             ancestor_inos=next_inos,
             dir_link_ctime_ns=child_link_ctime_ns,
             use_bulk=use_bulk,
+            rel_prefix_b=child_rel_b,
+            prev_fp=prev_fp,
+            fp_state=fp_state,
         )
 
     for child_src, child_dst, name, had_prev, next_ancestors in subdirs_new:
+        if fp_state is not None:
+            fp_state[0] = 1
         ops.append(
             (
                 "new_subdir",
@@ -3410,6 +3630,8 @@ def _diff_plugin_dir_warm_ro(
             )
         )
 
+    if dst_entries and fp_state is not None:
+        fp_state[0] = 1
     for stale_entry in dst_entries.values():
         if stale_entry.is_dir(follow_symlinks=False):
             ops.append(("stale_dir", stale_entry.path))
@@ -3541,6 +3763,9 @@ def _sync_plugin_dir_warm(
     deferred_ops: list[tuple[object, ...]] | None = None,
     src_known_empty: bool = False,
     dst_known_empty: bool = False,
+    rel_prefix_b: bytes = b"",
+    prev_fp: dict[bytes, tuple[int, int, int]] | None = None,
+    fp_state: list[int] | None = None,
 ) -> None:
     own_deferred = deferred_ops is None
     if own_deferred:
@@ -3550,6 +3775,7 @@ def _sync_plugin_dir_warm(
     s_isdir = stat.S_ISDIR
     s_isreg = stat.S_ISREG
     fsdecode = os.fsdecode
+    fsencode = os.fsencode
     use_bulk = _can_use_getattrlistbulk()
 
     if use_bulk:
@@ -3576,17 +3802,12 @@ def _sync_plugin_dir_warm(
                     bool,
                     bool,
                     str,
+                    bytes,
                 ]
             ] = []
             subdirs_new_b: list[
                 tuple[str, str, str, bool, frozenset[tuple[int, int]]]
             ] = []
-            clone_maps_state = 0
-            src_clones: dict[bytes, tuple[int, int, int, int, int, int]] | None = None
-            dst_clones: dict[bytes, tuple[int, int, int, int, int, int]] | None = None
-            can_lazy_clone = (
-                os.open is _ORIG_OS_OPEN and os.read is _ORIG_OS_READ
-            )
 
             for raw_name, src_info in src_bulk.items():
                 if raw_name == b"evals":
@@ -3611,59 +3832,36 @@ def _sync_plugin_dir_warm(
                                 if dir_link_ctime_ns > src_ctime_ns
                                 else src_ctime_ns
                             )
+                            if src_info[2] == dst_info[2]:
+                                s_cid = src_info[8]
+                                d_cid = dst_info[8]
+                            else:
+                                s_cid = 0
+                                d_cid = 0
+                            fp_ent = (
+                                prev_fp.get(rel_prefix_b + raw_name)
+                                if prev_fp is not None
+                                else None
+                            )
+                            fp_ok = (
+                                fp_ent is not None
+                                and fp_ent[0] == dst_info[3]
+                                and fp_ent[1] == dst_ctime_ns
+                                and fp_ent[2] == src_size
+                            )
+                            has_cid = s_cid > 0 or d_cid > 0
+                            cid_ok = s_cid > 0 and s_cid == d_cid
                             if (
                                 (now_ns - src_mtime_ns) >= 1_000_000_000
                                 and eff_src_ctime_ns < dst_ctime_ns
                                 and (dst_ctime_ns % 1_000_000_000) != 0
+                                and (cid_ok if has_cid else fp_ok)
                             ):
+                                if fp_state is not None:
+                                    fp_state[1] += 1
+                                    if not fp_ok:
+                                        fp_state[0] = 1
                                 continue
-                            s_cid = 0
-                            d_cid = 0
-                            if (
-                                can_lazy_clone
-                                and src_size > 0
-                                and src_info[2] == dst_info[2]
-                            ):
-                                if clone_maps_state == 0:
-                                    src_clones = _bulk_scan_dir_cloneids_darwin(
-                                        src_dir
-                                    )
-                                    dst_clones = (
-                                        _bulk_scan_dir_cloneids_darwin(dst_dir)
-                                        if src_clones is not None
-                                        else None
-                                    )
-                                    clone_maps_state = (
-                                        1
-                                        if (
-                                            src_clones is not None
-                                            and dst_clones is not None
-                                        )
-                                        else -1
-                                    )
-                                if (
-                                    clone_maps_state == 1
-                                    and src_clones is not None
-                                    and dst_clones is not None
-                                ):
-                                    sc_ent = src_clones.get(raw_name)
-                                    dc_ent = dst_clones.get(raw_name)
-                                    if (
-                                        sc_ent is not None
-                                        and dc_ent is not None
-                                        and sc_ent[0] == src_info[2]
-                                        and sc_ent[1] == src_info[3]
-                                        and sc_ent[2] == src_mode
-                                        and sc_ent[3] == src_size
-                                        and sc_ent[4] == src_mtime_ns
-                                        and dc_ent[0] == dst_info[2]
-                                        and dc_ent[1] == dst_info[3]
-                                        and dc_ent[2] == dst_info[1]
-                                        and dc_ent[3] == dst_info[4]
-                                        and dc_ent[4] == dst_info[5]
-                                    ):
-                                        s_cid = sc_ent[5]
-                                        d_cid = dc_ent[5]
                             name = fsdecode(raw_name)
                             if _check_warm_file_pair(
                                 f"{src_dir}{sep}{name}",
@@ -3687,8 +3885,16 @@ def _sync_plugin_dir_warm(
                                 src_clone_id=s_cid,
                                 dst_clone_id=d_cid,
                                 try_single_clone_id=False,
+                                dst_fp_ok=fp_ok,
                             ):
+                                if fp_state is not None:
+                                    fp_state[1] += 1
+                                    if not fp_ok:
+                                        fp_state[0] = 1
                                 continue
+                            if fp_state is not None:
+                                fp_state[0] = 1
+                                fp_state[1] += 1
                             _atomic_replace_regular(
                                 f"{src_dir}{sep}{name}",
                                 _BulkStat(
@@ -3706,6 +3912,9 @@ def _sync_plugin_dir_warm(
                                 unmasked,
                             )
                             continue
+                    if fp_state is not None:
+                        fp_state[0] = 1
+                        fp_state[1] += 1
                     name = fsdecode(raw_name)
                     _atomic_replace_regular(
                         f"{src_dir}{sep}{name}",
@@ -3745,9 +3954,12 @@ def _sync_plugin_dir_warm(
                                 dst_info[7] == 0,
                                 False,
                                 name,
+                                rel_prefix_b + raw_name + b"/",
                             )
                         )
                     else:
+                        if fp_state is not None:
+                            fp_state[0] = 1
                         name = fsdecode(raw_name)
                         subdirs_new_b.append(
                             (
@@ -3782,6 +3994,7 @@ def _sync_plugin_dir_warm(
                                 dst_info[7] == 0,
                                 True,
                                 name,
+                                rel_prefix_b + raw_name + b"/",
                             )
                         )
                         continue
@@ -3806,9 +4019,12 @@ def _sync_plugin_dir_warm(
                                     dst_info[7] == 0,
                                     False,
                                     name,
+                                    rel_prefix_b + raw_name + b"/",
                                 )
                             )
                         else:
+                            if fp_state is not None:
+                                fp_state[0] = 1
                             subdirs_new_b.append(
                                 (
                                     src_path,
@@ -3821,6 +4037,17 @@ def _sync_plugin_dir_warm(
                     elif s_isreg(mode):
                         dst_path = f"{dst_dir}{sep}{name}"
                         if dst_info is not None and dst_info[0] == _VREG:
+                            fp_ent = (
+                                prev_fp.get(rel_prefix_b + raw_name)
+                                if prev_fp is not None
+                                else None
+                            )
+                            fp_ok = (
+                                fp_ent is not None
+                                and fp_ent[0] == dst_info[3]
+                                and fp_ent[1] == dst_info[6]
+                                and fp_ent[2] == dst_info[4]
+                            )
                             if _check_warm_file_pair(
                                 src_path,
                                 src_st.st_dev,
@@ -3840,8 +4067,21 @@ def _sync_plugin_dir_warm(
                                 now_ns,
                                 entry_link_ctime_ns,
                                 deferred_ops,
+                                dst_clone_id=(
+                                    dst_info[8]
+                                    if src_st.st_dev == dst_info[2]
+                                    else 0
+                                ),
+                                dst_fp_ok=fp_ok,
                             ):
+                                if fp_state is not None:
+                                    fp_state[1] += 1
+                                    if not fp_ok:
+                                        fp_state[0] = 1
                                 continue
+                        if fp_state is not None:
+                            fp_state[0] = 1
+                            fp_state[1] += 1
                         _atomic_replace_regular(
                             src_path,
                             src_st,
@@ -3871,6 +4111,9 @@ def _sync_plugin_dir_warm(
                     ops_per_sub: list[list[tuple[object, ...]]] = [
                         [] for _ in range(n_warm_b)
                     ]
+                    fp_per_sub: list[list[int]] = [
+                        [0, 0] for _ in range(n_warm_b)
+                    ]
                     exc_per_sub: list[BaseException | None] = [
                         None
                     ] * n_warm_b
@@ -3888,6 +4131,7 @@ def _sync_plugin_dir_warm(
                                 c_dst_emp,
                                 c_is_vlnk,
                                 c_name,
+                                c_rel_b,
                             ) = subdirs_warm_b[idx_s]
                             try:
                                 if c_is_vlnk:
@@ -3902,6 +4146,8 @@ def _sync_plugin_dir_warm(
                                         n_anc = n_anc | {w_key}
                                         c_dev = w_st.st_dev
                                     elif s_isreg(w_mode):
+                                        fp_per_sub[idx_s][0] = 1
+                                        fp_per_sub[idx_s][1] += 1
                                         ops_per_sub[idx_s].append(
                                             (
                                                 "replace_file",
@@ -3929,6 +4175,9 @@ def _sync_plugin_dir_warm(
                                     use_bulk=True,
                                     src_known_empty=c_src_emp,
                                     dst_known_empty=c_dst_emp,
+                                    rel_prefix_b=c_rel_b,
+                                    prev_fp=prev_fp,
+                                    fp_state=fp_per_sub[idx_s],
                                 )
                             except BaseException as exc_s:
                                 exc_per_sub[idx_s] = exc_s
@@ -3949,8 +4198,13 @@ def _sync_plugin_dir_warm(
                     if exc_per_sub[idx_s] is not None:
                         raise exc_per_sub[idx_s]  # type: ignore[misc]
                 for idx_s in range(n_warm_b):
+                    if fp_state is not None:
+                        fp_state[0] |= fp_per_sub[idx_s][0]
+                        fp_state[1] += fp_per_sub[idx_s][1]
                     sub_ops = ops_per_sub[idx_s]
                     if sub_ops:
+                        if fp_state is not None:
+                            fp_state[0] = 1
                         _replay_warm_diff_ops(
                             sub_ops,
                             unmasked,
@@ -3969,6 +4223,7 @@ def _sync_plugin_dir_warm(
                     c_dst_emp,
                     c_is_vlnk,
                     c_name,
+                    c_rel_b,
                 ) in subdirs_warm_b:
                     if c_is_vlnk:
                         seq_st = os_stat(child_src)
@@ -3982,6 +4237,9 @@ def _sync_plugin_dir_warm(
                             next_ancestors = next_ancestors | {seq_key}
                             child_dev = seq_st.st_dev
                         elif s_isreg(seq_mode):
+                            if fp_state is not None:
+                                fp_state[0] = 1
+                                fp_state[1] += 1
                             _atomic_replace_regular(
                                 child_src,
                                 seq_st,
@@ -4009,6 +4267,9 @@ def _sync_plugin_dir_warm(
                         deferred_ops=deferred_ops,
                         src_known_empty=c_src_emp,
                         dst_known_empty=c_dst_emp,
+                        rel_prefix_b=c_rel_b,
+                        prev_fp=prev_fp,
+                        fp_state=fp_state,
                     )
 
             for (
@@ -4018,6 +4279,8 @@ def _sync_plugin_dir_warm(
                 had_prev_non_dir,
                 next_ancestors,
             ) in subdirs_new_b:
+                if fp_state is not None:
+                    fp_state[0] = 1
                 tmp_sub = _mkdir_exclusive_tmp(dst_dir, ".neatlogs-tmp-", name)
                 try:
                     _copy_plugin_dir_cold(
@@ -4035,6 +4298,8 @@ def _sync_plugin_dir_warm(
                     _rmtree(tmp_sub)
                     raise
 
+            if dst_bulk and fp_state is not None:
+                fp_state[0] = 1
             for stale_raw, stale_info in dst_bulk.items():
                 stale_name = fsdecode(stale_raw)
                 stale_path = f"{dst_dir}{sep}{stale_name}"
@@ -4043,6 +4308,8 @@ def _sync_plugin_dir_warm(
                 else:
                     _unlink_force(stale_path, dst_dir)
             if own_deferred and deferred_ops:
+                if fp_state is not None:
+                    fp_state[0] = 1
                 _replay_warm_diff_ops(
                     deferred_ops, unmasked, clone_disabled, cfr_disabled
                 )
@@ -4072,6 +4339,7 @@ def _sync_plugin_dir_warm(
             int,
             os.DirEntry[str] | None,
             str,
+            bytes,
         ]
     ] = []
     subdirs_new: list[
@@ -4090,6 +4358,7 @@ def _sync_plugin_dir_warm(
             if name == "evals":
                 continue
             dst_entry = pop_dst(name, None)
+            raw_n = fsencode(name)
 
             if src_entry.is_file(follow_symlinks=False):
                 src_st = src_entry.stat(follow_symlinks=False)
@@ -4097,6 +4366,17 @@ def _sync_plugin_dir_warm(
                     follow_symlinks=False
                 ):
                     dst_st = dst_entry.stat(follow_symlinks=False)
+                    fp_ent = (
+                        prev_fp.get(rel_prefix_b + raw_n)
+                        if prev_fp is not None
+                        else None
+                    )
+                    fp_ok = (
+                        fp_ent is not None
+                        and fp_ent[0] == dst_st.st_ino
+                        and fp_ent[1] == dst_st.st_ctime_ns
+                        and fp_ent[2] == dst_st.st_size
+                    )
                     if _warm_file_unchanged(
                         src_entry.path,
                         src_st,
@@ -4105,8 +4385,16 @@ def _sync_plugin_dir_warm(
                         now_ns,
                         dir_link_ctime_ns,
                         deferred_ops,
+                        dst_fp_ok=fp_ok,
                     ):
+                        if fp_state is not None:
+                            fp_state[1] += 1
+                            if not fp_ok:
+                                fp_state[0] = 1
                         continue
+                if fp_state is not None:
+                    fp_state[0] = 1
+                    fp_state[1] += 1
                 _atomic_replace_regular(
                     src_entry.path,
                     src_st,
@@ -4155,9 +4443,12 @@ def _sync_plugin_dir_warm(
                             dir_link_ctime_ns,
                             None,
                             name,
+                            rel_prefix_b + raw_n + b"/",
                         )
                     )
                 else:
+                    if fp_state is not None:
+                        fp_state[0] = 1
                     subdirs_new.append(
                         (
                             src_entry.path,
@@ -4183,6 +4474,7 @@ def _sync_plugin_dir_warm(
                             dir_link_ctime_ns,
                             src_entry,
                             name,
+                            rel_prefix_b + raw_n + b"/",
                         )
                     )
                     continue
@@ -4215,9 +4507,12 @@ def _sync_plugin_dir_warm(
                                 eff_link_ctime,
                                 None,
                                 name,
+                                rel_prefix_b + raw_n + b"/",
                             )
                         )
                     else:
+                        if fp_state is not None:
+                            fp_state[0] = 1
                         subdirs_new.append(
                             (
                                 src_entry.path,
@@ -4232,6 +4527,17 @@ def _sync_plugin_dir_warm(
                         follow_symlinks=False
                     ):
                         dst_st = dst_entry.stat(follow_symlinks=False)
+                        fp_ent = (
+                            prev_fp.get(rel_prefix_b + raw_n)
+                            if prev_fp is not None
+                            else None
+                        )
+                        fp_ok = (
+                            fp_ent is not None
+                            and fp_ent[0] == dst_st.st_ino
+                            and fp_ent[1] == dst_st.st_ctime_ns
+                            and fp_ent[2] == dst_st.st_size
+                        )
                         if _warm_file_unchanged(
                             src_entry.path,
                             src_st,
@@ -4240,8 +4546,16 @@ def _sync_plugin_dir_warm(
                             now_ns,
                             eff_link_ctime,
                             deferred_ops,
+                            dst_fp_ok=fp_ok,
                         ):
+                            if fp_state is not None:
+                                fp_state[1] += 1
+                                if not fp_ok:
+                                    fp_state[0] = 1
                             continue
+                    if fp_state is not None:
+                        fp_state[0] = 1
+                        fp_state[1] += 1
                     _atomic_replace_regular(
                         src_entry.path,
                         src_st,
@@ -4280,9 +4594,12 @@ def _sync_plugin_dir_warm(
                                 dir_link_ctime_ns,
                                 None,
                                 name,
+                                rel_prefix_b + raw_n + b"/",
                             )
                         )
                     else:
+                        if fp_state is not None:
+                            fp_state[0] = 1
                         subdirs_new.append(
                             (
                                 src_entry.path,
@@ -4303,6 +4620,9 @@ def _sync_plugin_dir_warm(
                         now_ns,
                         dir_link_ctime_ns,
                         deferred_ops,
+                        rel_bytes=rel_prefix_b + raw_n,
+                        prev_fp=prev_fp,
+                        fp_state=fp_state,
                     )
                 else:
                     raise SystemExit(
@@ -4319,6 +4639,9 @@ def _sync_plugin_dir_warm(
             ops_per_sub_s: list[list[tuple[object, ...]]] = [
                 [] for _ in range(n_warm)
             ]
+            fp_per_sub_s: list[list[int]] = [
+                [0, 0] for _ in range(n_warm)
+            ]
             exc_per_sub_s: list[BaseException | None] = [None] * n_warm
             worker_stat_s = _ORIG_OS_STAT
 
@@ -4333,6 +4656,7 @@ def _sync_plugin_dir_warm(
                         c_lctime,
                         c_sym_ent,
                         c_name,
+                        c_rel_b,
                     ) = subdirs_warm[idx_s]
                     try:
                         if c_sym_ent is not None:
@@ -4353,6 +4677,8 @@ def _sync_plugin_dir_warm(
                                 n_inos = n_inos | {w_key[1]}
                                 c_dev = w_st.st_dev
                             elif s_isreg(w_mode):
+                                fp_per_sub_s[idx_s][0] = 1
+                                fp_per_sub_s[idx_s][1] += 1
                                 ops_per_sub_s[idx_s].append(
                                     (
                                         "replace_file",
@@ -4379,6 +4705,9 @@ def _sync_plugin_dir_warm(
                             ancestor_inos=n_inos,
                             dir_link_ctime_ns=c_lctime,
                             use_bulk=False,
+                            rel_prefix_b=c_rel_b,
+                            prev_fp=prev_fp,
+                            fp_state=fp_per_sub_s[idx_s],
                         )
                     except BaseException as exc_s:
                         exc_per_sub_s[idx_s] = exc_s
@@ -4399,8 +4728,13 @@ def _sync_plugin_dir_warm(
             if exc_per_sub_s[idx_s] is not None:
                 raise exc_per_sub_s[idx_s]  # type: ignore[misc]
         for idx_s in range(n_warm):
+            if fp_state is not None:
+                fp_state[0] |= fp_per_sub_s[idx_s][0]
+                fp_state[1] += fp_per_sub_s[idx_s][1]
             sub_ops_s = ops_per_sub_s[idx_s]
             if sub_ops_s:
+                if fp_state is not None:
+                    fp_state[0] = 1
                 _replay_warm_diff_ops(
                     sub_ops_s,
                     unmasked,
@@ -4418,6 +4752,7 @@ def _sync_plugin_dir_warm(
             child_link_ctime_ns,
             c_sym_ent,
             c_name,
+            c_rel_b,
         ) in subdirs_warm:
             if c_sym_ent is not None:
                 seq_st = os_stat(child_src)
@@ -4435,6 +4770,9 @@ def _sync_plugin_dir_warm(
                     next_inos = next_inos | {seq_key[1]}
                     child_dev = seq_st.st_dev
                 elif s_isreg(seq_mode):
+                    if fp_state is not None:
+                        fp_state[0] = 1
+                        fp_state[1] += 1
                     _atomic_replace_regular(
                         child_src,
                         seq_st,
@@ -4461,9 +4799,14 @@ def _sync_plugin_dir_warm(
                 ancestor_inos=next_inos,
                 dir_link_ctime_ns=child_link_ctime_ns,
                 deferred_ops=deferred_ops,
+                rel_prefix_b=c_rel_b,
+                prev_fp=prev_fp,
+                fp_state=fp_state,
             )
 
     for child_src, child_dst, name, prev_dst_entry, next_ancestors in subdirs_new:
+        if fp_state is not None:
+            fp_state[0] = 1
         tmp_sub = _mkdir_exclusive_tmp(dst_dir, ".neatlogs-tmp-", name)
         try:
             _copy_plugin_dir_cold(
@@ -4481,36 +4824,91 @@ def _sync_plugin_dir_warm(
             _rmtree(tmp_sub)
             raise
 
+    if dst_entries and fp_state is not None:
+        fp_state[0] = 1
     for stale_entry in dst_entries.values():
         if stale_entry.is_dir(follow_symlinks=False):
             _rmtree(stale_entry.path)
         else:
             _unlink_force(stale_entry.path, dst_dir)
     if own_deferred and deferred_ops:
+        if fp_state is not None:
+            fp_state[0] = 1
         _replay_warm_diff_ops(
             deferred_ops, unmasked, clone_disabled, cfr_disabled
         )
 
 
 def _ensure_real_subdir(
-    parent_dir: str, name: str, existing_entry: os.DirEntry[str] | None
+    parent_dir: str,
+    name: str,
+    existing_entry: os.DirEntry[str] | None,
+    fp_state: list[int] | None = None,
 ) -> str:
     child_dir = os.path.join(parent_dir, name)
     if existing_entry is None:
+        if fp_state is not None:
+            fp_state[0] = 1
         os.mkdir(child_dir, 0o755)
     elif not existing_entry.is_dir(follow_symlinks=False):
+        if fp_state is not None:
+            fp_state[0] = 1
         _unlink_force(existing_entry.path, parent_dir)
         os.mkdir(child_dir, 0o755)
     return child_dir
 
 
-def _marker_matches_expected_bytes(marker_entry: os.DirEntry[str]) -> bool:
+def _get_fp_structs():
+    global _FP_STRUCTS
+    s = _FP_STRUCTS
+    if s is None:
+        import struct
+        import zlib
+
+        rec_st = struct.Struct("<Qqq")
+        crc_st = struct.Struct("<I")
+        s = (rec_st.pack, rec_st.unpack_from, crc_st.pack, crc_st.unpack_from, zlib.crc32)
+        _FP_STRUCTS = s
+    return s
+
+
+def _parse_marker_fingerprints(
+    raw: bytes,
+) -> dict[bytes, tuple[int, int, int]] | None:
+    prefix = _MARKER_BYTES + _MARKER_FP_MAGIC
+    min_len = len(prefix) + 4
+    if len(raw) < min_len or not raw.startswith(prefix):
+        return None
+    _rec_pack, rec_unpack, _crc_pack, crc_unpack, crc32_fn = _get_fp_structs()
+    body_end = len(raw) - 4
+    if (crc32_fn(memoryview(raw)[:body_end]) & 0xFFFFFFFF) != crc_unpack(
+        raw, body_end
+    )[0]:
+        return None
+    fp: dict[bytes, tuple[int, int, int]] = {}
+    pos = len(prefix)
+    while pos < body_end:
+        nul = raw.find(b"\x00", pos, body_end)
+        if nul <= pos or nul + 25 > body_end:
+            return None
+        fp[raw[pos:nul]] = rec_unpack(raw, nul + 1)
+        pos = nul + 25
+    return fp
+
+
+def _read_marker_fingerprints(
+    marker_entry: os.DirEntry[str],
+) -> tuple[bytes | None, dict[bytes, tuple[int, int, int]] | None]:
     try:
         mst = marker_entry.stat(follow_symlinks=False)
     except OSError:
-        return False
-    if not stat.S_ISREG(mst.st_mode) or mst.st_size != len(_MARKER_BYTES):
-        return False
+        return (None, None)
+    if (
+        not stat.S_ISREG(mst.st_mode)
+        or mst.st_size < len(_MARKER_BYTES)
+        or mst.st_size > _MARKER_MAX_BYTES
+    ):
+        return (None, None)
     open_flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -4520,28 +4918,31 @@ def _marker_matches_expected_bytes(marker_entry: os.DirEntry[str]) -> bool:
     try:
         fd = _ORIG_OS_OPEN(marker_entry.path, open_flags)
     except OSError:
-        return False
+        return (None, None)
     try:
         fst = os.fstat(fd)
         if (
             not stat.S_ISREG(fst.st_mode)
             or fst.st_dev != mst.st_dev
             or fst.st_ino != mst.st_ino
-            or fst.st_size != len(_MARKER_BYTES)
+            or fst.st_size != mst.st_size
         ):
-            return False
+            return (None, None)
         chunks: list[bytes] = []
         total = 0
-        target_plus_one = len(_MARKER_BYTES) + 1
+        target_plus_one = mst.st_size + 1
         while total < target_plus_one:
-            chunk = _ORIG_OS_READ(fd, target_plus_one - total)
+            chunk = _ORIG_OS_READ(fd, min(target_plus_one - total, 65536))
             if not chunk:
                 break
             chunks.append(chunk)
             total += len(chunk)
-        return b"".join(chunks) == _MARKER_BYTES
+        if total != mst.st_size:
+            return (None, None)
+        raw = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+        return (raw, _parse_marker_fingerprints(raw))
     except OSError:
-        return False
+        return (None, None)
     finally:
         try:
             _ORIG_OS_CLOSE(fd)
@@ -4549,13 +4950,77 @@ def _marker_matches_expected_bytes(marker_entry: os.DirEntry[str]) -> bool:
             pass
 
 
-def _write_marker_atomic(dst_dir: str) -> None:
+def _build_marker_bytes_for_out(root_dir_str: str) -> bytes:
+    rec_pack, _rec_unpack, crc_pack, _crc_unpack, crc32_fn = _get_fp_structs()
+    sep = _SEP
+    fsdecode = os.fsdecode
+    fsencode = os.fsencode
+    use_bulk = _can_use_getattrlistbulk()
+    records: list[tuple[bytes, int, int, int]] = []
+    stack: list[tuple[str, bytes]] = [(root_dir_str, b"")]
+    while stack:
+        curr_dir, curr_prefix = stack.pop()
+        if use_bulk:
+            bulk = _bulk_scan_dir_darwin(curr_dir)
+            if bulk is not None:
+                for raw_name, info in bulk.items():
+                    if not curr_prefix and raw_name == b".neatlogs-preview":
+                        continue
+                    objtype = info[0]
+                    if objtype == _VDIR:
+                        if info[7] == 0:
+                            continue
+                        stack.append(
+                            (
+                                f"{curr_dir}{sep}{fsdecode(raw_name)}",
+                                curr_prefix + raw_name + b"/",
+                            )
+                        )
+                    elif objtype == _VREG:
+                        records.append(
+                            (
+                                curr_prefix + raw_name,
+                                info[3],
+                                info[6],
+                                info[4],
+                            )
+                        )
+                continue
+        with _ORIG_OS_SCANDIR(curr_dir) as it:
+            for entry in it:
+                if not curr_prefix and entry.name == _MARKER_NAME:
+                    continue
+                raw_n = fsencode(entry.name)
+                st = entry.stat(follow_symlinks=False)
+                if stat.S_ISDIR(st.st_mode):
+                    stack.append((entry.path, curr_prefix + raw_n + b"/"))
+                elif stat.S_ISREG(st.st_mode):
+                    records.append(
+                        (
+                            curr_prefix + raw_n,
+                            st.st_ino,
+                            st.st_ctime_ns,
+                            st.st_size,
+                        )
+                    )
+    records.sort(key=lambda item: item[0])
+    chunks: list[bytes] = [_MARKER_BYTES, _MARKER_FP_MAGIC]
+    append = chunks.append
+    for rel_b, ino, ctime_ns, sz in records:
+        append(rel_b)
+        append(b"\x00")
+        append(rec_pack(ino, ctime_ns, sz))
+    body = b"".join(chunks)
+    return body + crc_pack(crc32_fn(body) & 0xFFFFFFFF)
+
+
+def _write_marker_atomic(dst_dir: str, payload: bytes = _MARKER_BYTES) -> None:
     fd, tmp_path = _open_exclusive_tmp(
         dst_dir, ".neatlogs-tmp-", _MARKER_NAME, 0o644
     )
     fd_open = True
     try:
-        _write_all(fd, _MARKER_BYTES)
+        _write_all(fd, payload)
         os.close(fd)
         fd_open = False
         os.replace(tmp_path, os.path.join(dst_dir, _MARKER_NAME))
@@ -4570,6 +5035,36 @@ def _write_marker_atomic(dst_dir: str) -> None:
         except OSError:
             pass
         raise
+
+
+def _update_marker_preserve_inode(dst_dir: str, payload: bytes) -> None:
+    marker_path = os.path.join(dst_dir, _MARKER_NAME)
+    open_flags = (
+        os.O_WRONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | _O_BINARY
+    )
+    fd = -1
+    try:
+        fd = os.open(marker_path, open_flags)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1:
+            os.close(fd)
+            fd = -1
+        else:
+            _write_all(fd, payload)
+            if fst.st_size > len(payload):
+                os.ftruncate(fd, len(payload))
+            os.close(fd)
+            return
+    except OSError:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    _write_marker_atomic(dst_dir, payload)
 
 
 def build(out: Path) -> Path:
@@ -4682,6 +5177,9 @@ def build(out: Path) -> Path:
                 cold_ctx.cross_cfr_disabled,
                 cold_ctx,
             )
+            _update_marker_preserve_inode(
+                stage_dir, _build_marker_bytes_for_out(stage_dir)
+            )
             if not populate_in_place:
                 os.replace(stage_dir, abs_out)
         except BaseException:
@@ -4705,11 +5203,14 @@ def build(out: Path) -> Path:
     now_ns = time.time_ns()
     deferred_heals: list[tuple[object, ...]] = []
     marker_entry = root_entries.pop(_MARKER_NAME)
-    if not _marker_matches_expected_bytes(marker_entry):
-        _write_marker_atomic(out_str)
+    raw_prev_marker, prev_fp = _read_marker_fingerprints(marker_entry)
+    fp_state = [1 if prev_fp is None else 0, 0]
 
     claude_dir = _ensure_real_subdir(
-        out_str, ".claude-plugin", root_entries.pop(".claude-plugin", None)
+        out_str,
+        ".claude-plugin",
+        root_entries.pop(".claude-plugin", None),
+        fp_state,
     )
     _sync_single_file_dir_warm(
         os.path.join(preview_str, ".claude-plugin", "marketplace.json"),
@@ -4718,10 +5219,13 @@ def build(out: Path) -> Path:
         unmasked,
         now_ns,
         deferred_heals,
+        rel_bytes=b".claude-plugin/marketplace.json",
+        prev_fp=prev_fp,
+        fp_state=fp_state,
     )
 
     agents_dir = _ensure_real_subdir(
-        out_str, ".agents", root_entries.pop(".agents", None)
+        out_str, ".agents", root_entries.pop(".agents", None), fp_state
     )
     agents_plugins_entry: os.DirEntry[str] | None = None
     agents_stale_dirs: list[str] = []
@@ -4736,7 +5240,7 @@ def build(out: Path) -> Path:
                 agents_stale_files.append(entry.path)
 
     agents_plugins_dir = _ensure_real_subdir(
-        agents_dir, "plugins", agents_plugins_entry
+        agents_dir, "plugins", agents_plugins_entry, fp_state
     )
     _sync_single_file_dir_warm(
         os.path.join(preview_str, ".agents", "plugins", "marketplace.json"),
@@ -4745,7 +5249,12 @@ def build(out: Path) -> Path:
         unmasked,
         now_ns,
         deferred_heals,
+        rel_bytes=b".agents/plugins/marketplace.json",
+        prev_fp=prev_fp,
+        fp_state=fp_state,
     )
+    if agents_stale_files or agents_stale_dirs:
+        fp_state[0] = 1
     for path in agents_stale_files:
         _unlink_force(path, agents_dir)
     for path in agents_stale_dirs:
@@ -4768,8 +5277,12 @@ def build(out: Path) -> Path:
             ancestor_inos=initial_inos,
             dir_link_ctime_ns=plugin_link_ctime_ns,
             deferred_ops=deferred_heals,
+            rel_prefix_b=b"neatlogs/",
+            prev_fp=prev_fp,
+            fp_state=fp_state,
         )
     else:
+        fp_state[0] = 1
         tmp_nl = _mkdir_exclusive_tmp(out_str, ".neatlogs-tmp-", "neatlogs")
         try:
             _copy_plugin_dir_cold(
@@ -4787,6 +5300,8 @@ def build(out: Path) -> Path:
             _rmtree(tmp_nl)
             raise
 
+    if root_entries:
+        fp_state[0] = 1
     for stale_entry in root_entries.values():
         if stale_entry.is_dir(follow_symlinks=False):
             _rmtree(stale_entry.path)
@@ -4794,9 +5309,15 @@ def build(out: Path) -> Path:
             _unlink_force(stale_entry.path, out_str)
 
     if deferred_heals:
+        fp_state[0] = 1
         _replay_warm_diff_ops(
             deferred_heals, unmasked, clone_disabled, cfr_disabled
         )
+
+    if prev_fp is None or fp_state[0] != 0 or fp_state[1] != len(prev_fp):
+        new_marker = _build_marker_bytes_for_out(out_str)
+        if new_marker != raw_prev_marker:
+            _update_marker_preserve_inode(out_str, new_marker)
     return out
 
 

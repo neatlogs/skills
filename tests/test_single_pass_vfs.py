@@ -317,14 +317,31 @@ def test_symlinked_skill_traversal_and_internal_symlink_boundaries(
         ),
         files={"references/real.md": "# Real\n"},
     )
-    # 1. Valid internal symlink pointing inside skill_root is allowed.
+    # 1a. Valid internal symlink pointing inside skill_root is allowed in plugin-only skills,
+    #     and rejected in standalone skills/<name>/ trees (matching package-skills.py).
+    plugin_only_sym = _write_skill(
+        plugin_skills,
+        "plugin-only-sym",
+        body=(
+            "# Plugin-only symlink test\n\n"
+            "See [internal](references/in-link.md) and [ok](references/real.md).\n"
+        ),
+        files={"references/real.md": "# Real\n"},
+    )
+    (plugin_only_sym / "references" / "in-link.md").symlink_to("real.md")
+    ok_errors: list[str] = []
+    assert VALIDATOR.validate_skill(plugin_only_sym, ok_errors) == "plugin-only-sym"
+    assert ok_errors == []
+
     (pub_dir / "references" / "in-link.md").symlink_to("real.md")
     plugin_link = plugin_skills / "neatlogs-sym"
     plugin_link.symlink_to("../../../skills/neatlogs-sym")
-
-    ok_errors: list[str] = []
-    assert VALIDATOR.validate_skill(plugin_link, ok_errors) == "neatlogs-sym"
-    assert ok_errors == []
+    standalone_sym_errors: list[str] = []
+    assert VALIDATOR.validate_skill(plugin_link, standalone_sym_errors) == "neatlogs-sym"
+    assert any(
+        "in-link.md: standalone skill packages must not contain symlinks" in e
+        for e in standalone_sym_errors
+    )
 
     # 2. Internal symlink escaping outside skill_root (both existing and broken) is rejected.
     (pub_dir / "references" / "escape-existing.md").symlink_to(outside_file)
@@ -1226,12 +1243,30 @@ def test_wave6_lexical_symlink_boundary_scanner_benign_vs_dir_symlink_dotdot_esc
         resolve_calls.clear()
         b_errs: list[str] = []
         VALIDATOR.validate_standalone_boundaries(b_errs)
-        assert b_errs == []
+        assert all(
+            "standalone skill packages must not contain symlinks" in e
+            for e in b_errs
+        ) and len(b_errs) == 2
         assert len(resolve_calls) <= 6
+
+        plugin_symfast = _write_skill(
+            plugin_skills,
+            "neatlogs-symfast-plugin",
+            body=(
+                "# SymFast\n\n"
+                "See [g0](references/guide_0.md) and [sym](references/in-sym.md).\n"
+            ),
+            files=ref_files,
+        )
+        (plugin_symfast / "references" / "in-sym.md").symlink_to("guide_0.md")
+        (plugin_symfast / "references" / "dir_sym").symlink_to("..")
 
         resolve_calls.clear()
         s_errs: list[str] = []
-        assert VALIDATOR.validate_skill(skill_dir, s_errs) == "neatlogs-symfast"
+        assert (
+            VALIDATOR.validate_skill(plugin_symfast, s_errs)
+            == "neatlogs-symfast-plugin"
+        )
         assert s_errs == []
         assert len(resolve_calls) <= 8
 
@@ -1239,7 +1274,7 @@ def test_wave6_lexical_symlink_boundary_scanner_benign_vs_dir_symlink_dotdot_esc
 
     # Combined 13,000 B size budget still fires on clean `references/big.md` even when internal symlinks exist.
     budget_sym = _write_skill(
-        tmp_path / "skills",
+        plugin_skills,
         "neatlogs-symbudget",
         body="# SymBudget\n\nSee [big](references/big.md).\n\n" + ("a" * 6100) + "\n",
         files={"references/big.md": "# Big\n\n" + ("b" * 7100) + "\n"},
@@ -1276,7 +1311,10 @@ def test_wave6_lexical_symlink_boundary_scanner_benign_vs_dir_symlink_dotdot_esc
 
     bound_errs: list[str] = []
     VALIDATOR.validate_standalone_boundaries(bound_errs)
-    assert len(bound_errs) == 1 and "outside.md" in bound_errs[0]
+    assert len(bound_errs) == 3 and any(
+        "a standalone ZIP would omit" in e and "outside.md" in e
+        for e in bound_errs
+    )
 
     skill_errs: list[str] = []
     VALIDATOR.validate_skill(skill_dir, skill_errs)
@@ -1285,6 +1323,9 @@ def test_wave6_lexical_symlink_boundary_scanner_benign_vs_dir_symlink_dotdot_esc
     ), skill_errs
 
     # Monkeypatching `links_outside` cleanly bypasses the hoisted fast path via `_DEFAULT_LINKS_OUTSIDE`.
+    (skill_dir / "references" / "in-sym.md").unlink()
+    (skill_dir / "references" / "dir_sym").unlink()
+    VALIDATOR._VFS_STAT_CACHE.clear()
     custom_called: list[str] = []
     with pytest.MonkeyPatch.context() as mp_lo:
         mp_lo.setattr(
@@ -1701,7 +1742,7 @@ def test_wave8a_internal_symlinks_keep_vfs_caches_peer_links_budgets_and_utf8_li
 
     # 1. Internal symlink metadata, tree-digest folding, warm _VFS_SKILL_TREE_CACHE hits, and in-RAM size budget
     sym_skill = _write_skill(
-        skills_dir,
+        plugin_skills,
         "neatlogs-intsym",
         body=(
             "# IntSym \u2014 Guide\n\n"
@@ -1718,7 +1759,6 @@ def test_wave8a_internal_symlinks_keep_vfs_caches_peer_links_budgets_and_utf8_li
     )
     (sym_skill / "assets" / "logo.svg").symlink_to("real_logo.svg")
     (sym_skill / "references" / "alias.md").symlink_to("guide_0.md")
-    (plugin_skills / "neatlogs-intsym").symlink_to("../../../skills/neatlogs-intsym")
 
     vfs1 = VALIDATOR._walk_skill_vfs(sym_skill, sym_skill.resolve())
     assert vfs1 is not None
@@ -1827,10 +1867,10 @@ def test_wave8a_internal_symlinks_keep_vfs_caches_peer_links_budgets_and_utf8_li
         # only alias.md (itself a symlink) was decoded!
         assert len(extract_calls) == 1
 
-        # Add an escaping ASCII symlink `Escape.md -> ../../../outside.md`:
+        # Add an escaping ASCII symlink `Escape.md -> ../../../../../outside.md`:
         # clean UTF-8 prose without 'escape.md' or the 4 Unicode-to-ASCII casefold sequences STILL skips decoding!
         (tmp_path / "outside.md").write_text("# Outside\n", encoding="utf-8")
-        (sym_skill / "references" / "Escape.md").symlink_to("../../../outside.md")
+        (sym_skill / "references" / "Escape.md").symlink_to("../../../../../outside.md")
         extract_calls.clear()
         assert VALIDATOR.links_outside(sym_skill) == set()
         assert len(extract_calls) == 1  # Only alias.md (Escape.md has no links; SKILL.md & guide_*.md skipped!)

@@ -67,8 +67,23 @@ def _snapshot_tree_with_inodes(
                         payload = b"".join(chunks)
                 finally:
                     os.close(fd)
-                mtime = None if rel == ".neatlogs-preview" else st.st_mtime_ns
-                snap[("file", rel)] = (payload, stat.S_IMODE(st.st_mode), mtime)
+                if rel == ".neatlogs-preview":
+                    parsed_fp = BUILDER._parse_marker_fingerprints(payload)
+                    assert parsed_fp is not None, "invalid .neatlogs-preview fingerprint payload"
+                    norm_payload: object = (
+                        BUILDER._MARKER_BYTES,
+                        tuple(
+                            sorted(
+                                (rp, sz)
+                                for rp, (_ino, _ct, sz) in parsed_fp.items()
+                            )
+                        ),
+                    )
+                    mtime = None
+                else:
+                    norm_payload = payload
+                    mtime = st.st_mtime_ns
+                snap[("file", rel)] = (norm_payload, stat.S_IMODE(st.st_mode), mtime)
                 inodes[rel] = st.st_ino
         for sub in reversed(subdirs):
             stack.append(sub)
@@ -1914,14 +1929,18 @@ def test_qr2_f4_marker_byte_repair_and_qr2_f6_upfront_consuming_skill_and_stale_
     out_dir = tmp_path / "mp_out"
     BUILDER.build(out_dir)
     marker_file = out_dir / ".neatlogs-preview"
-    assert marker_file.read_bytes() == BUILDER._MARKER_BYTES
+    orig_marker_bytes = marker_file.read_bytes()
+    assert orig_marker_bytes.startswith(BUILDER._MARKER_BYTES)
+    assert BUILDER._parse_marker_fingerprints(orig_marker_bytes) is not None
 
-    same_len_corrupt = b"X" * len(BUILDER._MARKER_BYTES)
-    assert len(same_len_corrupt) == len(BUILDER._MARKER_BYTES)
+    same_len_corrupt = b"X" * len(orig_marker_bytes)
+    assert len(same_len_corrupt) == len(orig_marker_bytes)
     marker_file.write_bytes(same_len_corrupt)
 
     BUILDER.build(out_dir)
-    assert marker_file.read_bytes() == BUILDER._MARKER_BYTES
+    repaired_marker_bytes = marker_file.read_bytes()
+    assert repaired_marker_bytes.startswith(BUILDER._MARKER_BYTES)
+    assert BUILDER._parse_marker_fingerprints(repaired_marker_bytes) is not None
 
     # 2. QR2-F6a: Missing consuming skill fails closed upfront BEFORE unlinking stale files or cloning earlier skills.
     repo_a = tmp_path / "sync_missing"
@@ -3374,3 +3393,74 @@ def test_win10d5_linux_dirfd_single_stat_cold_check_1thread_warm_check_and_stage
             assert len(read_calls) <= 3 * (len(all_10) + 1) * 3
     finally:
         os.umask(old_u)
+
+
+def test_warm_destination_same_size_utime_tamper_healed_apfs_and_simulated_linux(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    preview, plugin, _ = _make_synthetic_marketplace_sources(tmp_path / "tamper_src")
+    old_ns = time.time_ns() - 10_000_000_000 + 135_791
+    for dp, _dn, fn in os.walk(tmp_path / "tamper_src"):
+        for fname in fn:
+            fp = os.path.join(dp, fname)
+            if not os.path.islink(fp):
+                os.utime(fp, ns=(old_ns, old_ns))
+
+    canonical_pj = (plugin / "plugin.json").read_bytes()
+    tampered_pj = canonical_pj.replace(b'"neatlogs"', b'"tampered"')
+    assert len(tampered_pj) == len(canonical_pj) and tampered_pj != canonical_pj
+
+    modes = [
+        ("apfs_native", False, False),
+        ("sim_linux_bulk", True, False),
+        ("sim_linux_scandir", True, True),
+    ]
+    for label, disable_clone, disable_bulk in modes:
+        BUILDER._WARM_PAIR_MEMO.clear()
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(BUILDER, "PREVIEW", preview)
+            mp.setattr(BUILDER, "PLUGIN", plugin)
+            if disable_clone:
+                mp.setattr(BUILDER, "_DARWIN_CLONEFILE", None)
+            if disable_bulk:
+                mp.setattr(BUILDER, "_DARWIN_GETATTRLISTBULK", None)
+
+            out = tmp_path / f"out_{label}"
+            BUILDER.build(out)
+            dst_pj = out / "neatlogs" / "plugin.json"
+            assert dst_pj.read_bytes() == canonical_pj
+
+            # Overwrite out/neatlogs/plugin.json in-place with equal-length tampered bytes
+            # and restore (atime_ns, mtime_ns) via os.utime.
+            st_before = os.lstat(dst_pj)
+            with open(dst_pj, "r+b") as fh:
+                fh.write(tampered_pj)
+            os.utime(dst_pj, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+            assert dst_pj.read_bytes() == tampered_pj
+            assert os.lstat(dst_pj).st_mtime_ns == st_before.st_mtime_ns
+
+            # On native APFS, even forging .neatlogs-preview with tampered dst metadata cannot bypass clone_id!
+            if not disable_clone and BUILDER._get_darwin_clonefile() is not None:
+                (out / ".neatlogs-preview").write_bytes(
+                    BUILDER._build_marker_bytes_for_out(os.fspath(out))
+                )
+
+            BUILDER.build(out)
+            assert dst_pj.read_bytes() == canonical_pj, label
+
+            # Subsequent clean warm build(out) performs zero regular file opens!
+            opened_files: list[str] = []
+            real_open = os.open
+            with pytest.MonkeyPatch.context() as mp_spy:
+                mp_spy.setattr(
+                    os,
+                    "open",
+                    lambda p, *a, **kw: (
+                        opened_files.append(os.fspath(p)),
+                        real_open(p, *a, **kw),
+                    )[1],
+                )
+                BUILDER.build(out)
+            assert opened_files == [], (label, opened_files)
