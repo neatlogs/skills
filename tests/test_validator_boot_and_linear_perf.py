@@ -3177,6 +3177,246 @@ def test_wave8_doctor_then_checks_guard_multibacktick_cli_parity_and_list_standa
     assert proc.stdout.splitlines() == ["alpha-skill"]
 
 
+def test_wave8e_lazy_schema_split_zero_import_cli_boot_and_version_groups_parity() -> None:
+    ext_path = ROOT / "scripts" / "_fast_schema_ext.py"
+    assert ext_path.is_file()
+
+    # 1. Clean `-B` CLI run never imports _fast_schema_ext, jsonschema, referencing, decimal, threading, or versions.
+    zero_import_probe = (
+        "import io, runpy, sys\n"
+        "from contextlib import redirect_stdout\n"
+        "p = sys.argv[1]\n"
+        "sys.argv = [p]\n"
+        "buf = io.StringIO()\n"
+        "with redirect_stdout(buf):\n"
+        "    try:\n"
+        "        runpy.run_path(p, run_name='__main__')\n"
+        "    except SystemExit as exc:\n"
+        "        assert exc.code == 0, (exc.code, buf.getvalue())\n"
+        "assert '_validate_skills_core' in sys.modules\n"
+        "for forbidden in ('_fast_schema_ext', 'jsonschema', 'referencing', 'decimal', 'threading', 'versions'):\n"
+        "    assert forbidden not in sys.modules, f'unexpected eager import: {forbidden}'\n"
+        "assert 'Validated ' in buf.getvalue()\n"
+    )
+    subprocess.run(
+        [sys.executable, "-B", "-c", zero_import_probe, str(SCRIPT_PATH)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    # 2. Inlined VERSION_GROUPS and group_versions match scripts/release/versions.py identically.
+    release_dir = str(ROOT / "scripts" / "release")
+    if release_dir not in sys.path:
+        sys.path.insert(0, release_dir)
+    import versions as release_versions
+
+    assert VALIDATOR.VERSION_GROUPS == release_versions.VERSION_GROUPS
+    for grp in VALIDATOR.VERSION_GROUPS:
+        p_core: dict[str, dict] = {}
+        p_rel: dict[str, dict] = {}
+        assert VALIDATOR.group_versions(ROOT, grp, p_core) == release_versions.group_versions(
+            ROOT, grp, p_rel
+        )
+        assert p_core == p_rel
+
+    # 3. Every pre-seeded canonical schema digest matches the live on-disk schema & computed validation digest.
+    import hashlib
+
+    core_mod = sys.modules["_validate_skills_core"]
+    live_schema_paths = (
+        ROOT / "contracts" / "schemas" / "agent-plugins-mcp-1.0.0.json",
+        ROOT / "contracts" / "schemas" / "agent-plugins-plugin-1.0.0.json",
+        ROOT / "contracts" / "v2" / "neatlogs-telemetry.schema.json",
+        ROOT / "contracts" / "doctor" / "v2" / "neatlogs-doctor.schema.json",
+    )
+    ext_mod = core_mod._load_schema_ext()
+    preseeded_map = dict(core_mod._PRESEEDED_RAW_TO_VAL_SCHEMA_DIGESTS)
+    assert len(preseeded_map) == len(live_schema_paths)
+    for sp in live_schema_paths:
+        raw_b = sp.read_bytes()
+        raw_d = hashlib.sha256(raw_b).hexdigest()
+        assert raw_d in preseeded_map, f"stale pre-seeded raw digest for {sp.name}"
+        with pytest.MonkeyPatch.context() as mp_clear:
+            mp_clear.setattr(core_mod, "_RAW_TO_VALIDATION_SCHEMA_DIGESTS", copy.copy(core_mod._RAW_TO_VALIDATION_SCHEMA_DIGESTS))
+            core_mod._RAW_TO_VALIDATION_SCHEMA_DIGESTS.clear()
+            computed_val = ext_mod._compute_validation_schema_digest(
+                json.loads(raw_b), raw_digest=raw_d
+            )
+        assert computed_val == preseeded_map[raw_d], f"stale validation digest for {sp.name}"
+
+
+def test_wave8e_1byte_schema_and_fixture_mutations_trigger_lazy_schema_ext_and_report_errors(
+    tmp_path: Path,
+) -> None:
+    import shutil
+
+    # Prepare isolated copies for doctor v2, telemetry v2, and preview plugin manifests
+    doc_dir = tmp_path / "doctor_v2"
+    shutil.copytree(ROOT / "contracts" / "doctor" / "v2", doc_dir)
+    # 1-byte mutation in local-warning.json value (changes `"warn"` -> `"wXrn"` invalid enum!)
+    lw_path = doc_dir / "fixtures" / "local-warning.json"
+    lw_bytes = lw_path.read_bytes()
+    assert b'"status": "warn"' in lw_bytes
+    lw_path.write_bytes(lw_bytes.replace(b'"status": "warn"', b'"status": "wXrn"', 1))
+
+    tel_dir = tmp_path / "telemetry_v2"
+    shutil.copytree(ROOT / "contracts" / "v2", tel_dir)
+    llm_path = tel_dir / "golden" / "llm-tool-envelope.json"
+    llm_bytes = llm_path.read_bytes()
+    assert b'"kind": "LLM"' in llm_bytes
+    llm_path.write_bytes(llm_bytes.replace(b'"kind": "LLM"', b'"kind": "BAD"', 1))
+
+    plug_root = tmp_path / "plug_repo"
+    for rel in (
+        ".claude-plugin/marketplace.json",
+        "preview/.claude-plugin/marketplace.json",
+        "preview/.agents/plugins/marketplace.json",
+        "plugins/neatlogs/.claude-plugin/plugin.json",
+        "plugins/neatlogs/plugin.json",
+        "plugins/neatlogs/hooks/codex.json",
+        "plugins/neatlogs/.mcp.json",
+        "plugins/neatlogs/mcp.json",
+        "contracts/schemas/agent-plugins-mcp-1.0.0.json",
+        "contracts/schemas/agent-plugins-plugin-1.0.0.json",
+    ):
+        dst = plug_root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / rel, dst)
+    (plug_root / "skills").mkdir(parents=True, exist_ok=True)
+    (plug_root / "plugins" / "neatlogs" / "skills").mkdir(parents=True, exist_ok=True)
+    mcp_p = plug_root / "plugins" / "neatlogs" / "mcp.json"
+    mcp_p.write_text('{"mcpServers": "not-an-object"}\n', encoding="utf-8")
+
+    bad_schema_dir = tmp_path / "bad_doc_schema"
+    shutil.copytree(ROOT / "contracts" / "doctor" / "v2", bad_schema_dir)
+    bs_path = bad_schema_dir / "neatlogs-doctor.schema.json"
+    bs_path.write_bytes(
+        bs_path.read_bytes().replace(b'"type": "object"', b'"type": "bogus_type"', 1)
+    )
+
+    mutation_probe = (
+        "import importlib.util, sys\n"
+        "from pathlib import Path\n"
+        "script_p, doc_p, tel_p, plug_p, bad_s_p = map(Path, sys.argv[1:6])\n"
+        "spec = importlib.util.spec_from_file_location('val_mut_probe', script_p)\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "core = sys.modules['_validate_skills_core']\n"
+        "assert '_fast_schema_ext' not in sys.modules\n"
+        # Restore pre-seeded caches after DOCTOR_CONTRACT_DIR redirect to prove live SHA-256 miss triggers load!
+        "orig_passed = core._PASSED_SCHEMA_DIGESTS.copy()\n"
+        "orig_raw_val = core._RAW_TO_VALIDATION_SCHEMA_DIGESTS.copy()\n"
+        "orig_fix = core._PASSED_SCHEMA_FIXTURE_DIGESTS.copy()\n"
+        "object.__setattr__(core, 'ROOT', doc_p.parent)\n"
+        "object.__setattr__(core, 'DOCTOR_CONTRACT_DIR', doc_p)\n"
+        "core._PASSED_SCHEMA_DIGESTS.update(orig_passed)\n"
+        "core._RAW_TO_VALIDATION_SCHEMA_DIGESTS.update(orig_raw_val)\n"
+        "core._PASSED_SCHEMA_FIXTURE_DIGESTS.update(orig_fix)\n"
+        "assert '_fast_schema_ext' not in sys.modules\n"
+        "errs_d = []\n"
+        "mod.validate_doctor_contract(errs_d)\n"
+        "assert '_fast_schema_ext' in sys.modules\n"
+        "assert any('local-warning.json' in e and 'wXrn' in e for e in errs_d), errs_d\n"
+        # Telemetry 1-byte golden mutation
+        "object.__setattr__(core, 'ROOT', tel_p.parent)\n"
+        "object.__setattr__(core, 'CONTRACT_DIR', tel_p)\n"
+        "core._PASSED_SCHEMA_DIGESTS.update(orig_passed)\n"
+        "core._RAW_TO_VALIDATION_SCHEMA_DIGESTS.update(orig_raw_val)\n"
+        "core._PASSED_SCHEMA_FIXTURE_DIGESTS.update(orig_fix)\n"
+        "errs_t = []\n"
+        "mod.validate_contract(errs_t)\n"
+        "assert any('llm-tool-envelope.json' in e for e in errs_t), errs_t\n"
+        # Preview plugin 1-field manifest mutation
+        "object.__setattr__(core, 'ROOT', plug_p)\n"
+        "object.__setattr__(core, 'SKILLS_DIR', plug_p / 'skills')\n"
+        "object.__setattr__(core, 'PREVIEW_DIR', plug_p / 'preview')\n"
+        "object.__setattr__(core, 'PLUGIN_DIR', plug_p / 'plugins' / 'neatlogs')\n"
+        "object.__setattr__(core, 'PLUGIN_SKILLS_DIR', plug_p / 'plugins' / 'neatlogs' / 'skills')\n"
+        "object.__setattr__(core, 'SCHEMA_DIR', plug_p / 'contracts' / 'schemas')\n"
+        "core._PASSED_SCHEMA_DIGESTS.update(orig_passed)\n"
+        "core._RAW_TO_VALIDATION_SCHEMA_DIGESTS.update(orig_raw_val)\n"
+        "core._PASSED_SCHEMA_FIXTURE_DIGESTS.update(orig_fix)\n"
+        "errs_p = []\n"
+        "mod.validate_preview_plugin({'setup', 'verify'}, errs_p)\n"
+        "assert any('plugins/neatlogs/mcp.json:' in e for e in errs_p), errs_p\n"
+        # Broken schema 1-token mutation
+        "object.__setattr__(core, 'ROOT', bad_s_p.parent)\n"
+        "object.__setattr__(core, 'DOCTOR_CONTRACT_DIR', bad_s_p)\n"
+        "core._PASSED_SCHEMA_DIGESTS.update(orig_passed)\n"
+        "errs_bs = []\n"
+        "mod.validate_doctor_contract(errs_bs)\n"
+        "assert any('invalid JSON Schema:' in e for e in errs_bs), errs_bs\n"
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            mutation_probe,
+            str(SCRIPT_PATH),
+            str(doc_dir),
+            str(tel_dir),
+            str(plug_root),
+            str(bad_schema_dir),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_wave8e_pytest92_getattr_static_monkeypatch_before_ext_load_and_adjacent_bt_shorthand() -> None:
+    # 1. Fresh subprocess: monkeypatch.setattr BEFORE _fast_schema_ext is ever imported does NOT delattr-corrupt!
+    mp_probe = (
+        "import importlib.util, inspect, sys\n"
+        "import pytest\n"
+        "from pathlib import Path\n"
+        "script_p = Path(sys.argv[1])\n"
+        "spec = importlib.util.spec_from_file_location('val_mp_probe', script_p)\n"
+        "proxy = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(proxy)\n"
+        "core = sys.modules['_validate_skills_core']\n"
+        "assert '_fast_schema_ext' not in sys.modules\n"
+        "for attr in ('_fast_check_schema', '_FastDraft202012Validator', '_compile_fast_draft202012', '_validation_schema_digest', '_get_fast_validator', 'ROOT'):\n"
+        "    assert inspect.getattr_static(proxy, attr, None) is not None, attr\n"
+        "    assert inspect.getattr_static(core, attr, None) is not None, attr\n"
+        "assert '_fast_schema_ext' not in sys.modules\n"
+        "calls = []\n"
+        "with pytest.MonkeyPatch.context() as mp:\n"
+        "    mp.setattr(proxy, '_fast_check_schema', lambda s: calls.append(('chk', s)))\n"
+        "    mp.setattr(proxy, 'ROOT', script_p.parent.parent)\n"
+        "    proxy._fast_check_schema({'type': 'string'})\n"
+        "    assert calls == [('chk', {'type': 'string'})]\n"
+        "    assert '_fast_schema_ext' not in sys.modules\n"
+        "assert '_fast_check_schema' not in core._DELETED_LAZY_ATTRS\n"
+        "assert inspect.getattr_static(proxy, '_fast_check_schema', None) is not None\n"
+        "# Calling restored wrapper now lazily imports _fast_schema_ext and validates cleanly!\n"
+        "proxy._fast_check_schema({'type': 'integer'})\n"
+        "assert '_fast_schema_ext' in sys.modules\n"
+        "fv = proxy._FastDraft202012Validator({'type': 'integer'})\n"
+        "assert isinstance(fv, core._FastDraft202012Validator)\n"
+        "assert fv.is_valid(42) is True and fv.is_valid('no') is False\n"
+    )
+    subprocess.run(
+        [sys.executable, "-B", "-c", mp_probe, str(SCRIPT_PATH)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    # 2. Adjacent backtick + prose-slash + double-backtick shorthand scanning parity
+    tricky_md = (
+        "Prefix `a` prose/slash `fixes list/delete` and ``evals list/bogus`` "
+        "plus `skills/neatlogs-py/SKILL.md`.\n"
+    )
+    assert VALIDATOR.find_disallowed_cli_040_commands(tricky_md) == [
+        "fixes delete",
+        "evals bogus",
+    ]
+
+
+
 
 
 
