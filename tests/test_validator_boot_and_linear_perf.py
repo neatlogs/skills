@@ -751,9 +751,11 @@ def test_blake2b_digest_lru_retains_under_half_mib_after_512_ucs2_60kb_docs() ->
     for cache in caches:
         cache.cache_clear()
 
-    assert VALIDATOR._markdown_links.cache_info().maxsize == 1024
-    assert VALIDATOR._find_disallowed_cli_040_commands_cached.cache_info().maxsize == 1024
-    assert VALIDATOR._find_forbidden_sdk_identifiers_cached.cache_info().maxsize == 1024
+    assert VALIDATOR._markdown_links.cache_info().maxsize == 8192
+    assert VALIDATOR._find_disallowed_cli_040_commands_cached.cache_info().maxsize == 8192
+    assert VALIDATOR._find_forbidden_sdk_identifiers_cached.cache_info().maxsize == 8192
+    assert VALIDATOR._find_stale_doctor_phrases_cached.cache_info().maxsize == 8192
+    assert VALIDATOR._public_doctor_boundary_errors_cached.cache_info().maxsize == 8192
     assert VALIDATOR._doctor_guidance_errors_cached.cache_info().maxsize == 256
 
     prose_tail = "Clean operational prose without disallowed CLI tokens.\n" * 1090
@@ -2004,6 +2006,546 @@ def test_wave6_2mb_single_line_json_cli_guard_span_prelock_filter_and_u0130_doct
         assert VALIDATOR._find_stale_doctor_phrases_from_bytes(
             long_u0130.encode("utf-8")
         ) == ("custom-api",)
+
+
+def test_wave7_aws_strict_utf8_bytes_prefilter_and_invalid_utf8_binary_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. 1 MiB valid UTF-8 Markdown with em-dashes and box-drawing chars uses `_AWS_BYTES_PRE_RE`
+    # and never invokes Unicode `AWS_ACCESS_KEY.search` when clean (< 2000.0 ms).
+    utf8_1mb_bytes = (
+        "## Architecture \u2014 Overview\n"
+        "\u251c\u2500\u2500 references/guide.md \u2014 clean operational documentation line\n"
+        * 13000
+    ).encode("utf-8")
+    assert len(utf8_1mb_bytes) >= 1024 * 1024 and not utf8_1mb_bytes.isascii()
+    utf8_1mb_text = utf8_1mb_bytes.decode("utf-8")
+
+    def _run_clean_utf8_1mb() -> None:
+        VALIDATOR._VFS_FILE_SCAN_CACHE.clear()
+        errs_s, links_s = VALIDATOR._scan_vfs_file_cached(
+            utf8_1mb_bytes,
+            is_markdown=True,
+            check_cli_040=False,
+            predecoded=utf8_1mb_text,
+        )
+        assert errs_s == () and links_s == ()
+
+    assert _best_of_ms(_run_clean_utf8_1mb, repeats=3) < 2000.0
+
+    # Valid UTF-8 Markdown & non-Markdown with synthetic AKIA / ASIA tokens next to UTF-8 punctuation are caught.
+    synth_akia = "AKIA" + "IOSFODNN7EXAMPLE"
+    synth_asia = "ASIA" + "IOSFODNN7EXAMPLE"
+    for is_md in (True, False):
+        hit_bytes = f"# Guide \u2014 {synth_akia} \u251c\u2500\u2500\n".encode("utf-8")
+        suf_hit, _ = VALIDATOR._scan_vfs_file_cached(
+            hit_bytes, is_markdown=is_md, check_cli_040=False
+        )
+        assert "looks like a live AWS access key" in suf_hit
+
+    # 2. Corrupt invalid-UTF-8 binary non-Markdown where `errors="ignore"` drops `\xff` inside `AKIA...`,
+    # `--api-key`, and `wizard_sdk_fixture` MUST bypass byte prefilters and still be caught!
+    corrupt_binary_payload = (
+        b"\xe2\x80\x94 binary header \xff\xfe\n"
+        b"cred=" + b"AKIA1234\xff567890123456" + b"\n"
+        b"run --api-\xffkey token\n"
+        b"old wizard_\xffsdk_fixture ref\n"
+    )
+    suf_corrupt, _ = VALIDATOR._scan_vfs_file_cached(
+        corrupt_binary_payload, is_markdown=False, check_cli_040=False
+    )
+    assert suf_corrupt == (
+        "looks like a live AWS access key",
+        "skill commands must not put project credentials in arguments",
+        "contains stale Doctor guidance 'wizard_sdk_fixture'",
+    )
+
+    # Verify slow non-cached `validate_skill` path AND `validate_shared_references` handle UTF-8 + invalid-UTF-8 binary.
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", tmp_path / "skills")
+    monkeypatch.setattr(
+        VALIDATOR, "PLUGIN_SKILLS_DIR", tmp_path / "plugins" / "neatlogs" / "skills"
+    )
+    monkeypatch.setattr(VALIDATOR, "SHARED_CONSUMING_SKILLS", ())
+
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir(parents=True)
+    for req_f in VALIDATOR.REQUIRED_SHARED_FILES:
+        (shared_dir / req_f).write_text(
+            "# Shared \u2014 Clean\n\u251c\u2500\u2500 section\n", encoding="utf-8"
+        )
+    sh_clean_errs: list[str] = []
+    VALIDATOR.validate_shared_references(sh_clean_errs)
+    assert sh_clean_errs == []
+
+    (shared_dir / "extra.md").write_text(
+        f"# Shared \u2014 {synth_asia}\n", encoding="utf-8"
+    )
+    sh_hit_errs: list[str] = []
+    VALIDATOR.validate_shared_references(sh_hit_errs)
+    assert sh_hit_errs == ["shared/extra.md: looks like a live AWS access key"]
+
+    sdir = tmp_path / "skills" / "neatlogs-bincheck"
+    sdir.mkdir(parents=True)
+    (sdir / "SKILL.md").write_text(
+        "---\nname: neatlogs-bincheck\ndescription: Binary check.\n---\n\n# Clean \u2014 Skill\n",
+        encoding="utf-8",
+    )
+    (sdir / "payload.bin").write_bytes(corrupt_binary_payload)
+    with pytest.MonkeyPatch.context() as mp_slow:
+        mp_slow.setattr(VALIDATOR, "doctor_language", lambda _n: None)
+        slow_errs: list[str] = []
+        assert VALIDATOR.validate_skill(sdir, slow_errs) == "neatlogs-bincheck"
+        assert "skills/neatlogs-bincheck/payload.bin: looks like a live AWS access key" in slow_errs
+
+
+def test_wave7_validate_doctor_contract_500_near_duplicate_fixtures_ram_and_error_parity(
+    tmp_path: Path,
+) -> None:
+    import shutil
+
+    tmp_dc = tmp_path / "contracts" / "doctor" / "v2"
+    shutil.copytree(ROOT / "contracts" / "doctor" / "v2", tmp_dc)
+
+    base_pass = json.loads(
+        (tmp_dc / "fixtures" / "local-pass.json").read_text(encoding="utf-8")
+    )
+    for k in range(30):
+        base_pass["checks"].append(
+            {
+                "name": f"synthetic_check_{k:02d}",
+                "status": "pass",
+                "reason_code": "SYNTHETIC_CHECK_OK",
+                "message": "Deterministic synthetic Doctor check within capture bounds "
+                + ("x" * 48),
+                "remediation_code": "NONE",
+                "details": {"slot": k, "healthy": True, "tag": "clean"},
+            }
+        )
+    donor_bytes = json.dumps(base_pass, indent=2).encode("utf-8")
+    assert len(donor_bytes) >= 12 * 1024
+    checks_idx = donor_bytes.find(b'"checks":')
+    assert 0 < checks_idx < 2048
+    shared_checks_tail = donor_bytes[checks_idx:]
+
+    expected_names = set(VALIDATOR.EXPECTED_DOCTOR_FIXTURES)
+    for idx in range(500):
+        fname = f"doc_gen_{idx:04d}.json"
+        expected_names.add(fname)
+        hdr = (
+            "{\n"
+            '  "format_version": "neatlogs.doctor/v2",\n'
+            '  "mode": "local",\n'
+            '  "status": "pass",\n'
+            '  "first_failure": null,\n'
+            '  "runtime": {\n'
+            '    "language": "python",\n'
+            f'    "sdk_version": "1.4.{idx}",\n'
+            '    "schema_version": "2",\n'
+            '    "transport": "otlp_http_protobuf"\n'
+            "  },\n"
+            '  "capture": {\n'
+            f'    "trace_id": "{idx + 1:032x}",\n'
+            f'    "root_span_id": "{idx + 1:016x}",\n'
+            '    "span_count": 4,\n'
+            f'    "semantic_digest": "sha256:{idx + 1:064x}"\n'
+            "  },\n"
+            '  "flush": {\n'
+            '    "outcome": "success",\n'
+            '    "timeout_ms": 5000,\n'
+            '    "duration_ms": 9\n'
+            "  },\n  "
+        ).encode("utf-8")
+        (tmp_dc / "fixtures" / fname).write_bytes(hdr + shared_checks_tail)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(VALIDATOR, "ROOT", tmp_path)
+        mp.setattr(VALIDATOR, "DOCTOR_CONTRACT_DIR", tmp_dc)
+        mp.setattr(VALIDATOR, "EXPECTED_DOCTOR_FIXTURES", expected_names)
+
+        def _run_cold_500_doctor() -> None:
+            VALIDATOR._PASSED_SCHEMA_FIXTURE_DIGESTS.clear()
+            VALIDATOR._public_doctor_boundary_errors_cached.cache_clear()
+            c_errs: list[str] = []
+            VALIDATOR.validate_doctor_contract(c_errs)
+            assert c_errs == []
+
+        assert _best_of_ms(_run_cold_500_doctor, repeats=3) < 2000.0
+
+        hits_before_warm = VALIDATOR._public_doctor_boundary_errors_cached.cache_info().hits
+        w_errs: list[str] = []
+        assert (
+            _best_of_ms(
+                lambda: (w_errs.clear(), VALIDATOR.validate_doctor_contract(w_errs)),
+                repeats=3,
+            )
+            < 2000.0
+        )
+        assert w_errs == []
+        assert (
+            VALIDATOR._public_doctor_boundary_errors_cached.cache_info().hits
+            - hits_before_warm
+            >= 504
+        )
+
+        # Peak traced RAM across 500 x 12 KiB (> 6 MiB) Doctor fixtures stays < 8 MiB (O(1) streaming).
+        VALIDATOR._PASSED_SCHEMA_FIXTURE_DIGESTS.clear()
+        gc.collect()
+        tracemalloc.start()
+        try:
+            mem_errs: list[str] = []
+            VALIDATOR.validate_doctor_contract(mem_errs)
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert mem_errs == []
+        assert peak_bytes < 8 * 1024 * 1024, f"Unexpected peak RAM: {peak_bytes}"
+
+        # Negative controls sharing the exact donor `"checks":` tail bytes must fall back and emit
+        # 100% bit-for-bit identical errors to unoptimized full `json.loads` + `validator.iter_errors`.
+        neg_fixtures: dict[str, bytes] = {
+            "doc_z_bad_syntax.json": b'{\n  "format_version": "neatlogs.doctor/v2" BAD\n  '
+            + shared_checks_tail,
+            "doc_z_dup_root_key.json": (
+                "{\n"
+                '  "format_version": "neatlogs.doctor/v2",\n'
+                '  "mode": "INVALID_FIRST_MODE",\n'
+                '  "mode": "local",\n'
+                '  "status": "pass",\n'
+                '  "first_failure": null,\n'
+                '  "runtime": {"language": "python", "sdk_version": "1.0.0", "schema_version": "2", "transport": "otlp_http_protobuf"},\n'
+                f'  "capture": {{"trace_id": "{"a" * 32}", "root_span_id": "{"a" * 16}", "span_count": 4, "semantic_digest": "sha256:{"a" * 64}"}},\n'
+                '  "flush": {"outcome": "success", "timeout_ms": 5000, "duration_ms": 5},\n  '
+            ).encode("utf-8")
+            + shared_checks_tail,
+            "doc_z_dup_last_bad.json": (
+                "{\n"
+                '  "format_version": "neatlogs.doctor/v2",\n'
+                '  "mode": "local",\n'
+                '  "mode": "INVALID_LAST_MODE",\n'
+                '  "status": "pass",\n'
+                '  "first_failure": null,\n'
+                '  "runtime": {"language": "python", "sdk_version": "1.0.0", "schema_version": "2", "transport": "otlp_http_protobuf"},\n'
+                f'  "capture": {{"trace_id": "{"b" * 32}", "root_span_id": "{"b" * 16}", "span_count": 4, "semantic_digest": "sha256:{"b" * 64}"}},\n'
+                '  "flush": {"outcome": "success", "timeout_ms": 5000, "duration_ms": 5},\n  '
+            ).encode("utf-8")
+            + shared_checks_tail,
+            "doc_z_status_mismatch.json": (
+                "{\n"
+                '  "format_version": "neatlogs.doctor/v2",\n'
+                '  "mode": "local",\n'
+                '  "status": "warn",\n'
+                '  "first_failure": null,\n'
+                '  "runtime": {"language": "python", "sdk_version": "1.0.0", "schema_version": "2", "transport": "otlp_http_protobuf"},\n  '
+            ).encode("utf-8")
+            + shared_checks_tail,
+            "doc_z_extra_hdr_key.json": (
+                "{\n"
+                '  "format_version": "neatlogs.doctor/v2",\n'
+                '  "mode": "local",\n'
+                '  "status": "pass",\n'
+                '  "first_failure": null,\n'
+                '  "unexpected_field": true,\n'
+                '  "runtime": {"language": "python", "sdk_version": "1.0.0", "schema_version": "2", "transport": "otlp_http_protobuf"},\n'
+                f'  "capture": {{"trace_id": "{"c" * 32}", "root_span_id": "{"c" * 16}", "span_count": 4, "semantic_digest": "sha256:{"c" * 64}"}},\n'
+                '  "flush": {"outcome": "success", "timeout_ms": 5000, "duration_ms": 5},\n  '
+            ).encode("utf-8")
+            + shared_checks_tail,
+            "doc_z_boundary_leak.json": (
+                "{\n"
+                '  "format_version": "neatlogs.doctor/v2",\n'
+                '  "mode": "local",\n'
+                '  "status": "pass",\n'
+                '  "first_failure": null,\n'
+                '  "runtime": {"language": "python", "sdk_version": "clickhouse-1.0", "schema_version": "2", "transport": "otlp_http_protobuf"},\n'
+                f'  "capture": {{"trace_id": "{"d" * 32}", "root_span_id": "{"d" * 16}", "span_count": 4, "semantic_digest": "sha256:{"d" * 64}"}},\n'
+                '  "flush": {"outcome": "success", "timeout_ms": 5000, "duration_ms": 5},\n  '
+            ).encode("utf-8")
+            + shared_checks_tail,
+        }
+        neg_expected = set(expected_names) | set(neg_fixtures.keys())
+        mp.setattr(VALIDATOR, "EXPECTED_DOCTOR_FIXTURES", neg_expected)
+        for nf_name, nf_bytes in neg_fixtures.items():
+            (tmp_dc / "fixtures" / nf_name).write_bytes(nf_bytes)
+
+        VALIDATOR._PASSED_SCHEMA_FIXTURE_DIGESTS.clear()
+        VALIDATOR._public_doctor_boundary_errors_cached.cache_clear()
+        fast_neg_errs: list[str] = []
+        VALIDATOR.validate_doctor_contract(fast_neg_errs)
+
+        real_loads = json.loads
+        with pytest.MonkeyPatch.context() as mp_loads:
+            mp_loads.setattr(
+                json, "loads", lambda s, *a, **kw: real_loads(s, *a, **kw)
+            )
+            VALIDATOR._PASSED_SCHEMA_FIXTURE_DIGESTS.clear()
+            VALIDATOR._public_doctor_boundary_errors_cached.cache_clear()
+            full_neg_errs: list[str] = []
+            VALIDATOR.validate_doctor_contract(full_neg_errs)
+
+        assert fast_neg_errs == full_neg_errs
+        assert any("doc_z_bad_syntax.json: unreadable:" in e for e in fast_neg_errs)
+        assert any("doc_z_dup_last_bad.json:mode:" in e for e in fast_neg_errs)
+        assert any("doc_z_status_mismatch.json" in e for e in fast_neg_errs)
+        assert any("unexpected_field" in e for e in fast_neg_errs)
+        assert any(
+            "doc_z_boundary_leak.json: exposes internal Doctor term 'clickhouse'" in e
+            for e in fast_neg_errs
+        )
+
+
+def test_wave7_2mb_crlf_escaped_double_backtick_and_high_cardinality_fenced_markdown_links() -> None:
+    assert not VALIDATOR._has_exotic_linebreaks("clean\nlines\r\nand more\r\n")
+    assert VALIDATOR._has_exotic_linebreaks("bare\rmac\r\n")
+    assert VALIDATOR._has_exotic_linebreaks("line\u2028sep")
+
+    # 1. 2 MiB CRLF Markdown with 800 unique fenced blocks, Windows `\` paths, and ``...`` code spans (< 2000.0 ms).
+    chunks = ["---\r\nname: neatlogs-crlf\r\ndescription: CRLF test.\r\n---\r\n\r\n# CRLF\r\n\r\n"]
+    expected_links: list[str] = []
+    for i in range(800):
+        target = f"references/doc_{i % 16}.md"
+        expected_links.append(target)
+        chunks.append(
+            f"Section {i} uses C:\\tools\\agent_{i}\\run.exe and ``inline_code_{i}`` "
+            f"plus [``lbl_{i}``]({target}) "
+            + ("detailed prose words " * 120)
+            + "\r\n\r\n"
+            + f"```python\r\n# [fenced_ignored](../../escape_{i}.md)\r\n[fenced_ref]: ../../bad_{i}.md\r\nx = {i}\r\n```\r\n\r\n"
+        )
+    chunks.append("[final_ref]: references/final_target.md\r\n")
+    expected_links.append("references/final_target.md")
+    crlf_2mb = "".join(chunks)
+    assert len(crlf_2mb) >= 2 * 1024 * 1024
+
+    extracted: list[str] = []
+
+    def _run_crlf_2mb_links() -> None:
+        nonlocal extracted
+        extracted = list(VALIDATOR._extract_markdown_links_uncached(crlf_2mb))
+
+    assert _best_of_ms(_run_crlf_2mb_links, repeats=3) < 2000.0
+    assert extracted == expected_links
+
+    # 2. Oversized (> 140 KiB) CRLF & LF CommonMark adversarial parity on double-backtick & backslash escapes.
+    pad_crlf = ("Clean Windows documentation paragraph line C:\\sdk\\bin.\r\n" * 2800) + "\r\n"
+    assert len(pad_crlf) > 140_000
+    cases = [
+        (pad_crlf + "``[not_link](../escape.md)`` and [real](ok.md)\r\n", ["ok.md"]),
+        (pad_crlf + "``a ` [not_link](../escape.md)`` and [real2](ok2.md)\r\n", ["ok2.md"]),
+        (pad_crlf + "`a `` [not_link](../escape.md)` and [real3](ok3.md)\r\n", ["ok3.md"]),
+        (pad_crlf + r"\[escaped_open](../escape.md) and [real4](ok4.md)" + "\r\n", ["ok4.md"]),
+        (pad_crlf + r"[escaped_close\](../escape.md) and [real5](ok5.md)" + "\r\n", ["ok5.md"]),
+        (pad_crlf + r"[escaped_paren]\(../escape.md) and [real6](ok6.md)" + "\r\n", ["ok6.md"]),
+        (pad_crlf + r"\`[real_after_esc_bt](ok7.md)" + "\r\n", ["ok7.md"]),
+        (pad_crlf + r"\\[real_after_esc_bs](ok8.md)" + "\r\n", ["ok8.md"]),
+    ]
+    for big_doc, exp in cases:
+        small_doc = big_doc[len(pad_crlf) :]
+        assert list(VALIDATOR._extract_markdown_links_uncached(small_doc)) == exp
+        assert list(VALIDATOR._extract_markdown_links_uncached(big_doc)) == exp
+
+
+def _ref_char_split_shell_segments(line: str) -> list[str]:
+    if ";" not in line and "|" not in line and "&" not in line:
+        st = line.strip()
+        return [st] if st else []
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if quote is not None:
+            buf.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                buf.append(line[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            buf.append(line[i + 1])
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ";" or (ch == "&" and i + 1 < n and line[i + 1] == "&"):
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf.clear()
+            i += 2 if ch == "&" else 1
+            continue
+        if ch == "|":
+            if i + 1 < n and line[i + 1] == "|":
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf.clear()
+                i += 2
+                continue
+            prev_ws = i > 0 and line[i - 1].isspace()
+            next_ws = i + 1 < n and line[i + 1].isspace()
+            if prev_ws or next_ws or VALIDATOR.CLI_PIPE_RHS_RE.match(line, i + 1):
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf.clear()
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def test_wave7_cli_040_c_regex_shell_split_plausible_token_guard_and_slash_shorthand_prefilter() -> None:
+    # 1. Exact segment parity between C-regex `_split_shell_segments` and char-by-char state machine.
+    shell_samples = [
+        "",
+        "   ",
+        "neatlogs ping",
+        "echo a; echo b && echo c || echo d | neatlogs ping",
+        "cat x|neatlogs fixes delete",
+        "neatlogs fixes|triage list",
+        "a|||b",
+        "a|||neatlogs ping",
+        "a ||| b",
+        "sleep 1 & neatlogs ping",
+        r'echo "a; b | c && \"escaped\" \\" ; neatlogs ping',
+        r"echo 'single; | && \' still inside' | neatlogs ping",
+        r"echo \; \| \&\& still_one_seg ; neatlogs ping",
+        'echo "unclosed; quote | neatlogs fixes delete',
+        'echo "unclosed trailing backslash\\',
+        "echo 'unclosed single; neatlogs fixes delete",
+        "trailing backslash\\",
+        'echo "a"|b',
+        'echo "a"|neatlogs ping',
+    ]
+    for sample in shell_samples:
+        assert VALIDATOR._split_shell_segments(sample) == _ref_char_split_shell_segments(
+            sample
+        ), sample
+
+    # 2. Plausible `neatlogs` shell token guard rejects prose/JSON/log lines and accepts all valid invocations.
+    for non_cmd_line in (
+        "error: neatlogs span failed",
+        "flushing neatlogs exporter",
+        "2026-03-01T12:00:00Z INFO exporter: neatlogs span flushed | status=200",
+        '{"id":1,"msg":"neatlogs span ok; status=200","svc":"neatlogs.api"}',
+        "The neatlogs CLI supports offline validation.",
+    ):
+        assert not VALIDATOR._has_plausible_shell_neatlogs_token(non_cmd_line), non_cmd_line
+        assert VALIDATOR._eval_cli_shell_line(non_cmd_line) == ()
+
+    for cmd_line, exp_bad in (
+        ("neatlogs fixes delete fx_1", ("neatlogs fixes delete",)),
+        ("   neatlogs-cli@0.4.0 fixes delete fx_1", ("neatlogs fixes delete",)),
+        ("$ neatlogs fixes delete fx_1", ("neatlogs fixes delete",)),
+        ("cat a | neatlogs fixes delete fx_1", ("neatlogs fixes delete",)),
+        ("cat a|neatlogs fixes delete fx_1", ("neatlogs fixes delete",)),
+        ("npx -y neatlogs-cli@0.4.0 triage run", ("neatlogs triage run",)),
+        ("sudo neatlogs agent start", ()),
+        ("env -u OLD_VAR NEATLOGS_CLI_HOST=\"https://a b\" neatlogs fixes delete fx_1", ("neatlogs fixes delete",)),
+        ("echo \"flushing neatlogs\"; neatlogs fixes delete fx_1", ("neatlogs fixes delete",)),
+        ("BASE=(neatlogs --bogus-flag)", ("neatlogs --bogus-flag",)),
+    ):
+        assert VALIDATOR._has_plausible_shell_neatlogs_token(cmd_line), cmd_line
+        assert VALIDATOR._eval_cli_shell_line(cmd_line) == exp_bad
+
+    # 3. Inline pipe span splits shell segments only ONCE (not twice) and detects disallowed RHS command.
+    split_calls = 0
+    real_split = VALIDATOR._split_shell_segments
+
+    def _counting_split(s: str) -> list[str]:
+        nonlocal split_calls
+        split_calls += 1
+        return real_split(s)
+
+    with VALIDATOR._CLI_MEMO_LOCK:
+        VALIDATOR._CLI_SPAN_MEMO.clear()
+    with pytest.MonkeyPatch.context() as mp_sp:
+        mp_sp.setattr(VALIDATOR, "_split_shell_segments", _counting_split)
+        assert VALIDATOR._eval_cli_inline_span(
+            "cat trace.json | neatlogs fixes delete fx_9"
+        ) == ("neatlogs fixes delete",)
+        assert split_calls == 1
+
+    # 4. 2 MiB structured log + `/api/v1/...` route spans runs in < 2000.0 ms while catching slash shorthands.
+    route_log_2mb = (
+        "2026-03-01T12:00:00Z INFO exporter: neatlogs span flushed | `/api/v1/traces/ingest` | `/api/v1/projects/list`\n"
+        * 19500
+    ) + "Run `cat trace.json | neatlogs ping` to verify.\n"
+    assert len(route_log_2mb) >= 2 * 1024 * 1024
+    assert (
+        _best_of_ms(
+            lambda: VALIDATOR._find_disallowed_cli_040_commands_uncached(route_log_2mb),
+            repeats=3,
+        )
+        < 2000.0
+    )
+    assert VALIDATOR._find_disallowed_cli_040_commands_uncached(route_log_2mb) == ()
+    for sh_doc, exp_sh in (
+        ("Use `fixes list/get/delete`.", ("fixes delete",)),
+        ("Use `fixes\tlist/delete`.", ("fixes delete",)),
+        ("Use `(projects list/get)`.", ("projects get",)),
+    ):
+        assert VALIDATOR._find_disallowed_cli_040_commands_uncached(sh_doc) == exp_sh
+
+
+def test_wave7_crlf_and_trailing_space_safety_gate_fast_slice_2mb() -> None:
+    base_lf = _valid_doctor_manifest("python")
+    crlf_trailing_ws = base_lf.replace(
+        "## Safety gate\n", "## Safety gate   \t \n"
+    ).replace("\n", "\r\n")
+    tail_2mb = (
+        "## Implementation Reference\r\n\r\n"
+        + (
+            "### Subheading Detail\r\nOperational SDK paragraph without gate headings.\r\n"
+            * 30000
+        )
+    )
+    manifest_2mb = crlf_trailing_ws + tail_2mb
+    assert len(manifest_2mb) >= 2 * 1024 * 1024
+
+    fast_slice = VALIDATOR._extract_fast_safety_gate_slice(manifest_2mb)
+    assert fast_slice is not None
+    has_h1, guidance_body = fast_slice
+    assert has_h1 is True
+    assert "## Implementation Reference" not in guidance_body
+
+    g_errs: list[str] = []
+
+    def _run_crlf_sg_2mb() -> None:
+        g_errs.clear()
+        VALIDATOR.validate_doctor_guidance(
+            "neatlogs-py", manifest_2mb, g_errs, "skills/neatlogs-py/SKILL.md"
+        )
+
+    assert _best_of_ms(_run_crlf_sg_2mb, repeats=3) < 2000.0
+    assert g_errs == []
+
+    # Negative controls on CRLF + trailing-whitespace Safety gate preserve exact diagnostics.
+    no_h1_crlf = manifest_2mb.replace("# Example SDK Skill\r\n\r\n", "", 1)
+    no_h1_errs: list[str] = []
+    VALIDATOR.validate_doctor_guidance("neatlogs-py", no_h1_crlf, no_h1_errs, "lbl")
+    assert "lbl: Safety gate must follow the skill H1" in no_h1_errs
+
+    dup_gate_crlf = crlf_trailing_ws + "\r\n## Safety gate \r\nExtra.\r\n"
+    assert VALIDATOR._extract_fast_safety_gate_slice(dup_gate_crlf) is None
+    dup_errs: list[str] = []
+    VALIDATOR.validate_doctor_guidance("neatlogs-py", dup_gate_crlf, dup_errs, "lbl")
+    assert dup_errs == ["lbl: SDK skill must define exactly one Safety gate"]
+
 
 
 

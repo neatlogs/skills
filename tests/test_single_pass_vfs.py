@@ -1478,3 +1478,213 @@ def test_casefold_symlink_rel_paths_and_oversized_para_break_link_parity(
     assert VALIDATOR.extract_markdown_links(doc_tab_span) == []
     assert VALIDATOR.extract_markdown_links(doc_real_link) == ["../outside.md"]
 
+
+def test_wave7_enterprise_vfs_absolute_symlinks_direct_roots_memo_and_none_version_groups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(VALIDATOR, "ROOT", tmp_path)
+    skills_dir = tmp_path / "skills"
+    plugin_dir = tmp_path / "plugins" / "neatlogs"
+    plugin_skills = plugin_dir / "skills"
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", skills_dir)
+    monkeypatch.setattr(VALIDATOR, "PLUGIN_SKILLS_DIR", plugin_skills)
+    monkeypatch.setattr(VALIDATOR, "PLUGIN_DIR", plugin_dir)
+    skills_dir.mkdir(parents=True)
+    plugin_skills.mkdir(parents=True)
+
+    (tmp_path / ".claude-plugin").mkdir(parents=True)
+    (plugin_dir / ".claude-plugin").mkdir(parents=True)
+    (plugin_dir / ".mcp.json").write_text("{}", encoding="utf-8")
+    (tmp_path / ".claude-plugin" / "plugin.json").write_text(
+        json.dumps({"name": "neatlogs-skills", "version": "1.2.3"}),
+        encoding="utf-8",
+    )
+    (plugin_dir / ".claude-plugin" / "plugin.json").write_text(
+        json.dumps({"name": "neatlogs", "version": "1.2.3"}),
+        encoding="utf-8",
+    )
+    (plugin_dir / "plugin.json").write_text(
+        json.dumps({"name": "neatlogs", "version": "1.2.3"}),
+        encoding="utf-8",
+    )
+    (tmp_path / "contracts").mkdir(parents=True)
+    (tmp_path / "contracts" / "launch-support-manifest.json").write_text(
+        json.dumps({"skills_version": "1.2.3"}),
+        encoding="utf-8",
+    )
+    (tmp_path / "preview" / ".claude-plugin").mkdir(parents=True)
+    (tmp_path / "preview" / ".agents" / "plugins").mkdir(parents=True)
+    (tmp_path / "preview" / ".claude-plugin" / "marketplace.json").write_text(
+        json.dumps({"plugins": [{"name": "neatlogs", "version": "1.2.3", "source": "./neatlogs"}]}),
+        encoding="utf-8",
+    )
+    (tmp_path / "preview" / ".agents" / "plugins" / "marketplace.json").write_text(
+        json.dumps(
+            {
+                "plugins": [
+                    {
+                        "name": "neatlogs",
+                        "version": "1.2.3",
+                        "source": {"source": "local", "path": "./neatlogs"},
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    for preview_name in ("setup", "verify"):
+        _write_skill(plugin_skills, preview_name)
+
+    skill_names: set[str] = {"setup", "verify"}
+    marketplace_plugins: list[dict[str, object]] = [
+        {"name": "neatlogs", "source": "./plugins/neatlogs", "version": "1.2.3"}
+    ]
+    for i in range(400):
+        sname = f"neatlogs-ent-{i:04d}"
+        skill_names.add(sname)
+        marketplace_plugins.append(
+            {"name": sname, "source": f"./skills/{sname}", "version": "1.2.3"}
+        )
+        sdir = _write_skill(skills_dir, sname)
+        if i & 1:
+            # Clean absolute symlink to resolved target directory
+            (plugin_skills / sname).symlink_to(sdir.resolve())
+        else:
+            # Clean relative symlink
+            (plugin_skills / sname).symlink_to(f"../../../skills/{sname}")
+
+    marketplace_path = tmp_path / ".claude-plugin" / "marketplace.json"
+    marketplace_path.write_text(
+        json.dumps({"version": "1.2.3", "plugins": marketplace_plugins}),
+        encoding="utf-8",
+    )
+
+    real_safe_resolve = VALIDATOR._safe_resolve
+    resolve_calls: list[Path] = []
+
+    def _counting_resolve(p: Path) -> Path:
+        resolve_calls.append(p)
+        return real_safe_resolve(p)
+
+    # 1. `_ValidationPassContext` + `validate_plugin_skills` + `validate_plugin_metadata` + `validate_version_groups`
+    # resolve 0 per-skill realpaths across both relative and absolute symlinks (< 2000.0 ms).
+    with pytest.MonkeyPatch.context() as mp_res:
+        mp_res.setattr(VALIDATOR, "_safe_resolve", _counting_resolve)
+        ctx = VALIDATOR._ValidationPassContext()
+        assert len(resolve_calls) <= 4
+        VALIDATOR._set_active_vfs_ctx(ctx)
+        try:
+            ent_errs: list[str] = []
+            VALIDATOR.validate_plugin_metadata(skill_names, ent_errs)
+            VALIDATOR.validate_plugin_skills(ent_errs)
+            VALIDATOR.validate_version_groups(ent_errs)
+            assert ent_errs == []
+            assert len(resolve_calls) <= 4
+        finally:
+            VALIDATOR._set_active_vfs_ctx(None)
+
+        # Direct `ctx=None` `validate_plugin_skills` ALSO skips per-skill `_safe_resolve` on clean absolute symlinks.
+        resolve_calls.clear()
+        direct_ps_errs: list[str] = []
+        VALIDATOR.validate_plugin_skills(direct_ps_errs)
+        assert direct_ps_errs == []
+        assert len(resolve_calls) <= 4
+
+        # Direct `ctx=None` `validate_skill` loop memoizes `(ROOT, SKILLS_DIR, PLUGIN_SKILLS_DIR)` with 0 per-skill realpaths.
+        VALIDATOR._DIRECT_ROOTS_REAL_CACHE[0] = None
+        resolve_calls.clear()
+        for i in range(60):
+            d_errs: list[str] = []
+            nm = f"neatlogs-ent-{i:04d}"
+            assert VALIDATOR.validate_skill(skills_dir / nm, d_errs) == nm
+            assert d_errs == []
+        for preview_name in ("setup", "verify"):
+            p_errs: list[str] = []
+            assert (
+                VALIDATOR.validate_skill(plugin_skills / preview_name, p_errs)
+                == preview_name
+            )
+            assert p_errs == []
+        assert len(resolve_calls) <= 4
+
+    assert (
+        _best_of_ms(
+            lambda: VALIDATOR._ValidationPassContext(),
+            repeats=3,
+        )
+        < 2000.0
+    )
+
+    # 2. Negative control: wrong absolute symlink target & `..`-containing absolute symlink target fail closed.
+    wrong_target = tmp_path / "wrong_skill_target"
+    wrong_target.mkdir()
+    (wrong_target / "SKILL.md").write_text(
+        "---\nname: neatlogs-ent-0001\ndescription: Wrong.\n---\n\n# Wrong\n",
+        encoding="utf-8",
+    )
+    bad_sym = plugin_skills / "neatlogs-ent-0001"
+    bad_sym.unlink()
+    bad_sym.symlink_to(wrong_target.resolve())
+
+    bad_direct_errs: list[str] = []
+    VALIDATOR.validate_plugin_skills(bad_direct_errs)
+    assert bad_direct_errs == [
+        "plugins/neatlogs/skills/neatlogs-ent-0001: must link to skills/neatlogs-ent-0001"
+    ]
+    bad_ctx = VALIDATOR._ValidationPassContext()
+    VALIDATOR._set_active_vfs_ctx(bad_ctx)
+    try:
+        bad_ctx_errs: list[str] = []
+        VALIDATOR.validate_plugin_skills(bad_ctx_errs)
+        assert bad_ctx_errs == bad_direct_errs
+    finally:
+        VALIDATOR._set_active_vfs_ctx(None)
+
+    bad_sym.unlink()
+    bad_sym.symlink_to((skills_dir / "neatlogs-ent-0001").resolve())
+
+    # 3. `validate_version_groups` handles `None` (JSON `null`) and unhashable `list` versions without `TypeError`.
+    corrupt_plugins = list(marketplace_plugins)
+    corrupt_plugins[1] = {
+        "name": "neatlogs-ent-0000",
+        "source": "./skills/neatlogs-ent-0000",
+        "version": None,
+    }
+    marketplace_path.write_text(
+        json.dumps({"version": "1.2.3", "plugins": corrupt_plugins}),
+        encoding="utf-8",
+    )
+    vg_direct_errs: list[str] = []
+    VALIDATOR.validate_version_groups(vg_direct_errs)
+    assert any(
+        "version group 'skills' must share one x.y.z version:" in e
+        for e in vg_direct_errs
+    )
+
+    vg_ctx = VALIDATOR._ValidationPassContext()
+    VALIDATOR._set_active_vfs_ctx(vg_ctx)
+    try:
+        vg_ctx_errs: list[str] = []
+        VALIDATOR.validate_version_groups(vg_ctx_errs)
+    finally:
+        VALIDATOR._set_active_vfs_ctx(None)
+    assert vg_ctx_errs == vg_direct_errs
+
+    corrupt_plugins[1] = {
+        "name": "neatlogs-ent-0000",
+        "source": "./skills/neatlogs-ent-0000",
+        "version": ["1.2.3"],
+    }
+    marketplace_path.write_text(
+        json.dumps({"version": "1.2.3", "plugins": corrupt_plugins}),
+        encoding="utf-8",
+    )
+    vg_list_errs: list[str] = []
+    VALIDATOR.validate_version_groups(vg_list_errs)
+    assert any(
+        "version group 'skills' must share one x.y.z version:" in e
+        for e in vg_list_errs
+    )
+
+
