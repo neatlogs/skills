@@ -2598,7 +2598,11 @@ def test_wave9_64k_2gen_cold_seeded_memos_4350_files_write_through_verify_and_re
         / "workflows"
         / "publish-skills.yml"
     ).read_text(encoding="utf-8")
-    assert "grep -q -- '--list-standalone' scripts/validate-skills.py" in wf_text
+    assert (
+        "elif [[ -f scripts/validate-skills.py ]] && grep -q -- '--list-standalone' scripts/validate-skills.py; then"
+        in wf_text
+    )
+    assert '--list-standalone > "$RUNNER_TEMP/standalone-skills.txt" 2>/dev/null' not in wf_text
 
 
 def test_w10c_content_addressed_zip_sha256_memo_8mb_single_flight_and_empty_memo_lstat_skip(
