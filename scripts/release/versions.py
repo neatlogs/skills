@@ -311,6 +311,9 @@ def _has_noncanonical_spacing_exact(buf: bytes) -> bool:
         or b'\n     "' in buf
         or b'["' in buf
         or b'{"' in buf
+        or b'", "' in buf
+        or b'}, "' in buf
+        or b'], "' in buf
     )
 
 
@@ -326,32 +329,43 @@ def _has_noncanonical_spacing(buf: bytes) -> bool:
             or b'\n "' in shrunk
             or b'\n   "' in shrunk
             or b'\n     "' in shrunk
+            or b'", "' in shrunk
+            or b'}, "' in shrunk
+            or b'], "' in shrunk
         ):
             return False
     return _has_noncanonical_spacing_exact(buf)
 
 
-def _top_level_keys_unique_in_order(raw: bytes, data: dict) -> bool:
-    """Verify `raw` partitions top-level depth-1 keys in exact `tuple(data)` order with 0 duplicates."""
-    pos = 1
-    total_top = len(data)
-    if total_top == 0:
+def _dict_keys_unique_in_order(
+    raw: bytes,
+    obj: dict,
+    pos: int,
+    end_limit: int,
+    indent: bytes,
+    close_tail: bytes,
+) -> bool:
+    """Verify `raw[pos:end_limit]` partitions `obj`'s keys at `indent` in exact order."""
+    total_keys = len(obj)
+    if total_keys == 0:
         return False
-    for idx, (tk, tv) in enumerate(data.items()):
+    close_list = b"\n" + indent + b"]"
+    close_dict = b"\n" + indent + b"}"
+    for idx, (tk, tv) in enumerate(obj.items()):
         if type(tk) is not str or not _is_plain_json_str(tk):
             return False
-        prefix = b'\n  "' + tk.encode("utf-8") + b'": '
+        prefix = b"\n" + indent + b'"' + tk.encode("utf-8") + b'": '
         if not raw.startswith(prefix, pos):
             return False
         pos += len(prefix)
-        has_next = idx + 1 < total_top
+        has_next = idx + 1 < total_keys
         if isinstance(tv, list) and tv:
             if raw[pos : pos + 2] != b"[\n":
                 return False
-            close_pos = raw.find(b"\n  ]", pos + 1)
+            close_pos = raw.find(close_list, pos + 1, end_limit)
             if close_pos < 0:
                 return False
-            pos = close_pos + 4
+            pos = close_pos + len(close_list)
             if has_next:
                 if raw[pos : pos + 1] != b",":
                     return False
@@ -359,22 +373,52 @@ def _top_level_keys_unique_in_order(raw: bytes, data: dict) -> bool:
         elif isinstance(tv, dict) and tv:
             if raw[pos : pos + 2] != b"{\n":
                 return False
-            close_pos = raw.find(b"\n  }", pos + 1)
+            close_pos = raw.find(close_dict, pos + 1, end_limit)
             if close_pos < 0:
                 return False
-            pos = close_pos + 4
+            pos = close_pos + len(close_dict)
             if has_next:
                 if raw[pos : pos + 1] != b",":
                     return False
                 pos += 1
         else:
-            nl_pos = raw.find(b"\n", pos)
+            nl_pos = raw.find(b"\n", pos, end_limit)
             if nl_pos < 0:
                 return False
             if has_next and raw[nl_pos - 1 : nl_pos] != b",":
                 return False
             pos = nl_pos
-    return pos == len(raw) - 3 and raw[pos:] == b"\n}\n"
+    return pos + len(close_tail) == end_limit and raw[pos:end_limit] == close_tail
+
+
+def _top_level_keys_unique_in_order(raw: bytes, data: dict) -> bool:
+    """Verify `raw` partitions top-level depth-1 keys in exact `tuple(data)` order with 0 duplicates."""
+    return _dict_keys_unique_in_order(raw, data, 1, len(raw), b"  ", b"\n}\n")
+
+
+def _array_dicts_unique_in_order(
+    raw: bytes, sec_start: int, sec_end: int, items: list[dict]
+) -> bool:
+    """Verify every dict item in a depth-1 array (`plugins[*]`) has canonical depth-3 key headers."""
+    pos = sec_start + 1
+    total_items = len(items)
+    for idx, item in enumerate(items):
+        if not raw.startswith(b"\n    {", pos):
+            return False
+        end_item = raw.find(b"\n    }", pos + 6, sec_end + 1)
+        if end_item < 0:
+            return False
+        item_limit = end_item + 6
+        if not _dict_keys_unique_in_order(
+            raw, item, pos + 6, item_limit, b"      ", b"\n    }"
+        ):
+            return False
+        pos = item_limit
+        if idx + 1 < total_items:
+            if raw[pos : pos + 1] != b",":
+                return False
+            pos += 1
+    return pos == sec_end
 
 
 def _try_surgical_splice(
@@ -533,6 +577,9 @@ def _try_surgical_splice(
             )
             and raw.count(b"\n    {\n", sec_start, scan_end) == slot_count
             and _top_level_keys_unique_in_order(raw, data)
+            and _array_dicts_unique_in_order(
+                raw, sec_start, sec_end, data[keys[0]]
+            )
         ):
             algebraic_verified = True
 

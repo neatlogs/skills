@@ -3211,11 +3211,9 @@ def _has_plausible_shell_neatlogs_token(line: str) -> bool:
                         tok_start > 0
                         and line[tok_start - 1] != " "
                         and line[tok_start - 1] != "\t"
-                        and line[tok_start - 1]
-                        not in _CLI_IMMEDIATE_PRE_NEATLOGS_CHARS
                     ):
                         tok_start -= 1
-                    prev_tok = line[tok_start : j + 1]
+                    prev_tok = line[tok_start : j + 1].lstrip(";|(&`$")
                     if prev_tok in _CLI_PRE_NEATLOGS_WORDS:
                         return True
                     if (
@@ -3879,20 +3877,17 @@ def _read_raw_file_bytes(path_str: str, size_hint: int = 0) -> bytes:
     try:
         step = size_hint + 1 if size_hint >= 131_072 else 131_072
         first = os.read(fd, step)
-        if len(first) < step:
+        if not first:
             return first
-        st_size = os.fstat(fd).st_size
-        rem = st_size - len(first)
-        chunks = [first]
-        read_step = rem + 1 if rem >= 131_072 else 131_072
+        more = os.read(fd, 131_072)
+        if not more:
+            return first
+        chunks = [first, more]
         while True:
-            more = os.read(fd, read_step)
-            if not more:
+            chunk = os.read(fd, 131_072)
+            if not chunk:
                 break
-            chunks.append(more)
-            if len(more) < read_step:
-                break
-            read_step = 131_072
+            chunks.append(chunk)
         return b"".join(chunks)
     finally:
         os.close(fd)
@@ -5426,39 +5421,60 @@ def _scan_vfs_file_cached(
 
 
 _DIRECT_ROOTS_REAL_CACHE: list[
-    tuple[Path, Path, Path, Path, Path | None, Path] | None
+    tuple[
+        Path,
+        Path,
+        Path,
+        tuple[int, int, int] | None,
+        tuple[int, int, int] | None,
+        tuple[int, int, int],
+        Path,
+        Path | None,
+        Path,
+    ]
+    | None
 ] = [None]
 
 
+def _lstat_cache_id(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = os.lstat(path)
+        return (st.st_dev, st.st_ino, st.st_mode)
+    except OSError:
+        return None
+
+
 def _get_direct_resolved_roots() -> tuple[Path, Path | None, Path] | None:
+    plugin_id = _lstat_cache_id(PLUGIN_SKILLS_DIR)
+    if plugin_id is None or not os.path.exists(PLUGIN_SKILLS_DIR):
+        return None
+    root_id = _lstat_cache_id(ROOT)
+    skills_id = _lstat_cache_id(SKILLS_DIR)
     cached = _DIRECT_ROOTS_REAL_CACHE[0]
     if (
         cached is not None
         and cached[0] == ROOT
         and cached[1] == SKILLS_DIR
         and cached[2] == PLUGIN_SKILLS_DIR
+        and cached[3] == root_id
+        and cached[4] == skills_id
+        and cached[5] == plugin_id
     ):
-        repo_r, skills_r, plugin_r = cached[3], cached[4], cached[5]
-        if skills_r is None and os.path.exists(SKILLS_DIR):
-            skills_r = _safe_resolve(SKILLS_DIR)
-            _DIRECT_ROOTS_REAL_CACHE[0] = (
-                ROOT,
-                SKILLS_DIR,
-                PLUGIN_SKILLS_DIR,
-                repo_r,
-                skills_r,
-                plugin_r,
-            )
-        return (repo_r, skills_r, plugin_r)
-    if not os.path.exists(PLUGIN_SKILLS_DIR):
-        return None
+        return (cached[6], cached[7], cached[8])
     repo_r = _safe_resolve(ROOT)
-    skills_r = _safe_resolve(SKILLS_DIR) if os.path.exists(SKILLS_DIR) else None
+    skills_r = (
+        _safe_resolve(SKILLS_DIR)
+        if skills_id is not None and os.path.exists(SKILLS_DIR)
+        else None
+    )
     plugin_r = _safe_resolve(PLUGIN_SKILLS_DIR)
     _DIRECT_ROOTS_REAL_CACHE[0] = (
         ROOT,
         SKILLS_DIR,
         PLUGIN_SKILLS_DIR,
+        root_id,
+        skills_id,
+        plugin_id,
         repo_r,
         skills_r,
         plugin_r,
@@ -6452,9 +6468,10 @@ def _prune_inner(node: object, depth: int = 0) -> tuple[bool, bool, object]:
             if not leaf_ok:
                 all_ok = False
                 if (
-                    k in ("$id", "$schema", "$ref") and isinstance(v, str)
+                    k in ("$id", "$schema", "$ref", "$anchor", "pattern")
+                    and isinstance(v, str)
                 ) or (
-                    k in _META_NUM_KEYS
+                    k in (*_META_NUM_KEYS, "multipleOf")
                     and isinstance(v, float)
                     and not math.isfinite(v)
                 ):
@@ -6589,8 +6606,7 @@ def _prune_inner(node: object, depth: int = 0) -> tuple[bool, bool, object]:
                         out[k] = {first_pk: bad_pat_vals[first_pk]}
                 elif bad_pat_keys:
                     all_ok = False
-                    if sub_bail:
-                        has_bailout = True
+                    has_bailout = True
                     out[k] = {pk: True for pk in bad_pat_keys}
             continue
         if not k.startswith("x-"):
@@ -6677,7 +6693,9 @@ def _collect_valid_draft202012_node_ids(
 
 def _prune_valid_subschemas(schema: dict, _depth: int = 0) -> dict:
     """Prune provably valid sibling Draft 2020-12 keywords/subschemas while preserving SchemaError parity."""
-    _, pruned = _prune_bottom_up(schema, _depth)
+    _, has_bailout, pruned = _prune_inner(schema, _depth)
+    if has_bailout:
+        return schema
     return pruned  # type: ignore[return-value]
 
 
@@ -6686,7 +6704,10 @@ def _fast_check_schema(schema: object) -> None:
         target = (
             _prune_valid_subschemas(schema) if isinstance(schema, dict) else schema
         )
-        _get_draft202012_validator().check_schema(target)
+        validator_cls = _get_draft202012_validator()
+        validator_cls.check_schema(target)
+        if target is not schema:
+            validator_cls.check_schema(schema)
 
 
 def _always_true(_x: object) -> bool:
@@ -6781,6 +6802,7 @@ def _json_equal(one: object, two: object) -> bool:
 _UNBOOL_TRUE = object()
 _UNBOOL_FALSE = object()
 _FAST_DICT_TYPES: frozenset[type] = frozenset((dict, OrderedDict))
+_SCALAR_JSON_TYPES_SET: frozenset[type] = frozenset(_SCALAR_JSON_TYPES)
 _EXTENDED_UNIQ_TYPES_SET: frozenset[type] = frozenset(
     (dict, OrderedDict, list, tuple, str, int, float, Decimal, bool, type(None))
 )
@@ -6968,13 +6990,13 @@ def _fast_uniq_parity(seq: list, fallback_uniq) -> bool:
     if not (tset <= _EXTENDED_UNIQ_TYPES_SET):
         return fallback_uniq(seq)
     dict_mode = tset <= _FAST_DICT_TYPES
-    pure_json_mode = tset <= _CONCRETE_JSON_TYPES_SET
+    pure_scalar_mode = tset <= _SCALAR_JSON_TYPES_SET
     try:
         seen: set[object] = set()
         for idx, item in enumerate(seq):
             key = _strict_uniq_key(item)
             if key in seen:
-                if not dict_mode and not pure_json_mode:
+                if not dict_mode and not pure_scalar_mode:
                     for rem in seq[idx + 1 :]:
                         _strict_uniq_key(rem)
                 return False

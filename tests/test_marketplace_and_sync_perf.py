@@ -1705,3 +1705,82 @@ def test_warm_dir_symlink_retargeting_subsecond_cp_p_and_future_mtime_parity(
             assert mp_dst.read_bytes() == edited_pj
 
 
+def test_io_short_read_post_stat_growth_and_zero_write_eio_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from conftest import _load_singleton_module
+
+    packager = _load_singleton_module(
+        "_packager_io_guard_test", ROOT / "scripts" / "package-skills.py"
+    )
+    real_read = os.read
+
+    # 1. Post-fstat growth where first `os.read(fd, size_hint + 1)` returns exactly `size_hint` bytes
+    # preserves `extra = os.read(fd, 1)` + trailing bytes across packager, syncer, and marketplace builder!
+    grown_payload = b"0123456789ABCDEF_GROWN_TAIL_BYTES"
+    f_in = tmp_path / "grown_src.bin"
+    f_in.write_bytes(grown_payload)
+
+    def _make_short_at_16():
+        calls = 0
+
+        def _short_read(fd: int, n: int) -> bytes:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return real_read(fd, 16)
+            return real_read(fd, n)
+
+        return _short_read
+
+    for reader_fn in (packager._read_all_fd, SYNCER._read_all_fd):
+        fd = os.open(f_in, os.O_RDONLY)
+        try:
+            with pytest.MonkeyPatch.context() as mp_io:
+                mp_io.setattr(os, "read", _make_short_at_16())
+                assert reader_fn(fd, 16) == grown_payload
+        finally:
+            os.close(fd)
+
+    # `_stream_fd_bytes` preserves `extra` byte on post-fstat growth
+    f_out = tmp_path / "stream_out.bin"
+    fd_in = os.open(f_in, os.O_RDONLY)
+    fd_out = os.open(f_out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        with pytest.MonkeyPatch.context() as mp_st:
+            mp_st.setattr(os, "read", _make_short_at_16())
+            BUILDER._stream_fd_bytes(fd_in, fd_out, 16)
+    finally:
+        os.close(fd_in)
+        os.close(fd_out)
+    assert f_out.read_bytes() == grown_payload
+
+    # `_read_regular_unchanged_bytes` and `_classify_dest_file` reject post-stat grown files!
+    fd_probe_test = tmp_path / "grown_probe.md"
+    fd_probe_test.write_bytes(grown_payload)
+    with pytest.MonkeyPatch.context() as mp_ub:
+        mp_ub.setattr(os, "read", _make_short_at_16())
+        assert BUILDER._read_regular_unchanged_bytes(str(fd_probe_test), 16) is None
+
+    # 2. Zero-progress `os.write` returning `0` raises `OSError(errno.EIO)` instead of spinning forever!
+    sink = tmp_path / "zero_write_sink.bin"
+    fd_w = os.open(sink, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        with pytest.MonkeyPatch.context() as mp_zw:
+            mp_zw.setattr(os, "write", lambda _fd, _b: 0)
+            with pytest.raises(OSError) as exc1:
+                packager._write_all_fd(fd_w, b"abc")
+            assert exc1.value.errno == errno.EIO
+            with pytest.raises(OSError) as exc2:
+                BUILDER._write_all(fd_w, b"abc")
+            assert exc2.value.errno == errno.EIO
+            with pytest.raises(OSError) as exc3:
+                SYNCER._atomic_write_bytes(
+                    str(tmp_path), "s.md", str(tmp_path / "s.md"), b"abc"
+                )
+            assert exc3.value.errno == errno.EIO
+    finally:
+        os.close(fd_w)
+
+
+

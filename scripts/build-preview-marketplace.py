@@ -423,10 +423,15 @@ def _write_all(fd: int, data: bytes) -> None:
     if not total:
         return
     written = os.write(fd, data)
+    if written <= 0:
+        raise OSError(errno.EIO, "short write")
     if written < total:
         view = memoryview(data)
         while written < total:
-            written += os.write(fd, view[written:])
+            chunk_n = os.write(fd, view[written:])
+            if chunk_n <= 0:
+                raise OSError(errno.EIO, "short write")
+            written += chunk_n
 
 
 def _unlink_force(path: str, parent_dir: str | None = None) -> None:
@@ -538,17 +543,24 @@ def _apply_mode_and_mtime(
 
 def _stream_fd_bytes(fd_in: int, fd_out: int, size_hint: int) -> None:
     read_hint = (
-        size_hint + 1 if size_hint <= _COPY_CHUNK_BYTES else _COPY_CHUNK_BYTES
+        size_hint + 1
+        if 0 < size_hint <= _COPY_CHUNK_BYTES
+        else _COPY_CHUNK_BYTES
     )
     buf = os.read(fd_in, max(read_hint, 1))
-    if buf:
-        _write_all(fd_out, buf)
-        if size_hint <= 0 or len(buf) != size_hint:
-            while True:
-                chunk = os.read(fd_in, _COPY_CHUNK_BYTES)
-                if not chunk:
-                    break
-                _write_all(fd_out, chunk)
+    if not buf:
+        return
+    _write_all(fd_out, buf)
+    if 0 < size_hint <= _COPY_CHUNK_BYTES and len(buf) == size_hint:
+        extra = os.read(fd_in, 1)
+        if not extra:
+            return
+        _write_all(fd_out, extra)
+    while True:
+        chunk = os.read(fd_in, _COPY_CHUNK_BYTES)
+        if not chunk:
+            break
+        _write_all(fd_out, chunk)
 
 
 def _copy_fd_bytes_cold(
@@ -1168,7 +1180,7 @@ def _read_regular_unchanged_bytes(path: str, sz: int) -> bytes | None:
     try:
         buf = os.read(fd, sz + 1)
         if len(buf) == sz:
-            return buf
+            return buf if not os.read(fd, 1) else None
         if not buf or len(buf) > sz:
             return None
         chunks = [buf]

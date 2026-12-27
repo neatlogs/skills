@@ -1798,6 +1798,8 @@ def _manifest_links_cached(
     manifest_size: int,
     skill_dir_mtime_ns: int,
     refs_dir_mtime_ns: int,
+    skill_dir_ctime_ns: int = 0,
+    refs_dir_ctime_ns: int = 0,
 ) -> tuple[tuple[str, ...], frozenset[str], bool]:
     manifest_text = _read_text_cached(
         os.path.join(skill_root_str, "SKILL.md"), manifest_mtime_ns, manifest_size
@@ -1821,6 +1823,8 @@ def _skill_links_metadata_cached(
         manifest_size,
         skill_dir_mtime_ns,
         refs_dir_mtime_ns,
+        skill_dir_ctime_ns,
+        refs_dir_ctime_ns,
     )
 
 
@@ -1835,7 +1839,7 @@ def _entry_is_file_safe(entry: os.DirEntry[str]) -> bool:
 
 @functools.lru_cache(maxsize=16384)
 def _list_refs_md_cached(
-    refs_dir_str: str, refs_mtime_ns: int, refs_ino: int
+    refs_dir_str: str, refs_mtime_ns: int, refs_ino: int, refs_ctime_ns: int = 0
 ) -> tuple[str, ...]:
     names: list[str] = []
     try:
@@ -1998,7 +2002,10 @@ def grade_skill_for_scenario(skills_dir: Path, scenario: dict) -> list[str]:
     elif refs_lst is not None:
         if stat.S_ISDIR(refs_lst.st_mode):
             md_names = _list_refs_md_cached(
-                refs_dir_str, refs_lst.st_mtime_ns, refs_lst.st_ino
+                refs_dir_str,
+                refs_lst.st_mtime_ns,
+                refs_lst.st_ino,
+                refs_lst.st_ctime_ns,
             )
             for md_name in md_names:
                 rp_str = os.path.join(refs_dir_str, md_name)

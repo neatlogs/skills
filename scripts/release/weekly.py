@@ -685,6 +685,36 @@ class _PackedRefsReader:
         self._full_buf = raw
         return raw
 
+    def has_replace_refs(self) -> bool:
+        """Return True if `.git/packed-refs` contains any `refs/replace/` entry."""
+        if not self._is_sorted_bsearch:
+            return b" refs/replace/" in (self._full_buf or b"")
+        if b" refs/replace/" in self._head_chunk:
+            return True
+        lb = _bsearch_packed_refs_lower_bound(
+            self._fd,
+            self._st_size,
+            self._data_start,
+            self._st_size,
+            b"refs/replace/",
+        )
+        if lb is None:
+            return b" refs/replace/" in self._fallback_full_buffer()
+        pos, leaf_buf, leaf_base = lb
+        if pos >= self._st_size:
+            return False
+        if leaf_buf and leaf_base <= pos < leaf_base + len(leaf_buf):
+            recs = _parse_complete_packed_records(
+                leaf_buf[pos - leaf_base :],
+                (leaf_base + len(leaf_buf)) == self._st_size,
+            )
+            if recs:
+                return recs[0][3].startswith(b"refs/replace/")
+        rec = _pread_packed_record_at(self._fd, pos, self._st_size, pos)
+        if rec is None:
+            return True
+        return rec[3].startswith(b"refs/replace/")
+
     def skill_tags_buffer(self) -> bytes:
         """Return either the exact `skills-v*` byte slice (`sorted` >= 64 KiB) or full buffer."""
         if not self._is_sorted_bsearch:
@@ -3076,6 +3106,8 @@ def _resolve_release_tag_state(
                     commit_graph = _load_commit_graph_v1(common_dir)
                 try:
                     with _PackedRefsReader(common_dir) as packed_reader:
+                        if packed_reader.has_replace_refs():
+                            raise OSError("packed refs/replace active")
                         packed_tags_buf = packed_reader.skill_tags_buffer()
                         bounds = (
                             _packed_skill_tags_scan_window(packed_tags_buf)

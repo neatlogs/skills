@@ -2547,5 +2547,71 @@ def test_wave7_crlf_and_trailing_space_safety_gate_fast_slice_2mb() -> None:
     assert dup_errs == ["lbl: SDK skill must define exactly one Safety gate"]
 
 
+def test_wave7_short_read_eof_loop_unquoted_var_env_cli_and_lstat_root_cache_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    # 1. `_read_raw_file_bytes` loops until true `b""` EOF even across short reads < 131,072 bytes.
+    sample_file = tmp_path / "chunked.md"
+    payload = b"# Heading\n" + (b"0123456789abcdef" * 300)
+    sample_file.write_bytes(payload)
+    real_read = os.read
+
+    def tiny_chunk_read(fd: int, n: int) -> bytes:
+        return real_read(fd, min(n, 37))
+
+    with pytest.MonkeyPatch.context() as mp_r:
+        mp_r.setattr(os, "read", tiny_chunk_read)
+        assert VALIDATOR._read_raw_file_bytes(str(sample_file)) == payload
+
+    # 2. Unquoted `$VAR`, `${VAR}`, and `|` inside shell env assignments before `neatlogs` are caught!
+    tok_k = "NEATLOGS_" + "TOKEN"
+    my_ref = "$" + "MY_VAR"
+    for snippet, expected in (
+        (f"```bash\n{tok_k}={my_ref} neatlogs fixes delete 1\n```\n", ["neatlogs fixes delete"]),
+        ("```bash\nNEATLOGS_PROFILE=${PROFILE} neatlogs traces explain 123\n```\n", ["neatlogs traces explain"]),
+        ("```bash\nFOO=bar|baz neatlogs fixes delete 1\n```\n", ["neatlogs fixes delete"]),
+        (f"{tok_k}={my_ref} neatlogs fixes delete 1\n", ["neatlogs fixes delete"]),
+    ):
+        assert VALIDATOR.find_disallowed_cli_040_commands(snippet) == expected, snippet
+
+    # 3. `_DIRECT_ROOTS_REAL_CACHE` invalidates via `os.lstat` when `SKILLS_DIR` is replaced by a symlink.
+    r1 = tmp_path / "repo_root"
+    real_skills_a = r1 / "real_skills_a"
+    real_skills_b = r1 / "real_skills_b"
+    plugin_skills = r1 / "plugins" / "neatlogs" / "skills"
+    for base in (real_skills_a, real_skills_b):
+        sdir = base / "neatlogs-demo"
+        (sdir / "references").mkdir(parents=True)
+        (sdir / "references" / "target.md").write_text("# Target\n", encoding="utf-8")
+        (sdir / "references" / "sym.md").symlink_to("target.md")
+        (sdir / "SKILL.md").write_text(
+            "---\nname: neatlogs-demo\ndescription: Concise.\n---\n\n# Demo\n\nSee [s](references/sym.md).\n",
+            encoding="utf-8",
+        )
+    plugin_skills.mkdir(parents=True)
+    skills_link = r1 / "skills"
+    skills_link.symlink_to(real_skills_a)
+
+    monkeypatch.setattr(VALIDATOR, "ROOT", r1)
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", skills_link)
+    monkeypatch.setattr(VALIDATOR, "PLUGIN_SKILLS_DIR", plugin_skills)
+
+    errs_a: list[str] = []
+    assert VALIDATOR.validate_skill(skills_link / "neatlogs-demo", errs_a) == "neatlogs-demo"
+    assert errs_a == []
+
+    # Atomically retarget `skills_link` -> `real_skills_b` at the exact same `Path`!
+    tmp_retarget = r1 / ".skills_retarget"
+    tmp_retarget.symlink_to(real_skills_b)
+    os.replace(tmp_retarget, skills_link)
+
+    errs_b: list[str] = []
+    assert VALIDATOR.validate_skill(skills_link / "neatlogs-demo", errs_b) == "neatlogs-demo"
+    assert errs_b == []
+
+
+
 
 

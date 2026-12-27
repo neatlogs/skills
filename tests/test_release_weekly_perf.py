@@ -3147,6 +3147,98 @@ def test_versions_wave7_multi_top_array_tail_single_parse_and_mid_file_corruptio
         versions.set_group_version(vdir, "w7_grp", "1.0.1")
     with pytest.raises(json.JSONDecodeError):
         versions.group_versions(vdir, "w7_grp")
+    sm_path.write_bytes(good_sm)
+
+    # 3. Deceptive >64 KiB non-canonical multi-key line + 6-space nested `"version": "1.0.1"`
+    # rejects algebraic splice and canonicalizes via json.dumps without touching nested `"version"`!
+    tricky_bytes = (
+        b'{\n  "name": "neatlogs",\n  "plugins": [\n'
+        b'    {\n      "name": "p0", "version": "1.0.1",\n'
+        b'      "nested": {\n      "version": "1.0.1"\n      },\n'
+        + b'      "pad": "'
+        + (b"x" * 70_000)
+        + b'"\n    }\n  ]\n}\n'
+    )
+    assert len(tricky_bytes) > 65536
+    mp_path.write_bytes(tricky_bytes)
+    versions.set_group_version(vdir, "w7_grp", "1.0.5")
+    parsed_tricky = json.loads(mp_path.read_bytes())
+    assert parsed_tricky["plugins"][0]["version"] == "1.0.5"
+    assert parsed_tricky["plugins"][0]["nested"]["version"] == "1.0.1"
+
+
+def test_packed_only_refs_replace_without_loose_dir_falls_back_to_git_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import subprocess
+
+    repo = tmp_path / "packed_replace_repo"
+    repo.mkdir()
+    _write_version_group_files(repo, version="1.0.0")
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "test@example.invalid"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.name", "Release Test"],
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-q", "-m", "init v1.0.0"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "tag", "skills-v1.0.0"], check=True
+    )
+    tag_tree = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "skills-v1.0.0^{tree}"],
+        text=True,
+    ).strip()
+
+    # Commit a change to skills/, then replace HEAD's root tree object with tag_tree via `git replace`
+    # so `git diff-tree` sees zero changes under active object replacement, and pack+prune refs!
+    skill_md = repo / "skills" / "demo" / "SKILL.md"
+    skill_md.parent.mkdir(parents=True, exist_ok=True)
+    skill_md.write_text("# Demo\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-q", "-m", "touch skills"],
+        check=True,
+    )
+    head_tree = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"], text=True
+    ).strip()
+    subprocess.run(
+        ["git", "-C", str(repo), "replace", head_tree, tag_tree],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "pack-refs", "--all", "--prune"],
+        check=True,
+    )
+    loose_replace_dir = repo / ".git" / "refs" / "replace"
+    if loose_replace_dir.exists():
+        shutil.rmtree(loose_replace_dir)
+    assert not loose_replace_dir.exists()
+    assert b" refs/replace/" in (repo / ".git" / "packed-refs").read_bytes()
+
+    monkeypatch.setattr(weekly, "ROOT", repo)
+    monkeypatch.setattr(weekly, "PLUGIN", repo / ".claude-plugin" / "plugin.json")
+    git_calls: list[tuple[str, ...]] = []
+    real_git = weekly.git
+
+    def tracking_git(*args: str, **kwargs):
+        git_calls.append(args)
+        return real_git(*args, **kwargs)
+
+    monkeypatch.setattr(weekly, "git", tracking_git)
+    res = weekly.plan(False)
+    assert git_calls, "packed refs/replace/ must fall back to git CLI"
+    assert res["action"] == "skip"
+
 
 
 

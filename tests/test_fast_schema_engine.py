@@ -3277,4 +3277,53 @@ def test_wave7_required_partition_unions_documented_const_unions_and_allof_if_re
     )
 
 
+def test_wave7_nested_list_decimal_nan_after_dup_and_check_schema_bailout_safety_net() -> None:
+    from decimal import Decimal, InvalidOperation
+
+    # 1. Nested `Decimal("NaN")` / `Decimal("sNaN")` inside `list` after an earlier duplicate list
+    # raises `decimal.InvalidOperation` identically to stock `Draft202012Validator` (`sorted()` comparison).
+    s_uniq = {"type": "array", "uniqueItems": True}
+    fv_u = VALIDATOR._FastDraft202012Validator(s_uniq)
+    sv_u = Draft202012Validator(s_uniq)
+    for bad_arr in (
+        [[1], [1], [Decimal("NaN")]],
+        [[1], [1], [Decimal("sNaN")]],
+    ):
+        with pytest.raises(InvalidOperation):
+            sv_u.is_valid(bad_arr)
+        with pytest.raises(InvalidOperation):
+            fv_u.is_valid(bad_arr)
+        with pytest.raises(InvalidOperation):
+            list(fv_u.iter_errors(bad_arr))
+
+    # 2. `_fast_check_schema` fail-closed safety net on `$anchor`, `pattern`, non-finite `multipleOf`,
+    # and string `patternProperties` keys (both standalone and paired with invalid schema keywords).
+    for candidate_schema in (
+        {"$anchor": "123-anchor", "properties": {"a": {"type": "string"}}},
+        {"$anchor": "ok_anchor\n", "properties": {"a": {"type": "string"}}},
+        {"pattern": "[unclosed-regex", "properties": {"a": {"type": "string"}}},
+        {"multipleOf": float("inf"), "properties": {"a": {"type": "number"}}},
+        {"patternProperties": {"[unclosed-pat-key": {"type": "string"}, "^ok$": {"type": "integer"}}},
+        {"$anchor": "123-anchor", "type": "bogus"},
+        {"pattern": "[unclosed-regex", "type": "bogus"},
+        {"multipleOf": float("inf"), "type": "bogus"},
+        {
+            "patternProperties": {"[unclosed-pat-key": {"type": "string"}},
+            "properties": {"bad": {"type": "bogus"}},
+        },
+    ):
+        stock_err: SchemaError | None = None
+        try:
+            Draft202012Validator.check_schema(candidate_schema)
+        except SchemaError as exc:
+            stock_err = exc
+        if stock_err is None:
+            VALIDATOR._fast_check_schema(candidate_schema)
+        else:
+            with pytest.raises(SchemaError) as fast_exc:
+                VALIDATOR._fast_check_schema(candidate_schema)
+            assert fast_exc.value.message == stock_err.message
+
+
+
 

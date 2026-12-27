@@ -206,9 +206,15 @@ def _lstat_safe(path: str | os.PathLike[str]) -> os.stat_result:
 def _read_all_fd(fd: int, size_hint: int) -> bytes:
     read_hint = size_hint + 1 if size_hint >= 0 else 8192
     buf = os.read(fd, max(read_hint, 1))
-    if not buf or (size_hint > 0 and len(buf) == size_hint):
+    if not buf:
         return buf
-    chunks = [buf]
+    if size_hint > 0 and len(buf) == size_hint:
+        extra = os.read(fd, 1)
+        if not extra:
+            return buf
+        chunks = [buf, extra]
+    else:
+        chunks = [buf]
     while True:
         chunk = os.read(fd, 65536)
         if not chunk:
@@ -281,10 +287,15 @@ def _write_all_fd(fd: int, payload: bytes) -> None:
     if not total:
         return
     written = os.write(fd, payload)
+    if written <= 0:
+        raise OSError(errno.EIO, "short write")
     if written < total:
         view = memoryview(payload)
         while written < total:
-            written += os.write(fd, view[written:])
+            chunk_n = os.write(fd, view[written:])
+            if chunk_n <= 0:
+                raise OSError(errno.EIO, "short write")
+            written += chunk_n
 
 
 def extract_skill_description(skill_md_bytes: bytes, skill_id: str) -> str:
