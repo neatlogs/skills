@@ -458,13 +458,54 @@ def _try_fast_split_inline_links(out: str) -> tuple[str, ...] | None:
     return tuple(res)
 
 
+_SIMPLE_INLINE_BT_NO_BRACKET_RE = re.compile(r"`[^`\[\]\r\n]+`")
+_FAST_LINK_NO_BT_RE = re.compile(
+    r"\[[^\[\]\r\n`\\]*+\]\(([^\x00- \x7f<>()\\`]++)\)"
+)
+_FAST_LINK_BT_LBL_RE = _LazyRegex(
+    r"\[(?:[^\[\]\r\n`\\]*+|`[^`\[\]\r\n\\]++`)\]\(([^\x00- \x7f<>()\\`]++)\)"
+)
+
+
+def _try_fast_anchor_conserving_inline_links(
+    out: str,
+) -> tuple[str, ...] | None:
+    """Anchor-count-conserving (`len(found) == out.count('](')`) C `REPEAT_ONE` inline link fastpath."""
+    tot = out.count("](")
+    if tot == 0:
+        return ()
+    if "```" in out or _has_exotic_linebreaks(out):
+        return None
+    if "\\" in out and (
+        "\\[" in out
+        or "\\]" in out
+        or "\\(" in out
+        or "\\)" in out
+        or "\\`" in out
+        or "\\\\" in out
+    ):
+        return None
+    has_bt = "`" in out
+    if has_bt:
+        if "``" in out or "`" in _SIMPLE_INLINE_BT_NO_BRACKET_RE.sub("", out):
+            return None
+    found = _FAST_LINK_NO_BT_RE.findall(out)
+    if len(found) == tot:
+        return tuple(found)
+    if has_bt and "[`" in out:
+        found_bt = _FAST_LINK_BT_LBL_RE.findall(out)
+        if len(found_bt) == tot:
+            return tuple(found_bt)
+    return None
+
+
 def _scan_inline_markdown_links(
     text: str, *, _fences_stripped: bool = False
 ) -> tuple[str, ...]:
     if not _has_inline_link_marker(text):
         return ()
     if not _fences_stripped and ("```" in text or "~~~" in text):
-        if len(text) > 131_072:
+        if len(text) >= 1024:
             fast_parts = _try_fast_lf_fence_parts(text)
             if fast_parts is not None:
                 return _extract_links_from_fast_fence_parts(
@@ -474,6 +515,10 @@ def _scan_inline_markdown_links(
     last_anchor = text.rfind("](")
     if last_anchor == -1:
         return ()
+    if len(text) >= 256:
+        fast_ac = _try_fast_anchor_conserving_inline_links(text)
+        if fast_ac is not None:
+            return fast_ac
     if last_anchor > 131_072:
         fast_res = _try_fast_split_inline_links(text)
         if fast_res is not None:
@@ -1618,6 +1663,40 @@ def _are_cli_groups_pure_words(groups: frozenset[str]) -> bool:
     )
 
 
+def _build_char_trie_pattern(words: list[str] | tuple[str, ...]) -> str:
+    trie: dict[str, dict] = {}
+    for w in words:
+        node = trie
+        for ch in w:
+            node = node.setdefault(ch, {})
+        node[""] = {}
+
+    def _render(node: dict[str, dict]) -> str:
+        has_end = "" in node
+        keys = sorted(k for k in node if k != "")
+        if not keys:
+            return ""
+        if len(keys) == 1 and not has_end:
+            k = keys[0]
+            return re.escape(k) + _render(node[k])
+        alts: list[str] = []
+        singles: list[str] = []
+        for k in keys:
+            sub = _render(node[k])
+            if sub == "":
+                singles.append(re.escape(k))
+            else:
+                alts.append(re.escape(k) + sub)
+        if singles:
+            alts.append(
+                singles[0] if len(singles) == 1 else "[" + "".join(singles) + "]"
+            )
+        body = alts[0] if len(alts) == 1 else "(?:" + "|".join(alts) + ")"
+        return f"(?:{body})?" if has_end else body
+
+    return _render(trie)
+
+
 def _compile_cli_group_slash_shorthand_re(
     groups: frozenset[str],
 ) -> re.Pattern[str] | None:
@@ -1631,6 +1710,36 @@ def _compile_cli_group_slash_shorthand_re(
     )
 
 
+def _compile_raw_bt_shorthand_cand_re(
+    groups: frozenset[str],
+) -> re.Pattern[str] | None:
+    if not groups:
+        return None
+    sorted_groups = sorted(g for g in groups if g)
+    if not sorted_groups:
+        return None
+    trie_pat = _build_char_trie_pattern(sorted_groups)
+    if not _are_cli_groups_pure_words(groups):
+        return re.compile(
+            rf"`[^`\n]*?(?<![a-z])(?:{trie_pat})(?![a-z0-9-]|/[a-z][a-z0-9-])"
+            rf"[^a-z`\n]+(?:[a-z][a-z0-9-]*(?![a-z0-9-]|/[a-z][a-z0-9-])[^a-z`\n]+)?"
+            rf"[a-z][a-z0-9-]*/[a-z][a-z0-9-]+(?=[^`\n]*`)"
+        )
+    first_chars = re.escape(
+        "".join(sorted({g[0] for g in sorted_groups} | {"e"}))
+    )
+    return re.compile(
+        rf"`(?=[{first_chars}A-Z_0-9 \t\$\"\x27(\[])"
+        rf"(?:(?=[{first_chars}])"
+        rf"|(?:[ \t]*+\$[ \t]++)?(?:env[ \t]++(?:-u[ \t]++[^ \t`\n]++[ \t]++)*+|[A-Z_][A-Z0-9_]*+=(?:\"[^\"`\n]*+\"|\x27[^\x27`\n]*+\x27|[^ \t`\n\"\x27]*+)[ \t]++)++[ \t\"\x27(\[]*+"
+        rf"|[ \t\$\"\x27(\[0-9]++)"
+        rf"(?:{trie_pat})(?![a-z0-9-]|/[a-z][a-z0-9-])"
+        rf"[^a-z`\n]++"
+        rf"(?:[a-z][a-z0-9-]*+(?![a-z0-9-]|/[a-z][a-z0-9-])[^a-z`\n]++)?"
+        rf"[a-z][a-z0-9-]*+/[a-z][a-z0-9-]++(?=[^`\n]*+`)"
+    )
+
+
 (
     SHIPPED_CLI_040_GROUPS,
     SHIPPED_CLI_040_PREFIXES,
@@ -1641,6 +1750,8 @@ _CLI_GROUPS_ARE_PURE_WORDS: bool = _are_cli_groups_pure_words(
     SHIPPED_CLI_040_GROUPS
 )
 _CLI_GROUP_SLASH_SHORTHAND_RE: object = None
+_RAW_BT_SHORTHAND_CAND_RE: object = None
+_CLI_VALID_SHELL_LINE_SIEVE_RE: object = None
 
 
 def _get_cli_group_slash_shorthand_re() -> re.Pattern[str] | None:
@@ -1655,6 +1766,58 @@ def _get_cli_group_slash_shorthand_re() -> re.Pattern[str] | None:
         object.__setattr__(_CORE_MODULE, "_CLI_GROUP_SLASH_SHORTHAND_RE", rx)
         for proxy in list(_LIVE_PROXIES):
             proxy.__dict__["_CLI_GROUP_SLASH_SHORTHAND_RE"] = rx
+    return rx  # type: ignore[return-value]
+
+
+def _get_raw_bt_shorthand_cand_re() -> re.Pattern[str] | None:
+    global _RAW_BT_SHORTHAND_CAND_RE
+    rx = _RAW_BT_SHORTHAND_CAND_RE
+    if rx is None:
+        if not SHIPPED_CLI_040_GROUPS:
+            return None
+        rx = _compile_raw_bt_shorthand_cand_re(
+            frozenset(SHIPPED_CLI_040_GROUPS)
+        )
+        object.__setattr__(_CORE_MODULE, "_RAW_BT_SHORTHAND_CAND_RE", rx)
+        for proxy in list(_LIVE_PROXIES):
+            proxy.__dict__["_RAW_BT_SHORTHAND_CAND_RE"] = rx
+    return rx  # type: ignore[return-value]
+
+
+def _get_cli_valid_shell_line_sieve_re() -> re.Pattern[str] | None:
+    global _CLI_VALID_SHELL_LINE_SIEVE_RE
+    rx = _CLI_VALID_SHELL_LINE_SIEVE_RE
+    if rx is None:
+        safe_cmds = sorted(
+            cmd
+            for cmd in SHIPPED_CLI_040_COMMANDS
+            if cmd not in ("agent guide", "agent install")
+            and cmd not in _NON_LEAF_CLI_PREFIXES
+            and all(
+                part and all(ch in _LOWER_ALNUM_DASH_CHARS for ch in part)
+                for part in cmd.split(" ")
+            )
+        )
+        safe_flags = sorted(
+            fl
+            for fl in SHIPPED_CLI_040_FLAGS
+            if fl not in ("--dry-run", "--allow-file-credentials")
+            and CLI_FLAG_TOKEN_RE.fullmatch(fl)
+        )
+        if not safe_cmds or not safe_flags:
+            return None
+        cmd_trie = _build_char_trie_pattern(safe_cmds).replace(r"\ ", "[ \t]++")
+        flag_trie = _build_char_trie_pattern(safe_flags)
+        rx = re.compile(
+            rf"\n[ \t]*+(?:\$[ \t]++)?(?:npx[ \t]++(?:-y[ \t]++|--yes[ \t]++)?)?"
+            rf"neatlogs(?:-cli(?:@[A-Za-z0-9._-]++)?)?[ \t]++"
+            rf"(?:{cmd_trie})(?=[ \t\n])"
+            rf"(?:[ \t]++(?:(?:{flag_trie})(?=[ \t=\n])(?:=[A-Za-z0-9._:,@+-]*+)?|[A-Za-z0-9._:,@+][A-Za-z0-9._:,@+-]*+))*+"
+            rf"[ \t]*+(?=\n)"
+        )
+        object.__setattr__(_CORE_MODULE, "_CLI_VALID_SHELL_LINE_SIEVE_RE", rx)
+        for proxy in list(_LIVE_PROXIES):
+            proxy.__dict__["_CLI_VALID_SHELL_LINE_SIEVE_RE"] = rx
     return rx  # type: ignore[return-value]
 # Exact root global options registered on neatlogs-cli@0.4.0 (cli/src/cli.ts).
 CLI_GLOBAL_VALUE_FLAGS: frozenset[str] = frozenset(
@@ -2446,64 +2609,229 @@ def _leading_cm_columns(line: str) -> tuple[int, int]:
     return col, idx
 
 
+_CM_HTML_TYPE1_START_RE = _LazyRegex(
+    r"^<(?:pre|script|style|textarea)(?:[ \t>]|$)", re.IGNORECASE
+)
+_CM_HTML_TYPE1_END_RE = _LazyRegex(
+    r"</(?:pre|script|style|textarea)>", re.IGNORECASE
+)
+_CM_HTML_TYPE6_START_RE = _LazyRegex(
+    r"^</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|"
+    r"col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|"
+    r"footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|"
+    r"link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|"
+    r"section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)"
+    r"(?:[ \t/>]|$)",
+    re.IGNORECASE,
+)
+_CM_HTML_TYPE7_START_RE = _LazyRegex(
+    r"^(?:<[A-Za-z][A-Za-z0-9-]*(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*"
+    r"(?:[ \t]*=[ \t]*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*[ \t]*/?>|"
+    r"</[A-Za-z][A-Za-z0-9-]*[ \t]*>)[ \t]*$"
+)
+_HTML_BLOCK_LINE_RE = _LazyRegex(r"(?m)^ {0,3}<[A-Za-z!?/]")
+
+
+def _peel_cm_blockquotes_and_columns(line: str) -> tuple[int, int, int]:
+    """Peel leading CommonMark §5.1 `>` markers (each at 0..3 cols) and return `(quote_depth, inner_col, first_non_ws_idx)`."""
+    qdepth = 0
+    idx = 0
+    n_ln = len(line)
+    while True:
+        col = 0
+        while idx < n_ln:
+            ch = line[idx]
+            if ch == " ":
+                col += 1
+                idx += 1
+            elif ch == "\t":
+                col = (col // 4 + 1) * 4
+                idx += 1
+            else:
+                break
+        if col <= 3 and idx < n_ln and line[idx] == ">":
+            qdepth += 1
+            idx += 1
+            if idx < n_ln:
+                if line[idx] == " ":
+                    idx += 1
+                elif line[idx] == "\t":
+                    # Tab after `>` expands to tab stop (4 cols from `>` col+1, minus 1 optional space).
+                    rem_spaces = ((col + 1) // 4 + 1) * 4 - (col + 2)
+                    idx += 1
+                    inner_col = rem_spaces
+                    while idx < n_ln:
+                        ch2 = line[idx]
+                        if ch2 == " ":
+                            inner_col += 1
+                            idx += 1
+                        elif ch2 == "\t":
+                            inner_col = (inner_col // 4 + 1) * 4
+                            idx += 1
+                        else:
+                            break
+                    if inner_col <= 3 and idx < n_ln and line[idx] == ">":
+                        continue
+                    return qdepth, inner_col, idx
+            continue
+        return qdepth, col, idx
+
+
+def _match_cm_html_block_start(
+    stripped_body: str, in_paragraph: bool
+) -> str | None:
+    """Return HTML block end condition ('type1', '-->', '?>', '>', ']]>', or 'blank') per CommonMark §4.6, or None."""
+    if _CM_HTML_TYPE1_START_RE.match(stripped_body) is not None:
+        return "type1"
+    if stripped_body.startswith("<!--"):
+        return "-->"
+    if stripped_body.startswith("<?"):
+        return "?>"
+    if stripped_body.startswith("<![CDATA["):
+        return "]]>"
+    if (
+        len(stripped_body) >= 3
+        and stripped_body.startswith("<!")
+        and stripped_body[2].isalpha()
+    ):
+        return ">"
+    if _CM_HTML_TYPE6_START_RE.match(stripped_body) is not None:
+        return "blank"
+    if (
+        not in_paragraph
+        and _CM_HTML_TYPE7_START_RE.match(stripped_body) is not None
+    ):
+        return "blank"
+    return None
+
+
+def _html_block_closes_on_line(stripped_body: str, end_kind: str) -> bool:
+    if end_kind == "type1":
+        return _CM_HTML_TYPE1_END_RE.search(stripped_body) is not None
+    if end_kind == "blank":
+        return False
+    return end_kind in stripped_body
+
+
 def _strip_fenced_code_blocks_linewise(text: str) -> str:
-    """Strip CommonMark §4.5 fenced code blocks (0..3 cols) and §4.4 indented code blocks (>=4 cols)."""
+    """Strip CommonMark §4.5 fenced code blocks (0..3 cols), §4.4 indented code blocks (>=4 cols), and track §4.6/§5 containers."""
     out: list[str] = []
     fence_char: str | None = None
     fence_len = 0
+    fence_quote_depth = 0
+    fence_base_col = 0
     fence_max_col = 3
+    html_end_kind: str | None = None
+    html_quote_depth = 0
+    html_base_col = 0
     in_paragraph = False
-    list_stack: list[int] = []
+    list_stack: list[tuple[int, int]] = []
 
     for line in text.splitlines(keepends=True):
-        col, idx = _leading_cm_columns(line)
+        qdepth, col, idx = _peel_cm_blockquotes_and_columns(line)
         stripped_body = line[idx:].rstrip(_CM_EOL_CHARS)
 
         if fence_char is not None:
-            if (
-                col <= fence_max_col
-                and stripped_body.startswith(fence_char * fence_len)
+            if qdepth < fence_quote_depth or (
+                stripped_body and col < fence_base_col
             ):
-                k = fence_len
-                n_sb = len(stripped_body)
-                while k < n_sb and stripped_body[k] == fence_char:
-                    k += 1
-                if stripped_body[k:].strip(" \t") == "":
-                    fence_char = None
-                    fence_len = 0
+                fence_char = None
+                fence_len = 0
+                in_paragraph = False
+            else:
+                if (
+                    qdepth == fence_quote_depth
+                    and col <= fence_max_col
+                    and stripped_body.startswith(fence_char * fence_len)
+                ):
+                    k = fence_len
+                    n_sb = len(stripped_body)
+                    while k < n_sb and stripped_body[k] == fence_char:
+                        k += 1
+                    if stripped_body[k:].strip(" \t") == "":
+                        fence_char = None
+                        fence_len = 0
+                        in_paragraph = False
+                continue
+
+        if html_end_kind is not None:
+            if qdepth < html_quote_depth or (
+                stripped_body and col < html_base_col
+            ):
+                html_end_kind = None
+                in_paragraph = False
+            elif html_end_kind == "blank" and not stripped_body:
+                html_end_kind = None
+                in_paragraph = False
+                out.append(line)
+                continue
+            else:
+                if stripped_body.startswith("```") or stripped_body.startswith(
+                    "~~~"
+                ):
+                    out.append("\n")
+                else:
+                    out.append(line)
+                if _html_block_closes_on_line(stripped_body, html_end_kind):
+                    html_end_kind = None
                     in_paragraph = False
-            continue
+                continue
+
+        while list_stack and list_stack[-1][0] > qdepth:
+            list_stack.pop()
 
         if not stripped_body:
             in_paragraph = False
             out.append(line)
             continue
 
-        while list_stack and col < list_stack[-1]:
+        while (
+            list_stack
+            and list_stack[-1][0] == qdepth
+            and col < list_stack[-1][1]
+        ):
             list_stack.pop()
-        base_col = list_stack[-1] if list_stack else 0
+        base_col = (
+            list_stack[-1][1]
+            if (list_stack and list_stack[-1][0] == qdepth)
+            else 0
+        )
         code_thresh = base_col + 4
 
         if not in_paragraph and col >= code_thresh:
             out.append("\n")
             continue
 
-        if col <= base_col + 3 and (
-            stripped_body.startswith("```") or stripped_body.startswith("~~~")
-        ):
-            fch = stripped_body[0]
-            k = 3
-            n_sb = len(stripped_body)
-            while k < n_sb and stripped_body[k] == fch:
-                k += 1
-            info = stripped_body[k:]
-            if fch == "~" or "`" not in info:
-                fence_char = fch
-                fence_len = k
-                fence_max_col = base_col + 3
-                in_paragraph = False
-                out.append("\n")
-                continue
+        if col <= base_col + 3:
+            if stripped_body.startswith("```") or stripped_body.startswith(
+                "~~~"
+            ):
+                fch = stripped_body[0]
+                k = 3
+                n_sb = len(stripped_body)
+                while k < n_sb and stripped_body[k] == fch:
+                    k += 1
+                info = stripped_body[k:]
+                if fch == "~" or "`" not in info:
+                    fence_char = fch
+                    fence_len = k
+                    fence_quote_depth = qdepth
+                    fence_base_col = base_col
+                    fence_max_col = base_col + 3
+                    in_paragraph = False
+                    out.append("\n")
+                    continue
+
+            if stripped_body.startswith("<"):
+                h_kind = _match_cm_html_block_start(stripped_body, in_paragraph)
+                if h_kind is not None:
+                    in_paragraph = False
+                    out.append(line)
+                    if not _html_block_closes_on_line(stripped_body, h_kind):
+                        html_end_kind = h_kind
+                        html_quote_depth = qdepth
+                        html_base_col = base_col
+                    continue
 
         lm = _CM_LIST_MARKER_RE.match(stripped_body)
         if lm is not None:
@@ -2527,7 +2855,7 @@ def _strip_fenced_code_blocks_linewise(text: str) -> str:
                 item_indent = m_col + 1
             else:
                 item_indent = ws_col
-            list_stack.append(item_indent)
+            list_stack.append((qdepth, item_indent))
             in_paragraph = bool(after_marker) and not _CM_BLOCK_BREAK_RE.match(
                 after_marker
             )
@@ -2536,12 +2864,6 @@ def _strip_fenced_code_blocks_linewise(text: str) -> str:
 
         if _CM_BLOCK_BREAK_RE.match(stripped_body):
             in_paragraph = False
-            out.append(line)
-            continue
-
-        if stripped_body.startswith(">"):
-            q_rest = stripped_body[1:].lstrip(" \t")
-            in_paragraph = bool(q_rest) and not _CM_BLOCK_BREAK_RE.match(q_rest)
             out.append(line)
             continue
 
@@ -2555,13 +2877,85 @@ _EXOTIC_FENCE_CHARS: frozenset[str] = frozenset(
 )
 
 
-def _try_fast_lf_fence_parts(text: str) -> list[str] | None:
-    """Split oversized (`> 131,072` chars) single-fence-type LF/CRLF Markdown on column-0 3-char fences."""
-    if "\t" in text or "    " in text:
-        return None
+def _prev_line_guarantees_in_paragraph(prev_line: str) -> bool:
+    s = prev_line.strip(" \r")
+    if not s:
+        return False
+    c0 = s[0]
+    if c0 in ("#", ">", "<", "`", "~"):
+        return False
+    if c0 == "_":
+        return not (s.count("_") >= 3 and s.strip("_ ") == "")
+    if c0 in ("-", "+", "*"):
+        if len(s) < 3 or s[1] != " " or s[1:].startswith("     "):
+            return False
+        after = s[2:].lstrip(" ")
+        return bool(after) and after[0] not in (
+            "#",
+            ">",
+            "<",
+            "*",
+            "-",
+            "_",
+            "`",
+            "~",
+        )
+    if "0" <= c0 <= "9":
+        k = 1
+        ns = len(s)
+        while k < ns and "0" <= s[k] <= "9":
+            k += 1
+        if k <= 9 and k < ns and s[k] in (".", ")"):
+            if k + 1 >= ns or s[k + 1] != " " or s[k + 1 :].startswith("     "):
+                return False
+            after = s[k + 2 :].lstrip(" ")
+            return bool(after) and after[0] not in (
+                "#",
+                ">",
+                "<",
+                "*",
+                "-",
+                "_",
+                "`",
+                "~",
+            )
+    return True
+
+
+def _prose_has_no_cm44_indented_code(prose: str) -> bool:
+    """Prove in C via `split('\\n    ')` that tab-free LF/CRLF prose contains zero CommonMark §4.4 indented code blocks."""
+    if "\t" in prose:
+        return False
+    if "    " not in prose:
+        return True
+    if ">" in prose or prose.startswith("    "):
+        return False
+    if "\n    " not in prose:
+        return True
+    segs = prose.split("\n    ")
+    for i in range(len(segs) - 1):
+        seg = segs[i]
+        nl = seg.rfind("\n")
+        if nl != -1:
+            pline = seg[nl + 1 :]
+        elif i == 0:
+            pline = seg
+        else:
+            pline = "    " + seg
+        if not _prev_line_guarantees_in_paragraph(pline):
+            return False
+    return True
+
+
+def _try_fast_lf_fence_parts(
+    text: str, *, _already_lf_clean: bool = False
+) -> list[str] | None:
+    """Split single-fence-type LF/CRLF Markdown on column-0 3-char fences while allowing tabs/4-space indents inside code blocks."""
     has_bt = "```" in text
     has_tl = "~~~" in text
-    if has_bt == has_tl or _has_exotic_linebreaks(text):
+    if has_bt == has_tl or (
+        not _already_lf_clean and _has_exotic_linebreaks(text)
+    ):
         return None
     delim = "```" if has_bt else "~~~"
     delim4 = "````" if has_bt else "~~~~"
@@ -2575,15 +2969,16 @@ def _try_fast_lf_fence_parts(text: str) -> list[str] | None:
     for od in set(parts[1 : n_p - 1 : 2]):
         if not od or od[-1] != "\n":
             return None
-        if has_bt and "`" in od and "`" in od[: od.find("\n")]:
+        if has_bt and "`" in od and od.find("`", 0, od.find("\n")) != -1:
             return None
     if (n_p & 1) == 0:
         last_od = parts[-1]
         if has_bt and "`" in last_od:
             nl = last_od.find("\n")
-            if nl == -1 or "`" in last_od[:nl]:
+            if nl == -1 or last_od.find("`", 0, nl) != -1:
                 return None
-    for ev in set(parts[2 : n_p - 1 : 2]):
+    unique_evens = set(parts[2 : n_p - 1 : 2])
+    for ev in unique_evens:
         if (
             not ev
             or ev[-1] != "\n"
@@ -2597,6 +2992,25 @@ def _try_fast_lf_fence_parts(text: str) -> list[str] | None:
             and last_ev[0] != "\n"
             and not last_ev.startswith("\r\n")
         ):
+            return None
+        if last_ev:
+            unique_evens.add(last_ev)
+    if p0:
+        unique_evens.add(p0)
+    if len(unique_evens) <= 16:
+        for ev in unique_evens:
+            if "<" in ev and _HTML_BLOCK_LINE_RE.search(ev) is not None:
+                return None
+            if not _prose_has_no_cm44_indented_code(ev):
+                return None
+    else:
+        combined_ev = "\n\n".join(parts[::2])
+        if (
+            "<" in combined_ev
+            and _HTML_BLOCK_LINE_RE.search(combined_ev) is not None
+        ):
+            return None
+        if not _prose_has_no_cm44_indented_code(combined_ev):
             return None
     return parts
 
@@ -2614,7 +3028,7 @@ def _extract_links_from_fast_fence_parts(
     n_evens = len(evens)
     mid_evens = evens[1 : n_evens - 1] if n_evens > 2 else []
     unique_mids = set(mid_evens)
-    if n_evens > 64 and len(unique_mids) * 4 > n_evens:
+    if n_evens > 16 and len(unique_mids) * 4 > n_evens:
         combined_prose = "\n\n".join(evens)
         inline_links = (
             _scan_inline_markdown_links(combined_prose, _fences_stripped=True)
@@ -2685,14 +3099,30 @@ def _strip_fenced_code_blocks(text: str) -> str:
     has_bt = "```" in text
     has_tl = "~~~" in text
     has_indent = "\t" in text or "    " in text
-    if not has_bt and not has_tl and not has_indent:
-        return text
-    if has_indent or (has_bt and has_tl) or _has_exotic_linebreaks(text):
+    if not has_bt and not has_tl:
+        if not has_indent:
+            return text
+        if (
+            "\t" not in text
+            and not _has_exotic_linebreaks(text)
+            and _prose_has_no_cm44_indented_code(text)
+        ):
+            return text
         return _strip_fenced_code_blocks_linewise(text)
-    if len(text) > 131_072 and "\r" not in text:
+    if (has_bt and has_tl) or _has_exotic_linebreaks(text):
+        return _strip_fenced_code_blocks_linewise(text)
+    if "\r" not in text and (has_indent or len(text) >= 1024):
         fast_parts = _try_fast_lf_fence_parts(text)
         if fast_parts is not None:
             return _strip_from_fast_fence_parts(fast_parts)
+    if (
+        has_indent
+        or ">" in text
+        or ("<" in text and _HTML_BLOCK_LINE_RE.search(text) is not None)
+        or "\n " in text
+        or text.startswith(" ")
+    ):
+        return _strip_fenced_code_blocks_linewise(text)
 
     fch = "`" if has_bt else "~"
     delim3 = "```" if has_bt else "~~~"
@@ -2821,8 +3251,7 @@ def _extract_markdown_links_uncached(text: str) -> tuple[str, ...]:
     has_indent = "\t" in text or "    " in text
     if (
         has_fences
-        and not has_indent
-        and len(text) > 131_072
+        and len(text) >= 1024
         and _strip_fenced_code_blocks is _DEFAULT_STRIP_FENCED_CODE_BLOCKS
     ):
         fast_parts = _try_fast_lf_fence_parts(text)
@@ -2830,9 +3259,20 @@ def _extract_markdown_links_uncached(text: str) -> tuple[str, ...]:
             return _extract_links_from_fast_fence_parts(
                 fast_parts, include_ref_links=True
             )
-    outside_fences = (
-        _strip_fenced_code_blocks(text) if (has_fences or has_indent) else text
-    )
+    if has_fences:
+        outside_fences = _strip_fenced_code_blocks(text)
+    elif has_indent:
+        if (
+            _strip_fenced_code_blocks is _DEFAULT_STRIP_FENCED_CODE_BLOCKS
+            and "\t" not in text
+            and not _has_exotic_linebreaks(text)
+            and _prose_has_no_cm44_indented_code(text)
+        ):
+            outside_fences = text
+        else:
+            outside_fences = _strip_fenced_code_blocks(text)
+    else:
+        outside_fences = text
     inline_links = (
         _scan_inline_markdown_links(outside_fences, _fences_stripped=True)
         if _has_inline_link_marker(outside_fences)
@@ -3024,6 +3464,9 @@ def _extract_cli_command_tokens(
     return ("cmd", cmd_toks, post_flags, global_flags, post_positionals)
 
 
+_DEFAULT_EXTRACT_CLI_COMMAND_TOKENS = _extract_cli_command_tokens
+
+
 def _expand_cli_token_branches(toks: list[str]) -> list[list[str]]:
     branches: list[list[str]] = [[]]
     for tok in toks:
@@ -3176,6 +3619,9 @@ def _check_cli_040_tokens(
     return None
 
 
+_DEFAULT_CHECK_CLI_040_TOKENS = _check_cli_040_tokens
+
+
 def _strip_shell_prompt(segment: str) -> str:
     stripped = segment.strip()
     if stripped.startswith(("$ ", "$\t")):
@@ -3230,7 +3676,9 @@ def _has_neatlogs_cli_token(text: str) -> bool:
     return False
 
 
-def _iter_cli_fenced_blocks(text: str):
+def _iter_cli_fenced_blocks(
+    text: str, *, _shell_langs: frozenset[str] | None = None
+):
     """Yield `(block_start, block_end, info_lang, body)` across backtick & tilde fences (all linebreaks)."""
     has_bt = "```" in text
     has_tl = "~~~" in text
@@ -3265,12 +3713,26 @@ def _iter_cli_fenced_blocks(text: str):
                 and fch_cur in stripped_eol
                 and close_re.match(stripped_eol)
             ):
-                yield (b_start, line_end_pos, b_lang, text[body_start_l:pos_l])
+                want_b = (
+                    _shell_langs is None or b_lang.lower() in _shell_langs
+                )
+                yield (
+                    b_start,
+                    line_end_pos,
+                    b_lang,
+                    text[body_start_l:pos_l] if want_b else "",
+                )
                 in_fence = False
                 close_re = None
             pos_l = line_end_pos
         if in_fence:
-            yield (b_start, len(text), b_lang, text[body_start_l:len(text)])
+            want_b = _shell_langs is None or b_lang.lower() in _shell_langs
+            yield (
+                b_start,
+                len(text),
+                b_lang,
+                text[body_start_l:len(text)] if want_b else "",
+            )
         return
     n = len(text)
     pos = 0
@@ -3321,6 +3783,9 @@ def _iter_cli_fenced_blocks(text: str):
             yield (line_start, n, info_lang, "")
             return
 
+        want_body = (
+            _shell_langs is None or info_lang.lower() in _shell_langs
+        )
         body_start = nl + 1
         flen = mend - cand
         needle = "```" if (fch == "`" and flen == 3) else ("~~~" if (fch == "~" and flen == 3) else fch * flen)
@@ -3348,7 +3813,12 @@ def _iter_cli_fenced_blocks(text: str):
                     tail_i += 1
                 if tail_i == line_end2:
                     block_end = n if nl2 == -1 else nl2 + 1
-                    yield (line_start, block_end, info_lang, text[body_start:c_line_start])
+                    yield (
+                        line_start,
+                        block_end,
+                        info_lang,
+                        text[body_start:c_line_start] if want_body else "",
+                    )
                     pos = block_end
                     closed = True
                     break
@@ -3356,7 +3826,12 @@ def _iter_cli_fenced_blocks(text: str):
                 break
             close_search = nl2 + 1
         if not closed:
-            yield (line_start, n, info_lang, text[body_start:n])
+            yield (
+                line_start,
+                n,
+                info_lang,
+                text[body_start:n] if want_body else "",
+            )
             return
 
 
@@ -3620,6 +4095,9 @@ def _eval_cli_shell_line(raw_line: str) -> tuple[str, ...]:
     return res
 
 
+_DEFAULT_EVAL_CLI_SHELL_LINE = _eval_cli_shell_line
+
+
 def _eval_cli_shell_body(body: str) -> tuple[str, ...]:
     cacheable = len(body) <= _CLI_MEMO_MAX_CHARS
     if cacheable:
@@ -3630,12 +4108,29 @@ def _eval_cli_shell_body(body: str) -> tuple[str, ...]:
     if not _has_neatlogs_cli_token(body):
         res: tuple[str, ...] = ()
     else:
-        acc: list[str] = []
-        for line in body.splitlines():
-            for item in _eval_cli_shell_line(line):
-                if item not in acc:
-                    acc.append(item)
-        res = tuple(acc)
+        scan_body = body
+        if (
+            len(body) > 2048
+            and body.count("\n") >= 16
+            and _eval_cli_shell_line is _DEFAULT_EVAL_CLI_SHELL_LINE
+            and _check_cli_040_tokens is _DEFAULT_CHECK_CLI_040_TOKENS
+            and _extract_cli_command_tokens is _DEFAULT_EXTRACT_CLI_COMMAND_TOKENS
+        ):
+            sieve_re = _get_cli_valid_shell_line_sieve_re()
+            if sieve_re is not None:
+                scan_body = sieve_re.sub("", f"\n{body}\n")
+                if not _has_neatlogs_cli_token(scan_body):
+                    scan_body = ""
+        if not scan_body:
+            res = ()
+        else:
+            acc: list[str] = []
+            for line in dict.fromkeys(scan_body.splitlines()):
+                if line:
+                    for item in _eval_cli_shell_line(line):
+                        if item not in acc:
+                            acc.append(item)
+            res = tuple(acc)
     if cacheable:
         with _CLI_MEMO_LOCK:
             if len(_CLI_BODY_MEMO) >= _CLI_MEMO_MAX_ENTRIES:
@@ -3728,19 +4223,47 @@ _BACKTICK_SLASH_SPAN_RE = re.compile(r"`[^`\n/]*+/[^`\n]*+`")
 
 
 def _next_plausible_bt_slash_pos(chunk: str, pos: int) -> int:
-    if not SHIPPED_CLI_040_GROUPS:
+    cand_re = _get_raw_bt_shorthand_cand_re()
+    if cand_re is None:
         return -1
     cur = pos
     n = len(chunk)
     while cur < n:
-        m = _BACKTICK_SLASH_SPAN_RE.search(chunk, cur)
+        m = cand_re.search(chunk, cur)
         if m is None:
             return -1
         m_start = m.start()
-        m_end = m.end()
-        if _may_have_slash_shorthand(chunk[m_start + 1 : m_end - 1]):
-            return m_start
-        cur = m_end - 1
+        nl_b = chunk.rfind("\n", 0, m_start)
+        ls = 0 if nl_b == -1 else nl_b + 1
+        nl_a = chunk.find("\n", m_start)
+        le = n if nl_a == -1 else nl_a
+        bt0 = chunk.find("`", ls, le)
+        last_bt = chunk.rfind("`", bt0 + 1, le) if bt0 != -1 else -1
+        if last_bt != -1:
+            for inline in INLINE_CODE_RE.finditer(chunk, bt0, last_bt + 1):
+                if inline.end() > pos and _may_have_slash_shorthand(
+                    inline.group(1)
+                ):
+                    return inline.start()
+        cur = le + 1
+    return -1
+
+
+def _next_plausible_cli_tok_pos(chunk: str, pos: int) -> int:
+    n = len(chunk)
+    cur = pos
+    while cur < n:
+        idx = chunk.find("neatlogs", cur)
+        if idx == -1:
+            return -1
+        after = idx + 8
+        if after < n and (
+            chunk[after] == " "
+            or chunk[after] == "\t"
+            or (chunk[after] == "-" and chunk.startswith("-cli", after))
+        ):
+            return idx
+        cur = after
     return -1
 
 
@@ -3759,7 +4282,7 @@ def _scan_inline_cli_spans_in_chunk(
     next_sh_pos = (_initial_sh_pos if use_sh else -1)
     while pos < n_chunk:
         if next_nl_hit != -1 and next_nl_hit < pos:
-            next_nl_hit = chunk.find("neatlogs", pos)
+            next_nl_hit = _next_plausible_cli_tok_pos(chunk, pos)
         if next_sh_pos != -1 and next_sh_pos < pos:
             next_sh_pos = _next_plausible_bt_slash_pos(chunk, pos)
         if next_nl_hit == -1:
@@ -3840,8 +4363,34 @@ def _scan_standalone_cli_lines_in_prose(
                         scan_pos = after_hit
                         continue
                     if hit >= 2 and prose[hit - 2] in (":", ",", "."):
-                        scan_pos = after_hit
-                        continue
+                        nl_p = prose.rfind("\n", 0, hit)
+                        ls_p = 0 if nl_p == -1 else nl_p + 1
+                        if prose.find("=", ls_p, hit - 1) == -1:
+                            tok_s = hit - 2
+                            while tok_s > ls_p and prose[tok_s - 1] not in (
+                                " ",
+                                "\t",
+                            ):
+                                tok_s -= 1
+                            u_end = tok_s
+                            while u_end > ls_p and prose[u_end - 1] in (
+                                " ",
+                                "\t",
+                            ):
+                                u_end -= 1
+                            has_env_u = (
+                                u_end >= ls_p + 2
+                                and prose[u_end - 2 : u_end] == "-u"
+                                and (
+                                    u_end == ls_p + 2
+                                    or prose[u_end - 3] in (" ", "\t")
+                                    or prose[u_end - 3]
+                                    in _CLI_IMMEDIATE_PRE_NEATLOGS_CHARS
+                                )
+                            )
+                            if not has_env_u:
+                                scan_pos = after_hit
+                                continue
         nl_b = prose.rfind("\n", 0, hit)
         line_start = 0 if nl_b == -1 else nl_b + 1
         nl_a = prose.find("\n", hit + 8)
@@ -3874,7 +4423,9 @@ def _find_disallowed_cli_040_commands_uncached(text: str) -> tuple[str, ...]:
         if ("\\" in text and "\\\n" in text)
         else text
     )
-    has_base = "BASE" in folded_text and "$" in folded_text
+    has_base = "$" in folded_text and (
+        "$BASE" in folded_text or "${BASE" in folded_text
+    )
     has_cli_tok = _has_neatlogs_cli_token(folded_text)
     has_backtick = (
         "`" in folded_text
@@ -3905,27 +4456,33 @@ def _find_disallowed_cli_040_commands_uncached(text: str) -> tuple[str, ...]:
                 _record(f"$BASE {bad}")
 
     fast_fence_parts: list[str] | None = None
-    if len(folded_text) > 131_072 and ("```" in folded_text or "~~~" in folded_text):
-        fast_fence_parts = _try_fast_lf_fence_parts(folded_text)
+    if len(folded_text) >= 2048 and ("```" in folded_text or "~~~" in folded_text):
+        fast_fence_parts = _try_fast_lf_fence_parts(
+            folded_text, _already_lf_clean=True
+        )
 
     # 2. Direct invocations in shell, console, and text fenced blocks plus standalone lines.
     if has_cli_tok:
         if fast_fence_parts is not None:
-            for od in dict.fromkeys(fast_fence_parts[1::2]):
+            seen_shell_ods: set[str] = set()
+            for od in fast_fence_parts[1::2]:
                 nl = od.find("\n")
-                info_st = (od if nl == -1 else od[:nl]).strip(" \t")
-                b_lang = info_st.split(None, 1)[0] if info_st else ""
-                if b_lang.lower() in CLI_SHELL_LANGS and nl != -1:
+                if nl == -1:
+                    continue
+                info_st = od[:nl].strip(" \t")
+                b_lang = info_st.split(None, 1)[0].lower() if info_st else ""
+                if b_lang in CLI_SHELL_LANGS and od not in seen_shell_ods:
+                    seen_shell_ods.add(od)
                     for item in _eval_cli_shell_body(od[nl + 1 :]):
                         _record(item)
             for ev in dict.fromkeys(fast_fence_parts[::2]):
-                if "neatlogs" in ev:
+                if _has_neatlogs_cli_token(ev):
                     _scan_standalone_cli_lines_in_prose(ev, _record, None)
         else:
             fenced_spans: list[tuple[int, int]] = []
             if "```" in folded_text or "~~~" in folded_text:
                 for b_start, b_end, b_lang, body in _iter_cli_fenced_blocks(
-                    folded_text
+                    folded_text, _shell_langs=CLI_SHELL_LANGS
                 ):
                     fenced_spans.append((b_start, b_end))
                     if b_lang.lower() in CLI_SHELL_LANGS:
@@ -3934,36 +4491,48 @@ def _find_disallowed_cli_040_commands_uncached(text: str) -> tuple[str, ...]:
             _scan_standalone_cli_lines_in_prose(folded_text, _record, fenced_spans)
 
     # 3. Inline backticked invocations and slash-expanded group shorthands.
-    first_bt_sh_pos = (
-        _next_plausible_bt_slash_pos(folded_text, 0)
-        if (has_backtick and "/" in folded_text)
-        else -1
-    )
-    can_have_shorthand = first_bt_sh_pos != -1
-    if has_backtick and (has_cli_tok or can_have_shorthand):
+    if has_backtick:
         seen_spans: set[str] = set()
         if fast_fence_parts is not None:
-            for part_chunk in dict.fromkeys(fast_fence_parts):
-                if "`" not in part_chunk:
+            seen_bt_parts: set[str] = set()
+            for part_chunk in fast_fence_parts:
+                if "`" not in part_chunk or part_chunk in seen_bt_parts:
                     continue
-                if not can_have_shorthand and "neatlogs" not in part_chunk:
+                seen_bt_parts.add(part_chunk)
+                chunk_sh_pos = (
+                    _next_plausible_bt_slash_pos(part_chunk, 0)
+                    if "/" in part_chunk
+                    else -1
+                )
+                chunk_has_cli = (
+                    has_cli_tok and _has_neatlogs_cli_token(part_chunk)
+                )
+                if not chunk_has_cli and chunk_sh_pos == -1:
                     continue
                 _scan_inline_cli_spans_in_chunk(
                     part_chunk,
+                    chunk_has_cli,
+                    chunk_sh_pos != -1,
+                    seen_spans,
+                    _record,
+                    _initial_sh_pos=chunk_sh_pos,
+                )
+        else:
+            first_bt_sh_pos = (
+                _next_plausible_bt_slash_pos(folded_text, 0)
+                if "/" in folded_text
+                else -1
+            )
+            can_have_shorthand = first_bt_sh_pos != -1
+            if has_cli_tok or can_have_shorthand:
+                _scan_inline_cli_spans_in_chunk(
+                    folded_text,
                     has_cli_tok,
                     can_have_shorthand,
                     seen_spans,
                     _record,
+                    _initial_sh_pos=first_bt_sh_pos,
                 )
-        else:
-            _scan_inline_cli_spans_in_chunk(
-                folded_text,
-                has_cli_tok,
-                can_have_shorthand,
-                seen_spans,
-                _record,
-                _initial_sh_pos=first_bt_sh_pos,
-            )
 
     return tuple(findings)
 
@@ -4702,6 +5271,7 @@ class _ValidationPassContext:
         self._standalone_non_symlink_root_strs: dict[str, str] = {}
         self._standalone_root_strs_by_name: dict[str, str] = {}
         self._standalone_dir_entry_strs: list[tuple[str, str, str]] = []
+        self.standalone_symlink_names: list[str] = []
         self._standalone_non_symlink_roots_cache: dict[str, Path] | None = None
         self._standalone_roots_by_name_cache: dict[str, Path] | None = None
         self._standalone_dir_entries_cache: list[tuple[str, Path, Path]] | None = None
@@ -4891,16 +5461,11 @@ class _ValidationPassContext:
         sep = os.sep
         for entry in entries:
             ename = entry.name
-            if not entry.is_symlink():
-                if entry.is_dir(follow_symlinks=False):
-                    resolved_str = f"{skills_root_str}{sep}{ename}"
-                    self._standalone_non_symlink_root_strs[ename] = resolved_str
-                    self._standalone_root_strs_by_name[ename] = resolved_str
-                    self._standalone_dir_entry_strs.append(
-                        (ename, entry.path, resolved_str)
-                    )
-            elif _direntry_is_dir_following(entry):
-                resolved_str = os.fspath(_safe_resolve(Path(entry.path)))
+            if entry.is_symlink():
+                self.standalone_symlink_names.append(ename)
+            elif entry.is_dir(follow_symlinks=False):
+                resolved_str = f"{skills_root_str}{sep}{ename}"
+                self._standalone_non_symlink_root_strs[ename] = resolved_str
                 self._standalone_root_strs_by_name[ename] = resolved_str
                 self._standalone_dir_entry_strs.append(
                     (ename, entry.path, resolved_str)
@@ -5699,6 +6264,26 @@ def _compute_public_doctor_boundary_from_bytes(
                 if term_lower in low_s:
                     errs_s.append(f"exposes internal Doctor term {term!r}")
         return tuple(errs_s)
+    if len(data) > 131_072:
+        n_d = len(data)
+        mv = memoryview(data)
+        pos_c = 0
+        saw_stale = False
+        saw_internal = False
+        while pos_c < n_d:
+            end_c = pos_c + 65536 + 64
+            chunk_low = bytes(mv[pos_c : n_d if end_c > n_d else end_c]).lower()
+            if not saw_stale and _may_have_stale_doctor_phrase_bytes(chunk_low):
+                saw_stale = True
+            if not saw_internal and _may_have_internal_doctor_term_bytes(
+                chunk_low
+            ):
+                saw_internal = True
+            if saw_stale and saw_internal:
+                break
+            pos_c += 65536
+        if not saw_stale and not saw_internal:
+            return ()
     low_b = data.lower()
     errs: list[str] = []
     if _may_have_stale_doctor_phrase_bytes(low_b):
@@ -7045,54 +7630,68 @@ def validate_plugin_metadata(skill_names: set[str], errors: list[str]) -> None:
             )
 
 
+_LEAN_DETAIL_FAST_OK_TYPES: frozenset[type] = frozenset(
+    (str, int, bool, type(None))
+)
+
+
 def validate_doctor_result_semantics(
     result: dict, errors: list[str], label: str
 ) -> None:
     checks = result.get("checks", [])
-    failed = [
-        check
-        for check in checks
-        if isinstance(check, dict) and check.get("status") == "fail"
-    ]
-    warned = [
-        check
-        for check in checks
-        if isinstance(check, dict) and check.get("status") == "warn"
-    ]
-    unknown = [
-        check
-        for check in checks
-        if isinstance(check, dict) and check.get("status") == "unknown"
-    ]
-    expected_failure = failed[0].get("reason_code") if failed else None
+    has_fail = False
+    has_warn = False
+    has_unknown = False
+    expected_failure: object = None
+    bad_details_count = 0
+    isfinite = math.isfinite
+    fast_ok = _LEAN_DETAIL_FAST_OK_TYPES
+    for check in checks:
+        if type(check) is dict or isinstance(check, dict):
+            st = check.get("status")
+            if st != "pass":
+                if st == "fail":
+                    if not has_fail:
+                        has_fail = True
+                        expected_failure = check.get("reason_code")
+                elif st == "warn":
+                    has_warn = True
+                elif st == "unknown":
+                    has_unknown = True
+            details = check.get("details")
+            if details is not None:
+                if type(details) is not dict and not isinstance(details, dict):
+                    bad_details_count += 1
+                else:
+                    for value in details.values():
+                        tv = type(value)
+                        if tv in fast_ok:
+                            continue
+                        if tv is float:
+                            if isfinite(value):
+                                continue
+                            bad_details_count += 1
+                            break
+                        if not isinstance(value, (str, int, float, bool)) or (
+                            isinstance(value, float) and not isfinite(value)
+                        ):
+                            bad_details_count += 1
+                            break
     if result.get("first_failure") != expected_failure:
         errors.append(f"{label}: first_failure must match first failed check")
     status = result.get("status")
-    if status == "pass" and (failed or warned or unknown):
+    if status == "pass" and (has_fail or has_warn or has_unknown):
         errors.append(f"{label}: pass can contain only passing checks")
-    elif status == "warn" and (failed or not warned):
+    elif status == "warn" and (has_fail or not has_warn):
         errors.append(f"{label}: warn requires warnings and no failed checks")
-    elif status == "fail" and not failed:
+    elif status == "fail" and not has_fail:
         errors.append(f"{label}: fail requires a failed check")
-    for check in checks:
-        details = check.get("details") if isinstance(check, dict) else None
-        if details is not None and (
-            not isinstance(details, dict)
-            or any(
-                value is not None
-                and (
-                    not isinstance(value, (str, int, float, bool))
-                    or (
-                        isinstance(value, float)
-                        and not math.isfinite(value)
-                    )
-                )
-                for value in details.values()
-            )
-        ):
-            errors.append(
-                f"{label}: check details must contain sanitized primitive values only"
-            )
+    if bad_details_count:
+        msg = f"{label}: check details must contain sanitized primitive values only"
+        if bad_details_count == 1:
+            errors.append(msg)
+        else:
+            errors.extend([msg] * bad_details_count)
     if result.get("mode") == "probe" and status == "pass":
         probe = result.get("probe", {})
         capture = result.get("capture", {})
@@ -7133,6 +7732,7 @@ _PASSED_SCHEMA_FIXTURE_DIGESTS: OrderedDict[tuple[str, str], None] = OrderedDict
 _COMPILED_SCHEMA_CLOSURES: OrderedDict[str, object] = OrderedDict()
 _RAW_TO_VALIDATION_SCHEMA_DIGESTS: OrderedDict[str, str] = OrderedDict()
 _PASSED_SCHEMA_JSON: OrderedDict[str, dict] = OrderedDict()
+_LEAN_VALIDATED_SCHEMA_X_INFO: OrderedDict[str, bool] = OrderedDict()
 
 _LAZY_DRAFT202012_VALIDATOR = None
 _LAZY_OFFLINE_REGISTRY = None
@@ -7462,7 +8062,7 @@ def _lean_x_has_anchor_or_id(node: object) -> bool:
 def _lean_has_no_nan(val: object) -> bool:
     tv = type(val)
     if tv is float:
-        return val == val
+        return math.isfinite(val)
     if tv in (str, int, bool, type(None)):
         return True
     if tv is list:
@@ -7472,11 +8072,22 @@ def _lean_has_no_nan(val: object) -> bool:
     return False
 
 
+_LEAN_ACCEPTED_META_SCHEMAS: tuple[str, str] = (
+    "https://json-schema.org/draft/2020-12/schema",
+    "https://json-schema.org/draft/2020-12/schema#",
+)
+
+
 def _try_lean_is_valid_schema(
-    node: object, *, is_root: bool = True, root_defs: dict | None = None
+    node: object,
+    *,
+    is_root: bool = True,
+    root_defs: dict | None = None,
+    depth: int = 0,
+    _has_x_out: list[bool] | None = None,
 ) -> bool:
     """Fast Draft 2020-12 meta-schema proof for compact repo schemas; returns False to delegate."""
-    if type(node) is not dict:
+    if depth > 128 or type(node) is not dict:
         return False
     if is_root:
         raw_defs = node.get("$defs")
@@ -7493,10 +8104,13 @@ def _try_lean_is_valid_schema(
             return False
 
     assert root_defs is not None
+    next_depth = depth + 1
     for k, v in node.items():
         if type(k) is not str:
             return False
         if k.startswith("x-"):
+            if _has_x_out is not None:
+                _has_x_out[0] = True
             if _lean_x_has_anchor_or_id(v):
                 return False
             continue
@@ -7504,7 +8118,7 @@ def _try_lean_is_valid_schema(
             if not is_root:
                 return False
             if k == "$schema":
-                if type(v) is not str:
+                if v not in _LEAN_ACCEPTED_META_SCHEMAS:
                     return False
             elif k == "$id":
                 if type(v) is not str or (
@@ -7514,7 +8128,11 @@ def _try_lean_is_valid_schema(
             elif k == "$defs":
                 for dk, dv in v.items():
                     if type(dk) is not str or not _try_lean_is_valid_schema(
-                        dv, is_root=False, root_defs=root_defs
+                        dv,
+                        is_root=False,
+                        root_defs=root_defs,
+                        depth=next_depth,
+                        _has_x_out=_has_x_out,
                     ):
                         return False
             continue
@@ -7564,7 +8182,12 @@ def _try_lean_is_valid_schema(
             if type(v) is not int or v < 0:
                 return False
         elif k in ("minimum", "maximum"):
-            if type(v) not in (int, float) or v != v:
+            if type(v) is int:
+                pass
+            elif type(v) is float:
+                if not math.isfinite(v):
+                    return False
+            else:
                 return False
         elif k == "required":
             if (
@@ -7578,23 +8201,43 @@ def _try_lean_is_valid_schema(
                 return False
             for pk, pv in v.items():
                 if type(pk) is not str or not _try_lean_is_valid_schema(
-                    pv, is_root=False, root_defs=root_defs
+                    pv,
+                    is_root=False,
+                    root_defs=root_defs,
+                    depth=next_depth,
+                    _has_x_out=_has_x_out,
                 ):
                     return False
         elif k == "additionalProperties":
             if type(v) is bool:
                 pass
-            elif not _try_lean_is_valid_schema(v, is_root=False, root_defs=root_defs):
+            elif not _try_lean_is_valid_schema(
+                v,
+                is_root=False,
+                root_defs=root_defs,
+                depth=next_depth,
+                _has_x_out=_has_x_out,
+            ):
                 return False
         elif k in ("items", "propertyNames", "if", "then", "not", "contains"):
-            if not _try_lean_is_valid_schema(v, is_root=False, root_defs=root_defs):
+            if not _try_lean_is_valid_schema(
+                v,
+                is_root=False,
+                root_defs=root_defs,
+                depth=next_depth,
+                _has_x_out=_has_x_out,
+            ):
                 return False
         elif k in ("allOf", "oneOf"):
             if type(v) is not list or not (0 < len(v) <= 16):
                 return False
             for sub in v:
                 if not _try_lean_is_valid_schema(
-                    sub, is_root=False, root_defs=root_defs
+                    sub,
+                    is_root=False,
+                    root_defs=root_defs,
+                    depth=next_depth,
+                    _has_x_out=_has_x_out,
                 ):
                     return False
     return True
@@ -7669,21 +8312,1315 @@ def _lean_matches_single_type(x: object, tx: type, tname: str) -> bool:
     return tx is int or tx is float
 
 
-def _try_compile_lean_core_schema(schema: object):
-    """Compile a compact Draft 2020-12 schema into a real validator closure without loading _fast_schema_ext."""
-    if not _try_lean_is_valid_schema(schema, is_root=True):
-        return None
-    assert isinstance(schema, dict)
-    raw_defs = schema.get("$defs")
-    def_slots: dict[str, list] = (
-        {dn: [None] for dn in raw_defs} if isinstance(raw_defs, dict) else {}
+_DEFAULT_LEAN_MATCHES_SINGLE_TYPE = _lean_matches_single_type
+_LEAN_EXACT_JSON_TYPES_SET: frozenset[type] = frozenset(_LEAN_EXACT_JSON_TYPES)
+_LEAN_SCALAR_EXACT_TYPES: frozenset[type] = frozenset(
+    (str, int, float, bool, type(None))
+)
+_LEAN_MISSING = object()
+_LEAN_ANNO_KEYS: frozenset[str] = frozenset(
+    ("$schema", "$id", "$defs", "title", "description")
+)
+_LEAN_TYPE_NAME_TO_PY_TYPES: dict[str, tuple[type, ...]] = {
+    "null": (type(None),),
+    "boolean": (bool,),
+    "string": (str,),
+    "integer": (int, float),
+    "number": (int, float),
+    "array": (list,),
+    "object": (dict,),
+}
+
+
+def _lean_fail_or_unsupported(x: object) -> bool:
+    if type(x) not in _LEAN_EXACT_JSON_TYPES_SET:
+        raise _LeanUnsupportedInstance
+    return False
+
+
+def _lean_true_or_unsupported(x: object) -> bool:
+    if type(x) not in _LEAN_EXACT_JSON_TYPES_SET:
+        raise _LeanUnsupportedInstance
+    return True
+
+
+def _lean_check_json_value(x: object) -> bool:
+    tx = type(x)
+    if tx in _LEAN_SCALAR_EXACT_TYPES:
+        return True
+    if tx is dict:
+        for k, v in x.items():
+            if type(k) is not str:
+                raise _LeanUnsupportedInstance
+            if (
+                type(v) not in _LEAN_SCALAR_EXACT_TYPES
+                and not _lean_check_json_value(v)
+            ):
+                return False
+        return True
+    if tx is list:
+        for el in x:
+            if (
+                type(el) not in _LEAN_SCALAR_EXACT_TYPES
+                and not _lean_check_json_value(el)
+            ):
+                return False
+        return True
+    raise _LeanUnsupportedInstance
+
+
+def _lean_active_dict(node: dict) -> dict:
+    return {
+        k: v
+        for k, v in node.items()
+        if k not in _LEAN_ANNO_KEYS and not k.startswith("x-")
+    }
+
+
+def _is_lean_canonical_json_value_def(node: object, def_name: str) -> bool:
+    if type(node) is not dict:
+        return False
+    active = _lean_active_dict(node)
+    if list(active.keys()) != ["oneOf"]:
+        return False
+    arms = active["oneOf"]
+    if type(arms) is not list or len(arms) != 6:
+        return False
+    self_ref = {"$ref": f"#/$defs/{def_name}"}
+    cleaned = [_lean_active_dict(arm) for arm in arms if type(arm) is dict]
+    expected = (
+        {"type": "null"},
+        {"type": "boolean"},
+        {"type": "number"},
+        {"type": "string"},
+        {"type": "array", "items": self_ref},
+        {"type": "object", "additionalProperties": self_ref},
     )
+    return len(cleaned) == 6 and all(req in cleaned for req in expected)
+
+
+def _resolve_lean_ref(node: dict, root_defs: dict) -> dict:
+    cur = node
+    seen: set[str] = set()
+    while (
+        type(cur) is dict
+        and "$ref" in cur
+        and all(
+            k == "$ref" or k in _LEAN_ANNO_KEYS or k.startswith("x-")
+            for k in cur
+        )
+    ):
+        dn = cur["$ref"][8:]
+        if dn in seen or dn not in root_defs:
+            break
+        seen.add(dn)
+        cur = root_defs[dn]
+    return cur
+
+
+def _infer_lean_py_types(node: dict, root_defs: dict) -> tuple[type, ...] | None:
+    cur = _resolve_lean_ref(node, root_defs)
+    if "type" in cur:
+        tv = cur["type"]
+        if type(tv) is str:
+            return _LEAN_TYPE_NAME_TO_PY_TYPES.get(tv)
+        if type(tv) is list:
+            acc: list[type] = []
+            for t in tv:
+                pts = _LEAN_TYPE_NAME_TO_PY_TYPES.get(t)
+                if pts is None:
+                    return None
+                for pt in pts:
+                    if pt not in acc:
+                        acc.append(pt)
+            return tuple(acc)
+    if "const" in cur:
+        cv = cur["const"]
+        if cv is None:
+            return (type(None),)
+        if type(cv) is bool:
+            return (bool,)
+        if type(cv) is str:
+            return (str,)
+        if type(cv) in (int, float):
+            return (int, float)
+    if "enum" in cur:
+        ev = cur["enum"]
+        if ev and all(type(e) is str for e in ev):
+            return (str,)
+    return None
+
+
+def _extract_lean_disc_tags(
+    node: dict, root_defs: dict
+) -> tuple[dict[str, frozenset[str]], dict] | None:
+    cur = _resolve_lean_ref(node, root_defs)
+    if cur.get("type") != "object":
+        return None
+    req = cur.get("required")
+    props = cur.get("properties")
+    if type(req) is not list or type(props) is not dict:
+        return None
+    req_set = set(req)
+    out: dict[str, frozenset[str]] = {}
+    for pk, pv in props.items():
+        if pk not in req_set or type(pv) is not dict:
+            continue
+        rpv = _resolve_lean_ref(pv, root_defs)
+        if "const" in rpv and type(rpv["const"]) is str:
+            out[pk] = frozenset((rpv["const"],))
+        elif (
+            "enum" in rpv
+            and rpv["enum"]
+            and all(type(e) is str for e in rpv["enum"])
+        ):
+            out[pk] = frozenset(rpv["enum"])
+    return (out, cur) if out else None
+
+
+def _emit_lean_jit_check(
+    pnode: dict,
+    root_defs: dict,
+    fallback_fn,
+    env: dict[str, object],
+    idx_box: list[int],
+    ind: str,
+    var: str = "val",
+) -> list[str]:
+    """Emit zero-interpolation Python lines checking `var`; all keys/enums/regexes are bound in `env`."""
+    if fallback_fn is _lean_check_json_value:
+        env["_jv"] = _lean_check_json_value
+        env["_SCALARS"] = _LEAN_SCALAR_EXACT_TYPES
+        return [
+            f"{ind}if type({var}) not in _SCALARS and not _jv({var}):",
+            f"{ind}    return False",
+        ]
+    cur = _resolve_lean_ref(pnode, root_defs)
+    active = _lean_active_dict(cur)
+    akeys = set(active.keys())
+    uid = idx_box[0]
+    idx_box[0] += 1
+
+    if akeys == {"oneOf"} and len(active["oneOf"]) == 2:
+        a0, a1 = active["oneOf"]
+        r0 = _lean_active_dict(_resolve_lean_ref(a0, root_defs))
+        r1 = _lean_active_dict(_resolve_lean_ref(a1, root_defs))
+        other_s = None
+        t0 = _infer_lean_py_types(a0, root_defs)
+        t1 = _infer_lean_py_types(a1, root_defs)
+        if r1 == {"type": "null"} and t0 is not None and type(None) not in t0:
+            other_s = a0
+        elif r0 == {"type": "null"} and t1 is not None and type(None) not in t1:
+            other_s = a1
+        if other_s is not None:
+            sub_fn = getattr(fallback_fn, "_non_null_fn", None)
+            if sub_fn is not None:
+                inner = _emit_lean_jit_check(
+                    other_s, root_defs, sub_fn, env, idx_box, ind + "    ", var
+                )
+                return [f"{ind}if {var} is not None:", *inner]
+
+    if akeys == {"type"} and active["type"] == "string":
+        return [f"{ind}if type({var}) is not _str:", f"{ind}    return _fail({var})"]
+    if akeys == {"type"} and active["type"] == "boolean":
+        return [f"{ind}if type({var}) is not _bool:", f"{ind}    return _fail({var})"]
+    if akeys == {"type"} and active["type"] == "null":
+        return [f"{ind}if {var} is not None:", f"{ind}    return _fail({var})"]
+    if akeys == {"type"} and active["type"] in (
+        ["string", "null"],
+        ["null", "string"],
+    ):
+        return [
+            f"{ind}if {var} is not None and type({var}) is not _str:",
+            f"{ind}    return _fail({var})",
+        ]
+    if (
+        akeys <= {"type", "const"}
+        and "const" in akeys
+        and type(active["const"]) is str
+        and active.get("type", "string") == "string"
+    ):
+        cn = f"_c{uid}"
+        env[cn] = active["const"]
+        return [
+            f"{ind}if type({var}) is not _str or {var} != {cn}:",
+            f"{ind}    return _fail({var})",
+        ]
+    if (
+        akeys <= {"type", "const"}
+        and "const" in akeys
+        and type(active["const"]) is int
+        and active.get("type", "integer") in ("integer", "number")
+    ):
+        cn = f"_c{uid}"
+        env[cn] = active["const"]
+        return [
+            f"{ind}if (type({var}) is not _int and type({var}) is not _float) or {var} != {cn}:",
+            f"{ind}    return _fail({var})",
+        ]
+    if (
+        akeys <= {"type", "enum"}
+        and "enum" in akeys
+        and all(type(e) is str for e in active["enum"])
+        and active.get("type", "string") == "string"
+    ):
+        esn = f"_es{uid}"
+        env[esn] = frozenset(active["enum"])
+        return [
+            f"{ind}if type({var}) is not _str or {var} not in {esn}:",
+            f"{ind}    return _fail({var})",
+        ]
+    if akeys <= {"type", "minLength", "maxLength"} and active.get("type") == "string":
+        lo = active.get("minLength")
+        hi = active.get("maxLength")
+        conds = [f"type({var}) is not _str"]
+        if lo is not None:
+            lon = f"_lo{uid}"
+            env[lon] = lo
+            conds.append(f"_len({var}) < {lon}")
+        if hi is not None:
+            hin = f"_hi{uid}"
+            env[hin] = hi
+            conds.append(f"_len({var}) > {hin}")
+        return [f"{ind}if {' or '.join(conds)}:", f"{ind}    return _fail({var})"]
+    if akeys <= {"type", "minLength", "maxLength"} and active.get("type") in (
+        ["string", "null"],
+        ["null", "string"],
+    ):
+        lo = active.get("minLength")
+        hi = active.get("maxLength")
+        lconds = []
+        if lo is not None:
+            lon = f"_lo{uid}"
+            env[lon] = lo
+            lconds.append(f"_len({var}) < {lon}")
+        if hi is not None:
+            hin = f"_hi{uid}"
+            env[hin] = hi
+            lconds.append(f"_len({var}) > {hin}")
+        if not lconds:
+            return [
+                f"{ind}if {var} is not None and type({var}) is not _str:",
+                f"{ind}    return _fail({var})",
+            ]
+        return [
+            f"{ind}if {var} is not None:",
+            f"{ind}    if type({var}) is not _str or {' or '.join(lconds)}:",
+            f"{ind}        return _fail({var})",
+        ]
+    if akeys == {"type", "pattern"} and active["type"] == "string":
+        mn = f"_m{uid}"
+        rsn = f"_rs{uid}"
+        env[mn] = set()
+        env[rsn] = re.compile(active["pattern"]).search
+        return [
+            f"{ind}if {var} not in {mn}:",
+            f"{ind}    if type({var}) is not _str:",
+            f"{ind}        return _fail({var})",
+            f"{ind}    if {rsn}({var}) is None:",
+            f"{ind}        return False",
+            f"{ind}    if _len({mn}) >= 512:",
+            f"{ind}        {mn}.clear()",
+            f"{ind}    {mn}.add({var})",
+        ]
+    if akeys <= {"type", "minimum", "maximum"} and active.get("type") == "integer":
+        lo = active.get("minimum")
+        hi = active.get("maximum")
+        bchecks = []
+        if lo is not None:
+            lon = f"_lo{uid}"
+            env[lon] = lo
+            bchecks.append(f"{var} < {lon}")
+        if hi is not None:
+            hin = f"_hi{uid}"
+            env[hin] = hi
+            bchecks.append(f"{var} > {hin}")
+        tail = f" or {' or '.join(bchecks)}" if bchecks else ""
+        return [
+            f"{ind}_tv = type({var})",
+            f"{ind}if not (_tv is _int or (_tv is _float and {var}.is_integer())){tail}:",
+            f"{ind}    return _fail({var})",
+        ]
+    if akeys <= {"type", "minimum", "maximum"} and active.get("type") in (
+        ["integer", "null"],
+        ["null", "integer"],
+    ):
+        lo = active.get("minimum")
+        hi = active.get("maximum")
+        bchecks = []
+        if lo is not None:
+            lon = f"_lo{uid}"
+            env[lon] = lo
+            bchecks.append(f"{var} < {lon}")
+        if hi is not None:
+            hin = f"_hi{uid}"
+            env[hin] = hi
+            bchecks.append(f"{var} > {hin}")
+        tail = f" or {' or '.join(bchecks)}" if bchecks else ""
+        return [
+            f"{ind}if {var} is not None:",
+            f"{ind}    _tv = type({var})",
+            f"{ind}    if not (_tv is _int or (_tv is _float and {var}.is_integer())){tail}:",
+            f"{ind}        return _fail({var})",
+        ]
+    if akeys <= {"type", "minimum", "maximum"} and active.get("type") in (
+        ["number", "null"],
+        ["null", "number"],
+    ):
+        lo = active.get("minimum")
+        hi = active.get("maximum")
+        bchecks = []
+        if lo is not None:
+            lon = f"_lo{uid}"
+            env[lon] = lo
+            bchecks.append(f"{var} < {lon}")
+        if hi is not None:
+            hin = f"_hi{uid}"
+            env[hin] = hi
+            bchecks.append(f"{var} > {hin}")
+        tail = f" or {' or '.join(bchecks)}" if bchecks else ""
+        return [
+            f"{ind}if {var} is not None:",
+            f"{ind}    _tv = type({var})",
+            f"{ind}    if (_tv is not _int and _tv is not _float){tail}:",
+            f"{ind}        return _fail({var})",
+        ]
+    if (
+        akeys <= {"type", "minItems", "items"}
+        and active.get("type") == "array"
+        and "items" in active
+        and active.get("minItems", 0) == 0
+    ):
+        fnn = f"_afn{uid}"
+        env[fnn] = fallback_fn
+        return [
+            f"{ind}if type({var}) is not _list:",
+            f"{ind}    return _fail({var})",
+            f"{ind}if {var} and not {fnn}({var}):",
+            f"{ind}    return False",
+        ]
+    if (
+        akeys == {"type", "maxProperties", "propertyNames", "additionalProperties"}
+        and active["type"] == "object"
+        and type(active["propertyNames"]) is dict
+        and _lean_active_dict(active["propertyNames"]).keys() == {"pattern"}
+        and type(active["additionalProperties"]) is dict
+    ):
+        mp_n = f"_mp{uid}"
+        km_n = f"_km{uid}"
+        krs_n = f"_krs{uid}"
+        ap_s = active["additionalProperties"]
+        env[mp_n] = active["maxProperties"]
+        env[km_n] = set()
+        env[krs_n] = re.compile(active["propertyNames"]["pattern"]).search
+        v_lines = _emit_lean_jit_check(
+            ap_s,
+            root_defs,
+            getattr(fallback_fn, "_ap_fn", fallback_fn),
+            env,
+            idx_box,
+            ind + "    ",
+            "_dv",
+        )
+        return [
+            f"{ind}if type({var}) is not _dict:",
+            f"{ind}    return _fail({var})",
+            f"{ind}if _len({var}) > {mp_n}:",
+            f"{ind}    return False",
+            f"{ind}for _dk, _dv in {var}.items():",
+            f"{ind}    if _dk not in {km_n}:",
+            f"{ind}        if type(_dk) is not _str:",
+            f"{ind}            return _fail(_dk)",
+            f"{ind}        if {krs_n}(_dk) is None:",
+            f"{ind}            return False",
+            f"{ind}        if _len({km_n}) >= 512:",
+            f"{ind}            {km_n}.clear()",
+            f"{ind}        {km_n}.add(_dk)",
+            *v_lines,
+        ]
+    if akeys == {"oneOf"}:
+        arms = active["oneOf"]
+        arm_types = [_infer_lean_py_types(s, root_defs) for s in arms]
+        seen_t: set[type] = set()
+        if all(t is not None for t in arm_types) and all(
+            not (set(t) & seen_t) and (seen_t.update(t) or True)  # type: ignore[arg-type]
+            for t in arm_types
+        ):
+            unconstrained: list[type] = []
+            str_max = None
+            other_ok = True
+            for s in arms:
+                ra = _lean_active_dict(_resolve_lean_ref(s, root_defs))
+                if ra == {"type": "null"}:
+                    unconstrained.append(type(None))
+                elif ra == {"type": "boolean"}:
+                    unconstrained.append(bool)
+                elif ra == {"type": "number"}:
+                    unconstrained.extend((int, float))
+                elif ra == {"type": "string"}:
+                    unconstrained.append(str)
+                elif (
+                    set(ra.keys()) == {"type", "maxLength"}
+                    and ra["type"] == "string"
+                    and str_max is None
+                ):
+                    str_max = ra["maxLength"]
+                else:
+                    other_ok = False
+                    break
+            if other_ok and unconstrained:
+                utn = f"_ut{uid}"
+                env[utn] = frozenset(unconstrained)
+                if str_max is None:
+                    return [
+                        f"{ind}if type({var}) not in {utn}:",
+                        f"{ind}    return _fail({var})",
+                    ]
+                mxn = f"_mx{uid}"
+                env[mxn] = str_max
+                return [
+                    f"{ind}if type({var}) not in {utn}:",
+                    f"{ind}    if type({var}) is not _str or _len({var}) > {mxn}:",
+                    f"{ind}        return _fail({var})",
+                ]
+
+    if (
+        akeys <= {"type", "additionalProperties", "properties", "required"}
+        and active.get("type") == "object"
+        and active.get("additionalProperties") is False
+        and isinstance(active.get("properties"), dict)
+        and isinstance(active.get("required"), list)
+        and len(active["properties"]) == len(active["required"])
+        and 1 <= len(active["required"]) <= 8
+        and set(active["required"]) == set(active["properties"].keys())
+        and ind.count(" ") <= 8
+    ):
+        sub_pm = active["properties"]
+        sub_req = active["required"]
+        sub_p_fns = getattr(fallback_fn, "_p_fns", None)
+        if sub_p_fns is not None:
+            sub_lines = [
+                f"{ind}if type({var}) is not _dict:",
+                f"{ind}    return _fail({var})",
+                f"{ind}if _len({var}) != {len(sub_req)}:",
+                f"{ind}    return False",
+                f"{ind}try:",
+            ]
+            for sri, srk in enumerate(sub_req):
+                skn = f"_sk{uid}_{sri}"
+                env[skn] = srk
+                sub_lines.append(f"{ind}    _sv{uid}_{sri} = {var}[{skn}]")
+            sub_lines.append(f"{ind}except _KeyError:")
+            sub_lines.append(f"{ind}    return False")
+            for sri, srk in enumerate(sub_req):
+                sub_lines.extend(
+                    _emit_lean_jit_check(
+                        sub_pm[srk],
+                        root_defs,
+                        sub_p_fns[srk],
+                        env,
+                        idx_box,
+                        ind,
+                        f"_sv{uid}_{sri}",
+                    )
+                )
+            return sub_lines
+
+    jbox = getattr(fallback_fn, "_jit_state", None)
+    if jbox is not None:
+        jbn = f"_jb{uid}"
+        fnn = f"_fn{uid}"
+        env[jbn] = jbox
+        env[fnn] = fallback_fn
+        return [
+            f"{ind}_jf = {jbn}[1]",
+            f"{ind}if not (_jf({var}) if _jf is not None else {fnn}({var})):",
+            f"{ind}    return False",
+        ]
+    fnn = f"_fn{uid}"
+    env[fnn] = fallback_fn
+    return [f"{ind}if not {fnn}({var}):", f"{ind}    return False"]
+
+
+def _compile_lean_allof_rules(
+    rules: list[dict],
+    compile_sub_fn,
+    root_defs: dict,
+    req_prop_fns: dict | None = None,
+):
+    by_prop: dict[str, list[tuple[frozenset[str], bool, object]]] = {}
+    other_fns = []
+    for rule in rules:
+        ar = _lean_active_dict(rule)
+        if set(ar.keys()) == {"if", "then"} and type(ar["if"]) is dict:
+            aif = _lean_active_dict(ar["if"])
+            if (
+                set(aif.keys()) <= {"properties", "required"}
+                and type(aif.get("properties")) is dict
+                and len(aif["properties"]) == 1
+            ):
+                dk, dpv = next(iter(aif["properties"].items()))
+                if_req = aif.get("required")
+                if (if_req is None or if_req == [dk]) and type(dpv) is dict:
+                    rdpv = _lean_active_dict(_resolve_lean_ref(dpv, root_defs))
+                    tags: frozenset[str] | None = None
+                    if (
+                        set(rdpv.keys()) <= {"type", "const"}
+                        and "const" in rdpv
+                        and type(rdpv["const"]) is str
+                    ):
+                        tags = frozenset((rdpv["const"],))
+                    elif (
+                        set(rdpv.keys()) <= {"type", "enum"}
+                        and "enum" in rdpv
+                        and all(type(e) is str for e in rdpv["enum"])
+                    ):
+                        tags = frozenset(rdpv["enum"])
+                    if tags is not None:
+                        th_s = ar["then"]
+                        th_fn = None
+                        if req_prop_fns and type(th_s) is dict:
+                            ath = _lean_active_dict(th_s)
+                            if (
+                                set(ath.keys()) == {"properties"}
+                                and type(ath["properties"]) is dict
+                                and len(ath["properties"]) == 1
+                            ):
+                                tpk, tpv = next(iter(ath["properties"].items()))
+                                if (
+                                    tpk in req_prop_fns
+                                    and type(tpv) is dict
+                                    and set(_lean_active_dict(tpv).keys())
+                                    == {"$ref"}
+                                ):
+                                    dinfo = getattr(
+                                        req_prop_fns[tpk], "_disc_info", None
+                                    )
+                                    if (
+                                        dinfo is not None
+                                        and tpv["$ref"] in dinfo[1]
+                                    ):
+                                        sub_dk = dinfo[0]
+                                        exp_t = dinfo[1][tpv["$ref"]]
+                                        th_fn = (
+                                            lambda x, _p=tpk, _sdk=sub_dk, _et=exp_t: (
+                                                type(x) is not dict
+                                                or (_p not in x)
+                                                or (
+                                                    type(sv := x[_p]) is dict
+                                                    and type(
+                                                        tg := sv.get(_sdk)
+                                                    )
+                                                    is str
+                                                    and tg in _et
+                                                )
+                                            )
+                                        )
+                        if th_fn is None:
+                            th_fn = compile_sub_fn(th_s)
+                        by_prop.setdefault(dk, []).append(
+                            (tags, if_req == [dk], th_fn)
+                        )
+                        continue
+        other_fns.append(compile_sub_fn(rule))
+
+    check_fns = list(other_fns)
+    for dk, entries in by_prop.items():
+        tag_map: dict[str, object] = {}
+        all_no_req = all(not rq for _, rq, _ in entries)
+        disjoint = True
+        for tset, _, tfn in entries:
+            if any(t in tag_map for t in tset):
+                disjoint = False
+                break
+            for t in tset:
+                tag_map[t] = tfn
+        if disjoint and all_no_req:
+            all_thens = tuple(tfn for _, _, tfn in entries)
+
+            def _switch_no_req(
+                x: object, _dk=dk, _tm=tag_map, _at=all_thens
+            ) -> bool:
+                if type(x) is not dict:
+                    for tf in _at:
+                        if not tf(x):  # type: ignore[misc]
+                            return False
+                    return True
+                v = x.get(_dk, _LEAN_MISSING)
+                if v is _LEAN_MISSING:
+                    for tf in _at:
+                        if not tf(x):  # type: ignore[misc]
+                            return False
+                    return True
+                if type(v) is str:
+                    tf = _tm.get(v)
+                    return True if tf is None else tf(x)  # type: ignore[misc]
+                return True
+
+            check_fns.append(_switch_no_req)
+        else:
+            for tset, rq, tfn in entries:
+                if rq:
+                    check_fns.append(
+                        lambda x, _dk=dk, _ts=tset, _tf=tfn: (
+                            type(x) is not dict
+                        )
+                        or (type(v := x.get(_dk)) is not str)
+                        or (v not in _ts)
+                        or _tf(x)  # type: ignore[misc]
+                    )
+                else:
+                    check_fns.append(
+                        lambda x, _dk=dk, _ts=tset, _tf=tfn: (
+                            _tf(x)  # type: ignore[misc]
+                            if (
+                                type(x) is not dict
+                                or (v := x.get(_dk, _LEAN_MISSING))
+                                is _LEAN_MISSING
+                                or (type(v) is str and v in _ts)
+                            )
+                            else True
+                        )
+                    )
+
+    if len(check_fns) == 1:
+        return check_fns[0]
+    cf_tup = tuple(check_fns)
+
+    def _run_all(x: object, _cf=cf_tup) -> bool:
+        for f in _cf:
+            if not f(x):
+                return False
+        return True
+
+    return _run_all
+
+
+def _compile_lean_core_body(schema: dict, *, allow_specialize: bool):
+    raw_defs = schema.get("$defs")
+    root_defs = raw_defs if isinstance(raw_defs, dict) else {}
+    def_slots: dict[str, list] = {dn: [None] for dn in root_defs}
 
     def _compile_sub(node: dict):
+        if allow_specialize:
+            active = _lean_active_dict(node)
+            if not active:
+                return _lean_true_or_unsupported
+            akeys = set(active.keys())
+
+            if akeys == {"$ref"}:
+                slot = def_slots[active["$ref"][8:]]
+                if slot[0] is not None:
+                    return slot[0]
+                return lambda x, _s=slot: _s[0](x)
+
+            if akeys == {"type"}:
+                tv = active["type"]
+                if tv == "string":
+                    return (
+                        lambda x: True
+                        if type(x) is str
+                        else _lean_fail_or_unsupported(x)
+                    )
+                if tv == "boolean":
+                    return (
+                        lambda x: True
+                        if type(x) is bool
+                        else _lean_fail_or_unsupported(x)
+                    )
+                if tv == "null":
+                    return (
+                        lambda x: True
+                        if x is None
+                        else _lean_fail_or_unsupported(x)
+                    )
+                if tv == "object":
+                    return (
+                        lambda x: True
+                        if type(x) is dict
+                        else _lean_fail_or_unsupported(x)
+                    )
+                if tv == "array":
+                    return (
+                        lambda x: True
+                        if type(x) is list
+                        else _lean_fail_or_unsupported(x)
+                    )
+                if tv == "number":
+                    return (
+                        lambda x: True
+                        if (type(x) is int or type(x) is float)
+                        else _lean_fail_or_unsupported(x)
+                    )
+                if tv == "integer":
+                    return (
+                        lambda x: True
+                        if (
+                            type(x) is int
+                            or (type(x) is float and x.is_integer())
+                        )
+                        else _lean_fail_or_unsupported(x)
+                    )
+                if tv in (["string", "null"], ["null", "string"]):
+                    return (
+                        lambda x: True
+                        if (x is None or type(x) is str)
+                        else _lean_fail_or_unsupported(x)
+                    )
+                if tv in (["number", "null"], ["null", "number"]):
+                    return (
+                        lambda x: True
+                        if (x is None or type(x) is int or type(x) is float)
+                        else _lean_fail_or_unsupported(x)
+                    )
+                if tv in (["integer", "null"], ["null", "integer"]):
+                    return (
+                        lambda x: True
+                        if (
+                            x is None
+                            or type(x) is int
+                            or (type(x) is float and x.is_integer())
+                        )
+                        else _lean_fail_or_unsupported(x)
+                    )
+
+            if akeys <= {"type", "const"} and "const" in akeys:
+                cv = active["const"]
+                t_opt = active.get("type")
+                if type(cv) is str and (t_opt is None or t_opt == "string"):
+                    return (
+                        lambda x, _c=cv: True
+                        if (type(x) is str and x == _c)
+                        else _lean_fail_or_unsupported(x)
+                    )
+                if cv is None and (t_opt is None or t_opt == "null"):
+                    return (
+                        lambda x: True
+                        if x is None
+                        else _lean_fail_or_unsupported(x)
+                    )
+                if type(cv) is bool and (t_opt is None or t_opt == "boolean"):
+                    return (
+                        lambda x, _c=cv: True
+                        if x is _c
+                        else _lean_fail_or_unsupported(x)
+                    )
+                if type(cv) is int and (
+                    t_opt is None or t_opt in ("integer", "number")
+                ):
+                    return (
+                        lambda x, _c=cv: (x == _c)
+                        if (type(x) is int or type(x) is float)
+                        else _lean_fail_or_unsupported(x)
+                    )
+
+            if akeys <= {"type", "enum"} and "enum" in akeys:
+                ev = tuple(active["enum"])
+                t_opt = active.get("type")
+                if all(type(e) is str for e in ev) and (
+                    t_opt is None or t_opt == "string"
+                ):
+                    eset = frozenset(ev)
+                    return (
+                        lambda x, _es=eset: (x in _es)
+                        if type(x) is str
+                        else _lean_fail_or_unsupported(x)
+                    )
+
+            if (
+                akeys <= {"type", "minLength", "maxLength"}
+                and active.get("type") == "string"
+            ):
+                lo = active.get("minLength", 0)
+                hi = active.get("maxLength")
+                if hi is None:
+                    return (
+                        lambda x, _lo=lo: (len(x) >= _lo)
+                        if type(x) is str
+                        else _lean_fail_or_unsupported(x)
+                    )
+                return (
+                    lambda x, _lo=lo, _hi=hi: (_lo <= len(x) <= _hi)
+                    if type(x) is str
+                    else _lean_fail_or_unsupported(x)
+                )
+
+            if (
+                akeys <= {"type", "pattern", "minLength", "maxLength"}
+                and "pattern" in akeys
+                and active.get("type") in (None, "string")
+            ):
+                req_str = active.get("type") == "string"
+                rx_s = re.compile(active["pattern"]).search
+                lo = active.get("minLength", 0)
+                hi = active.get("maxLength")
+                memo: dict[str, bool] = {}
+
+                def _pat_leaf(
+                    x: object,
+                    _m=memo,
+                    _rs=rx_s,
+                    _lo=lo,
+                    _hi=hi,
+                    _req=req_str,
+                ) -> bool:
+                    if type(x) is not str:
+                        if type(x) not in _LEAN_EXACT_JSON_TYPES_SET:
+                            raise _LeanUnsupportedInstance
+                        return not _req
+                    hit = _m.get(x)
+                    if hit is not None:
+                        return hit
+                    lx = len(x)
+                    ok = (
+                        lx >= _lo
+                        and (_hi is None or lx <= _hi)
+                        and (_rs(x) is not None)
+                    )
+                    if len(_m) >= 512:
+                        _m.clear()
+                    _m[x] = ok
+                    return ok
+
+                return _pat_leaf
+
+            if akeys <= {"type", "minimum", "maximum"} and active.get(
+                "type"
+            ) in ("integer", "number"):
+                is_int = active["type"] == "integer"
+                lo = active.get("minimum")
+                hi = active.get("maximum")
+
+                def _num_leaf(
+                    x: object, _int=is_int, _lo=lo, _hi=hi
+                ) -> bool:
+                    tx = type(x)
+                    if tx is int:
+                        pass
+                    elif tx is float:
+                        if _int and not x.is_integer():
+                            return False
+                    else:
+                        if tx not in _LEAN_EXACT_JSON_TYPES_SET:
+                            raise _LeanUnsupportedInstance
+                        return False
+                    if _lo is not None and x < _lo:
+                        return False
+                    if _hi is not None and x > _hi:
+                        return False
+                    return True
+
+                return _num_leaf
+
+            if akeys == {"oneOf"}:
+                arms = active["oneOf"]
+                ofns = tuple(_compile_sub(s) for s in arms)
+                type_map: dict[type, object] = {}
+                disjoint_ok = True
+                for arm_s, arm_fn in zip(arms, ofns):
+                    pts = _infer_lean_py_types(arm_s, root_defs)
+                    if pts is None or any(pt in type_map for pt in pts):
+                        disjoint_ok = False
+                        break
+                    for pt in pts:
+                        type_map[pt] = arm_fn
+                if disjoint_ok:
+                    if len(arms) == 2 and type(None) in type_map:
+                        non_null = (
+                            ofns[0]
+                            if _lean_active_dict(
+                                _resolve_lean_ref(arms[1], root_defs)
+                            )
+                            == {"type": "null"}
+                            else ofns[1]
+                        )
+
+                        def _oneof_nullable(x: object, _nn=non_null) -> bool:
+                            return True if x is None else _nn(x)
+
+                        _oneof_nullable._non_null_fn = non_null  # type: ignore[attr-defined]
+                        return _oneof_nullable
+
+                    def _oneof_pytype(x: object, _tm=type_map) -> bool:
+                        fn = _tm.get(type(x))
+                        if fn is not None:
+                            return fn(x)  # type: ignore[misc]
+                        return _lean_fail_or_unsupported(x)
+
+                    return _oneof_pytype
+
+                arm_infos = [_extract_lean_disc_tags(s, root_defs) for s in arms]
+                if all(info is not None for info in arm_infos):
+                    common_keys = set(arm_infos[0][0].keys())  # type: ignore[index]
+                    for info in arm_infos[1:]:
+                        common_keys &= set(info[0].keys())  # type: ignore[index]
+                    for dk in sorted(common_keys):
+                        tag_map: dict[str, object] = {}
+                        tags_disjoint = True
+                        for info, arm_fn in zip(arm_infos, ofns):
+                            tset = info[0][dk]  # type: ignore[index]
+                            if any(t in tag_map for t in tset):
+                                tags_disjoint = False
+                                break
+                            for t in tset:
+                                tag_map[t] = arm_fn
+                        if tags_disjoint:
+
+                            def _oneof_disc(
+                                x: object, _dk=dk, _tm=tag_map
+                            ) -> bool:
+                                if type(x) is not dict:
+                                    return _lean_fail_or_unsupported(x)
+                                tag = x.get(_dk)
+                                if type(tag) is str:
+                                    fn = _tm.get(tag)
+                                    if fn is not None:
+                                        return fn(x)  # type: ignore[misc]
+                                elif (
+                                    tag is not None
+                                    and type(tag) not in _LEAN_EXACT_JSON_TYPES_SET
+                                ):
+                                    raise _LeanUnsupportedInstance
+                                return False
+
+                            ref_tags = {}
+                            for arm_s, info in zip(arms, arm_infos):
+                                if type(arm_s) is dict and set(
+                                    _lean_active_dict(arm_s).keys()
+                                ) == {"$ref"}:
+                                    ref_tags[arm_s["$ref"]] = info[0][dk]  # type: ignore[index]
+                            _oneof_disc._disc_info = (dk, ref_tags)  # type: ignore[attr-defined]
+                            return _oneof_disc
+
+            if (
+                active.get("type") == "object"
+                and isinstance(active.get("additionalProperties"), dict)
+                and akeys
+                <= {
+                    "type",
+                    "maxProperties",
+                    "propertyNames",
+                    "properties",
+                    "required",
+                    "additionalProperties",
+                }
+            ):
+                mp_lim = active.get("maxProperties")
+                pn_fn = (
+                    _compile_sub(active["propertyNames"])
+                    if "propertyNames" in active
+                    else None
+                )
+                ap_fn = _compile_sub(active["additionalProperties"])
+                pm_map = active.get("properties") or {}
+                p_compiled = {pk: _compile_sub(pv) for pk, pv in pm_map.items()}
+                req_t = tuple(active.get("required") or ())
+
+                if (
+                    mp_lim is None
+                    and pn_fn is None
+                    and not req_t
+                    and ap_fn is _lean_check_json_value
+                    and len(p_compiled) == 1
+                ):
+                    pk0, pfn0 = next(iter(p_compiled.items()))
+
+                    def _attr_map_obj(
+                        x: object,
+                        _pk0=pk0,
+                        _pf0=pfn0,
+                        _sc=_LEAN_SCALAR_EXACT_TYPES,
+                        _jv=_lean_check_json_value,
+                    ) -> bool:
+                        if type(x) is not dict:
+                            return _lean_fail_or_unsupported(x)
+                        v0 = x.get(_pk0, _LEAN_MISSING)
+                        if v0 is not _LEAN_MISSING and not _pf0(v0):
+                            return False
+                        for k, v in x.items():
+                            if type(k) is not str:
+                                raise _LeanUnsupportedInstance
+                            if type(v) not in _sc and not _jv(v):
+                                return False
+                        return True
+
+                    return _attr_map_obj
+
+                def _map_obj(
+                    x: object,
+                    _mp=mp_lim,
+                    _pn=pn_fn,
+                    _ap=ap_fn,
+                    _pc=p_compiled,
+                    _rt=req_t,
+                ) -> bool:
+                    if type(x) is not dict:
+                        return _lean_fail_or_unsupported(x)
+                    if _mp is not None and len(x) > _mp:
+                        return False
+                    for rk in _rt:
+                        if rk not in x:
+                            return False
+                    for k, v in x.items():
+                        if _pn is not None:
+                            if not _pn(k):
+                                return False
+                        elif type(k) is not str:
+                            raise _LeanUnsupportedInstance
+                        pfn = _pc.get(k)
+                        if pfn is not None:
+                            if not pfn(v):
+                                return False
+                        elif not _ap(v):
+                            return False
+                    return True
+
+                _map_obj._ap_fn = ap_fn  # type: ignore[attr-defined]
+                return _map_obj
+
+            if (
+                active.get("type") == "object"
+                and active.get("additionalProperties") is False
+                and isinstance(active.get("properties"), dict)
+                and akeys
+                <= {
+                    "type",
+                    "additionalProperties",
+                    "properties",
+                    "required",
+                    "maxProperties",
+                    "allOf",
+                }
+            ):
+                pm = active["properties"]
+                req_list = active.get("required") or []
+                req_set = set(req_list)
+                if not (req_set <= set(pm.keys())):
+                    return _lean_fail_or_unsupported
+                p_fns = {pk: _compile_sub(pv) for pk, pv in pm.items()}
+                req_pairs = tuple((rk, p_fns[rk]) for rk in req_list)
+                opt_pairs = tuple(
+                    (ok, p_fns[ok]) for ok in pm if ok not in req_set
+                )
+                n_req = len(req_pairs)
+                n_max = (
+                    min(len(pm), active["maxProperties"])
+                    if "maxProperties" in active
+                    else len(pm)
+                )
+                allof_fn = (
+                    _compile_lean_allof_rules(
+                        active["allOf"],
+                        _compile_sub,
+                        root_defs,
+                        {rk: p_fns[rk] for rk in req_list},
+                    )
+                    if "allOf" in active
+                    else None
+                )
+                jit_state: list[object] = [0, None]
+
+                def _build_closed_obj_jit(for_array: bool = False):
+                    env: dict[str, object] = {
+                        "_dict": dict,
+                        "_list": list,
+                        "_str": str,
+                        "_int": int,
+                        "_float": float,
+                        "_bool": bool,
+                        "_len": len,
+                        "_KeyError": KeyError,
+                        "_MISSING": _LEAN_MISSING,
+                        "_fail": _lean_fail_or_unsupported,
+                        "_EXACT": _LEAN_EXACT_JSON_TYPES_SET,
+                        "_Unsupported": _LeanUnsupportedInstance,
+                    }
+                    idx_box = [0]
+                    lines: list[str] = []
+                    if for_array:
+                        lines.append("def _jit_arr(arr):")
+                        lines.append("    for x in arr:")
+                        ind = "        "
+                    else:
+                        lines.append("def _jit_obj(x):")
+                        ind = "    "
+                    lines.append(f"{ind}if type(x) is not _dict:")
+                    lines.append(f"{ind}    return _fail(x)")
+                    lines.append(f"{ind}_nx = _len(x)")
+                    if not opt_pairs and n_max == n_req:
+                        lines.append(f"{ind}if _nx != {n_req}:")
+                        lines.append(f"{ind}    return False")
+                    else:
+                        lines.append(f"{ind}if _nx < {n_req} or _nx > {n_max}:")
+                        lines.append(f"{ind}    return False")
+                    if req_pairs:
+                        lines.append(f"{ind}try:")
+                        tind = ind + "    "
+                        for ri, (rk, _rfn) in enumerate(req_pairs):
+                            kn = f"_rk{ri}"
+                            env[kn] = rk
+                            lines.append(f"{tind}_v{ri} = x[{kn}]")
+                        lines.append(f"{ind}except _KeyError:")
+                        lines.append(f"{ind}    return False")
+                        for ri, (rk, rfn) in enumerate(req_pairs):
+                            lines.extend(
+                                _emit_lean_jit_check(
+                                    pm[rk],
+                                    root_defs,
+                                    rfn,
+                                    env,
+                                    idx_box,
+                                    ind,
+                                    f"_v{ri}",
+                                )
+                            )
+                    if opt_pairs:
+                        lines.append(f"{ind}_m = {n_req}")
+                        lines.append(f"{ind}if _nx > _m:")
+                        for oi, (ok, ofn) in enumerate(opt_pairs):
+                            okn = f"_ok{oi}"
+                            env[okn] = ok
+                            lines.append(
+                                f"{ind}    val = x.get({okn}, _MISSING)"
+                            )
+                            lines.append(f"{ind}    if val is not _MISSING:")
+                            lines.extend(
+                                _emit_lean_jit_check(
+                                    pm[ok],
+                                    root_defs,
+                                    ofn,
+                                    env,
+                                    idx_box,
+                                    ind + "        ",
+                                    "val",
+                                )
+                            )
+                            lines.append(f"{ind}        _m += 1")
+                        lines.append(f"{ind}    if _m != _nx:")
+                        lines.append(f"{ind}        for _k in x:")
+                        lines.append(f"{ind}            if type(_k) is not _str:")
+                        lines.append(
+                            f"{ind}                raise _Unsupported"
+                        )
+                        lines.append(f"{ind}        return False")
+                    if allof_fn is not None:
+                        env["_allof"] = allof_fn
+                        lines.append(f"{ind}if not _allof(x):")
+                        lines.append(f"{ind}    return False")
+                    lines.append("    return True")
+                    src = "\n".join(lines)
+                    exec(compile(src, "<lean_jit>", "exec"), env)
+                    return env["_jit_arr" if for_array else "_jit_obj"]
+
+                def _closed_obj(
+                    x: object,
+                    _rp=req_pairs,
+                    _op=opt_pairs,
+                    _nr=n_req,
+                    _nm=n_max,
+                    _af=allof_fn,
+                    _js=jit_state,
+                ) -> bool:
+                    jfn = _js[1]
+                    if jfn is not None:
+                        return jfn(x)  # type: ignore[misc]
+                    cnt = _js[0] + 1  # type: ignore[operator]
+                    _js[0] = cnt
+                    if cnt >= 64:
+                        jfn = _build_closed_obj_jit(for_array=False)
+                        _js[1] = jfn
+                        return jfn(x)  # type: ignore[misc]
+                    if type(x) is not dict:
+                        return _lean_fail_or_unsupported(x)
+                    nx = len(x)
+                    if nx < _nr or nx > _nm:
+                        return False
+                    for rk, rfn in _rp:
+                        val = x.get(rk, _LEAN_MISSING)
+                        if val is _LEAN_MISSING or not rfn(val):
+                            return False
+                    if nx > _nr:
+                        matched = _nr
+                        for ok, ofn in _op:
+                            val = x.get(ok, _LEAN_MISSING)
+                            if val is not _LEAN_MISSING:
+                                if not ofn(val):
+                                    return False
+                                matched += 1
+                                if matched == nx:
+                                    break
+                        if matched != nx:
+                            for k in x:
+                                if type(k) is not str:
+                                    raise _LeanUnsupportedInstance
+                            return False
+                    if _af is not None and not _af(x):
+                        return False
+                    return True
+
+                _closed_obj._build_array_jit = lambda: _build_closed_obj_jit(  # type: ignore[attr-defined]
+                    for_array=True
+                )
+                _closed_obj._p_fns = p_fns  # type: ignore[attr-defined]
+                _closed_obj._jit_state = jit_state  # type: ignore[attr-defined]
+                return _closed_obj
+
+            if (
+                akeys <= {"type", "minItems", "items"}
+                and active.get("type") == "array"
+                and "items" in active
+            ):
+                mi = active.get("minItems", 0)
+                ifn = _compile_sub(active["items"])
+                arr_jit_box: list[object] = [None]
+                build_arr_jit = getattr(ifn, "_build_array_jit", None)
+
+                def _arr_fn(
+                    x: object,
+                    _mi=mi,
+                    _ifn=ifn,
+                    _jb=arr_jit_box,
+                    _baj=build_arr_jit,
+                ) -> bool:
+                    if type(x) is not list:
+                        return _lean_fail_or_unsupported(x)
+                    nx = len(x)
+                    if nx < _mi:
+                        return False
+                    if _baj is not None and nx >= 64:
+                        aj = _jb[0]
+                        if aj is None:
+                            aj = _baj()
+                            _jb[0] = aj
+                        return aj(x)  # type: ignore[misc]
+                    for el in x:
+                        if not _ifn(el):
+                            return False
+                    return True
+
+                _arr_fn._item_fn = ifn  # type: ignore[attr-defined]
+                return _arr_fn
+
+            if akeys == {"properties"} and len(active["properties"]) == 1:
+                pk0, pv0 = next(iter(active["properties"].items()))
+                pfn0 = _compile_sub(pv0)
+
+                def _single_prop(x: object, _k=pk0, _f=pfn0) -> bool:
+                    if type(x) is not dict:
+                        return _lean_true_or_unsupported(x)
+                    v = x.get(_k, _LEAN_MISSING)
+                    return True if v is _LEAN_MISSING else _f(v)
+
+                return _single_prop
+
         checks = []
         if "$ref" in node:
             slot = def_slots[node["$ref"][8:]]
-            checks.append(lambda x, _s=slot: _s[0](x))
+            checks.append(
+                slot[0]
+                if (allow_specialize and slot[0] is not None)
+                else (lambda x, _s=slot: _s[0](x))
+            )
         if "type" in node:
             tv = node["type"]
             if type(tv) is str:
@@ -7730,12 +9667,14 @@ def _try_compile_lean_core_schema(schema: object):
         if "minimum" in node:
             lo = node["minimum"]
             checks.append(
-                lambda x, _lo=lo: (type(x) not in (int, float)) or (x >= _lo)
+                lambda x, _lo=lo: (type(x) not in (int, float))
+                or not (x < _lo)
             )
         if "maximum" in node:
             hi = node["maximum"]
             checks.append(
-                lambda x, _hi=hi: (type(x) not in (int, float)) or (x <= _hi)
+                lambda x, _hi=hi: (type(x) not in (int, float))
+                or not (x > _hi)
             )
         if "minItems" in node:
             mi = node["minItems"]
@@ -7747,11 +9686,59 @@ def _try_compile_lean_core_schema(schema: object):
                 or all(_ifn(el) for el in x)
             )
         if "contains" in node:
-            cfn = _compile_sub(node["contains"])
-            checks.append(
-                lambda x, _cfn=cfn: (type(x) is not list)
-                or any(_cfn(el) for el in x)
-            )
+            c_sub = node["contains"]
+            c_props = c_sub.get("properties") if type(c_sub) is dict else None
+            c_req = c_sub.get("required") if type(c_sub) is dict else None
+            if (
+                allow_specialize
+                and type(c_sub) is dict
+                and set(c_sub.keys()) <= {"properties", "required"}
+                and type(c_props) is dict
+                and len(c_props) == 1
+                and c_req == list(c_props.keys())
+            ):
+                ck, cpv = next(iter(c_props.items()))
+                if type(cpv) is dict and (
+                    (
+                        "const" in cpv
+                        and type(cpv["const"]) is str
+                        and set(cpv.keys()) <= {"type", "const"}
+                    )
+                    or (
+                        "enum" in cpv
+                        and all(type(e) is str for e in cpv["enum"])
+                        and set(cpv.keys()) <= {"type", "enum"}
+                    )
+                ):
+                    c_set = (
+                        frozenset((cpv["const"],))
+                        if "const" in cpv
+                        else frozenset(cpv["enum"])
+                    )
+
+                    def _chk_cont(x: object, _k=ck, _cs=c_set) -> bool:
+                        if type(x) is not list:
+                            return True
+                        for el in x:
+                            if type(el) is dict:
+                                v = el.get(_k)
+                                if type(v) is str and v in _cs:
+                                    return True
+                        return False
+
+                    checks.append(_chk_cont)
+                else:
+                    cfn = _compile_sub(c_sub)
+                    checks.append(
+                        lambda x, _cfn=cfn: (type(x) is not list)
+                        or any(_cfn(el) for el in x)
+                    )
+            else:
+                cfn = _compile_sub(c_sub)
+                checks.append(
+                    lambda x, _cfn=cfn: (type(x) is not list)
+                    or any(_cfn(el) for el in x)
+                )
         if "maxProperties" in node:
             mp = node["maxProperties"]
             checks.append(lambda x, _n=mp: (type(x) is not dict) or len(x) <= _n)
@@ -7795,8 +9782,15 @@ def _try_compile_lean_core_schema(schema: object):
                 or all(_af(v) for k, v in x.items() if k not in _pk)
             )
         if "allOf" in node:
-            afns = tuple(_compile_sub(s) for s in node["allOf"])
-            checks.append(lambda x, _af=afns: all(f(x) for f in _af))
+            if allow_specialize:
+                checks.append(
+                    _compile_lean_allof_rules(
+                        node["allOf"], _compile_sub, root_defs
+                    )
+                )
+            else:
+                afns = tuple(_compile_sub(s) for s in node["allOf"])
+                checks.append(lambda x, _af=afns: all(f(x) for f in _af))
         if "if" in node and "then" in node:
             if_fn = _compile_sub(node["if"])
             th_fn = _compile_sub(node["then"])
@@ -7823,7 +9817,7 @@ def _try_compile_lean_core_schema(schema: object):
         ct = tuple(checks)
 
         def _node_fn(x: object, _ct=ct) -> bool:
-            if type(x) not in _LEAN_EXACT_JSON_TYPES:
+            if type(x) not in _LEAN_EXACT_JSON_TYPES_SET:
                 raise _LeanUnsupportedInstance
             for fn in _ct:
                 if not fn(x):
@@ -7832,12 +9826,62 @@ def _try_compile_lean_core_schema(schema: object):
 
         return _node_fn
 
-    if isinstance(raw_defs, dict):
-        for dn, dnode in raw_defs.items():
+    if allow_specialize:
+        for dn, dnode in root_defs.items():
+            if _is_lean_canonical_json_value_def(dnode, dn):
+                def_slots[dn][0] = _lean_check_json_value
+    for dn, dnode in root_defs.items():
+        if def_slots[dn][0] is None:
             def_slots[dn][0] = _compile_sub(dnode)
-    root_fn = _compile_sub(schema)
-    root_fn._is_lean_core = True  # type: ignore[attr-defined]
-    return root_fn
+    return _compile_sub(schema)
+
+
+def _try_compile_lean_core_schema(
+    schema: object, *, _raw_digest: str | None = None
+):
+    """Compile a compact Draft 2020-12 schema into a real validator closure without loading _fast_schema_ext."""
+    prevalidated = (
+        _raw_digest is not None
+        and _lru_get(_LEAN_VALIDATED_SCHEMA_X_INFO, _raw_digest)
+        is not _UNCOMPILED
+    )
+    if not prevalidated:
+        has_x_out = [False]
+        if not _try_lean_is_valid_schema(
+            schema, is_root=True, _has_x_out=has_x_out
+        ):
+            return None
+        if _raw_digest is not None:
+            _lru_put(
+                _LEAN_VALIDATED_SCHEMA_X_INFO,
+                _raw_digest,
+                has_x_out[0],
+                _MAX_PASSED_SCHEMA_DIGESTS,
+            )
+    assert isinstance(schema, dict)
+    allow_specialize = (
+        _lean_matches_single_type is _DEFAULT_LEAN_MATCHES_SINGLE_TYPE
+    )
+    fast_root = _compile_lean_core_body(
+        schema, allow_specialize=allow_specialize
+    )
+    if not allow_specialize:
+        fast_root._is_lean_core = True  # type: ignore[attr-defined]
+        return fast_root
+
+    unspec_box: list[object] = [None]
+
+    def _root_entry(x: object, _fr=fast_root, _ub=unspec_box) -> bool:
+        if _lean_matches_single_type is _DEFAULT_LEAN_MATCHES_SINGLE_TYPE:
+            return _fr(x)
+        fb = _ub[0]
+        if fb is None:
+            fb = _compile_lean_core_body(schema, allow_specialize=False)
+            _ub[0] = fb
+        return fb(x)  # type: ignore[misc]
+
+    _root_entry._is_lean_core = True  # type: ignore[attr-defined]
+    return _root_entry
 
 
 def _can_use_lean_schema_fastpath() -> bool:
@@ -7853,12 +9897,26 @@ def _can_use_lean_schema_fastpath() -> bool:
     )
 
 
-def _fast_check_schema(schema: object) -> None:
-    if _can_use_lean_schema_fastpath() and _try_lean_is_valid_schema(
-        schema, is_root=True
-    ):
-        return
+def _fast_check_schema(
+    schema: object, *, _raw_digest: str | None = None
+) -> None:
+    if _can_use_lean_schema_fastpath():
+        has_x_out = [False]
+        if _try_lean_is_valid_schema(
+            schema, is_root=True, _has_x_out=has_x_out
+        ):
+            if _raw_digest is not None:
+                _lru_put(
+                    _LEAN_VALIDATED_SCHEMA_X_INFO,
+                    _raw_digest,
+                    has_x_out[0],
+                    _MAX_PASSED_SCHEMA_DIGESTS,
+                )
+            return
     _load_schema_ext()._fast_check_schema(schema)
+
+
+_DEFAULT_FAST_CHECK_SCHEMA = _fast_check_schema
 
 
 def _check_num_array(x: object) -> bool:
@@ -7902,25 +9960,45 @@ def _validation_schema_digest(
         cached = _lru_get(_RAW_TO_VALIDATION_SCHEMA_DIGESTS, raw_digest)
         if cached is not _UNCOMPILED:
             return cached  # type: ignore[return-value]
-    if _can_use_lean_schema_fastpath() and _try_lean_is_valid_schema(
-        schema, is_root=True
-    ):
-        stripped = _lean_strip_x(schema)
-        canonical = json.dumps(
-            stripped,
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
-        ).encode("utf-8")
-        digest = hashlib.sha256(canonical).hexdigest()
-        if raw_digest is not None:
-            _lru_put(
-                _RAW_TO_VALIDATION_SCHEMA_DIGESTS,
-                raw_digest,
-                digest,
-                _MAX_PASSED_SCHEMA_DIGESTS,
+    if _can_use_lean_schema_fastpath():
+        cached_x = (
+            _lru_get(_LEAN_VALIDATED_SCHEMA_X_INFO, raw_digest)
+            if raw_digest is not None
+            else _UNCOMPILED
+        )
+        if cached_x is not _UNCOMPILED:
+            has_x_keys = bool(cached_x)
+            lean_ok = True
+        else:
+            has_x_out = [False]
+            lean_ok = _try_lean_is_valid_schema(
+                schema, is_root=True, _has_x_out=has_x_out
             )
-        return digest
+            has_x_keys = has_x_out[0]
+            if lean_ok and raw_digest is not None:
+                _lru_put(
+                    _LEAN_VALIDATED_SCHEMA_X_INFO,
+                    raw_digest,
+                    has_x_keys,
+                    _MAX_PASSED_SCHEMA_DIGESTS,
+                )
+        if lean_ok:
+            stripped = _lean_strip_x(schema) if has_x_keys else schema
+            canonical = json.dumps(
+                stripped,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8")
+            digest = hashlib.sha256(canonical).hexdigest()
+            if raw_digest is not None:
+                _lru_put(
+                    _RAW_TO_VALIDATION_SCHEMA_DIGESTS,
+                    raw_digest,
+                    digest,
+                    _MAX_PASSED_SCHEMA_DIGESTS,
+                )
+            return digest
     return _load_schema_ext()._compute_validation_schema_digest(
         schema, raw_digest=raw_digest
     )
@@ -8029,7 +10107,7 @@ def _get_fast_validator(
     cached_fn = _lru_get(_COMPILED_SCHEMA_CLOSURES, val_digest)
     if cached_fn is _UNCOMPILED:
         lean_fn = (
-            _try_compile_lean_core_schema(schema)
+            _try_compile_lean_core_schema(schema, _raw_digest=raw_digest)
             if _can_use_lean_schema_fastpath()
             else None
         )
@@ -8243,7 +10321,10 @@ def validate_doctor_contract(errors: list[str]) -> None:
     if not schema_prepassed:
         if not _lru_contains(_PASSED_SCHEMA_DIGESTS, schema_digest):
             try:
-                _fast_check_schema(schema)
+                if _fast_check_schema is _DEFAULT_FAST_CHECK_SCHEMA:
+                    _fast_check_schema(schema, _raw_digest=schema_digest)
+                else:
+                    _fast_check_schema(schema)
             except Exception as exc:
                 errors.append(f"{schema_path.relative_to(ROOT)}: invalid JSON Schema: {exc}")
                 return
@@ -8332,6 +10413,72 @@ def validate_doctor_contract(errors: list[str]) -> None:
     b_cache_lock = b_cache._lock
     b_cache_max = b_cache._maxsize
 
+    def _run_doctor_boundary_on_raw(
+        raw_data: bytes, raw_len: int, raw_hash: bytes, rel_label: str
+    ) -> bool:
+        b_before = len(errors)
+        if (
+            allow_default_boundary_fastpath
+            and STALE_DOCTOR_PHRASES is _DEFAULT_STALE_DOCTOR_PHRASES
+            and INTERNAL_DOCTOR_TERMS is _DEFAULT_INTERNAL_DOCTOR_TERMS
+        ):
+            if raw_data.isascii():
+                sufs = _compute_public_doctor_boundary_from_bytes(raw_data)
+                if raw_len <= _MAX_CACHED_MARKDOWN_CHARS:
+                    b_key_store = (raw_len, True, raw_hash[:16])
+                    with b_cache_lock:
+                        b_cache._misses += 1
+                        b_cache_data[b_key_store] = sufs
+                        b_cache_data.move_to_end(b_key_store)
+                        while len(b_cache_data) > b_cache_max:
+                            b_cache_data.popitem(last=False)
+                for suf in sufs:
+                    errors.append(f"{rel_label}: {suf}")
+                return len(errors) == b_before
+            dec_large: str | None = None
+            if (
+                raw_len > _MAX_CACHED_MARKDOWN_CHARS * 4
+                and (b"\xaa" not in raw_data or b"\xe2\x84\xaa" not in raw_data)
+                and (b"\xb0" not in raw_data or b"\xc4\xb0" not in raw_data)
+            ):
+                mv_u = memoryview(raw_data)
+                pos_u = 0
+                while pos_u < raw_len:
+                    end_u = pos_u + 65536
+                    if end_u >= raw_len:
+                        end_u = raw_len
+                    else:
+                        while end_u < raw_len and (raw_data[end_u] & 0xC0) == 0x80:
+                            end_u += 1
+                    bytes(mv_u[pos_u:end_u]).decode("utf-8")
+                    pos_u = end_u
+                sufs = _compute_public_doctor_boundary_from_bytes(raw_data)
+                for suf in sufs:
+                    errors.append(f"{rel_label}: {suf}")
+                return len(errors) == b_before
+            dec = raw_data.decode("utf-8") if dec_large is None else dec_large
+            if len(dec) > _MAX_CACHED_MARKDOWN_CHARS:
+                sufs = _compute_public_doctor_boundary_from_bytes(raw_data, dec)
+                del dec
+                for suf in sufs:
+                    errors.append(f"{rel_label}: {suf}")
+                return len(errors) == b_before
+            d_key_na = (len(dec), raw_len == len(dec), raw_hash[:16])
+            validate_public_doctor_boundary(
+                dec, errors, rel_label, _digest_key=d_key_na
+            )
+            return len(errors) == b_before
+        dec_fb = raw_data.decode("utf-8")
+        d_key_fb = (
+            (len(dec_fb), raw_len == len(dec_fb), raw_hash[:16])
+            if len(dec_fb) <= _MAX_CACHED_MARKDOWN_CHARS
+            else None
+        )
+        validate_public_doctor_boundary(
+            dec_fb, errors, rel_label, _digest_key=d_key_fb
+        )
+        return len(errors) == b_before
+
     def _walk_doctor_dir(
         scan_dir_str: str,
         rel_prefix: str,
@@ -8400,14 +10547,8 @@ def validate_doctor_contract(errors: list[str]) -> None:
 
                 if not is_json_fixture:
                     if not boundary_done:
-                        decoded = raw_data.decode("utf-8")
-                        d_key = (
-                            (len(decoded), raw_len == len(decoded), raw_hash[:16])
-                            if len(decoded) <= _MAX_CACHED_MARKDOWN_CHARS
-                            else None
-                        )
-                        validate_public_doctor_boundary(
-                            decoded, errors, rel_label, _digest_key=d_key
+                        _run_doctor_boundary_on_raw(
+                            raw_data, raw_len, raw_hash, rel_label
                         )
                 else:
                     is_post_loop = fname in _POST_LOOP_DOCTOR_FIXTURES
@@ -8423,18 +10564,8 @@ def validate_doctor_contract(errors: list[str]) -> None:
                     )
                     if already_passed and not is_post_loop:
                         if not boundary_done:
-                            decoded = raw_data.decode("utf-8")
-                            d_key = (
-                                (
-                                    len(decoded),
-                                    raw_len == len(decoded),
-                                    raw_hash[:16],
-                                )
-                                if len(decoded) <= _MAX_CACHED_MARKDOWN_CHARS
-                                else None
-                            )
-                            validate_public_doctor_boundary(
-                                decoded, errors, rel_label, _digest_key=d_key
+                            _run_doctor_boundary_on_raw(
+                                raw_data, raw_len, raw_hash, rel_label
                             )
                     else:
                         t_idx = -1
@@ -8786,26 +10917,15 @@ def validate_doctor_contract(errors: list[str]) -> None:
                                                             last=False
                                                         )
                                     if not boundary_done:
-                                        decoded = raw_data.decode("utf-8")
-                                        d_key = (
-                                            (
-                                                len(decoded),
-                                                raw_len == len(decoded),
-                                                raw_hash[:16],
+                                        boundary_clean = (
+                                            _run_doctor_boundary_on_raw(
+                                                raw_data,
+                                                raw_len,
+                                                raw_hash,
+                                                rel_label,
                                             )
-                                            if len(decoded)
-                                            <= _MAX_CACHED_MARKDOWN_CHARS
-                                            else None
-                                        )
-                                        b_before = len(errors)
-                                        validate_public_doctor_boundary(
-                                            decoded,
-                                            errors,
-                                            rel_label,
-                                            _digest_key=d_key,
                                         )
                                         boundary_done = True
-                                        boundary_clean = len(errors) == b_before
 
                                     try:
                                         cand_hdr = _STDLIB_JSON_LOADS(
@@ -8908,26 +11028,15 @@ def validate_doctor_contract(errors: list[str]) -> None:
                                                             last=False
                                                         )
                                     if not boundary_done:
-                                        decoded = raw_data.decode("utf-8")
-                                        d_key = (
-                                            (
-                                                len(decoded),
-                                                raw_len == len(decoded),
-                                                raw_hash[:16],
+                                        boundary_clean = (
+                                            _run_doctor_boundary_on_raw(
+                                                raw_data,
+                                                raw_len,
+                                                raw_hash,
+                                                rel_label,
                                             )
-                                            if len(decoded)
-                                            <= _MAX_CACHED_MARKDOWN_CHARS
-                                            else None
-                                        )
-                                        b_before = len(errors)
-                                        validate_public_doctor_boundary(
-                                            decoded,
-                                            errors,
-                                            rel_label,
-                                            _digest_key=d_key,
                                         )
                                         boundary_done = True
-                                        boundary_clean = len(errors) == b_before
 
                                     if (
                                         cand_last_b.find(b'"checks"') == -1
@@ -8980,22 +11089,10 @@ def validate_doctor_contract(errors: list[str]) -> None:
 
                         if not donor_handled:
                             if not boundary_done:
-                                decoded = raw_data.decode("utf-8")
-                                d_key = (
-                                    (
-                                        len(decoded),
-                                        raw_len == len(decoded),
-                                        raw_hash[:16],
-                                    )
-                                    if len(decoded) <= _MAX_CACHED_MARKDOWN_CHARS
-                                    else None
-                                )
-                                b_before = len(errors)
-                                validate_public_doctor_boundary(
-                                    decoded, errors, rel_label, _digest_key=d_key
+                                boundary_clean = _run_doctor_boundary_on_raw(
+                                    raw_data, raw_len, raw_hash, rel_label
                                 )
                                 boundary_done = True
-                                boundary_clean = len(errors) == b_before
 
                             try:
                                 fixture = json.loads(raw_data)
@@ -9459,7 +11556,10 @@ def validate_contract(errors: list[str]) -> None:
 
     if not _lru_contains(_PASSED_SCHEMA_DIGESTS, actual_digest):
         try:
-            _fast_check_schema(schema)
+            if _fast_check_schema is _DEFAULT_FAST_CHECK_SCHEMA:
+                _fast_check_schema(schema, _raw_digest=actual_digest)
+            else:
+                _fast_check_schema(schema)
         except Exception as exc:  # jsonschema includes the failing schema path.
             errors.append(f"{schema_path.relative_to(ROOT)}: invalid JSON Schema: {exc}")
             return
@@ -10000,12 +12100,57 @@ _POTENTIAL_OUTSIDE_LINK_BYTES_RE = _LazyRegex(
 _UNICODE_TO_ASCII_CF_BYTES_RE = _LazyRegex(
     rb"\xc4[\xb0\xb1]|\xc5\xbf|\xe2\x84\xaa"
 )
+_INLINE_ABS_WS_OR_DRV_BYTES_RE = re.compile(
+    rb"\]\((?:[ \t]*+(?:\r\n?|\n)[ \t]*+|[ \t]++)?<?(?:/|[A-Za-z]:/)"
+)
+_INLINE_ABS_WS_DRV_OR_BS_BYTES_RE = re.compile(
+    rb"\]\((?:[ \t]*+(?:\r\n?|\n)[ \t]*+|[ \t]++)?(?:<?(?:/|[A-Za-z]:/)|[^\x00- \x7f\\]*+\\)"
+)
+
+
+@functools.lru_cache(maxsize=32)
+def _slash_dd_chain_bytes_re(extra_slashes: int) -> re.Pattern[bytes]:
+    pat = rb"/\.\.(?=[/)#?\x00- \x7f]|$)"
+    if extra_slashes > 1:
+        step = rb"[^\x00- \x7f]*/\.\.(?=[/)#?\x00- \x7f]|$)"
+        if extra_slashes <= 8:
+            pat += step * (extra_slashes - 1)
+        else:
+            pat += (
+                rb"(?:"
+                + step
+                + rb"){"
+                + str(extra_slashes - 1).encode("ascii")
+                + rb"}"
+            )
+    return re.compile(pat)
+
+
+@functools.lru_cache(maxsize=32)
+def _inline_dotdot_depth_bytes_re(need: int) -> re.Pattern[bytes]:
+    seg_not_dd = rb"(?!\.\.(?:[/)#?\x00- \x7f]|$))[^\x00- \x7f/]*+"
+    base = (
+        rb"\]\([ \t]*+(?:(?:\r\n?|\n)[ \t]*+)?"
+        rb"(?:" + seg_not_dd + rb"/)*+\.\.(?=[/)#?\x00- \x7f]|$)"
+    )
+    if need <= 1:
+        return re.compile(base)
+    return re.compile(
+        base
+        + rb"(?:(?:/"
+        + seg_not_dd
+        + rb")*+/\.\.(?=[/)#?\x00- \x7f]|$)){"
+        + str(need - 1).encode("ascii")
+        + rb"}"
+    )
 
 
 def _raw_md_may_have_outside_link(
     raw: bytes,
-    sym_basenames_bytes: tuple[bytes, ...],
+    sym_basenames_bytes: tuple[bytes, ...] = (),
     sym_has_non_ascii: bool = False,
+    *,
+    depth: int = 0,
 ) -> bool:
     if sym_basenames_bytes:
         if sym_has_non_ascii or (
@@ -10017,22 +12162,32 @@ def _raw_md_may_have_outside_link(
         for bname in sym_basenames_bytes:
             if bname in raw_low:
                 return True
-    if b".." in raw or b"]:" in raw or b"\\" in raw or b"%" in raw:
+    if b"%" in raw:
         return True
-    if b"/" not in raw:
-        return False
-    if (
-        b"(/" in raw
-        or b" /" in raw
-        or b"</" in raw
-        or b"\n/" in raw
-        or b"\t/" in raw
-        or b"\r/" in raw
-        or b">/" in raw
+    has_colon = b":" in raw
+    if has_colon and b"]:" in raw:
+        return True
+    has_dd = b".." in raw
+    has_bs = b"\\" in raw
+    if b"<" in raw and (has_dd or has_bs or has_colon or b"</" in raw):
+        return True
+    if has_bs:
+        if _INLINE_ABS_WS_DRV_OR_BS_BYTES_RE.search(raw) is not None:
+            return True
+    elif (has_colon or b"/" in raw) and (
+        _INLINE_ABS_WS_OR_DRV_BYTES_RE.search(raw) is not None
     ):
         return True
-    if b":/" in raw or b"<" in raw or not raw.isascii():
-        return _POTENTIAL_OUTSIDE_LINK_BYTES_RE.search(raw) is not None
+    if has_dd:
+        need = depth + 1
+        if need <= 1:
+            if _inline_dotdot_depth_bytes_re(1).search(raw) is not None:
+                return True
+        elif (
+            _slash_dd_chain_bytes_re(need - 1).search(raw) is not None
+            and _inline_dotdot_depth_bytes_re(need).search(raw) is not None
+        ):
+            return True
     return False
 
 
@@ -10136,7 +12291,10 @@ def _links_outside_from_dir(
             can_byte_prefilter
             and rel_posix not in symlink_rel_paths
             and not _raw_md_may_have_outside_link(
-                raw, sym_basenames_bytes, sym_has_non_ascii
+                raw,
+                sym_basenames_bytes,
+                sym_has_non_ascii,
+                depth=0 if symlink_rel_paths else rel_posix.count("/"),
             )
         ):
             continue
@@ -10258,6 +12416,10 @@ _DEFAULT_STANDALONE_SKILLS = standalone_skills
 def validate_standalone_boundaries(errors: list[str]) -> None:
     ctx = _get_active_vfs_ctx()
     if ctx is not None:
+        for sym_name in ctx.standalone_symlink_names:
+            errors.append(
+                f"skills/{sym_name}: standalone skill entries under skills/ must not be symlinks"
+            )
         root_strs = ctx._standalone_root_strs_by_name
         out_str_map = ctx.outside_md_links_by_root_str
         out_path_map = ctx.outside_md_links_by_root
@@ -10274,31 +12436,37 @@ def validate_standalone_boundaries(errors: list[str]) -> None:
                     f"skills/{name}: a standalone ZIP would omit {sorted(outside)}; bundle what it needs"
                 )
         return
+    sym_entries: list[str] = []
+    skill_items: list[tuple[str, str]] = []
+    try:
+        with os.scandir(SKILLS_DIR) as it:
+            for entry in it:
+                if entry.is_symlink():
+                    sym_entries.append(entry.name)
+                elif entry.is_dir(follow_symlinks=False) and os.path.isfile(
+                    f"{entry.path}/SKILL.md"
+                ):
+                    skill_items.append((entry.name, entry.path))
+    except OSError:
+        pass
+    for sym_name in sorted(sym_entries):
+        errors.append(
+            f"skills/{sym_name}: standalone skill entries under skills/ must not be symlinks"
+        )
     if (
         links_outside is _DEFAULT_LINKS_OUTSIDE
         and standalone_skills is _DEFAULT_STANDALONE_SKILLS
     ):
         lazy_roots: list[Path | None] = [None, None]
-        skill_items: list[tuple[str, str, bool]] = []
-        with os.scandir(SKILLS_DIR) as it:
-            for entry in it:
-                is_sym = entry.is_symlink()
-                is_dir = (
-                    _direntry_is_dir_following(entry)
-                    if is_sym
-                    else entry.is_dir(follow_symlinks=False)
-                )
-                if is_dir and os.path.isfile(f"{entry.path}/SKILL.md"):
-                    skill_items.append((entry.name, entry.path, is_sym))
         skill_items.sort(key=lambda item: item[0])
-        for name, entry_path, is_sym in skill_items:
+        for name, entry_path in skill_items:
             outside = _links_outside_from_dir(
                 entry_path,
                 None,
                 None,
                 None,
                 _lazy_roots=lazy_roots,
-                _nonsym_name=None if is_sym else name,
+                _nonsym_name=name,
             )
             if outside:
                 errors.append(
@@ -10308,7 +12476,9 @@ def validate_standalone_boundaries(errors: list[str]) -> None:
     for name in standalone_skills():
         outside = links_outside(SKILLS_DIR / name)
         if outside:
-            errors.append(f"skills/{name}: a standalone ZIP would omit {sorted(outside)}; bundle what it needs")
+            errors.append(
+                f"skills/{name}: a standalone ZIP would omit {sorted(outside)}; bundle what it needs"
+            )
 
 
 def validate_plugin_skills(errors: list[str]) -> None:
@@ -10719,7 +12889,10 @@ def validate_preview_plugin(skill_names: set[str], errors: list[str]) -> None:
             continue
         if not _lru_contains(_PASSED_SCHEMA_DIGESTS, raw_digest):
             try:
-                _fast_check_schema(parsed_schema)
+                if _fast_check_schema is _DEFAULT_FAST_CHECK_SCHEMA:
+                    _fast_check_schema(parsed_schema, _raw_digest=raw_digest)
+                else:
+                    _fast_check_schema(parsed_schema)
             except Exception as exc:
                 errors.append(f"contracts/schemas/{schema}: invalid JSON Schema: {exc}")
                 continue
@@ -10852,6 +13025,8 @@ _CLI_INDEX_DERIVED_ATTRS: frozenset[str] = frozenset(
         "_NON_LEAF_CLI_PREFIXES",
         "_MAX_GROUP_DEPTH",
         "_CLI_GROUP_SLASH_SHORTHAND_RE",
+        "_RAW_BT_SHORTHAND_CAND_RE",
+        "_CLI_VALID_SHELL_LINE_SIEVE_RE",
         "_CLI_GROUPS_ARE_PURE_WORDS",
     }
 )
@@ -10886,6 +13061,8 @@ def _sync_derived_policy_tables_and_caches(name: str) -> None:
             ("_MAX_GROUP_DEPTH", max_depth),
             ("_CLI_GROUPS_ARE_PURE_WORDS", pure_words),
             ("_CLI_GROUP_SLASH_SHORTHAND_RE", None),
+            ("_RAW_BT_SHORTHAND_CAND_RE", None),
+            ("_CLI_VALID_SHELL_LINE_SIEVE_RE", None),
         ):
             object.__setattr__(_CORE_MODULE, d_name, d_val)
             for proxy in list(_LIVE_PROXIES):
@@ -10896,6 +13073,7 @@ def _sync_derived_policy_tables_and_caches(name: str) -> None:
         for d_name, d_val in (
             ("_CLI_GROUPS_ARE_PURE_WORDS", pure_words),
             ("_CLI_GROUP_SLASH_SHORTHAND_RE", None),
+            ("_RAW_BT_SHORTHAND_CAND_RE", None),
         ):
             object.__setattr__(_CORE_MODULE, d_name, d_val)
             for proxy in list(_LIVE_PROXIES):
@@ -10944,8 +13122,14 @@ def _sync_derived_policy_tables_and_caches(name: str) -> None:
         _PASSED_SCHEMA_JSON.clear()
         _COMPILED_SCHEMA_CLOSURES.clear()
         _RAW_TO_VALIDATION_SCHEMA_DIGESTS.clear()
+        _LEAN_VALIDATED_SCHEMA_X_INFO.clear()
         if name != "_MAX_PASSED_SCHEMA_FIXTURE_DIGESTS":
             _PASSED_SCHEMA_FIXTURE_DIGESTS.clear()
+
+    if _CLI_VALID_SHELL_LINE_SIEVE_RE is not None:
+        object.__setattr__(_CORE_MODULE, "_CLI_VALID_SHELL_LINE_SIEVE_RE", None)
+        for proxy in list(_LIVE_PROXIES):
+            proxy.__dict__["_CLI_VALID_SHELL_LINE_SIEVE_RE"] = None
 
     with _VFS_CACHE_LOCK:
         _VFS_SKILL_TREE_CACHE.clear()

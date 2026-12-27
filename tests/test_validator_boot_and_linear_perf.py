@@ -3602,3 +3602,571 @@ def test_qr_f6_cold_gate_integrity_cl_f1_commonmark_tabs_and_qr_f8_symlink_list_
         text=True,
     )
     assert proc_ls.stdout.splitlines() == ["real-skill"]
+
+
+def test_wave9a1_cli_closing_backtick_mispair_fix_c_trie_sieve_and_qrf1_env_punct() -> None:
+    # 1. Off-by-one closing-backtick mis-pairing bug fix: prose shorthand BETWEEN two backtick spans
+    #    must NEVER pair the closing backtick of span 1 with the opening backtick of span 2.
+    prose_between_spans = "See `a/b` fixes list/bogus `c/d` in prose.\n"
+    assert VALIDATOR._next_plausible_bt_slash_pos(prose_between_spans, 0) == -1
+    assert VALIDATOR.find_disallowed_cli_040_commands(prose_between_spans) == []
+
+    # Conversely, a real shorthand span after a non-slash span + prose slash MUST still be caught!
+    assert VALIDATOR.find_disallowed_cli_040_commands(
+        "See `plain` and/or `fixes list/bogus` here.\n"
+    ) == ["fixes bogus"]
+    assert VALIDATOR.find_disallowed_cli_040_commands(
+        "See `plain` and/or ``evals list/bogus`` here.\n"
+    ) == ["evals bogus"]
+    assert VALIDATOR.find_disallowed_cli_040_commands(
+        "Run `$ fixes list/delete`, `FOO=bar fixes list/bogus`, and `env -u FOO evals list/nope`.\n"
+    ) == ["fixes delete", "fixes bogus", "evals nope"]
+
+    # 2. QR-F1: Standalone prose lines with POSIX env assignments ending in `:`, `,`, or `.`
+    for env_punct_line in (
+        "PATH=/usr/bin: neatlogs fixes delete 123\n",
+        "TAGS=a, neatlogs fixes delete 123\n",
+        "VER=1.0. neatlogs fixes delete 123\n",
+        'CONF="a: b." neatlogs fixes delete 123\n',
+        "env -u OLD_VAR neatlogs fixes delete 123\n",
+    ):
+        assert VALIDATOR.find_disallowed_cli_040_commands(env_punct_line) == [
+            "neatlogs fixes delete"
+        ], env_punct_line
+    assert (
+        VALIDATOR.find_disallowed_cli_040_commands(
+            "2026-03-01T12:00:00Z INFO exporter: neatlogs span flushed\n"
+        )
+        == []
+    )
+
+    # 3. Tightened `has_base` skips `DATABASE_URL` + `$PATH` prose while catching `$BASE` & `${BASE[@]}`.
+    tok_k = "NEATLOGS_" + "TOKEN"
+    base_like_prose = f"Set `DATABASE_URL` and `$PATH` (never `{tok_k}` in args).\n"
+    assert VALIDATOR.find_disallowed_cli_040_commands(base_like_prose) == []
+    assert VALIDATOR.find_disallowed_cli_040_commands(
+        '$BASE fixes delete\n${BASE[@]} evals bogus\n"${BASE[@]}" triage run\n'
+    ) == ["$BASE fixes delete", "$BASE evals bogus", "$BASE triage run"]
+
+    # 4. > 2 KiB valid bash sieve + non-shell multi-KB skip + negative controls + policy invalidation.
+    py_big = (
+        "```python\n"
+        + (
+            "def setup_neatlogs(client):\n"
+            "    return client.trace('workflow/step', host='https://api.neatlogs.com')\n"
+            * 90
+        )
+        + "```\n"
+    )
+    prose_big = "".join(
+        f"Check `skills/neatlogs-py/ref-{i}.md` and `https://schemas.neatlogs.com/v2/{i}.json`.\n"
+        for i in range(250)
+    )
+    sh_valid_big = "".join(
+        f"neatlogs traces get --trace-id tr_{i:04d} --json\n"
+        f"neatlogs evals list --project pr_{i:04d} --limit 10 --json\n"
+        for i in range(80)
+    )
+    assert len(sh_valid_big) > 4096
+    full_clean_doc = "# Reference\n\n" + prose_big + py_big + f"```bash\n{sh_valid_big}```\n"
+
+    def _run_9a1_clean() -> None:
+        with VALIDATOR._CLI_MEMO_LOCK:
+            VALIDATOR._CLI_LINE_MEMO.clear()
+            VALIDATOR._CLI_BODY_MEMO.clear()
+            VALIDATOR._CLI_SPAN_MEMO.clear()
+        assert VALIDATOR._find_disallowed_cli_040_commands_uncached(full_clean_doc) == ()
+
+    assert _best_of_ms(_run_9a1_clean, repeats=3) < 2000.0
+
+    neg_lines = (
+        ("neatlogs fixes delete fx_1", "neatlogs fixes delete"),
+        ("neatlogs traces list --bogus-flag", "neatlogs traces list --bogus-flag"),
+        ("neatlogs traces list -Z", "neatlogs traces list -Z"),
+        ("neatlogs auth status --dry-run", "neatlogs auth status --dry-run"),
+        ("neatlogs evals run --dry-run", "neatlogs evals run --dry-run"),
+        (
+            "neatlogs traces list --allow-file-credentials",
+            "neatlogs traces list --allow-file-credentials",
+        ),
+        ("neatlogs agent guide windsurf", "neatlogs agent guide windsurf"),
+        ("neatlogs agent install bogus-ide", "neatlogs agent install bogus-ide"),
+        ("neatlogs traces list | neatlogs fixes delete", "neatlogs fixes delete"),
+        ('neatlogs traces list "a" && neatlogs fixes delete', "neatlogs fixes delete"),
+        ("neatlogs traces \\\n  bogus-sub", "neatlogs traces bogus-sub"),
+        ("$BASE fixes delete", "$BASE fixes delete"),
+    )
+    for bad_line, expected_finding in neg_lines:
+        doc_bad = f"```bash\n{sh_valid_big}{bad_line}\n```\n"
+        assert VALIDATOR._find_disallowed_cli_040_commands_uncached(doc_bad) == (
+            expected_finding,
+        ), bad_line
+
+    # Sieve invalidates automatically whenever SHIPPED_CLI_040_COMMANDS or SHIPPED_CLI_040_FLAGS changes!
+    with pytest.MonkeyPatch.context() as mp_cmd:
+        mp_cmd.setattr(
+            VALIDATOR,
+            "SHIPPED_CLI_040_COMMANDS",
+            frozenset(VALIDATOR.SHIPPED_CLI_040_COMMANDS - {"traces get"}),
+        )
+        assert VALIDATOR._find_disallowed_cli_040_commands_uncached(
+            f"```bash\n{sh_valid_big}```\n"
+        ) == ("neatlogs traces get",)
+
+    with pytest.MonkeyPatch.context() as mp_flg:
+        mp_flg.setattr(
+            VALIDATOR,
+            "SHIPPED_CLI_040_FLAGS",
+            frozenset(VALIDATOR.SHIPPED_CLI_040_FLAGS - {"--limit"}),
+        )
+        assert VALIDATOR._find_disallowed_cli_040_commands_uncached(
+            f"```bash\n{sh_valid_big}```\n"
+        ) == ("neatlogs evals list --limit",)
+
+
+def test_wave9a2_lean_schema_jit_qrf2_nan_draft04_depth_and_qrf6_hook_integrity(
+    tmp_path: Path,
+) -> None:
+    import shutil
+    from decimal import Decimal
+
+    core_mod = sys.modules["_validate_skills_core"]
+
+    # 1. QR-F2: `float("nan")` against `minimum`/`maximum`, non-finite bounds/consts, Draft-04 `$schema`, >128 depth.
+    nan_schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "number",
+        "minimum": 0,
+        "maximum": 10,
+    }
+    assert core_mod._try_lean_is_valid_schema(nan_schema, is_root=True) is True
+    lean_nan_fn = core_mod._try_compile_lean_core_schema(nan_schema)
+    assert callable(lean_nan_fn)
+    stock_nan_v = Draft202012Validator(nan_schema)
+    for sample_v in (float("nan"), 0, 5.5, 10, -0.1, 10.1, True, "5"):
+        assert bool(lean_nan_fn(sample_v)) is stock_nan_v.is_valid(sample_v), sample_v
+    assert lean_nan_fn(float("nan")) is True
+    with pytest.raises(core_mod._LeanUnsupportedInstance):
+        lean_nan_fn(Decimal("5"))
+
+    # Also verify float("nan") inside a JIT-compiled closed object (> 64 calls)!
+    obj_nan_schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema#",
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["score"],
+        "properties": {"score": {"type": ["number", "null"], "minimum": 0, "maximum": 1}},
+    }
+    lean_obj_nan = core_mod._try_compile_lean_core_schema(obj_nan_schema)
+    assert callable(lean_obj_nan)
+    for _ in range(70):
+        assert lean_obj_nan({"score": float("nan")}) is True
+        assert lean_obj_nan({"score": -0.5}) is False
+        assert lean_obj_nan({"score": 1.5}) is False
+
+    # Non-finite schema bounds / constants & non-2020-12 `$schema` & >128 depth return False from lean validator!
+    for delegated_schema in (
+        {"type": "number", "minimum": float("inf")},
+        {"type": "number", "maximum": float("-inf")},
+        {"type": "number", "minimum": float("nan")},
+        {"const": float("inf")},
+        {"enum": [1, float("nan")]},
+        {"$schema": "http://json-schema.org/draft-04/schema#", "type": "string"},
+        {"$schema": "http://json-schema.org/draft-07/schema#", "type": "string"},
+    ):
+        assert core_mod._try_lean_is_valid_schema(delegated_schema, is_root=True) is False
+
+    deep_schema: dict[str, object] = {"type": "string"}
+    for _ in range(135):
+        deep_schema = {"type": "array", "items": deep_schema}
+    assert core_mod._try_lean_is_valid_schema(deep_schema, is_root=True) is False
+
+    # 2. Zero schema-string interpolation & zero JIT compile() for < 64 items/calls + QR-F6 hookability even post-compile.
+    weird_key = 'k"quote\\slash\nline$var'
+    weird_val = 'v"quote\\slash\nend'
+    weird_schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["items"],
+        "properties": {
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": [weird_key],
+                    "properties": {
+                        weird_key: {"type": "string", "enum": [weird_val]},
+                        "opt": {"type": "integer", "minimum": 1},
+                    },
+                },
+            }
+        },
+    }
+    lean_weird = core_mod._try_compile_lean_core_schema(weird_schema)
+    assert callable(lean_weird)
+    # < 64 items: works without triggering array loop-JIT
+    assert lean_weird({"items": [{weird_key: weird_val}] * 10}) is True
+    # >= 64 items: triggers array loop-JIT with zero string interpolation
+    assert lean_weird({"items": [{weird_key: weird_val, "opt": 2}] * 80}) is True
+    assert lean_weird({"items": [{weird_key: "wrong"}] * 80}) is False
+    assert lean_weird({"items": [{weird_key: weird_val, "extra": 1}] * 80}) is False
+
+    # Post-compile monkeypatching of `_lean_matches_single_type` STILL intercepts already-compiled closure (QR-F6)!
+    with pytest.MonkeyPatch.context() as mp_hook:
+        mp_hook.setattr(core_mod, "_lean_matches_single_type", lambda x, tx, tn: False)
+        assert lean_weird({"items": [{weird_key: weird_val}]}) is False
+
+    # Subclass of dict / int raises _LeanUnsupportedInstance inside lean core and falls back cleanly.
+    class _SubDict(dict):
+        pass
+
+    class _SubInt(int):
+        pass
+
+    with pytest.raises(core_mod._LeanUnsupportedInstance):
+        lean_weird(_SubDict(items=[]))
+    with pytest.raises(core_mod._LeanUnsupportedInstance):
+        lean_weird({"items": [{weird_key: weird_val, "opt": _SubInt(2)}] * 80})
+    fv_weird = core_mod._FastDraft202012Validator(weird_schema, _compiled_fn=lean_weird)
+    assert fv_weird.is_valid(_SubDict(items=[{weird_key: weird_val}])) is True
+
+    # 3. 2,500-record Telemetry v2 & 2,500-check non-ASCII Doctor v2 perf (< 2000.0 ms) + multi-details semantic parity.
+    tel_schema = json.loads(
+        (ROOT / "contracts" / "v2" / "neatlogs-telemetry.schema.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    llm_env = json.loads(
+        (ROOT / "contracts" / "v2" / "golden" / "llm-tool-envelope.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    tool_env = json.loads(
+        (
+            ROOT / "contracts" / "v2" / "golden" / "tool-execution-envelope.json"
+        ).read_text(encoding="utf-8")
+    )
+    tel_records = [
+        {
+            **(llm_env if (i & 1) == 0 else tool_env),
+            "trace_id": f"{i + 1:032x}",
+            "span_id": f"{i + 1:016x}",
+            "name": f"span_{i}",
+            "attributes": {"neatlogs.session.name": f"s-{i}", "i": i},
+        }
+        for i in range(2500)
+    ]
+    lean_tel = core_mod._try_compile_lean_core_schema(tel_schema)
+    assert callable(lean_tel)
+
+    def _run_tel_2500() -> None:
+        for rec in tel_records:
+            assert lean_tel(rec) is True
+
+    assert _best_of_ms(_run_tel_2500, repeats=3) < 2000.0
+    bad_tel = {**tel_records[0], "kind": "LLM", "semantic": tool_env["semantic"]}
+    assert lean_tel(bad_tel) is False
+
+    doc_dir = tmp_path / "doctor_v2_perf"
+    shutil.copytree(ROOT / "contracts" / "doctor" / "v2", doc_dir)
+    lp_obj = json.loads(
+        (doc_dir / "fixtures" / "local-pass.json").read_text(encoding="utf-8")
+    )
+    big_checks = list(lp_obj["checks"]) + [
+        {
+            "name": f"chk_{i:04d}",
+            "status": "pass",
+            "reason_code": "SYNTHETIC_OK",
+            "message": f"Check {i:04d} \u2014 healthy",
+            "remediation_code": "NONE",
+            "details": {"idx": i, "ok": True},
+        }
+        for i in range(2500)
+    ]
+    (doc_dir / "fixtures" / "big-ucs2.json").write_text(
+        json.dumps({**lp_obj, "checks": big_checks}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    with pytest.MonkeyPatch.context() as mp_dc:
+        mp_dc.setattr(VALIDATOR, "ROOT", tmp_path)
+        mp_dc.setattr(VALIDATOR, "DOCTOR_CONTRACT_DIR", doc_dir)
+        mp_dc.setattr(
+            VALIDATOR,
+            "EXPECTED_DOCTOR_FIXTURES",
+            set(VALIDATOR.EXPECTED_DOCTOR_FIXTURES) | {"big-ucs2.json"},
+        )
+
+        def _run_doc_2500() -> None:
+            VALIDATOR._PASSED_SCHEMA_FIXTURE_DIGESTS.clear()
+            d_errs: list[str] = []
+            VALIDATOR.validate_doctor_contract(d_errs)
+            assert d_errs == [], d_errs
+
+        assert _best_of_ms(_run_doc_2500, repeats=3) < 2000.0
+
+    # Fused single-pass `validate_doctor_result_semantics` preserves exact count & ordering on multiple bad details!
+    multi_bad_doc = {
+        "mode": "local",
+        "status": "pass",
+        "first_failure": "UNEXPECTED_FF",
+        "checks": [
+            {"status": "warn", "details": {"bad1": [1]}},
+            {"status": "pass", "details": {"bad2": float("inf")}},
+        ],
+    }
+    sem_errs: list[str] = []
+    VALIDATOR.validate_doctor_result_semantics(multi_bad_doc, sem_errs, "doc.json")
+    assert sem_errs == [
+        "doc.json: first_failure must match first failed check",
+        "doc.json: pass can contain only passing checks",
+        "doc.json: check details must contain sanitized primitive values only",
+        "doc.json: check details must contain sanitized primitive values only",
+    ]
+
+
+def test_wave9a3_post_clf1_nested_lists_fast_links_and_clf2_containers_html_blocks(
+    tmp_path: Path,
+) -> None:
+    import shutil
+
+    # 1. CL-F2: CommonMark container & HTML-block termination on unclosed fences (small & >135 KiB).
+    clf2_list_unclosed = (
+        "1. Run:\n   ```bash\n   cmd\n\nSee [guide](./does-not-exist.md)\n"
+    )
+    clf2_quote_unclosed_blank = "> ```\n\nSee [guide](./does-not-exist.md)\n"
+    clf2_quote_unclosed_dedent = "> ```\n> inside\nSee [guide](./does-not-exist.md)\n"
+    clf2_html_details = (
+        "<details>\n```bash\n</details>\n\nSee [broken](./missing.md)\n"
+    )
+    clf2_html_comment = "<!--\n```bash\n-->\nSee [broken](./missing.md)\n"
+    clf2_html_div = "<div>\n~~~\n</div>\n\nSee [broken](./missing.md)\n"
+
+    assert VALIDATOR.extract_markdown_links(clf2_list_unclosed) == [
+        "./does-not-exist.md"
+    ]
+    assert VALIDATOR.extract_markdown_links(clf2_quote_unclosed_blank) == [
+        "./does-not-exist.md"
+    ]
+    assert VALIDATOR.extract_markdown_links(clf2_quote_unclosed_dedent) == [
+        "./does-not-exist.md"
+    ]
+    assert VALIDATOR.extract_markdown_links(clf2_html_details) == ["./missing.md"]
+    assert VALIDATOR.extract_markdown_links(clf2_html_comment) == ["./missing.md"]
+    assert VALIDATOR.extract_markdown_links(clf2_html_div) == ["./missing.md"]
+
+    # Closed blockquote fence still masks links inside the fenced block cleanly.
+    assert (
+        VALIDATOR.extract_markdown_links(
+            "> ```\n> See [masked](./ignored.md)\n> ```\n\nSee [real](./ok.md)\n"
+        )
+        == ["./ok.md"]
+    )
+
+    pad_140k = "Plain paragraph text.\n\n" * 6200
+    for snippet, expected_target in (
+        (clf2_list_unclosed, "./does-not-exist.md"),
+        (clf2_quote_unclosed_blank, "./does-not-exist.md"),
+        (clf2_html_details, "./missing.md"),
+    ):
+        assert VALIDATOR.extract_markdown_links(pad_140k + snippet) == [
+            expected_target
+        ]
+
+    # Full validate_skill rejects all 3 CL-F2 broken-link repros!
+    base_skill_md = (ROOT / "skills" / "neatlogs-cli" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    for idx_f, (bad_snippet, missing_rel) in enumerate(
+        (
+            (clf2_list_unclosed, "./does-not-exist.md"),
+            (clf2_quote_unclosed_blank, "./does-not-exist.md"),
+            (clf2_html_details, "./missing.md"),
+        )
+    ):
+        sk_root = tmp_path / f"clf2_repo_{idx_f}"
+        sk_dir = sk_root / "skills" / "neatlogs-cli"
+        shutil.copytree(ROOT / "skills" / "neatlogs-cli", sk_dir)
+        (sk_dir / "SKILL.md").write_text(
+            base_skill_md + "\n" + bad_snippet, encoding="utf-8"
+        )
+        with pytest.MonkeyPatch.context() as mp_sk:
+            mp_sk.setattr(VALIDATOR, "ROOT", sk_root)
+            mp_sk.setattr(VALIDATOR, "SKILLS_DIR", sk_root / "skills")
+            f_errs: list[str] = []
+            VALIDATOR.validate_skill(sk_dir, f_errs)
+        assert any(
+            missing_rel in e and "does not exist" in e for e in f_errs
+        ), f_errs
+
+    # 2. Genuine §4.4 indented code blocks after non-paragraph predecessors strip links cleanly.
+    for cm44_doc in (
+        "    [ignored](../../README.md)\n",
+        "# Heading\n    [ignored](../../README.md)\n",
+        "---\n    [ignored](../../README.md)\n",
+        "-\n      [ignored](../../README.md)\n",
+        ">     [ignored](../../README.md)\n",
+    ):
+        assert VALIDATOR.extract_markdown_links(cm44_doc) == [], cm44_doc
+
+    # 3. Post-CL-F1 4-space nested lists & `\t`-indented fenced code interiors hit C fastpath (< 2000.0 ms).
+    nested_section = (
+        "## Tracing Workflow\n\n"
+        "- Primary setup for `neatlogs` with [Python SDK](references/python-sdk.md):\n"
+        "    - Step 1: Configure [`exporter`](references/exporter.md) and [auth](references/auth.md).\n"
+        "    - Step 2: Review [naming contract](references/naming-6-level-contract.md).\n\n"
+        "```python\n"
+        "def run_pipeline(items):\n"
+        "    for item in items:\n"
+        "        \t# Tab + 4-space inside fenced code: [masked](../../SECRET.md)\n"
+        "        print(item)\n"
+        "```\n\n"
+    )
+    large_nested_doc = "# Guide\n\n" + (nested_section * 360)
+    assert VALIDATOR._try_fast_lf_fence_parts(large_nested_doc) is not None
+    assert (
+        _best_of_ms(
+            lambda: VALIDATOR._extract_markdown_links_uncached(large_nested_doc),
+            repeats=3,
+        )
+        < 2000.0
+    )
+    extracted = VALIDATOR._extract_markdown_links_uncached(large_nested_doc)
+    assert len(extracted) == 360 * 4
+    assert "../../SECRET.md" not in extracted
+
+
+def test_wave9a4_depth_aware_links_outside_prefilter_and_qrf5_standalone_symlink_guard(
+    tmp_path: Path,
+) -> None:
+    # 1. Depth-aware `_raw_md_may_have_outside_link` negative & positive controls.
+    assert not VALIDATOR._raw_md_may_have_outside_link(
+        b"Wait... [doc](references/a.md) and [ell](.../b.md) and route /v1/traces\n"
+        b"```bash\nneatlogs traces list \\\n  --json\n```\n",
+        (),
+        depth=0,
+    )
+    assert not VALIDATOR._raw_md_may_have_outside_link(
+        b"Loading... [g](guides/g.md) and [root](../SKILL.md)\n```py\nr = r'\\bword\\b'\n```\n",
+        (),
+        depth=1,
+    )
+    assert not VALIDATOR._raw_md_may_have_outside_link(
+        b"Subguide... [d](../a.md) and [top](../../SKILL.md) https://neatlogs.com\n",
+        (),
+        depth=2,
+    )
+    for d_lvl, pos_raw in (
+        (0, b"See [up](../outside.md).\n"),
+        (0, b"See [up](..).\n"),
+        (1, b"See [up](../../outside.md).\n"),
+        (1, b"See [up](sub/../../../outside.md).\n"),
+        (2, b"See [up](../../../outside.md).\n"),
+        (2, b"See [win](..\\outside.md).\n"),
+        (2, b"See [abs](/etc/hosts).\n"),
+        (2, b"See [drv](C:/outside.md).\n"),
+        (2, b"[ref]: ../outside.md\n"),
+        (2, b"See [pct](%2e%2e/outside.md).\n"),
+        (2, b"See [ang](<../outside.md>).\n"),
+    ):
+        assert (
+            VALIDATOR._raw_md_may_have_outside_link(pos_raw, (), depth=d_lvl) is True
+        ), (d_lvl, pos_raw)
+
+    # E2E `links_outside` on 40 multi-depth files with ellipses & code backslashes decodes 0 files!
+    repo4 = tmp_path / "repo_9a4"
+    sk4 = repo4 / "skills" / "neatlogs-depth"
+    (sk4 / "references" / "guides").mkdir(parents=True)
+    (repo4 / "outside.md").write_text("# Outside\n", encoding="utf-8")
+    (sk4 / "SKILL.md").write_text(
+        "---\nname: neatlogs-depth\ndescription: Depth.\n---\n\n# Depth\n\n"
+        + (
+            "Initializing... See [doc](references/doc_0.md).\n"
+            "```bash\nneatlogs traces list \\\n  --limit 10 --json\n```\n"
+            * 40
+        ),
+        encoding="utf-8",
+    )
+    for i in range(24):
+        (sk4 / "references" / f"doc_{i}.md").write_text(
+            f"# Doc {i}\n\n"
+            + ("Loading... [g](guides/g_0.md) and [root](../SKILL.md).\n" * 40),
+            encoding="utf-8",
+        )
+    for i in range(15):
+        (sk4 / "references" / "guides" / f"g_{i}.md").write_text(
+            f"# Subguide {i}\n\n"
+            + ("Running... [d](../doc_0.md) and [top](../../SKILL.md).\n" * 40),
+            encoding="utf-8",
+        )
+
+    decode_calls: list[str] = []
+    orig_extract_key = VALIDATOR._extract_markdown_links_with_key
+
+    def _spy_extract(txt: str, dkey):
+        decode_calls.append(txt[:16])
+        return orig_extract_key(txt, dkey)
+
+    with pytest.MonkeyPatch.context() as mp4:
+        mp4.setattr(VALIDATOR, "ROOT", repo4)
+        mp4.setattr(VALIDATOR, "SKILLS_DIR", repo4 / "skills")
+        mp4.setattr(VALIDATOR, "_extract_markdown_links_with_key", _spy_extract)
+        assert VALIDATOR.links_outside(sk4) == set()
+        assert decode_calls == []
+        assert _best_of_ms(lambda: VALIDATOR.links_outside(sk4), repeats=3) < 2000.0
+
+        # Adding 1 real escaping link at depth=2 (`../../../../outside.md`) decodes ONLY that 1 file and catches it!
+        (sk4 / "references" / "guides" / "g_14.md").write_text(
+            "# Subguide 14\n\nEscape [out](../../../../outside.md).\n",
+            encoding="utf-8",
+        )
+        assert VALIDATOR.links_outside(sk4) == {"outside.md"}
+        assert len(decode_calls) == 1
+
+    # 2. QR-F5: `standalone_skills()` parity (with & without `_ACTIVE_VFS_CTX`) + explicit error on `skills/<symlink>`.
+    qrf5_repo = tmp_path / "qrf5_repo"
+    (qrf5_repo / "skills" / "real-skill").mkdir(parents=True)
+    (qrf5_repo / "skills" / "real-skill" / "SKILL.md").write_text(
+        "---\nname: real-skill\ndescription: Real.\n---\n\n# Real\n",
+        encoding="utf-8",
+    )
+    (qrf5_repo / "plugins" / "neatlogs" / "skills").mkdir(parents=True)
+    (qrf5_repo / "plugins" / "neatlogs" / "skills" / "real-skill").symlink_to(
+        "../../../skills/real-skill"
+    )
+    outside_dir = tmp_path / "qrf5_outside_skill"
+    outside_dir.mkdir()
+    (outside_dir / "SKILL.md").write_text(
+        "---\nname: sym-skill\ndescription: Sym.\n---\n\n# Sym\n",
+        encoding="utf-8",
+    )
+    (qrf5_repo / "skills" / "sym-skill").symlink_to(
+        outside_dir, target_is_directory=True
+    )
+
+    with pytest.MonkeyPatch.context() as mp5:
+        mp5.setattr(VALIDATOR, "ROOT", qrf5_repo)
+        mp5.setattr(VALIDATOR, "SKILLS_DIR", qrf5_repo / "skills")
+        mp5.setattr(
+            VALIDATOR,
+            "PLUGIN_SKILLS_DIR",
+            qrf5_repo / "plugins" / "neatlogs" / "skills",
+        )
+        # Without _ACTIVE_VFS_CTX
+        assert VALIDATOR.standalone_skills() == ["real-skill"]
+        errs_no_ctx: list[str] = []
+        VALIDATOR.validate_standalone_boundaries(errs_no_ctx)
+        assert errs_no_ctx == [
+            "skills/sym-skill: standalone skill entries under skills/ must not be symlinks"
+        ]
+
+        # With _ACTIVE_VFS_CTX active
+        ctx5 = VALIDATOR._ValidationPassContext()
+        VALIDATOR._set_active_vfs_ctx(ctx5)
+        try:
+            assert VALIDATOR.standalone_skills() == ["real-skill"]
+            errs_with_ctx: list[str] = []
+            VALIDATOR.validate_standalone_boundaries(errs_with_ctx)
+            assert errs_with_ctx == errs_no_ctx
+        finally:
+            VALIDATOR._set_active_vfs_ctx(None)
