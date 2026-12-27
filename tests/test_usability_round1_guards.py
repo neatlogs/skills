@@ -405,70 +405,76 @@ def _find_unshipped_plugin_cli_usage(text: str) -> list[str]:
         _PLUGIN_SPAN_MEMO.clear()
         _PLUGIN_SPAN_MEMO_STATE = memo_state
 
+    unique_bt_lines = [
+        line for line in dict.fromkeys(stripped_text.split("\n")) if "`" in line
+    ]
+    if not unique_bt_lines:
+        return findings
+
     bad_spans: dict[str, tuple[str, ...]] = {}
-    for raw_span in set(INLINE_SPAN_RE.findall(stripped_text)):
+    for raw_span in dict.fromkeys(INLINE_SPAN_RE.findall("\n".join(unique_bt_lines))):
         details = _classify_plugin_inline_span(raw_span)
         if details:
             bad_spans[raw_span] = details
     if not bad_spans:
         return findings
 
-    if len(bad_spans) <= 8:
-        candidate_lines: dict[int, int] = {}
-        n_stripped = len(stripped_text)
-        for bad_raw in bad_spans:
-            needle = f"`{bad_raw}`"
-            needle_len = len(needle)
+    prefixes = tuple(
+        dict.fromkeys(
+            f"`{raw_span[:8]}" if len(raw_span) >= 8 else f"`{raw_span}`"
+            for raw_span in bad_spans
+        )
+    )
+    candidate_lines: dict[int, int] = {}
+    n_stripped = len(stripped_text)
+    if len(prefixes) <= 32:
+        for prefix in prefixes:
+            plen = len(prefix)
             search_pos = 0
             while search_pos < n_stripped:
-                hit = stripped_text.find(needle, search_pos)
+                hit = stripped_text.find(prefix, search_pos)
                 if hit == -1:
                     break
-                nl_b = stripped_text.rfind("\n", 0, hit)
-                l_start = 0 if nl_b == -1 else nl_b + 1
-                nl_a = stripped_text.find("\n", hit + needle_len)
+                nl_b = stripped_text.rfind("\n", search_pos, hit)
+                l_start = search_pos if nl_b == -1 else nl_b + 1
+                nl_a = stripped_text.find("\n", hit + plen)
                 l_end = n_stripped if nl_a == -1 else nl_a
                 candidate_lines[l_start] = l_end
                 search_pos = l_end + 1
-
-        for line_start in sorted(candidate_lines):
-            line_end = candidate_lines[line_start]
-            prev_end = line_start
-            prev_prev_end = line_start
-            for match in INLINE_SPAN_RE.finditer(stripped_text, line_start, line_end):
-                m_start = match.start()
-                m_end = match.end()
-                window_start = max(line_start, prev_prev_end - 32)
-                prev_prev_end = prev_end
-                prev_end = m_end
-
-                details = bad_spans.get(match.group(1))
-                if details is None:
-                    continue
-                eff_start = _bound_negation_window_start(
-                    stripped_text, window_start, m_start
-                )
-                if INLINE_NEGATION_RE.search(stripped_text, eff_start, m_start):
-                    continue
-                for detail in details:
-                    _record(detail)
     else:
-        line_start = 0
-        prev_end = 0
-        prev_prev_end = 0
-        last_pos = 0
-        for match in INLINE_SPAN_RE.finditer(stripped_text):
+        prefix_union_re = re.compile("|".join(re.escape(p) for p in prefixes))
+        search_pos = 0
+        while search_pos < n_stripped:
+            m_hit = prefix_union_re.search(stripped_text, search_pos)
+            if m_hit is None:
+                break
+            hit = m_hit.start()
+            nl_b = stripped_text.rfind("\n", search_pos, hit)
+            l_start = search_pos if nl_b == -1 else nl_b + 1
+            nl_a = stripped_text.find("\n", m_hit.end())
+            l_end = n_stripped if nl_a == -1 else nl_a
+            candidate_lines[l_start] = l_end
+            search_pos = l_end + 1
+
+    for line_start in sorted(candidate_lines):
+        line_end = candidate_lines[line_start]
+        prev_end = line_start
+        prev_prev_end = line_start
+        for match in INLINE_SPAN_RE.finditer(stripped_text, line_start, line_end):
             m_start = match.start()
             m_end = match.end()
-            nl = stripped_text.rfind("\n", last_pos, m_start)
-            if nl != -1:
-                line_start = prev_end = prev_prev_end = nl + 1
             window_start = max(line_start, prev_prev_end - 32)
             prev_prev_end = prev_end
-            prev_end = last_pos = m_end
+            prev_end = m_end
 
             details = bad_spans.get(match.group(1))
             if details is None:
+                continue
+            if (
+                details[0] in seen
+                if len(details) == 1
+                else all(d in seen for d in details)
+            ):
                 continue
             eff_start = _bound_negation_window_start(
                 stripped_text, window_start, m_start
@@ -1292,3 +1298,63 @@ def test_linear_many_bad_spans_tilde_fences_and_fast_action_table_rows() -> None
     )
     assert len(rows_2m) == 60
     assert rows_2m == _ref_iter_rows(prose_plus_table_2m)
+
+
+def test_deduped_backtick_lines_and_prefix_union_fallback_over_32_prefixes() -> None:
+    def _ref_inline_violations(sample: str) -> list[str]:
+        stripped = VALIDATOR._strip_fenced_code_blocks(sample)
+        bad: dict[str, tuple[str, ...]] = {}
+        for raw_span in dict.fromkeys(INLINE_SPAN_RE.findall(stripped)):
+            details = _classify_plugin_inline_span(raw_span)
+            if details:
+                bad[raw_span] = details
+        out: list[str] = []
+        seen_local: set[str] = set()
+        l_start = 0
+        p_end = 0
+        pp_end = 0
+        l_pos = 0
+        for m in INLINE_SPAN_RE.finditer(stripped):
+            ms, me = m.start(), m.end()
+            nl = stripped.rfind("\n", l_pos, ms)
+            if nl != -1:
+                l_start = p_end = pp_end = nl + 1
+            w_start = max(l_start, pp_end - 32)
+            pp_end = p_end
+            p_end = l_pos = me
+            dets = bad.get(m.group(1))
+            if dets is None:
+                continue
+            e_start = _bound_negation_window_start(stripped, w_start, ms)
+            if INLINE_NEGATION_RE.search(stripped, e_start, ms):
+                continue
+            for d in dets:
+                if d not in seen_local:
+                    seen_local.add(d)
+                    out.append(d)
+        return out
+
+    # > 32 distinct 8-char bad-span prefixes (`--aa00-unshipped` .. `--zz59-unshipped`)
+    # plus short `< 8`-char bad spans (`--bad`, `api run`) and mixed negations.
+    distinct_prefixes_lines: list[str] = [
+        "Short spans: not `--bad`, instead `--bad` and `api run`.\n"
+    ]
+    for i in range(48):
+        p2 = chr(ord("a") + (i // 26)) + chr(ord("a") + (i % 26))
+        flag_neg = f"--{p2}{i:02d}n-negated"
+        flag_hit = f"--{p2}{i:02d}h-hitflag"
+        distinct_prefixes_lines.append(
+            f"Row {i}: do not `{flag_neg}` or bare `{flag_hit}`, later `{flag_hit}`.\n"
+        )
+    doc_over_32_prefixes = (
+        ("Plain prose without backticks at all.\n" * 10_000)
+        + ("Repeated valid `traces list --json` and `traces diagnostics <id>`.\n" * 20_000)
+        + "".join(distinct_prefixes_lines)
+    )
+    assert len(doc_over_32_prefixes) > 1_700_000
+    got_over_32 = _assert_under_ms(
+        lambda: _find_unshipped_plugin_cli_usage(doc_over_32_prefixes)
+    )
+    expected_over_32 = _ref_inline_violations(doc_over_32_prefixes)
+    assert len(got_over_32) == 51
+    assert got_over_32 == expected_over_32

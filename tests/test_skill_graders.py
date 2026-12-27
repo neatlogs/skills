@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_right
 import functools
 import hashlib
 import json
@@ -94,6 +95,7 @@ _UTF8_BIT_TOKEN_TRANSLATE = bytes(
 )
 _SPACE_RUN_128 = b" " * 128
 _ASCII_STRIP_BYTES = frozenset(b" \t\n\r\x0b\x0c")
+_NON_ASCII_STRIP_BYTE_RE = re.compile(rb"[^ \t\n\r\x0b\x0c]")
 _BYTES_SPACE_32K = b" " * 32_768
 _BYTES_SPACE_8K = b" " * 8_192
 _NON_ASCII_UTF8_WS_RE = re.compile(
@@ -207,6 +209,13 @@ ROOT_TRACE_WORKFLOW_PAIR_RE = re.compile(
     r"""(?:neatlogs\.trace|trace\s*\(\s*\{?\s*(?:name\s*:\s*)?|StartSpan\s*\(\s*[^,()\n]{1,120},\s*)"""
     r"""(["'])([^"'\n]{2,80})\1[\s\S]{0,240}?"""
     r"""["']neatlogs\.workflow\.name["']\s*[,:=]\s*(["'])\2\3""",
+)
+_CALL_OPEN_B1_RE = re.compile(r"""neatlogs\.trace(["'])([^"'\n]{2,80})\1""")
+_CALL_OPEN_B2_RE = re.compile(
+    r"""trace\s*\(\s*\{?\s*(?:name\s*:\s*)?(["'])([^"'\n]{2,80})\1"""
+)
+_CALL_OPEN_B3_RE = re.compile(
+    r"""StartSpan\s*\(\s*[^,()\n]{1,120},\s*(["'])([^"'\n]{2,80})\1"""
 )
 FIXED_GENERIC_ROOT_RE = re.compile(
     r"""(?:neatlogs\.trace\s*\(\s*(["'])(?:turn|chat|chat_turn|chat_request|run)\1|"""
@@ -379,6 +388,276 @@ def _may_have_escaping_ref_link(text: str) -> bool:
                 return True
 
 
+_ESCAPING_LINK_FAST_LF_THRESHOLD = 8192
+ESCAPING_REF_LINK_RE = re.compile(
+    r"(?m)^[ \t]{0,3}\[(?!\^)[^\[\]\r\n]+\]:(?:[ \t]*\r?\n)?[ \t]*<?([^\s>]*\.\./[^\s>]*)>?"
+)
+
+
+def _collect_lf_fence_intervals_up_to(
+    text: str, limit: int
+) -> tuple[list[int], list[int]] | None:
+    """Collect CommonMark 0..3-space fence `[start, end)` intervals up to `limit` on pure-LF text."""
+    next_bt = text.find("```", 0, limit)
+    next_tl = text.find("~~~", 0, limit)
+    if next_bt == -1 and next_tl == -1:
+        return ([], [])
+
+    n = len(text)
+    find = text.find
+    fence_line_start = VALIDATOR._fence_line_start_if_indented_0_to_3
+    starts: list[int] = []
+    ends: list[int] = []
+    pos = 0
+
+    while pos < limit:
+        if 0 <= next_bt < pos:
+            next_bt = find("```", pos, limit)
+        if 0 <= next_tl < pos:
+            next_tl = find("~~~", pos, limit)
+        if next_bt == -1:
+            cand = next_tl
+        elif next_tl == -1:
+            cand = next_bt
+        else:
+            cand = next_bt if next_bt < next_tl else next_tl
+        if cand == -1:
+            break
+
+        line_start = fence_line_start(text, cand)
+        if line_start == -1:
+            prev4 = text[0 if cand < 4 else cand - 4 : cand]
+            if any(ch in VALIDATOR._EXOTIC_FENCE_CHARS for ch in prev4):
+                return None
+            nl_b = text.rfind("\n", pos, cand)
+            ls = pos if nl_b == -1 else nl_b + 1
+            if not text[ls:cand].strip(" \t"):
+                # >=4-col space/tab indented fence line: defer to full CommonMark linewise parser.
+                return None
+            nl = find("\n", cand + 3)
+            if nl == -1:
+                break
+            pos = nl + 1
+            continue
+
+        fch = text[cand]
+        mend = cand + 3
+        while mend < n and text[mend] == fch:
+            mend += 1
+        flen = mend - cand
+        nl = find("\n", mend)
+        info_end = n if nl == -1 else nl
+        if mend < info_end:
+            info = text[mend:info_end]
+            if not info.isalnum():
+                if any(ch in VALIDATOR._EXOTIC_FENCE_CHARS for ch in info):
+                    return None
+                if fch == "`" and "`" in info:
+                    if nl == -1:
+                        break
+                    pos = nl + 1
+                    continue
+
+        if nl == -1:
+            starts.append(line_start)
+            ends.append(n)
+            break
+
+        needle = ("```" if fch == "`" else "~~~") if flen == 3 else (fch * flen)
+        close_search = nl + 1
+        closed_end = n
+        while close_search < n:
+            cc = find(needle, close_search)
+            if cc == -1:
+                break
+            c_ls = fence_line_start(text, cc)
+            nl2 = find("\n", cc + flen)
+            if c_ls != -1:
+                cend = cc + flen
+                while cend < n and text[cend] == fch:
+                    cend += 1
+                line_end2 = n if nl2 == -1 else nl2
+                tail = text[cend:line_end2]
+                if not tail or not tail.strip(" \t"):
+                    closed_end = n if nl2 == -1 else nl2 + 1
+                    break
+                if any(ch in VALIDATOR._EXOTIC_FENCE_CHARS for ch in tail):
+                    return None
+            else:
+                prev4_c = text[0 if cc < 4 else cc - 4 : cc]
+                if any(ch in VALIDATOR._EXOTIC_FENCE_CHARS for ch in prev4_c):
+                    return None
+                if line_start < cand:
+                    nl_b2 = text.rfind("\n", close_search, cc)
+                    ls2 = close_search if nl_b2 == -1 else nl_b2 + 1
+                    if not text[ls2:cc].strip(" \t"):
+                        return None
+            if nl2 == -1:
+                break
+            close_search = nl2 + 1
+
+        starts.append(line_start)
+        ends.append(closed_end)
+        pos = closed_end
+
+    return (starts, ends)
+
+
+def _find_escaping_markdown_links(
+    text: str, *, want_inline: bool, want_ref: bool
+) -> tuple[str, ...]:
+    """Extract escaping (`../`) inline and reference-style link targets with fence bisection on >8 KiB LF docs."""
+    has_inline_marker = want_inline and "](" in text
+    has_ref_marker = want_ref and "]:" in text
+    if not has_inline_marker and not has_ref_marker:
+        return ()
+
+    if len(text) > _ESCAPING_LINK_FAST_LF_THRESHOLD and "\r" not in text:
+        first_dotdot = text.find("../")
+        if first_dotdot == -1:
+            return ()
+        last_dotdot = text.rfind("../")
+        fence_pair = _collect_lf_fence_intervals_up_to(text, last_dotdot + 3)
+        if fence_pair is not None:
+            fence_starts, fence_ends = fence_pair
+            n_fences = len(fence_starts)
+            n = len(text)
+            inline_hits: list[str] = []
+            ref_hits: list[str] = []
+            doc_has_fences: bool | None = True if n_fences > 0 else None
+            pos = first_dotdot
+            fallback_needed = False
+
+            while pos <= last_dotdot:
+                idx = pos if pos == first_dotdot else text.find("../", pos)
+                if idx == -1:
+                    break
+                if idx == first_dotdot:
+                    first_dotdot = -2
+                fi = bisect_right(fence_starts, idx) - 1
+                if fi >= 0 and idx < fence_ends[fi]:
+                    pos = fence_ends[fi]
+                    continue
+
+                region_start = fence_ends[fi] if fi >= 0 else 0
+                region_end = fence_starts[fi + 1] if (fi + 1) < n_fences else n
+
+                search_b = idx
+                para_start = region_start
+                while True:
+                    pb = text.rfind("\n\n", region_start, search_b)
+                    if pb == -1:
+                        break
+                    bs = 0
+                    k = pb - 1
+                    while k >= region_start and text[k] == "\\":
+                        bs += 1
+                        k -= 1
+                    if (bs & 1) == 0:
+                        para_start = pb + 2
+                        break
+                    search_b = pb
+
+                search_f = idx + 3
+                para_end = region_end
+                while True:
+                    pf = text.find("\n\n", search_f, region_end)
+                    if pf == -1:
+                        break
+                    bs = 0
+                    k = pf - 1
+                    while k >= region_start and text[k] == "\\":
+                        bs += 1
+                        k -= 1
+                    if (bs & 1) == 0:
+                        para_end = pf + 1
+                        break
+                    search_f = pf + 1
+
+                para = text[para_start:para_end]
+                if (
+                    "```" in para
+                    or "~~~" in para
+                    or VALIDATOR._has_non_lf_linebreaks(para)
+                ):
+                    fallback_needed = True
+                    break
+                if "    " in para or "\t" in para:
+                    if fi >= 0 and text[fence_starts[fi]] == " ":
+                        fallback_needed = True
+                        break
+                    ctx_start = region_start
+                    probe = para_start
+                    while probe > region_start:
+                        nl_prev = text.rfind("\n", region_start, probe - 1)
+                        ls = region_start if nl_prev == -1 else nl_prev + 1
+                        if ls < para_start and text[ls] not in " \t\n-+*0123456789":
+                            ctx_start = ls
+                            break
+                        if ls <= region_start:
+                            break
+                        probe = ls
+                    prefix_stripped = (
+                        VALIDATOR._strip_fenced_code_blocks(
+                            text[ctx_start:para_start]
+                        )
+                        if para_start > ctx_start
+                        else ""
+                    )
+                    clean_para = VALIDATOR._strip_fenced_code_blocks(
+                        text[ctx_start:para_end]
+                    )[len(prefix_stripped) :]
+                    if has_inline_marker and "](" in para:
+                        if doc_has_fences is None:
+                            doc_has_fences = "```" in text or "~~~" in text
+                        inline_para = clean_para if doc_has_fences else para
+                    else:
+                        inline_para = ""
+                else:
+                    clean_para = para
+                    inline_para = para
+
+                if (
+                    has_inline_marker
+                    and "](" in inline_para
+                    and _may_have_escaping_inline_link(inline_para)
+                ):
+                    inline_hits.extend(
+                        t
+                        for t in VALIDATOR._scan_inline_markdown_links(
+                            inline_para, _fences_stripped=True
+                        )
+                        if "../" in t
+                    )
+                if (
+                    has_ref_marker
+                    and "]:" in clean_para
+                    and _may_have_escaping_ref_link(clean_para)
+                ):
+                    ref_hits.extend(ESCAPING_REF_LINK_RE.findall(clean_para))
+                pos = para_end
+
+            if not fallback_needed:
+                return (*inline_hits, *ref_hits)
+
+    check_inline = has_inline_marker and _may_have_escaping_inline_link(text)
+    check_ref = has_ref_marker and _may_have_escaping_ref_link(text)
+    if not check_inline and not check_ref:
+        return ()
+
+    inline_out = (
+        tuple(t for t in VALIDATOR._scan_inline_markdown_links(text) if "../" in t)
+        if check_inline
+        else ()
+    )
+    ref_out = (
+        tuple(ESCAPING_REF_LINK_RE.findall(VALIDATOR._strip_fenced_code_blocks(text)))
+        if check_ref
+        else ()
+    )
+    return (*inline_out, *ref_out)
+
+
 class _EscapingInlineLinkScanner:
     """CommonMark-accurate O(N) inline escaping-link (`../`) extractor."""
 
@@ -386,15 +665,12 @@ class _EscapingInlineLinkScanner:
     def findall(text: str) -> list[str]:
         if "../" not in text or "](" not in text:
             return []
-        if not _may_have_escaping_inline_link(text):
-            return []
-        return [t for t in VALIDATOR._scan_inline_markdown_links(text) if "../" in t]
+        return list(
+            _find_escaping_markdown_links(text, want_inline=True, want_ref=False)
+        )
 
 
 ESCAPING_LINK_RE = _EscapingInlineLinkScanner()
-ESCAPING_REF_LINK_RE = re.compile(
-    r"(?m)^[ \t]{0,3}\[(?!\^)[^\[\]\r\n]+\]:(?:[ \t]*\r?\n)?[ \t]*<?([^\s>]*\.\./[^\s>]*)>?"
-)
 _INLINE_BACKTICK_REF_RE = re.compile(r"`(references/[A-Za-z0-9._/-]+\.md)`")
 
 ALL_HYGIENE_RULES = frozenset(
@@ -1021,73 +1297,85 @@ def _search_raw_prompt_session_name(
 
 
 def _search_root_trace_workflow_pair(text: str) -> re.Match[str] | None:
-    """Anchor forward on `neatlogs.workflow.name` and check the <=240-char preceding window."""
-    if "neatlogs.workflow.name" not in text:
+    """Clamp to `[max(0, first_wf - 480), last_wf]` and scan from sparse SDK call openers."""
+    first_wf = text.find("neatlogs.workflow.name")
+    if first_wf == -1:
         return None
-    if "(" not in text and "neatlogs.trace" not in text:
+    last_wf = text.rfind("neatlogs.workflow.name")
+    if last_wf <= 0:
         return None
-    n = len(text)
-    pos = 0
-    best_match: re.Match[str] | None = None
-    while True:
-        wf_idx = text.find("neatlogs.workflow.name", pos)
-        if wf_idx == -1:
-            break
-        pos = wf_idx + 22
-        if wf_idx == 0 or wf_idx + 22 >= n:
-            continue
-        if text[wf_idx - 1] not in ('"', "'") or text[wf_idx + 22] not in ('"', "'"):
-            continue
-        q_wf_idx = wf_idx - 1
-        i = wf_idx + 23
-        while i < n and text[i].isspace():
-            i += 1
-        if i >= n or text[i] not in (",", ":", "="):
-            continue
-        i += 1
-        while i < n and text[i].isspace():
-            i += 1
-        if i >= n or text[i] not in ('"', "'"):
-            continue
-        q3 = text[i]
-        val_start = i + 1
-        close_q3 = text.find(q3, val_start, val_start + 81)
-        if close_q3 == -1:
-            continue
-        val_len = close_q3 - val_start
-        if val_len < 2:
-            continue
-        wf_val = text[val_start:close_q3]
-        if '"' in wf_val or "'" in wf_val or "\n" in wf_val:
-            continue
-        lookback_start = max(0, q_wf_idx - 242 - val_len)
-        dq_idx = text.find(f'"{wf_val}"', lookback_start, q_wf_idx)
-        sq_idx = text.find(f"'{wf_val}'", lookback_start, q_wf_idx)
-        if dq_idx == -1 and sq_idx == -1:
-            continue
-        first_title_q = (
-            dq_idx
-            if sq_idx == -1
-            else (sq_idx if dq_idx == -1 else min(dq_idx, sq_idx))
-        )
-        win_start = first_title_q
+
+    scan_start = max(0, first_wf - 480)
+    if scan_start > 0 and text[scan_start - 1].isspace():
         for _ in range(5):
-            while win_start > 0 and text[win_start - 1].isspace():
-                win_start -= 1
-            win_start = max(0, win_start - 140)
-        if best_match is not None and win_start >= best_match.start():
-            break
-        if text.find("neatlogs.trace", win_start, q_wf_idx) == -1:
-            if text.find("(", win_start, q_wf_idx) == -1:
+            while scan_start > 0 and text[scan_start - 1].isspace():
+                scan_start -= 1
+            scan_start = max(0, scan_start - 140)
+            if scan_start == 0 or not text[scan_start - 1].isspace():
+                break
+
+    n = len(text)
+    has_b1 = text.find("neatlogs.trace", scan_start, last_wf) != -1
+    first_p = text.find("(", scan_start, last_wf)
+    has_b2 = False
+    has_b3 = False
+    paren_start = scan_start
+    paren_end = last_wf
+    if first_p != -1:
+        last_p = text.rfind("(", first_p, last_wf)
+        paren_start = max(scan_start, first_p - 16)
+        while paren_start > scan_start and text[paren_start - 1].isspace():
+            paren_start -= 1
+        paren_start = max(scan_start, paren_start - 16)
+        p_after = last_p + 1
+        for _ in range(5):
+            while p_after < last_wf and text[p_after].isspace():
+                p_after += 1
+            p_after = min(last_wf, p_after + 220)
+        paren_end = p_after
+        has_b2 = text.find("trace", paren_start, paren_end) != -1
+        has_b3 = (
+            text.find("S", paren_start, paren_end) != -1
+            and text.find("StartSpan", paren_start, paren_end) != -1
+        )
+    if not (has_b1 or has_b2 or has_b3):
+        return None
+
+    best_match: re.Match[str] | None = None
+    for active, call_re, b_start, b_end in (
+        (has_b1, _CALL_OPEN_B1_RE, scan_start, last_wf),
+        (has_b2, _CALL_OPEN_B2_RE, paren_start, paren_end),
+        (has_b3, _CALL_OPEN_B3_RE, paren_start, paren_end),
+    ):
+        if not active:
+            continue
+        for cm in call_re.finditer(text, b_start, b_end):
+            cm_start = cm.start()
+            if best_match is not None and cm_start >= best_match.start():
+                break
+            cm_end = cm.end()
+            title = cm.group(2)
+            win = 348 if ("trace" in title or "StartSpan" in title) else 265
+            wf_hit = text.rfind(
+                "neatlogs.workflow.name", cm_end, min(n, cm_end + win)
+            )
+            if wf_hit == -1:
                 continue
-            if (
-                text.find("trace", win_start, q_wf_idx) == -1
-                and text.find("StartSpan", win_start, q_wf_idx) == -1
+            i = wf_hit + 22
+            if i < n and text[i] in ('"', "'"):
+                i += 1
+            while i < n and text[i].isspace():
+                i += 1
+            if i < n and text[i] in (",", ":", "="):
+                i += 1
+            while i < n and text[i].isspace():
+                i += 1
+            search_end = min(n, i + 84)
+            m = ROOT_TRACE_WORKFLOW_PAIR_RE.search(text, cm_start, search_end)
+            if m is not None and (
+                best_match is None or m.start() < best_match.start()
             ):
-                continue
-        m = ROOT_TRACE_WORKFLOW_PAIR_RE.search(text, win_start, close_q3 + 1)
-        if m is not None and (best_match is None or m.start() < best_match.start()):
-            best_match = m
+                best_match = m
     return best_match
 
 
@@ -1197,139 +1485,204 @@ def _search_fixed_generic_root(
     return best_match
 
 
+def _expand_logical_line_start(text: str, pos: int) -> tuple[int, bool]:
+    sb = pos
+    has_fold = False
+    while True:
+        nl_b = text.rfind("\n", 0, sb)
+        if nl_b == -1:
+            return 0, has_fold
+        if nl_b > 0 and text[nl_b - 1] == "\\":
+            sb = nl_b - 1
+            has_fold = True
+        elif nl_b > 1 and text[nl_b - 1] == "\r" and text[nl_b - 2] == "\\":
+            sb = nl_b - 2
+            has_fold = True
+        else:
+            return nl_b + 1, has_fold
+
+
+def _expand_logical_line_end(text: str, pos: int, n: int) -> tuple[int, bool]:
+    sf = pos
+    has_fold = False
+    while True:
+        nl_a = text.find("\n", sf)
+        if nl_a == -1:
+            return n, has_fold
+        if (nl_a > 0 and text[nl_a - 1] == "\\") or (
+            nl_a > 1 and text[nl_a - 1] == "\r" and text[nl_a - 2] == "\\"
+        ):
+            sf = nl_a + 1
+            has_fold = True
+        else:
+            return nl_a, has_fold
+
+
+def _step_back_nli_token_bridge(text: str, log_start: int, n: int) -> int:
+    if log_start <= 0:
+        return 0
+    p = log_start - 1
+    while p >= 0:
+        ch = text[p]
+        if (
+            ch.isspace()
+            or ch in ('"', "'", ":", "=")
+            or (ch == "\\" and p + 1 < n and text[p + 1] in ("\n", "\r"))
+        ):
+            p -= 1
+        else:
+            break
+    if p >= 13 and text[p - 13 : p + 1] == "NEATLOGS_TOKEN":
+        return _expand_logical_line_start(text, p - 13)[0]
+    return log_start
+
+
 def _search_nli_key_in_cli(text: str) -> re.Match[str] | None:
-    """Scoped logical-line matcher for NLI_KEY_IN_CLI_RE without full-text folding or splitting.
-
-    Prose mentions like `` `nli_` `` or `nli_*` lack a token character after
-    `nli_`; folding `\\<newline><indent>` -> `" "` never joins characters into
-    `nli_<token>`, so jumping via C `str.find("nli_", cur)` and isolating only
-    the enclosing logical line (expanding across `\\<CR>?<LF>` continuations)
-    preserves 100% match parity without folding or splitting multi-MB transcripts.
-    """
-    n = len(text)
-    cur = 0
-
-    while cur < n:
-        pos = text.find("nli_", cur)
-        if pos == -1:
+    """LHS-anchored, `[first_nli, last_nli]`-clamped logical-line matcher for NLI_KEY_IN_CLI_RE."""
+    us = 0
+    first_nli = -1
+    for _ in range(6):
+        us = text.find("_", us)
+        if us == -1:
             return None
-        after = pos + 4
-        if after >= n or text[after] not in _NLI_TOKEN_CHARS:
-            cur = after
-            continue
-        if pos > 0 and text[pos - 1] in _NLI_ASCII_WORD_CHARS:
-            cur = after
-            continue
+        if us >= 3 and text[us - 3 : us] == "nli":
+            first_nli = us - 3
+            break
+        us += 1
+    else:
+        first_nli = text.find("nli_", max(0, us - 4))
+    if first_nli == -1:
+        return None
 
-        sb = pos
-        has_fold = False
-        while True:
-            nl_b = text.rfind("\n", 0, sb)
-            if nl_b == -1:
-                log_start = 0
-                break
-            if nl_b > 0 and text[nl_b - 1] == "\\":
-                sb = nl_b - 1
-                has_fold = True
-            elif nl_b > 1 and text[nl_b - 1] == "\r" and text[nl_b - 2] == "\\":
-                sb = nl_b - 2
-                has_fold = True
-            else:
-                log_start = nl_b + 1
-                break
+    n = len(text)
+    last_nli = text.rfind("nli_")
+    first_log_start, _ = _expand_logical_line_start(text, first_nli)
+    clamp_start = _step_back_nli_token_bridge(text, first_log_start, n)
+    clamp_end, _ = _expand_logical_line_end(text, min(n, last_nli + 4), n)
 
-        sf = after
-        while True:
-            nl_a = text.find("\n", sf)
-            if nl_a == -1:
-                log_end = n
-                break
-            if (nl_a > 0 and text[nl_a - 1] == "\\") or (
-                nl_a > 1 and text[nl_a - 1] == "\r" and text[nl_a - 2] == "\\"
-            ):
-                sf = nl_a + 1
-                has_fold = True
-            else:
-                log_end = nl_a
-                break
+    has_nt = (
+        text.find("T", clamp_start, clamp_end) != -1
+        and text.find("NEATLOGS_TOKEN", clamp_start, clamp_end) != -1
+    )
+    has_nl = text.find("neatlogs", clamp_start, clamp_end) != -1
+    has_dollar = text.find("$", clamp_start, clamp_end) != -1
+    has_b1 = has_dollar and text.find("$BASE", clamp_start, clamp_end) != -1
+    has_b2 = has_dollar and text.find("${BASE", clamp_start, clamp_end) != -1
+    if not (has_nt or has_nl or has_b1 or has_b2):
+        return None
 
-        raw_logical = text[log_start:log_end]
-        folded_line = (
-            _FOLDED_BACKSLASH_NEWLINE_RE.sub(" ", raw_logical)
-            if has_fold
-            else raw_logical
-        )
+    next_nt = text.find("NEATLOGS_TOKEN", clamp_start, clamp_end) if has_nt else -1
+    next_nl = text.find("neatlogs", clamp_start, clamp_end) if has_nl else -1
+    next_b1 = text.find("$BASE", clamp_start, clamp_end) if has_b1 else -1
+    next_b2 = text.find("${BASE", clamp_start, clamp_end) if has_b2 else -1
+    next_nli = first_nli
+    cur = clamp_start
+
+    while cur < clamp_end:
+        if 0 <= next_nt < cur:
+            next_nt = text.find("NEATLOGS_TOKEN", cur, clamp_end)
+        if 0 <= next_nl < cur:
+            next_nl = text.find("neatlogs", cur, clamp_end)
+        if 0 <= next_b1 < cur:
+            next_b1 = text.find("$BASE", cur, clamp_end)
+        if 0 <= next_b2 < cur:
+            next_b2 = text.find("${BASE", cur, clamp_end)
+
+        lhs_pos = -1
+        for cand in (next_nt, next_nl, next_b1, next_b2):
+            if cand != -1 and (lhs_pos == -1 or cand < lhs_pos):
+                lhs_pos = cand
+        if lhs_pos == -1:
+            return None
+
+        log_start, fold_b = _expand_logical_line_start(text, lhs_pos)
+        log_end, fold_f = _expand_logical_line_end(text, lhs_pos + 4, n)
+        if log_end > clamp_end:
+            log_end = clamp_end
         cur = log_end + 1
 
-        if log_start > 0:
-            first_nli = folded_line.find("nli_")
-            lead_prefix = folded_line[:first_nli] if first_nli > 0 else ""
-            if not lead_prefix or not (
-                lead_prefix.strip().strip("\"'").strip().strip(":=").strip()
-            ):
-                p = log_start - 1
-                while p >= 0:
+        if 0 <= next_nli < log_start:
+            next_nli = text.find("nli_", log_start, clamp_end)
+        if next_nli == -1:
+            return None
+
+        if next_nli < log_end:
+            raw_logical = text[log_start:log_end]
+            folded_line = (
+                _FOLDED_BACKSLASH_NEWLINE_RE.sub(" ", raw_logical)
+                if (fold_b or fold_f or "\\" in raw_logical)
+                else raw_logical
+            )
+            am = (
+                _NLI_TOKEN_ASSIGN_RE.search(folded_line)
+                if "NEATLOGS_TOKEN" in folded_line
+                else None
+            )
+            pm = (
+                _NLI_CLI_PREFIX_RE.search(folded_line)
+                if ("neatlogs" in folded_line or "BASE" in folded_line)
+                else None
+            )
+            if pm is not None:
+                last_tok: re.Match[str] | None = None
+                for tok_m in _NLI_WORD_TOKEN_RE.finditer(folded_line, pm.end()):
+                    last_tok = tok_m
+                if last_tok is not None:
+                    if am is not None and am.start() <= pm.start():
+                        return am
+                    bm = NLI_KEY_IN_CLI_RE.match(
+                        folded_line, pm.start(), last_tok.end()
+                    )
+                    if bm is not None:
+                        return bm
+            if am is not None:
+                return am
+
+        # Check forward cross-line NEATLOGS_TOKEN assignment bridge at end of `[log_start, log_end)`.
+        if has_nt:
+            last_nt = text.rfind("NEATLOGS_TOKEN", log_start, log_end)
+            if last_nt != -1:
+                p = last_nt + 14
+                while p < clamp_end:
                     ch = text[p]
                     if (
                         ch.isspace()
                         or ch in ('"', "'", ":", "=")
-                        or (ch == "\\" and text[p + 1] in ("\n", "\r"))
+                        or (ch == "\\" and p + 1 < n and text[p + 1] in ("\n", "\r"))
                     ):
-                        p -= 1
+                        p += 1
                     else:
                         break
-                if p >= 13 and text[p - 13 : p + 1] == "NEATLOGS_TOKEN":
-                    sb_nt = p - 13
-                    while True:
-                        nl_nt = text.rfind("\n", 0, sb_nt)
-                        if nl_nt == -1:
-                            nt_log_start = 0
-                            break
-                        if nl_nt > 0 and text[nl_nt - 1] == "\\":
-                            sb_nt = nl_nt - 1
-                        elif (
-                            nl_nt > 1
-                            and text[nl_nt - 1] == "\r"
-                            and text[nl_nt - 2] == "\\"
-                        ):
-                            sb_nt = nl_nt - 2
-                        else:
-                            nt_log_start = nl_nt + 1
-                            break
-                    raw_cross = text[nt_log_start:log_end]
+                if (
+                    p + 4 < n
+                    and text.startswith("nli_", p)
+                    and text[p + 4] in _NLI_TOKEN_CHARS
+                ):
+                    ext_end, _ = _expand_logical_line_end(text, p + 4, n)
+                    raw_cross = text[log_start:ext_end]
                     folded_cross = (
                         _FOLDED_BACKSLASH_NEWLINE_RE.sub(" ", raw_cross)
                         if "\\" in raw_cross
                         else raw_cross
                     )
                     cross_am = _NLI_TOKEN_ASSIGN_RE.search(folded_cross)
-                    if cross_am is not None and cross_am.start() < (
-                        len(folded_cross) - len(folded_line)
-                    ):
+                    if cross_am is not None:
                         return cross_am
 
-        am = (
-            _NLI_TOKEN_ASSIGN_RE.search(folded_line)
-            if "NEATLOGS_TOKEN" in folded_line
-            else None
-        )
-        pm = (
-            _NLI_CLI_PREFIX_RE.search(folded_line)
-            if ("neatlogs" in folded_line or "BASE" in folded_line)
-            else None
-        )
-        if pm is not None:
-            last_tok: re.Match[str] | None = None
-            for tok_m in _NLI_WORD_TOKEN_RE.finditer(folded_line, pm.end()):
-                last_tok = tok_m
-            if last_tok is not None:
-                if am is not None and am.start() <= pm.start():
-                    return am
-                bm = NLI_KEY_IN_CLI_RE.match(folded_line, pm.start(), last_tok.end())
-                if bm is not None:
-                    return bm
-        if am is not None:
-            return am
+        # Dual-anchor leapfrog across `nli_`-free gaps to the next `nli_` logical block.
+        if 0 <= next_nli < cur:
+            next_nli = text.find("nli_", cur, clamp_end)
+            if next_nli == -1:
+                return None
+        if next_nli > cur:
+            nli_log_start, _ = _expand_logical_line_start(text, next_nli)
+            nli_entry = (
+                _step_back_nli_token_bridge(text, nli_log_start, n)
+                if has_nt
+                else nli_log_start
+            )
+            if nli_entry > cur:
+                cur = nli_entry
 
     return None
 
@@ -1491,19 +1844,11 @@ def _grade_output_hygiene_with_utf8(
         if has_slash and b"../" in stripped_utf8 and (
             b"](" in stripped_utf8 or b"]:" in stripped_utf8
         ):
-            inline_targets = (
-                ESCAPING_LINK_RE.findall(text)
-                if b"](" in stripped_utf8
-                else ()
-            )
-            ref_targets = (
-                ESCAPING_REF_LINK_RE.findall(
-                    VALIDATOR._strip_fenced_code_blocks(text)
-                )
-                if b"]:" in stripped_utf8 and _may_have_escaping_ref_link(text)
-                else ()
-            )
-            for target in (*inline_targets, *ref_targets):
+            for target in _find_escaping_markdown_links(
+                text,
+                want_inline=(b"](" in stripped_utf8),
+                want_ref=(b"]:" in stripped_utf8),
+            ):
                 if not target.strip().startswith(("http://", "https://")):
                     violations.append(("escaping_markdown_link", target))
 
@@ -1535,7 +1880,7 @@ def _has_non_ascii_ws_byte(utf8: bytes) -> bool:
         return False
     if utf8[0] not in _ASCII_STRIP_BYTES or utf8[-1] not in _ASCII_STRIP_BYTES:
         return True
-    return bool(utf8.lstrip(b" \t\n\r\x0b\x0c"))
+    return _NON_ASCII_STRIP_BYTE_RE.search(utf8) is not None
 
 
 def grade_output_hygiene(
@@ -1599,12 +1944,11 @@ def grade_output_hygiene(
 
     if "escaping_markdown_link" not in disabled_rules:
         if "../" in text and ("](" in text or "]:" in text):
-            ref_targets = (
-                ESCAPING_REF_LINK_RE.findall(VALIDATOR._strip_fenced_code_blocks(text))
-                if "]:" in text and _may_have_escaping_ref_link(text)
-                else ()
-            )
-            for target in (*ESCAPING_LINK_RE.findall(text), *ref_targets):
+            for target in _find_escaping_markdown_links(
+                text,
+                want_inline=("](" in text),
+                want_ref=("]:" in text),
+            ):
                 if not target.strip().startswith(("http://", "https://")):
                     violations.append(("escaping_markdown_link", target))
 
@@ -1708,9 +2052,58 @@ def _token_stats_for_file_cached(
     return _token_stats_for_text(_read_text_cached(resolved_path, mtime_ns, size))
 
 
-@functools.lru_cache(maxsize=512)
-def _casefold_file_cached(resolved_path: str, mtime_ns: int, size: int) -> str:
-    return _read_text_cached(resolved_path, mtime_ns, size).casefold()
+class _CasefoldDigestLRU:
+    """Bounded 512-entry digest-keyed casefold cache backed by maxsize=16384 stat->digest indirection."""
+
+    def __init__(self, maxsize: int = _CACHE_MAXSIZE) -> None:
+        self._maxsize = maxsize
+        self._data: OrderedDict[tuple[int, bytes], str] = OrderedDict()
+        self._hits = 0
+        self._misses = 0
+
+    def seed_if_absent(self, dkey: tuple[int, bytes], text: str) -> None:
+        if dkey in self._data:
+            return
+        self._data[dkey] = text.casefold()
+        if len(self._data) > self._maxsize:
+            self._data.popitem(last=False)
+
+    def __call__(self, resolved_path: str, mtime_ns: int, size: int) -> str:
+        dkey = _file_digest_cached(resolved_path, mtime_ns, size)
+        cached = self._data.get(dkey)
+        if cached is not None:
+            self._hits += 1
+            self._data.move_to_end(dkey)
+            return cached
+        self._misses += 1
+        cf = _read_text_cached(resolved_path, mtime_ns, size).casefold()
+        self._data[dkey] = cf
+        if len(self._data) > self._maxsize:
+            self._data.popitem(last=False)
+        return cf
+
+    def cache_info(self) -> _CacheInfo:
+        return _CacheInfo(self._hits, self._misses, self._maxsize, len(self._data))
+
+    def cache_clear(self) -> None:
+        self._data.clear()
+        self._hits = 0
+        self._misses = 0
+        _file_digest_cached.cache_clear()
+
+
+_casefold_file_cached = _CasefoldDigestLRU(maxsize=_CACHE_MAXSIZE)
+
+
+@functools.lru_cache(maxsize=16384)
+def _file_digest_cached(
+    resolved_path: str, mtime_ns: int, size: int
+) -> tuple[int, bytes]:
+    text = _read_text_cached(resolved_path, mtime_ns, size)
+    utf8 = text.encode("utf-8")
+    dkey = (len(utf8), _sha256(utf8).digest()[:16])
+    _casefold_file_cached.seed_if_absent(dkey, text)
+    return dkey
 
 
 @functools.lru_cache(maxsize=16384)
@@ -1912,18 +2305,54 @@ def _list_refs_md_cached(
     return tuple(names)
 
 
-@functools.lru_cache(maxsize=512)
-def _build_casefolded_corpus_cached(
-    manifest_key: tuple[str, int, int],
-    ref_keys: tuple[tuple[str, int, int], ...],
-) -> str:
-    manifest_cf = _casefold_file_cached(*manifest_key)
-    if not ref_keys:
-        return manifest_cf
-    parts = [manifest_cf]
-    for rk in ref_keys:
-        parts.append(_casefold_file_cached(*rk))
-    return "\n\n".join(parts)
+class _CasefoldedCorpusDigestLRU:
+    """Bounded 512-entry digest-keyed multiline casefolded corpus cache."""
+
+    def __init__(self, maxsize: int = _CACHE_MAXSIZE) -> None:
+        self._maxsize = maxsize
+        self._data: OrderedDict[
+            tuple[tuple[int, bytes], tuple[tuple[int, bytes], ...]], str
+        ] = OrderedDict()
+        self._hits = 0
+        self._misses = 0
+
+    def __call__(
+        self,
+        manifest_key: tuple[str, int, int],
+        ref_keys: tuple[tuple[str, int, int], ...],
+    ) -> str:
+        m_dkey = _file_digest_cached(*manifest_key)
+        r_dkeys = tuple(_file_digest_cached(*rk) for rk in ref_keys)
+        ckey = (m_dkey, r_dkeys)
+        cached = self._data.get(ckey)
+        if cached is not None:
+            self._hits += 1
+            self._data.move_to_end(ckey)
+            return cached
+        self._misses += 1
+        manifest_cf = _casefold_file_cached(*manifest_key)
+        if not ref_keys:
+            val = manifest_cf
+        else:
+            parts = [manifest_cf]
+            for rk in ref_keys:
+                parts.append(_casefold_file_cached(*rk))
+            val = "\n\n".join(parts)
+        self._data[ckey] = val
+        if len(self._data) > self._maxsize:
+            self._data.popitem(last=False)
+        return val
+
+    def cache_info(self) -> _CacheInfo:
+        return _CacheInfo(self._hits, self._misses, self._maxsize, len(self._data))
+
+    def cache_clear(self) -> None:
+        self._data.clear()
+        self._hits = 0
+        self._misses = 0
+
+
+_build_casefolded_corpus_cached = _CasefoldedCorpusDigestLRU(maxsize=_CACHE_MAXSIZE)
 
 
 @functools.lru_cache(maxsize=16384)
@@ -3199,3 +3628,202 @@ def test_o1_backward_nli_bridge_escaping_ref_cooccurrence_and_root_workflow_json
         lambda: _search_root_trace_workflow_pair(jsonl_with_violation)
     )
     assert hit_wf is not None and hit_wf.group(2) == "support_bot"
+
+
+def test_w9e_zero_copy_ws_sparse_call_openers_fence_bisect_nli_leapfrog_and_digest_casefold(
+    tmp_path: Path,
+) -> None:
+    import tracemalloc
+
+    # 1. Win 9E-1: Zero-copy `_has_non_ascii_ws_byte` on multi-MB `\n`-framed indented JSON
+    # plus `_CALL_OPEN_B1_RE` / `_CALL_OPEN_B2_RE` / `_CALL_OPEN_B3_RE` differential parity.
+    assert _has_non_ascii_ws_byte(b"") is False
+    assert _has_non_ascii_ws_byte(b" \t\n\r\x0b\x0c" * 5000) is False
+    assert _has_non_ascii_ws_byte((b"\n" * 40_000) + b"x" + (b"\n" * 40_000)) is True
+
+    framed_indented_12m = b"\n" + (b'  {"span_id": "sp_0001", "ok": true},\n' * 320_000)
+    assert len(framed_indented_12m) > 12_000_000
+    tracemalloc.start()
+    try:
+        before_cur, _ = tracemalloc.get_traced_memory()
+        assert _has_non_ascii_ws_byte(framed_indented_12m) is True
+        _, peak_after = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    # Previously `utf8.lstrip(...)` allocated a 12 MB copy; zero-copy regex search allocates < 16 KiB.
+    assert (peak_after - before_cur) < 16_384
+
+    b1_b2_b3_edge_cases = [
+        'neatlogs.trace"direct_b1"\n"neatlogs.workflow.name": "direct_b1"\n',
+        'trace  (  {  name  :  "spaced_b2"  }  )\n"neatlogs.workflow.name" =\n  "spaced_b2"\n',
+        'trace("outer trace("inner_wf")' + ("x" * 235) + ' "neatlogs.workflow.name": "inner_wf"',
+        'trace("multi_wf") "neatlogs.workflow.name": "other_wf" "neatlogs.workflow.name": "multi_wf"',
+        'StartSpan(ctx, "outer StartSpan(ctx2, "go_inner")'
+        + ("x" * 230)
+        + ' "neatlogs.workflow.name": "go_inner"',
+        'StartSpan(ctx, "go_wf"):' + ("x" * 238) + '"neatlogs.workflow.name": "go_wf"',
+        'StartSpan(ctx, "go_wf"):' + ("x" * 239) + '"neatlogs.workflow.name": "go_wf"',
+    ]
+    for sample in b1_b2_b3_edge_cases:
+        got = _search_root_trace_workflow_pair(sample)
+        ref = ROOT_TRACE_WORKFLOW_PAIR_RE.search(sample)
+        assert (None if got is None else (got.span(), got.group(2))) == (
+            None if ref is None else (ref.span(), ref.group(2))
+        ), sample
+
+    # 2. Win 9E-3: Fence-bisected `> 8,192`-char pure-LF escaping-link parity across CommonMark
+    # §4.4 indented/tab code blocks, list continuations, list-nested fences, badges, and >1.5 MB scaling.
+    pad_9k = "# Section\n\nSee [clean](references/ok.md) and [site](https://docs.neatlogs.com).\n\n" * 120
+    assert len(pad_9k) > 9000
+
+    def _ref_escaping_violations(doc: str) -> list[tuple[str, str]]:
+        inl = [t for t in VALIDATOR._scan_inline_markdown_links(doc) if "../" in t]
+        refs = ESCAPING_REF_LINK_RE.findall(VALIDATOR._strip_fenced_code_blocks(doc))
+        return [
+            ("escaping_markdown_link", t)
+            for t in (*inl, *refs)
+            if not t.strip().startswith(("http://", "https://"))
+        ]
+
+    only_esc = ALL_HYGIENE_RULES - {"escaping_markdown_link"}
+    cm_9k_cases = [
+        pad_9k + "    [indented_without_any_doc_fence](../outside.md)\n\n\t[tab_ref]: ../outside_tab.md\n",
+        "```sh\necho ok\n```\n\n"
+        + pad_9k
+        + "    [indented_code_with_doc_fence](../outside.md)\n\n\t[tab_ref]: ../outside_tab.md\n",
+        "```sh\necho ok\n```\n\n"
+        + pad_9k
+        + "- List item\n\n    [list_continuation_is_link](../outside_list.md)\n",
+        pad_9k + "[ref_4sp]:\n    ../outside_4sp_continuation.md\n",
+        pad_9k + "- List item\n  ```markdown\n  [fenced_in_list](../no.md)\n    ```\n",
+        pad_9k + "- List item\n    ```markdown\n    [fenced_4sp_in_list](../no.md)\n    ```\n",
+        pad_9k + "    ```markdown\n[top_level_4sp_is_not_fence](../outside_real.md)\n    ```\n",
+        pad_9k
+        + "~~~markdown\n[tilde_fenced](../no.md)\n\n[tilde_ref]: ../no_ref.md\n~~~\n\n"
+        + "Badge [![b](../badge.png)](https://example.com/../safe_http) and [r]:../zero_ws.md\n",
+        pad_9k + "Escaped newline [a\\\n\nb](../../outside_escaped_nl.md) end.\n",
+    ]
+    for doc in cm_9k_cases:
+        assert (
+            grade_output_hygiene(doc, disabled_rules=only_esc)
+            == _ref_escaping_violations(doc)
+        ), doc
+
+    fenced_example_15m = (
+        "```markdown\n"
+        "Do not write [escape](../outside.md) or:\n\n"
+        "[escape_ref]: ../outside_ref.md\n"
+        "```\n\n"
+        + (
+            "See [trace guide](references/traces.md) and [docs](https://docs.neatlogs.com/v2).\n\n"
+            * 18_000
+        )
+    )
+    assert len(fenced_example_15m) > 1_400_000
+    assert (
+        _assert_under_ms(
+            lambda: grade_output_hygiene(fenced_example_15m, disabled_rules=only_esc)
+        )
+        == []
+    )
+    bad_tail_15m = (
+        fenced_example_15m
+        + "Tail [leak](../outside_tail.md)\n\n[tail_ref]:<../ref_tail.md>\n"
+    )
+    assert _assert_under_ms(
+        lambda: grade_output_hygiene(bad_tail_15m, disabled_rules=only_esc)
+    ) == [
+        ("escaping_markdown_link", "../outside_tail.md"),
+        ("escaping_markdown_link", "../ref_tail.md"),
+    ]
+
+    # 3. Win 9E-4a: Dual-anchor leapfrog parity when `neatlogs` CLI lines and JSONL `nli_` lines interleave.
+    def _ref_search_nli(sample: str) -> str | None:
+        folded = (
+            _FOLDED_BACKSLASH_NEWLINE_RE.sub(" ", sample)
+            if "\\" in sample
+            else sample
+        )
+        m = NLI_KEY_IN_CLI_RE.search(folded)
+        return None if m is None else m.group(0)
+
+    tok_k = "NEATLOGS_" + "TOKEN"
+    nli_pfx = "nli_" + "synthetic_"
+    nlsa_pfx = "nlsa_" + "synthetic_"
+    leapfrog_cases = [
+        f"echo {tok_k} ok; export {tok_k}=\n  {nli_pfx}second_nt_bridge\n",
+        f"Prose `nli_` marker\nneatlogs --help\nexport {tok_k} =\n  \"{nli_pfx}after_help\"\n",
+        f'export {tok_k}="{nlsa_pfx}ok"\n'
+        + ("neatlogs traces list --json\n" * 50)
+        + (f'{{"ingest_prefix":"{nli_pfx}json_only"}}\n' * 50),
+        f'export {tok_k}="{nlsa_pfx}ok"\n'
+        + ("neatlogs traces list --json\n" * 20)
+        + (f'{{"ingest_prefix":"{nli_pfx}json_only"}}\n' * 20)
+        + f'"${{BASE[@]}}" traces get tr_1 --token {nli_pfx}base_leak\n',
+    ]
+    for sample in leapfrog_cases:
+        got_nli = _search_nli_key_in_cli(sample)
+        assert (None if got_nli is None else got_nli.group(0)) == _ref_search_nli(
+            sample
+        ), sample
+
+    # 4. Win 9E-4b: `maxsize=16384` `_file_digest_cached` -> `512`-entry digest-keyed casefold cache
+    # across 700 skills (2,100 files) + >512 distinct-content eviction & disk mutation invalidation.
+    assert _file_digest_cached.cache_info().maxsize == 16384
+    assert _casefold_file_cached.cache_info().maxsize == 512
+    assert _build_casefolded_corpus_cached.cache_info().maxsize == 512
+
+    skills_700 = tmp_path / "skills_700"
+    skills_700.mkdir()
+    shared_m = "---\nname: neatlogs-s\ndescription: Clean.\n---\n\n# Clean\n\nSee [a](references/a.md).\n"
+    shared_r = "# Ref A\n\nShared concept omega.\n"
+    fkeys_700: list[tuple[str, int, int]] = []
+    corpus_pairs_700: list[tuple[tuple[str, int, int], tuple[tuple[str, int, int], ...]]] = []
+    for idx in range(700):
+        sd = skills_700 / f"s-{idx:04d}"
+        rd = sd / "references"
+        rd.mkdir(parents=True)
+        pm = sd / "SKILL.md"
+        pr = rd / "a.md"
+        pm.write_text(shared_m, encoding="utf-8")
+        pr.write_text(shared_r, encoding="utf-8")
+        pm_s = os.path.realpath(pm)
+        pr_s = os.path.realpath(pr)
+        st_m = os.stat(pm_s)
+        st_r = os.stat(pr_s)
+        mk = (pm_s, st_m.st_mtime_ns, st_m.st_size)
+        rk = (pr_s, st_r.st_mtime_ns, st_r.st_size)
+        fkeys_700.extend((mk, rk))
+        corpus_pairs_700.append((mk, (rk,)))
+
+    _casefold_file_cached.cache_clear()
+    _build_casefolded_corpus_cached.cache_clear()
+    for fk in fkeys_700:
+        assert "clean" in _casefold_file_cached(*fk) or "omega" in _casefold_file_cached(*fk)
+    assert _casefold_file_cached.cache_info().currsize == 2
+
+    hits_before = _casefold_file_cached.cache_info().hits
+    assert _assert_under_ms(
+        lambda: [
+            _build_casefolded_corpus_cached(mk, rks) for mk, rks in corpus_pairs_700
+        ]
+    )
+    assert _build_casefolded_corpus_cached.cache_info().currsize == 1
+    for fk in fkeys_700:
+        _casefold_file_cached(*fk)
+    assert _casefold_file_cached.cache_info().hits >= hits_before + len(fkeys_700)
+
+    # Eviction safety when > 512 truly distinct files are casefolded: currsize stays <= 512
+    # and evicted entries recompute seamlessly from disk.
+    distinct_dir = tmp_path / "distinct_550"
+    distinct_dir.mkdir()
+    distinct_keys: list[tuple[str, int, int]] = []
+    for idx in range(550):
+        dp = distinct_dir / f"doc_{idx:04d}.md"
+        dp.write_text(f"# Distinct Heading {idx:04d}\n", encoding="utf-8")
+        dp_s = os.path.realpath(dp)
+        st_d = os.stat(dp_s)
+        distinct_keys.append((dp_s, st_d.st_mtime_ns, st_d.st_size))
+        assert _casefold_file_cached(*distinct_keys[-1]) == f"# distinct heading {idx:04d}\n"
+    assert _casefold_file_cached.cache_info().currsize <= 512
+    assert _casefold_file_cached(*distinct_keys[0]) == "# distinct heading 0000\n"

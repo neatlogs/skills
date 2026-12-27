@@ -37,7 +37,9 @@ POSIX_SHELLS: tuple[str, ...] = tuple(
     shell for shell in ("/bin/sh", "/bin/dash") if Path(shell).is_file()
 )
 LAUNCH_TEST_SHELLS: tuple[str, ...] = tuple(
-    shell for shell in ("/bin/sh", "/bin/dash", "/bin/bash") if Path(shell).is_file()
+    shell
+    for shell in ("/bin/sh", "/bin/dash", "/bin/bash", "/bin/zsh")
+    if Path(shell).is_file()
 )
 
 
@@ -1631,3 +1633,307 @@ def test_linear_zero_fork_large_path_self_heal_globs_utf8_decoys_env_restore_and
         assert res_post.returncode == 1
         assert not hijack_marker.exists()
         assert res_post.stdout == f"{expected_lc_post}|,"
+
+
+@pytest.mark.parametrize("shell", LAUNCH_TEST_SHELLS)
+def test_zsh_emulation_path_splitting_and_unmatched_glob_safety(
+    tmp_path: Path, shell: str
+) -> None:
+    if sys.platform == "darwin":
+        assert "/bin/zsh" in LAUNCH_TEST_SHELLS
+
+    untrusted_cwd = tmp_path / "untrusted_zsh_cwd"
+    untrusted_cwd.mkdir(parents=True)
+    hijack_marker = tmp_path / "zsh_hijack.txt"
+    _make_spy_fail_interpreter(untrusted_cwd / "node", hijack_marker, exit_code=88)
+
+    custom_bin = tmp_path / "Custom Zsh [v1] * Bin"
+    env_marker = tmp_path / "zsh_env_probe.txt"
+    win_node = _make_env_probe_interpreter(custom_bin / "node", env_marker)
+    entry = _write_non_executable_entry(tmp_path / "zsh_cli_entry.js")
+    stale_cellar = tmp_path / "Cellar" / "node" / "21.0.0" / "bin" / "node"
+
+    # Multi-segment PATH with relative segments, empty `::`, glob chars, and no $HOME version dirs
+    # (proves `zsh -c` splits $PATH via `emulate -L sh` and never fails with NOMATCH on unmatched globs).
+    hostile_path = f".::node_modules/.bin:/nonexistent_a:{custom_bin}/:/usr/bin:/bin:"
+
+    for label, cmd, expected_subcmd, extra_env in (
+        ("dot_mcp", _mcp_launcher(DOT_MCP_JSON_PATH), "mcp-proxy", {}),
+        ("mcp", _mcp_launcher(MCP_JSON_PATH), "mcp-proxy", {}),
+        (
+            "codex",
+            _codex_command(),
+            "setup-gate",
+            {"NEATLOGS_SETUP_KEY_DIR": str(tmp_path / "keys")},
+        ),
+    ):
+        if env_marker.exists():
+            env_marker.unlink()
+        env = _clean_env(
+            tmp_path,
+            PATH=hostile_path,
+            XDG_CONFIG_HOME=str(tmp_path / "no_xdg"),
+            NEATLOGS_SETUP_CLI_NODE=str(stale_cellar),
+            NEATLOGS_SETUP_CLI_ENTRY=str(entry),
+            **extra_env,
+        )
+        proc = subprocess.Popen(
+            [shell, "-c", cmd],
+            cwd=untrusted_cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        out, err = proc.communicate(timeout=10)
+        assert proc.returncode == 0, (shell, label, err)
+        assert out == "" and err == ""
+        assert not hijack_marker.exists()
+
+        pid_s, argv0, got_entry, got_subcmd, got_lc, got_ifs = (
+            env_marker.read_text(encoding="utf-8").split("|", 5)
+        )
+        assert int(pid_s) == proc.pid, (shell, label, pid_s, proc.pid)
+        assert argv0 == str(win_node) and "//" not in argv0
+        assert got_entry == str(entry)
+        assert got_subcmd == expected_subcmd
+        assert got_lc == "UNSET"
+        assert got_ifs != "SET::"
+
+
+@pytest.mark.parametrize("shell", LAUNCH_TEST_SHELLS)
+def test_50_version_nvm_reverse_order_skips_broken_symlink_and_0644_under_minimal_path(
+    tmp_path: Path, shell: str
+) -> None:
+    # Spaced + glob-metacharacter HOME directory proves quoted "$h" never splits or globs against cwd.
+    home_dir = tmp_path / "GUI Home [v1] *"
+    nvm_root = home_dir / ".nvm" / "versions" / "node"
+    entry = _write_non_executable_entry(tmp_path / "nvm_50_entry.js")
+    stale_cellar = tmp_path / "Cellar" / "node" / "20.0.0" / "bin" / "node"
+
+    spy_old_marker = tmp_path / "old_nvm_called.txt"
+    # Populate 50 total nvm versions:
+    # - 2 single-digit legacy majors (`v8.17.0`, `v9.11.2`) that sort AFTER `v22` in naive ASCII `v*`
+    # - 44 older 2-digit versions across `v10.0.0` .. `v21.9.0`
+    # - 1 winning `v22.14.0` executable
+    # - 1 `v23.9.0` non-executable `0644` regular file (`node` + `nodejs`)
+    # - 1 `v24.1.0` broken symlink (`node` + `nodejs`)
+    # - 1 `v25.0.0` `0755` directory decoy named `node` + `nodejs`
+    version_names: list[str] = ["v8.17.0", "v9.11.2"]
+    for idx in range(44):
+        major = 10 + (idx % 12)
+        minor = idx // 12
+        version_names.append(f"v{major}.{minor}.{idx}")
+    assert len(version_names) == 46
+
+    for old_ver in version_names:
+        _make_spy_fail_interpreter(
+            nvm_root / old_ver / "bin" / "node", spy_old_marker, exit_code=91
+        )
+
+    win_marker = tmp_path / "nvm_v22_win.txt"
+    win_v22_node = _make_env_probe_interpreter(
+        nvm_root / "v22.14.0" / "bin" / "node", win_marker
+    )
+
+    nonexec_v23_bin = nvm_root / "v23.9.0" / "bin"
+    _write_non_executable_entry(nonexec_v23_bin / "node", "non-executable v23\n")
+    _write_non_executable_entry(nonexec_v23_bin / "nodejs", "non-executable v23\n")
+
+    broken_v24_bin = nvm_root / "v24.1.0" / "bin"
+    broken_v24_bin.mkdir(parents=True)
+    (broken_v24_bin / "node").symlink_to(tmp_path / "missing_v24_node_target")
+    (broken_v24_bin / "nodejs").symlink_to(tmp_path / "missing_v24_nodejs_target")
+
+    dir_v25_bin = nvm_root / "v25.0.0" / "bin"
+    (dir_v25_bin / "node").mkdir(parents=True, mode=0o755)
+    (dir_v25_bin / "nodejs").mkdir(parents=True, mode=0o755)
+
+    assert len(list(nvm_root.iterdir())) == 50
+
+    for label, cmd, expected_subcmd, extra_env in (
+        ("dot_mcp", _mcp_launcher(DOT_MCP_JSON_PATH), "mcp-proxy", {}),
+        ("mcp", _mcp_launcher(MCP_JSON_PATH), "mcp-proxy", {}),
+        (
+            "codex",
+            _codex_command(),
+            "setup-gate",
+            {"NEATLOGS_SETUP_KEY_DIR": str(tmp_path / "keys")},
+        ),
+    ):
+        if win_marker.exists():
+            win_marker.unlink()
+        env = _clean_env(
+            tmp_path,
+            HOME=f"{home_dir}/",
+            PATH="/usr/bin:/bin",
+            XDG_CONFIG_HOME=str(tmp_path / "no_xdg"),
+            NEATLOGS_SETUP_CLI_NODE=str(stale_cellar),
+            NEATLOGS_SETUP_CLI_ENTRY=str(entry),
+            **extra_env,
+        )
+        proc = subprocess.Popen(
+            [shell, "-c", cmd],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        _, err = proc.communicate(timeout=10)
+        assert proc.returncode == 0, (shell, label, err)
+        assert err == ""
+        assert not spy_old_marker.exists()
+
+        pid_s, argv0, got_entry, got_subcmd, got_lc, _ = (
+            win_marker.read_text(encoding="utf-8").split("|", 5)
+        )
+        assert int(pid_s) == proc.pid, (shell, label, pid_s, proc.pid)
+        assert argv0 == str(win_v22_node) and "//" not in argv0
+        assert got_entry == str(entry)
+        assert got_subcmd == expected_subcmd
+        assert got_lc == "UNSET"
+
+
+@pytest.mark.parametrize("shell", LAUNCH_TEST_SHELLS)
+def test_gui_minimal_path_volta_fnm_mise_asdf_and_hostile_relative_home_guard(
+    tmp_path: Path, shell: str
+) -> None:
+    entry = _write_non_executable_entry(tmp_path / "vm_entry.js")
+    marker = tmp_path / "vm_ran.txt"
+    spy_older_marker = tmp_path / "vm_older_called.txt"
+
+    manager_cases = (
+        ("volta", Path(".volta/bin"), None),
+        (
+            "fnm_xdg_default",
+            Path(".local/share/fnm/node-versions/v22.11.0/installation/bin"),
+            Path(".local/share/fnm/node-versions/v18.20.0/installation/bin"),
+        ),
+        (
+            "fnm_dot_home",
+            Path(".fnm/node-versions/v22.11.0/installation/bin"),
+            Path(".fnm/node-versions/v18.20.0/installation/bin"),
+        ),
+        (
+            "mise_installs",
+            Path(".local/share/mise/installs/node/22.14.0/bin"),
+            Path(".local/share/mise/installs/node/18.19.0/bin"),
+        ),
+        (
+            "asdf_installs",
+            Path(".asdf/installs/nodejs/22.14.0/bin"),
+            Path(".asdf/installs/nodejs/18.19.0/bin"),
+        ),
+        ("mise_shims", Path(".local/share/mise/shims"), None),
+        ("asdf_shims", Path(".asdf/shims"), None),
+    )
+
+    for mgr_name, win_rel, older_rel in manager_cases:
+        mgr_home = tmp_path / f"home_{mgr_name} [v1]"
+        if older_rel is not None:
+            _make_spy_fail_interpreter(
+                mgr_home / older_rel / "node", spy_older_marker, exit_code=92
+            )
+        win_bin = _make_env_probe_interpreter(mgr_home / win_rel / "node", marker)
+
+        for label, cmd, expected_subcmd, extra_env in (
+            ("dot_mcp", _mcp_launcher(DOT_MCP_JSON_PATH), "mcp-proxy", {}),
+            (
+                "codex",
+                _codex_command(),
+                "setup-gate",
+                {"NEATLOGS_SETUP_KEY_DIR": str(tmp_path / "keys")},
+            ),
+        ):
+            if marker.exists():
+                marker.unlink()
+            env = _clean_env(
+                tmp_path,
+                HOME=str(mgr_home),
+                PATH="/usr/bin:/bin",
+                XDG_CONFIG_HOME=str(tmp_path / "no_xdg"),
+                NEATLOGS_SETUP_CLI_NODE="node",
+                NEATLOGS_SETUP_CLI_ENTRY=str(entry),
+                **extra_env,
+            )
+            proc = subprocess.Popen(
+                [shell, "-c", cmd],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            _, err = proc.communicate(timeout=10)
+            assert proc.returncode == 0, (shell, mgr_name, label, err)
+            assert err == ""
+            assert not spy_older_marker.exists()
+            pid_s, argv0, got_entry, got_subcmd, _, _ = (
+                marker.read_text(encoding="utf-8").split("|", 5)
+            )
+            assert int(pid_s) == proc.pid
+            assert argv0 == str(win_bin)
+            assert got_entry == str(entry)
+            assert got_subcmd == expected_subcmd
+
+    # Hostile relative $HOME (`HOME=relative/hijack`, `./relative/hijack`, `""`) inside untrusted cwd
+    # containing planted `.volta`, `.nvm`, `.fnm`, `.local/share/mise`, `.asdf`, and `.config/neatlogs/cli-entry`
+    # MUST never execute any relative binary!
+    untrusted_cwd = tmp_path / "untrusted_rel_home_cwd"
+    rel_home = untrusted_cwd / "relative" / "hijack"
+    rel_hijack_marker = tmp_path / "rel_home_hijacked.txt"
+    for rel_target in (
+        rel_home / ".volta" / "bin" / "node",
+        rel_home / ".nvm" / "versions" / "node" / "v22.0.0" / "bin" / "node",
+        rel_home / ".local" / "share" / "fnm" / "node-versions" / "v22.0.0" / "installation" / "bin" / "node",
+        rel_home / ".fnm" / "node-versions" / "v22.0.0" / "installation" / "bin" / "node",
+        rel_home / ".local" / "share" / "mise" / "installs" / "node" / "22.0.0" / "bin" / "node",
+        rel_home / ".asdf" / "installs" / "nodejs" / "22.0.0" / "bin" / "node",
+        rel_home / ".local" / "share" / "mise" / "shims" / "node",
+        rel_home / ".asdf" / "shims" / "node",
+    ):
+        _make_spy_fail_interpreter(rel_target, rel_hijack_marker, exit_code=95)
+
+    evil_cli_entry = rel_home / ".config" / "neatlogs" / "cli-entry"
+    evil_cli_entry.parent.mkdir(parents=True, exist_ok=True)
+    evil_cli_entry.write_text(
+        f"{rel_home / '.volta' / 'bin' / 'node'}\n{entry}\n",
+        encoding="utf-8",
+    )
+
+    no_host_mcp_cmd = _mcp_launcher(DOT_MCP_JSON_PATH).replace(
+        "/opt/homebrew/bin /usr/local/bin", "/nonexistent_hb /nonexistent_ul"
+    )
+    no_host_codex_cmd = _codex_command().replace(
+        "/opt/homebrew/bin /usr/local/bin", "/nonexistent_hb /nonexistent_ul"
+    )
+
+    for bad_home in ("relative/hijack", "./relative/hijack", ""):
+        base_bad_env = {
+            "PATH": "/nonexistent",
+            "HOME": bad_home,
+            "NEATLOGS_SETUP_CLI_NODE": "node",
+            "NEATLOGS_SETUP_CLI_ENTRY": str(entry),
+        }
+        res_mcp_rel = subprocess.run(
+            [shell, "-c", no_host_mcp_cmd],
+            cwd=untrusted_cwd,
+            env=base_bad_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert res_mcp_rel.returncode == 1, (shell, bad_home, res_mcp_rel.stderr)
+        assert res_mcp_rel.stderr == EXPECTED_NOT_FOUND_STDERR
+        assert not rel_hijack_marker.exists()
+
+        res_codex_rel = subprocess.run(
+            [shell, "-c", no_host_codex_cmd],
+            cwd=untrusted_cwd,
+            env=dict(base_bad_env, NEATLOGS_SETUP_KEY_DIR=str(tmp_path / "keys")),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert res_codex_rel.returncode == 0, (shell, bad_home, res_codex_rel.stderr)
+        assert res_codex_rel.stderr == ""
+        assert not rel_hijack_marker.exists()
