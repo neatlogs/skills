@@ -352,6 +352,14 @@ def _may_have_escaping_ref_link(text: str) -> bool:
         pos = idx + 3
         k = idx - 1
         while k >= 0 and not text[k].isspace():
+            if k >= 1 and text[k - 1] == "]" and text[k] == ":":
+                nl_b = text.rfind("\n", 0, k - 1)
+                b = nl_b + 1
+                lim = min(k - 1, b + 3)
+                while b < lim and (text[b] == " " or text[b] == "\t"):
+                    b += 1
+                if b < k - 1 and text[b] == "[" and text[b + 1] != "^":
+                    return True
             k -= 1
         while k >= 0 and (text[k] == " " or text[k] == "\t"):
             k -= 1
@@ -3139,6 +3147,16 @@ def test_o1_backward_nli_bridge_escaping_ref_cooccurrence_and_root_workflow_json
         ts_log_25m + "\n[escape_ref]:\n  ../outside_after_logs.md\n",
         disabled_rules=ALL_HYGIENE_RULES - {"escaping_markdown_link"},
     ) == [("escaping_markdown_link", "../outside_after_logs.md")]
+    # Zero-whitespace CommonMark reference link definitions (`[ref]:../outside.md`, `[ref]:<../outside.md>`) must also fail.
+    for zero_ws_ref, expected_target in (
+        ("[ref]:../outside.md\n", "../outside.md"),
+        ("See [x].\n\n[x]:<../outside.md>\n", "../outside.md"),
+        ("[ref]:foo/../outside.md\n", "foo/../outside.md"),
+    ):
+        assert grade_output_hygiene(
+            zero_ws_ref,
+            disabled_rules=ALL_HYGIENE_RULES - {"escaping_markdown_link"},
+        ) == [("escaping_markdown_link", expected_target)]
 
     # 3. `_search_root_trace_workflow_pair` call-syntax precheck parity across Python/TS/Go & 25,000-span JSONL.
     sdk_wf_cases = [

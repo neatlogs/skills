@@ -3273,114 +3273,17 @@ def _parse_tree_record_at(
     return end, name, mode_norm, body[nul + 1 : end], sort_key
 
 
-def _snap_tree_record_in_range(
-    body: bytes,
-    n: int,
-    lo: int,
-    hi: int,
-    probe: int,
-) -> tuple[int, int, bytes, bytes, bytes, bytes] | None:
-    """Snap `probe` inside verified `[lo, hi)` to `(start, end, name, mode, oid, base_name_key)`."""
-    if probe == 0:
-        rec0 = _parse_tree_record_at(body, n, 0)
-        if rec0 is None or rec0[0] > hi:
-            return None
-        end0 = rec0[0]
-        if end0 != n:
-            rec_next = _parse_tree_record_at(body, n, end0)
-            if rec_next is None or rec_next[4] <= rec0[4]:
-                return None
-        return (0, *rec0)
-
-    search_nul = max(0, probe - 21)
-    limit_nul = min(hi, probe + 320) - 21
-    while search_nul <= limit_nul:
-        prev_nul = body.find(b"\x00", search_nul, limit_nul + 1)
-        if prev_nul < 0:
-            break
-        s = prev_nul + 21
-        search_nul = prev_nul + 1
-        if s < lo or s < 28:
-            continue
-        if s >= hi:
-            break
-        rec = _parse_tree_record_at(body, n, s)
-        if rec is None or rec[0] > hi:
-            continue
-        end = rec[0]
-        if end != n:
-            rec2 = _parse_tree_record_at(body, n, end)
-            if rec2 is None or rec2[4] <= rec[4]:
-                continue
-        return (s, *rec)
-
-    rec_lo = _parse_tree_record_at(body, n, lo)
-    if rec_lo is not None and rec_lo[0] <= hi:
-        end_lo = rec_lo[0]
-        if end_lo == n:
-            return (lo, *rec_lo)
-        rec_lo2 = _parse_tree_record_at(body, n, end_lo)
-        if rec_lo2 is not None and rec_lo2[4] > rec_lo[4]:
-            return (lo, *rec_lo)
-    return None
-
-
-def _bsearch_tree_lower_bound(
-    body: bytes,
-    n: int,
-    lo: int,
-    hi: int,
-    target_key: bytes,
-    prev_bound_key: bytes | None,
-) -> tuple[int, bytes | None] | None:
-    low_max_key = prev_bound_key
-    high_min_key: bytes | None = None
-    while hi - lo > _TREE_BSEARCH_LEAF_BYTES:
-        mid = (lo + hi) >> 1
-        snapped = _snap_tree_record_in_range(body, n, lo, hi, mid)
-        if snapped is None:
-            return None
-        rec_s, rec_e, _nm, _md, _oid, skey = snapped
-        if low_max_key is not None and skey <= low_max_key:
-            return None
-        if high_min_key is not None and skey >= high_min_key:
-            return None
-        if skey < target_key:
-            if rec_e <= lo:
-                return None
-            lo = rec_e
-            low_max_key = skey
-        else:
-            if rec_s >= hi:
-                return None
-            hi = rec_s
-            high_min_key = skey
-
-    cur = lo
-    last_key = low_max_key
-    while cur < hi:
-        rec = _parse_tree_record_at(body, n, cur)
-        if rec is None:
-            return None
-        rec_e, _nm, _md, _oid, skey = rec
-        if rec_e > hi:
-            return None
-        if last_key is not None and skey <= last_key:
-            return None
-        if high_min_key is not None and skey >= high_min_key:
-            return None
-        if skey >= target_key:
-            return cur, last_key
-        last_key = skey
-        cur = rec_e
-    return hi, last_key
+_TREE_RECORDS_RE = re.compile(
+    rb"(?:(?:40000|040000|100644|100664|100755|120000|160000) [^\x00/]+\x00.{20})*+",
+    re.DOTALL,
+)
 
 
 def _lookup_tree_body_subset(
     body: bytes,
     wanted: frozenset[bytes],
 ) -> dict[bytes, tuple[bytes, bytes]] | None:
-    """Lookup `wanted` entries via `base_name_compare` binary search (`>= 2 KiB`, `<= 32` names)."""
+    """Lookup `wanted` entries via C-anchored prefix-free record alignment (`>= 2 KiB`, `<= 32` names)."""
     n = len(body)
     if (
         n < _TREE_BSEARCH_MIN_BYTES
@@ -3391,66 +3294,67 @@ def _lookup_tree_body_subset(
     if body[n - 21] != 0 or _parse_tree_record_at(body, n, 0) is None:
         return _parse_tree_body_subset(body, wanted)
 
+    cands: list[tuple[int, int, bytes, bytes, bytes]] = []
     for w_chk in wanted:
         if not w_chk or b"\x00" in w_chk or b"/" in w_chk:
             return _parse_tree_body_subset(body, wanted)
+        needle = b" " + w_chk + b"\x00"
+        w_len = len(w_chk)
+        pos = 0
+        while True:
+            sp = body.find(needle, pos)
+            if sp < 0:
+                break
+            pos = sp + 1
+            end = sp + 2 + w_len + 20
+            if end > n:
+                continue
+            for mode_len in (6, 5):
+                m_start = sp - mode_len
+                if m_start < 0 or (m_start != 0 and body[m_start - 21] != 0):
+                    continue
+                raw_mode = body[m_start:sp]
+                if raw_mode in _VALID_GIT_TREE_MODES:
+                    norm_mode = (
+                        _TREE_MODE_DIR
+                        if raw_mode in (b"40000", b"040000")
+                        else raw_mode
+                    )
+                    cands.append(
+                        (
+                            m_start,
+                            end,
+                            norm_mode,
+                            w_chk,
+                            body[sp + 2 + w_len : end],
+                        )
+                    )
 
+    cands.sort(key=lambda item: item[0])
     found: dict[bytes, tuple[bytes, bytes]] = {}
-    search_lo = 0
-    search_lo_prev_key: bytes | None = None
-
-    for w in sorted(wanted):
-        lb_res = _bsearch_tree_lower_bound(
-            body, n, search_lo, n, w, search_lo_prev_key
-        )
-        if lb_res is None:
-            return _parse_tree_body_subset(body, wanted)
-        pos, prev_k = lb_res
-        search_lo = pos
-        search_lo_prev_key = prev_k
-        if pos >= n:
-            break
-
-        w_dir_key = w + b"/"
-        cur = pos
-        cur_prev_k = prev_k
-        steps = 0
-        need_dir_bsearch = False
-        while cur < n:
-            rec = _parse_tree_record_at(body, n, cur)
-            if rec is None:
+    aligned_pos = 0
+    for cand_start, cand_end, norm_mode, w_name, oid_b in cands:
+        if cand_start < aligned_pos:
+            continue
+        while aligned_pos < cand_start:
+            m = _TREE_RECORDS_RE.match(body, aligned_pos, cand_start)
+            if m is None:
                 return _parse_tree_body_subset(body, wanted)
-            rec_e, nm, md, oid_b, skey = rec
-            if cur_prev_k is not None and skey <= cur_prev_k:
+            cur = m.end()
+            if cur == cand_start:
+                aligned_pos = cur
+                break
+            rec_skip = _parse_tree_record_at(body, n, cur)
+            if rec_skip is None:
                 return _parse_tree_body_subset(body, wanted)
-            if nm == w:
-                found[w] = (md, oid_b)
-                break
-            if skey > w_dir_key:
-                break
-            cur_prev_k = skey
-            cur = rec_e
-            steps += 1
-            if steps >= 8:
-                need_dir_bsearch = True
-                break
+            aligned_pos = rec_skip[0]
+        if aligned_pos == cand_start:
+            found[w_name] = (norm_mode, oid_b)
+            aligned_pos = cand_end
 
-        if need_dir_bsearch and cur < n:
-            dir_lb = _bsearch_tree_lower_bound(
-                body, n, cur, n, w_dir_key, cur_prev_k
-            )
-            if dir_lb is None:
-                return _parse_tree_body_subset(body, wanted)
-            d_pos, d_prev_k = dir_lb
-            if d_pos < n:
-                rec_d = _parse_tree_record_at(body, n, d_pos)
-                if rec_d is None:
-                    return _parse_tree_body_subset(body, wanted)
-                if d_prev_k is not None and rec_d[4] <= d_prev_k:
-                    return _parse_tree_body_subset(body, wanted)
-                if rec_d[1] == w:
-                    found[w] = (rec_d[2], rec_d[3])
-
+    m_tail = _TREE_RECORDS_RE.match(body, aligned_pos, n)
+    if m_tail is None or m_tail.end() != n:
+        return _parse_tree_body_subset(body, wanted)
     return found
 
 

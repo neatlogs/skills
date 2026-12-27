@@ -28,6 +28,7 @@ _OPEN_DIR_FLAGS = (
     | getattr(os, "O_CLOEXEC", 0)
 )
 _ORIG_OS_WRITE = os.write
+_ORIG_OS_READ = os.read
 _ORIG_OS_OPEN = os.open
 _ORIG_OS_CLOSE = os.close
 _ORIG_OS_SCANDIR = os.scandir
@@ -1846,6 +1847,51 @@ def _ensure_real_subdir(
     return child_dir
 
 
+def _marker_matches_expected_bytes(marker_entry: os.DirEntry[str]) -> bool:
+    try:
+        mst = marker_entry.stat(follow_symlinks=False)
+    except OSError:
+        return False
+    if not stat.S_ISREG(mst.st_mode) or mst.st_size != len(_MARKER_BYTES):
+        return False
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | _O_BINARY
+    )
+    try:
+        fd = _ORIG_OS_OPEN(marker_entry.path, open_flags)
+    except OSError:
+        return False
+    try:
+        fst = os.fstat(fd)
+        if (
+            not stat.S_ISREG(fst.st_mode)
+            or fst.st_dev != mst.st_dev
+            or fst.st_ino != mst.st_ino
+            or fst.st_size != len(_MARKER_BYTES)
+        ):
+            return False
+        chunks: list[bytes] = []
+        total = 0
+        target_plus_one = len(_MARKER_BYTES) + 1
+        while total < target_plus_one:
+            chunk = _ORIG_OS_READ(fd, target_plus_one - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return b"".join(chunks) == _MARKER_BYTES
+    except OSError:
+        return False
+    finally:
+        try:
+            _ORIG_OS_CLOSE(fd)
+        except OSError:
+            pass
+
+
 def _write_marker_atomic(dst_dir: str) -> None:
     fd, tmp_path = _open_exclusive_tmp(
         dst_dir, ".neatlogs-tmp-", _MARKER_NAME, 0o644
@@ -1995,7 +2041,7 @@ def build(out: Path) -> Path:
     # Warm incremental rebuild: NEVER unlink .neatlogs-preview.
     now_ns = time.time_ns()
     marker_entry = root_entries.pop(_MARKER_NAME)
-    if marker_entry.stat(follow_symlinks=False).st_size != len(_MARKER_BYTES):
+    if not _marker_matches_expected_bytes(marker_entry):
         _write_marker_atomic(out_str)
 
     claude_dir = _ensure_real_subdir(

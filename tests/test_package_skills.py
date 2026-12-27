@@ -2179,4 +2179,64 @@ def test_two_stage_immutable_ctime_warm_memo_nested_thread_gate_and_zero_splitli
         PACKAGER.extract_skill_description(huge_md + b"\xff\xfe", "s")
 
 
+def test_qr2_f1_warm_rebuild_overwrites_noncanonical_compresslevel1_archive_with_canonical_bytes(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    skills_dir = tmp_path / "skills"
+    sdir = skills_dir / "neatlogs-demo"
+    (sdir / "references").mkdir(parents=True)
+    (sdir / "SKILL.md").write_text(
+        "---\nname: neatlogs-demo\ndescription: Canonical warm reproducibility test.\n---\n\n"
+        + ("# Guide\nDetailed repeated section line for deflate level divergence.\n" * 120),
+        encoding="utf-8",
+    )
+    (sdir / "references" / "details.md").write_text(
+        "# Details\n" + ("Structured instrumentation notes and examples.\n" * 150),
+        encoding="utf-8",
+    )
+
+    clean_out = tmp_path / "clean_out"
+    PACKAGER.package_skills(skills_dir=skills_dir, out_dir=clean_out, jobs=1)
+    canonical_bytes = (clean_out / "neatlogs-demo.zip").read_bytes()
+
+    # Build a valid PKZIP archive with identical Central Directory metadata, permissions,
+    # timestamps, and CRC-32s, but compressed at compresslevel=1 instead of canonical level 6.
+    warm_out = tmp_path / "warm_out"
+    warm_out.mkdir()
+    alt_zip_path = warm_out / "neatlogs-demo.zip"
+    with zipfile.ZipFile(clean_out / "neatlogs-demo.zip", "r") as zf_in:
+        with zipfile.ZipFile(
+            alt_zip_path,
+            "w",
+            compression=zipfile.ZIP_DEFLATED,
+            compresslevel=1,
+        ) as zf_out:
+            for zi in zf_in.infolist():
+                clone_zi = zipfile.ZipInfo(zi.filename, date_time=zi.date_time)
+                clone_zi.create_system = zi.create_system
+                clone_zi.create_version = zi.create_version
+                clone_zi.extract_version = zi.extract_version
+                clone_zi.flag_bits = zi.flag_bits
+                clone_zi.external_attr = zi.external_attr
+                clone_zi.compress_type = zi.compress_type
+                payload = b"" if zi.filename.endswith("/") else zf_in.read(zi.filename)
+                zf_out.writestr(
+                    clone_zi,
+                    payload,
+                    compress_type=zi.compress_type,
+                    compresslevel=(None if zi.compress_type == zipfile.ZIP_STORED else 1),
+                )
+
+    alt_before = alt_zip_path.read_bytes()
+    assert alt_before != canonical_bytes
+    past_ns = time.time_ns() - 10_000_000_000 + 333_444
+    os.utime(alt_zip_path, ns=(past_ns, past_ns))
+
+    PACKAGER.package_skills(skills_dir=skills_dir, out_dir=warm_out, jobs=2)
+    assert alt_zip_path.read_bytes() == canonical_bytes
+
+
+
 

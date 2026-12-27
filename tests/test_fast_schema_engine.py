@@ -4414,6 +4414,30 @@ def test_wave8_generation_counted_memo_tls_zero_retention_mid_iter_mutation_and_
     assert _best_of_ms(lambda: fv_mix.is_valid(mixin_3k), repeats=3) < 2000.0
 
 
+def test_wave8_dynamic_ref_into_x_metadata_no_digest_collision_and_qr2_f7_cache_reset() -> None:
+    # 1. Blind Review #2: `$dynamicRef` / `$recursiveRef` targeting `#/x-*` must NOT strip `x-*` metadata.
+    s_str = {"x-defs": {"target": {"type": "string"}}, "$dynamicRef": "#/x-defs/target"}
+    s_int = {"x-defs": {"target": {"type": "integer"}}, "$dynamicRef": "#/x-defs/target"}
+    assert VALIDATOR._can_safely_strip_x_metadata(s_str) is False
+    assert VALIDATOR._validation_schema_digest(s_str) != VALIDATOR._validation_schema_digest(s_int)
+
+    v_str = VALIDATOR._get_fast_validator(s_str)
+    v_int = VALIDATOR._get_fast_validator(s_int)
+    _assert_full_validator_parity(v_str, Draft202012Validator(s_str), "hello")
+    _assert_full_validator_parity(v_str, Draft202012Validator(s_str), 42)
+    _assert_full_validator_parity(v_int, Draft202012Validator(s_int), 42)
+    _assert_full_validator_parity(v_int, Draft202012Validator(s_int), "hello")
+
+    # 2. QR2-F7: Mutating policy/module attributes clears `_PASSED_SCHEMA_*` and `_COMPILED_SCHEMA_CLOSURES`.
+    assert len(VALIDATOR._COMPILED_SCHEMA_CLOSURES) > 0
+    VALIDATOR._PASSED_SCHEMA_DIGESTS["synthetic_digest"] = None
+    with pytest.MonkeyPatch.context() as mp_sync:
+        mp_sync.setattr(VALIDATOR, "ROOT", VALIDATOR.ROOT)
+        assert len(VALIDATOR._PASSED_SCHEMA_DIGESTS) == 0
+        assert len(VALIDATOR._COMPILED_SCHEMA_CLOSURES) == 0
+
+
+
 
 
 

@@ -623,8 +623,6 @@ def set_group_version(
             changed, slot_count, uniform_old = _inspect_and_assign(
                 data, keys, version, mutate=False
             )
-            if not changed and os.path.isfile(dst_path):
-                continue
 
             raw: bytes | None = None
             existing_mode: int | None = None

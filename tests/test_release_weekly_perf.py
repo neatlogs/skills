@@ -826,12 +826,18 @@ def _write_loose_git_object(git_dir: Path, obj_type: bytes, body: bytes) -> str:
 def test_nested_tags_gpgsig_mode_diff_deep_bfs_fallback_and_publish_workflow_cache(
     _seed_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Verify publish-skills.yml enables pip cache keyed on requirements-ci.txt matching validate-skills.yml.
+    # Verify publish-skills.yml omits pip cache (since it writes RELEASE_TOKEN into .git/config),
+    # while validate-skills.yml retains pip cache keyed on requirements-ci.txt.
     publish_wf = (ROOT / ".github" / "workflows" / "publish-skills.yml").read_text(
         encoding="utf-8"
     )
-    assert 'cache: "pip"' in publish_wf
-    assert "cache-dependency-path: requirements-ci.txt" in publish_wf
+    validate_wf = (ROOT / ".github" / "workflows" / "validate-skills.yml").read_text(
+        encoding="utf-8"
+    )
+    assert 'cache: "pip"' not in publish_wf
+    assert "cache-dependency-path" not in publish_wf
+    assert 'cache: "pip"' in validate_wf
+    assert "cache-dependency-path: requirements-ci.txt" in validate_wf
 
     shas = _SEED_FIXTURE_SHAS[_seed_repo]
     repo = _clone_seed(_seed_repo, tmp_path, copy_objects=True, name="edge_repo")
@@ -4355,6 +4361,49 @@ def test_sorted_git_tree_bsearch_base_name_compare_4mb_tree_and_malformed_fallba
             )
             is False
         )
+
+
+def test_wave8_qr2_f5_pre_mutated_payloads_write_and_tree_oid_fake_mode_boundary_parity(
+    tmp_path: Path,
+) -> None:
+    # 1. QR2-F5: set_group_version writes to disk even when caller supplies pre-mutated `payloads`
+    # whose in-memory version already equals `version` while disk still holds the old version.
+    repo = tmp_path / "ver_repo"
+    _write_version_group_files(repo, version="1.2.13")
+    pre_mutated: dict[str, dict] = {}
+    for rel in versions.VERSION_GROUPS["skills"]:
+        pre_mutated[rel] = json.loads((repo / rel).read_text(encoding="utf-8"))
+    for rel, keys in versions.VERSION_GROUPS["skills"].items():
+        versions._assign(pre_mutated[rel], keys, "9.9.9")
+
+    versions.set_group_version(repo, "skills", "9.9.9", payloads=pre_mutated)
+    on_disk = versions.group_versions(repo, "skills")
+    assert {v for _, v in on_disk} == {"9.9.9"}
+
+    # 2. Blind Review #1: _lookup_tree_body_subset never snaps onto fake `<mode> ` bytes inside 20-byte OIDs.
+    def _te(mode: bytes, name: bytes, oid: bytes) -> bytes:
+        assert len(oid) == 20
+        return mode + b" " + name + b"\x00" + oid
+
+    prefix = [_te(b"100644", f"a_{i:03d}.txt".encode("ascii"), b"\x11" * 20) for i in range(45)]
+    rk = _te(b"100644", b"eat", b"\x22" * 10 + b"\x00" + b"\x22" * 9)
+    rk1 = _te(b"40000", b"eat2", b"40000 m_fake_oid_pad")
+    rk1b = _te(b"100644", b"eat3", b"100644 pig\x00123456789")
+    rk2 = _te(b"100644", b"pig", b"\x33" * 20)
+    rk3 = _te(b"100644", b"zoo", b"\x44" * 20)
+    suffix = [_te(b"100644", f"zz_{i:03d}.txt".encode("ascii"), b"\x55" * 20) for i in range(40)]
+    hostile_tree = b"".join([*prefix, rk, rk1, rk1b, rk2, rk3, *suffix])
+    assert len(hostile_tree) >= 2048
+
+    for wanted in (
+        frozenset({b"pig"}),
+        frozenset({b"eat", b"eat2", b"eat3", b"pig", b"zoo"}),
+        frozenset({b"missing_entry", b"pig"}),
+    ):
+        assert weekly._lookup_tree_body_subset(
+            hostile_tree, wanted
+        ) == weekly._parse_tree_body_subset(hostile_tree, wanted)
+
 
 
 

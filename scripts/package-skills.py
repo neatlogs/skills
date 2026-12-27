@@ -113,12 +113,14 @@ _SRC_CRC_MEMO_MAX_ENTRIES = 4096
 _ZIP_VERIFIED_MEMO_MAX_ENTRIES = 2048
 _SRC_CRC_MEMO_LOCK = threading.Lock()
 _ZIP_VERIFIED_MEMO_LOCK = threading.Lock()
+_LAST_SRC_SHA256_TLS = threading.local()
 _SRC_CRC_MEMO: dict[
     tuple[int, int, int, int, int, int], tuple[int, int, int, bytes | None]
 ] = {}
+_SRC_SHA256_MEMO: dict[tuple[int, int, int, int, int, int], bytes] = {}
 _ZIP_VERIFIED_MEMO: dict[
     tuple[int, int, int, int, int],
-    tuple[int, int, tuple[tuple[str, int, int, int], ...]],
+    tuple[int, int, tuple[tuple[str, int, int, int, bytes], ...]],
 ] = {}
 
 
@@ -287,10 +289,14 @@ def _crc32_regular_file_no_follow(
                 )
                 hit = _SRC_CRC_MEMO.get(mkey)
                 if hit is not None:
-                    if not keep_bytes:
-                        return hit[0], hit[1], hit[2], None
-                    if hit[3] is not None:
-                        return hit
+                    hit_sha = _SRC_SHA256_MEMO.get(mkey)
+                    if hit_sha is not None:
+                        if not keep_bytes:
+                            _LAST_SRC_SHA256_TLS.val = hit_sha
+                            return hit[0], hit[1], hit[2], None
+                        if hit[3] is not None:
+                            _LAST_SRC_SHA256_TLS.val = hit_sha
+                            return hit
 
     try:
         fd = os.open(path, _OPEN_REGULAR_READ_FLAGS)
@@ -300,21 +306,27 @@ def _crc32_regular_file_no_follow(
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode):
             raise PackagingError(f"non-regular file rejected: {path}")
+        import hashlib
+
         if keep_bytes or fst.st_size <= 262144:
             data = _read_all_fd(fd, fst.st_size)
             crc = zlib.crc32(data) & 0xFFFFFFFF
+            sha256_digest = hashlib.sha256(data).digest()
             actual_size = len(data)
         else:
             data = None
             crc = 0
+            sha_hasher = hashlib.sha256()
             actual_size = 0
             while True:
                 chunk = os.read(fd, 262144)
                 if not chunk:
                     break
                 crc = zlib.crc32(chunk, crc)
+                sha_hasher.update(chunk)
                 actual_size += len(chunk)
             crc &= 0xFFFFFFFF
+            sha256_digest = sha_hasher.digest()
 
         if can_memo:
             f_ctime = fst.st_ctime_ns
@@ -344,6 +356,7 @@ def _crc32_regular_file_no_follow(
                 with _SRC_CRC_MEMO_LOCK:
                     if len(_SRC_CRC_MEMO) >= _SRC_CRC_MEMO_MAX_ENTRIES:
                         _SRC_CRC_MEMO.clear()
+                        _SRC_SHA256_MEMO.clear()
                     if cached_raw is None:
                         prev = _SRC_CRC_MEMO.get(fkey)
                         if prev is not None and prev[3] is not None:
@@ -354,6 +367,8 @@ def _crc32_regular_file_no_follow(
                         fst.st_mode,
                         cached_raw,
                     )
+                    _SRC_SHA256_MEMO[fkey] = sha256_digest
+        _LAST_SRC_SHA256_TLS.val = sha256_digest
         return crc, actual_size, fst.st_mode, (data if keep_bytes else None)
     except PackagingError:
         raise
@@ -1589,8 +1604,31 @@ def _try_warm_cd_causality_skip(
     if not stat.S_ISDIR(root_lst.st_mode):
         raise PackagingError(f"skill path is not a directory: {skill_dir}")
 
+    import hashlib
+
     zip_mtime_ns = zip_st.st_mtime_ns
     zip_ctime_ns = zip_st.st_ctime_ns
+    check_now_ns = time.time_ns() if now_ns is None else now_ns
+    zip_memo_eligible = (
+        os.open is _ORIG_OS_OPEN
+        and os.read is _ORIG_OS_READ
+        and os.write is _ORIG_OS_WRITE
+        and _encode_pkzip_archive is _ORIG_ENCODE_PKZIP_ARCHIVE
+        and _verify_persisted_zip_bytes is _ORIG_VERIFY_PERSISTED_ZIP_BYTES
+        and zip_mtime_ns <= check_now_ns
+        and (check_now_ns - zip_ctime_ns) >= 1_000_000_000
+        and (zip_ctime_ns % 1_000_000_000) != 0
+    )
+    zip_memo_key = (
+        zip_st.st_dev,
+        zip_st.st_ino,
+        zip_st.st_size,
+        zip_mtime_ns,
+        zip_ctime_ns,
+    )
+    cached_zhit = _ZIP_VERIFIED_MEMO.get(zip_memo_key) if zip_memo_eligible else None
+    need_canonical_bytes = cached_zhit is None
+
     manifest_rel = f"{skill_id}/SKILL.md"
     has_skill_md = False
     skill_md_bytes: bytes | None = None
@@ -1599,6 +1637,20 @@ def _try_warm_cd_causality_skip(
     expected_cd: list[tuple[str, int, int, int]] = [
         (root_arc, 0, _ZIP_DIR_EXTERNAL_ATTR, 0)
     ]
+    expected_cd_sha256: list[tuple[str, int, int, int, bytes]] = [
+        (root_arc, 0, _ZIP_DIR_EXTERNAL_ATTR, 0, b"")
+    ]
+    canonical_raw_entries: list[tuple[str, bytes | None, int]] = [
+        (root_arc, None, _ZIP_DIR_EXTERNAL_ATTR)
+    ]
+
+    def _lookup_src_sha256(maybe_bytes: bytes | None) -> bytes:
+        tls_sha = getattr(_LAST_SRC_SHA256_TLS, "val", None)
+        if isinstance(tls_sha, bytes) and len(tls_sha) == 32:
+            return tls_sha
+        if maybe_bytes is not None:
+            return hashlib.sha256(maybe_bytes).digest()
+        return b""
 
     def _walk_meta(
         abs_dir: str,
@@ -1665,14 +1717,23 @@ def _try_warm_cd_causality_skip(
                     )
                 dir_arc = f"{arc_prefix}{name}/"
                 expected_cd.append((dir_arc, 0, _ZIP_DIR_EXTERNAL_ATTR, 0))
+                expected_cd_sha256.append(
+                    (dir_arc, 0, _ZIP_DIR_EXTERNAL_ATTR, 0, b"")
+                )
+                if need_canonical_bytes:
+                    canonical_raw_entries.append(
+                        (dir_arc, None, _ZIP_DIR_EXTERNAL_ATTR)
+                    )
                 entry_names.append(dir_arc)
                 _walk_meta(entry.path, dir_arc, ancestors | {dir_key})
             elif is_file:
                 file_arc = f"{arc_prefix}{name}"
                 is_manifest = file_arc == manifest_rel
+                want_raw = need_canonical_bytes or (is_manifest and need_description)
+                _LAST_SRC_SHA256_TLS.val = None
                 file_crc, actual_size, fmode, maybe_raw = _crc32_regular_file_no_follow(
                     entry.path,
-                    keep_bytes=(is_manifest and need_description),
+                    keep_bytes=want_raw,
                 )
                 if is_manifest:
                     has_skill_md = True
@@ -1682,7 +1743,14 @@ def _try_warm_cd_causality_skip(
                     if (fmode & 0o111)
                     else _ZIP_FILE_EXTERNAL_ATTR
                 )
+                file_sha = _lookup_src_sha256(maybe_raw)
                 expected_cd.append((file_arc, actual_size, ext_attr, file_crc))
+                expected_cd_sha256.append(
+                    (file_arc, actual_size, ext_attr, file_crc, file_sha)
+                )
+                if need_canonical_bytes:
+                    assert maybe_raw is not None
+                    canonical_raw_entries.append((file_arc, maybe_raw, ext_attr))
                 entry_names.append(file_arc)
             else:
                 raise PackagingError(
@@ -1701,34 +1769,15 @@ def _try_warm_cd_causality_skip(
     dos_date = ((year - 1980) << 9) | (month << 5) | day
     dos_time = (hour << 11) | (minute << 5) | (second >> 1)
 
-    check_now_ns = time.time_ns() if now_ns is None else now_ns
-    zip_memo_eligible = (
-        os.open is _ORIG_OS_OPEN
-        and os.read is _ORIG_OS_READ
-        and os.write is _ORIG_OS_WRITE
-        and _verify_persisted_zip_bytes is _ORIG_VERIFY_PERSISTED_ZIP_BYTES
-        and zip_mtime_ns <= check_now_ns
-        and (check_now_ns - zip_ctime_ns) >= 1_000_000_000
-        and (zip_ctime_ns % 1_000_000_000) != 0
-    )
-    zip_memo_key = (
-        zip_st.st_dev,
-        zip_st.st_ino,
-        zip_st.st_size,
-        zip_mtime_ns,
-        zip_ctime_ns,
-    )
-    expected_cd_tuple = tuple(expected_cd)
-    if zip_memo_eligible:
-        zhit = _ZIP_VERIFIED_MEMO.get(zip_memo_key)
-        if zhit is not None:
-            if zhit == (dos_date, dos_time, expected_cd_tuple):
-                description = ""
-                if need_description:
-                    assert skill_md_bytes is not None
-                    description = extract_skill_description(skill_md_bytes, skill_id)
-                return True, description
-            return False, ""
+    expected_cd_sha256_tuple = tuple(expected_cd_sha256)
+    if cached_zhit is not None:
+        if cached_zhit == (dos_date, dos_time, expected_cd_sha256_tuple):
+            description = ""
+            if need_description:
+                assert skill_md_bytes is not None
+                description = extract_skill_description(skill_md_bytes, skill_id)
+            return True, description
+        return False, ""
 
     try:
         fd = os.open(final_zip_path, _OPEN_REGULAR_READ_FLAGS)
@@ -1776,9 +1825,13 @@ def _try_warm_cd_causality_skip(
     ):
         return False, ""
 
+    canonical_zip_bytes = _encode_pkzip_archive(canonical_raw_entries, zip_dt)
+    if disk_bytes != canonical_zip_bytes:
+        return False, ""
+
     try:
         _verify_persisted_zip_bytes(
-            disk_bytes, disk_bytes, final_zip_path, entry_names
+            disk_bytes, canonical_zip_bytes, final_zip_path, entry_names
         )
     except PackagingError:
         return False, ""
@@ -1790,7 +1843,7 @@ def _try_warm_cd_causality_skip(
             _ZIP_VERIFIED_MEMO[zip_memo_key] = (
                 dos_date,
                 dos_time,
-                expected_cd_tuple,
+                expected_cd_sha256_tuple,
             )
 
     description = ""

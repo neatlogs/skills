@@ -702,6 +702,35 @@ def sync_shared_references(
         else sorted(set(previous_synced or ()) - found_names)
     )
 
+    skill_targets: list[tuple[str, str, str]] = []
+    skill_exists_cache: dict[str, bool] = {}
+    missing_skills: list[str] = []
+    for skill in CONSUMING_SKILLS:
+        skill_dir_str = os.path.join(skills_dir_str, skill)
+        try:
+            skill_lst = os.lstat(skill_dir_str)
+            skill_exists = (not stat.S_ISLNK(skill_lst.st_mode)) and stat.S_ISDIR(
+                skill_lst.st_mode
+            )
+        except OSError:
+            skill_exists = False
+        skill_exists_cache[skill] = skill_exists
+        if not skill_exists:
+            missing_skills.append(skill)
+        skill_targets.append(
+            (
+                skill,
+                skill_dir_str,
+                os.path.join(skill_dir_str, "references"),
+            )
+        )
+
+    if not check and missing_skills:
+        for skill in missing_skills:
+            errors.append(f"skills/{skill}: consuming skill directory is missing")
+        return 0, errors
+
+    stale_unlink_paths: list[str] = []
     for stale_name in stale_names:
         for skill in CONSUMING_SKILLS:
             refs_dir_str = os.path.join(skills_dir_str, skill, "references")
@@ -716,19 +745,22 @@ def sync_shared_references(
                     "run `python3 -B scripts/sync-shared-references.py`"
                 )
             elif stat.S_ISLNK(stale_st.st_mode) or stat.S_ISREG(stale_st.st_mode):
-                os.unlink(stale_dest_str)
+                stale_unlink_paths.append(stale_dest_str)
+            elif stat.S_ISDIR(stale_st.st_mode):
+                errors.append(
+                    f"skills/{skill}/references/{stale_name}: stale synced path is a directory; refusing to remove"
+                )
+            else:
+                errors.append(
+                    f"skills/{skill}/references/{stale_name}: stale synced path is not a regular file; refusing to remove"
+                )
 
-    skill_targets: list[tuple[str, str, str]] = []
-    for skill in CONSUMING_SKILLS:
-        skill_dir_str = os.path.join(skills_dir_str, skill)
-        skill_targets.append(
-            (
-                skill,
-                skill_dir_str,
-                os.path.join(skill_dir_str, "references"),
-            )
-        )
-    skill_exists_cache: dict[str, bool] = {}
+    if not check and errors:
+        return 0, errors
+
+    for stale_dest_str in stale_unlink_paths:
+        os.unlink(stale_dest_str)
+
     ensured_refs_dirs: set[str] = set()
     imode_cache: list[int | None] = [None]
     clone_disabled: list[bool] = [False]
@@ -740,9 +772,7 @@ def sync_shared_references(
             try:
                 os.lstat(refs_dir_str)
             except FileNotFoundError:
-                skill_exists = os.path.isdir(skill_dir_str)
-                skill_exists_cache[skill] = skill_exists
-                if skill_exists:
+                if skill_exists_cache.get(skill, False):
                     missing_ref_targets.append((skill, refs_dir_str))
             except OSError:
                 pass

@@ -3136,6 +3136,48 @@ def test_wave8a_zero_import_help_boot_diet_and_stale_doctor_bytes_parity(
         assert sufs_mut == ("contains stale Doctor guidance 'beta_stale_two'",)
 
 
+def test_wave8_doctor_then_checks_guard_multibacktick_cli_parity_and_list_standalone_eloop(
+    tmp_path: Path,
+) -> None:
+    import copy
+
+    # 1. Blind Review #3: `_schema_allows_doctor_v2_checks_fastpath` rejects non-status `then.properties.checks` rules.
+    canonical_schema = json.loads(
+        (VALIDATOR.DOCTOR_CONTRACT_DIR / "neatlogs-doctor.schema.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert VALIDATOR._schema_allows_doctor_v2_checks_fastpath(canonical_schema) is True
+
+    for mut_fn in (
+        lambda s: s["allOf"][0]["then"]["properties"]["checks"].update({"uniqueItems": True}),
+        lambda s: s["allOf"][0]["then"]["properties"]["checks"].update({"minItems": 2}),
+        lambda s: s["allOf"][1]["then"]["properties"]["checks"]["contains"]["properties"].update(
+            {"name": {"const": "runtime"}}
+        ),
+    ):
+        s_mut = copy.deepcopy(canonical_schema)
+        mut_fn(s_mut)
+        assert VALIDATOR._schema_allows_doctor_v2_checks_fastpath(s_mut) is False
+
+    # 2. Blind Review #6: `--list-standalone` ignores looping symlinks (`ELOOP`) cleanly without crashing.
+    fake_repo = tmp_path / "eloop_repo"
+    (fake_repo / "scripts").mkdir(parents=True)
+    (fake_repo / "skills" / "alpha-skill").mkdir(parents=True)
+    (fake_repo / "skills" / "alpha-skill" / "SKILL.md").write_text("# Alpha\n", encoding="utf-8")
+    (fake_repo / "scripts" / "validate-skills.py").write_bytes(SCRIPT_PATH.read_bytes())
+    os.symlink("self_loop", fake_repo / "skills" / "self_loop")
+
+    proc = subprocess.run(
+        [sys.executable, str(fake_repo / "scripts" / "validate-skills.py"), "--list-standalone"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.splitlines() == ["alpha-skill"]
+
+
+
 
 
 

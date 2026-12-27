@@ -15113,7 +15113,7 @@ def _can_safely_strip_x_metadata(schema: object) -> bool:
                     if _x_subtree_has_anchor_or_id(v):
                         return False
                     continue
-                if k == "$ref":
+                if k in ("$ref", "$dynamicRef", "$recursiveRef"):
                     if not isinstance(v, str) or (
                         v != "#"
                         and not (
@@ -15378,6 +15378,20 @@ def _strict_no_dup_json_dict(
     return obj
 
 
+def _is_status_only_doctor_contains_pred(c_sub: object) -> bool:
+    if not isinstance(c_sub, dict) or not (
+        set(c_sub.keys()) <= {"properties", "required"}
+    ):
+        return False
+    c_props = c_sub.get("properties")
+    if not isinstance(c_props, dict) or set(c_props.keys()) != {"status"}:
+        return False
+    c_req = c_sub.get("required")
+    return c_req is None or (
+        isinstance(c_req, list) and set(c_req) <= {"status"}
+    )
+
+
 def _schema_allows_doctor_v2_checks_fastpath(schema: dict) -> bool:
     if not (set(schema.keys()) <= _CANONICAL_DOCTOR_V2_ROOT_KEYS):
         return False
@@ -15430,6 +15444,27 @@ def _schema_allows_doctor_v2_checks_fastpath(schema: dict) -> bool:
                     or set(if_sub["properties"].keys()) != {"status"}
                 ):
                     return False
+                chk_sub = then_props["checks"]
+                if (
+                    not isinstance(chk_sub, dict)
+                    or not chk_sub
+                    or not (set(chk_sub.keys()) <= {"contains", "not"})
+                ):
+                    return False
+                if "contains" in chk_sub and not _is_status_only_doctor_contains_pred(
+                    chk_sub["contains"]
+                ):
+                    return False
+                if "not" in chk_sub:
+                    not_sub = chk_sub["not"]
+                    if (
+                        not isinstance(not_sub, dict)
+                        or set(not_sub.keys()) != {"contains"}
+                        or not _is_status_only_doctor_contains_pred(
+                            not_sub["contains"]
+                        )
+                    ):
+                        return False
     return True
 
 
@@ -18088,6 +18123,14 @@ def _sync_derived_policy_tables_and_caches(name: str) -> None:
             else:
                 while len(_PASSED_SCHEMA_FIXTURE_DIGESTS) > cap:
                     _PASSED_SCHEMA_FIXTURE_DIGESTS.popitem(last=True)
+
+    with _LRU_HELPER_LOCK:
+        _PASSED_SCHEMA_DIGESTS.clear()
+        _PASSED_SCHEMA_JSON.clear()
+        _COMPILED_SCHEMA_CLOSURES.clear()
+        _RAW_TO_VALIDATION_SCHEMA_DIGESTS.clear()
+        if name != "_MAX_PASSED_SCHEMA_FIXTURE_DIGESTS":
+            _PASSED_SCHEMA_FIXTURE_DIGESTS.clear()
 
     with _VFS_CACHE_LOCK:
         _VFS_SKILL_TREE_CACHE.clear()

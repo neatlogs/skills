@@ -1900,5 +1900,74 @@ def test_staged_premasked_template_dir_clonefile_umask077_and_immutable_ctime_ch
         assert len(dst_drift_errs) == 1 and many_skills[0] in dst_drift_errs[0]
 
 
+def test_qr2_f4_marker_byte_repair_and_qr2_f6_upfront_consuming_skill_and_stale_dir_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import shutil
+
+    # 1. QR2-F4: Warm marketplace build repairs `.neatlogs-preview` even when corrupted to the EXACT same byte length.
+    preview, plugin, _ = _make_synthetic_marketplace_sources(tmp_path / "mp_src")
+    monkeypatch.setattr(BUILDER, "PREVIEW", preview)
+    monkeypatch.setattr(BUILDER, "PLUGIN", plugin)
+
+    out_dir = tmp_path / "mp_out"
+    BUILDER.build(out_dir)
+    marker_file = out_dir / ".neatlogs-preview"
+    assert marker_file.read_bytes() == BUILDER._MARKER_BYTES
+
+    same_len_corrupt = b"X" * len(BUILDER._MARKER_BYTES)
+    assert len(same_len_corrupt) == len(BUILDER._MARKER_BYTES)
+    marker_file.write_bytes(same_len_corrupt)
+
+    BUILDER.build(out_dir)
+    assert marker_file.read_bytes() == BUILDER._MARKER_BYTES
+
+    # 2. QR2-F6a: Missing consuming skill fails closed upfront BEFORE unlinking stale files or cloning earlier skills.
+    repo_a = tmp_path / "sync_missing"
+    _make_shared_sync_repo(repo_a)
+    SYNCER.sync_shared_references(repo_a, check=False)
+    first_skill = SYNCER.CONSUMING_SKILLS[0]
+    last_skill = SYNCER.CONSUMING_SKILLS[-1]
+    stale_in_first = repo_a / "skills" / first_skill / "references" / "retired.md"
+    stale_in_first.write_text("# Keep on abort\n", encoding="utf-8")
+    (repo_a / "shared" / SYNCER.SYNC_MANIFEST_NAME).write_text(
+        json.dumps({"synced_files": [*sorted(SYNCER.REQUIRED_SHARED_FILES), "retired.md"]})
+        + "\n",
+        encoding="utf-8",
+    )
+    shutil.rmtree(repo_a / "skills" / last_skill)
+    # Remove references/ on earlier skills to trigger the >= 4 missing-refs directory clonefile threshold if unguarded.
+    for sk in SYNCER.CONSUMING_SKILLS[1:-1]:
+        shutil.rmtree(repo_a / "skills" / sk / "references")
+
+    cnt_a, errs_a = SYNCER.sync_shared_references(repo_a, check=False)
+    assert cnt_a == 0
+    assert any(f"skills/{last_skill}: consuming skill directory is missing" in e for e in errs_a)
+    assert stale_in_first.is_file()
+    for sk in SYNCER.CONSUMING_SKILLS[1:-1]:
+        assert not (repo_a / "skills" / sk / "references").exists()
+
+    # 3. QR2-F6b: Directory placed at a stale synced filename fails closed in `check=False` too.
+    repo_b = tmp_path / "sync_stale_dir"
+    _make_shared_sync_repo(repo_b)
+    SYNCER.sync_shared_references(repo_b, check=False)
+    stale_dir = repo_b / "skills" / last_skill / "references" / "retired_dir.md"
+    stale_dir.mkdir(parents=True)
+    stale_file_early = repo_b / "skills" / first_skill / "references" / "retired_dir.md"
+    stale_file_early.write_text("# Untouched on abort\n", encoding="utf-8")
+    (repo_b / "shared" / SYNCER.SYNC_MANIFEST_NAME).write_text(
+        json.dumps({"synced_files": [*sorted(SYNCER.REQUIRED_SHARED_FILES), "retired_dir.md"]})
+        + "\n",
+        encoding="utf-8",
+    )
+    cnt_b, errs_b = SYNCER.sync_shared_references(repo_b, check=False)
+    assert cnt_b == 0
+    assert any("retired_dir.md: stale synced path is a directory" in e for e in errs_b)
+    assert stale_dir.is_dir()
+    assert stale_file_early.is_file()
+
+
+
 
 

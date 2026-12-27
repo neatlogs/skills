@@ -16,7 +16,12 @@ if __name__ == "__main__":
             _names = sorted(
                 _e.name
                 for _e in _entries
-                if _e.is_dir() and os.path.isfile(f"{_e.path}/SKILL.md")
+                if (
+                    _e.is_dir(follow_symlinks=False)
+                    if not _e.is_symlink()
+                    else os.path.isdir(_e.path)
+                )
+                and os.path.isfile(f"{_e.path}/SKILL.md")
             )
         sys.stdout.write("\n".join(_names) + ("\n" if _names else ""))
         raise SystemExit(0)
