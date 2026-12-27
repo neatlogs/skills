@@ -138,29 +138,17 @@ _SRC_CRC_MEMO_OLD: dict[
 ] = {}
 _SRC_SHA256_MEMO: dict[tuple[int, int, int, int, int, int], bytes] = {}
 _SRC_SHA256_MEMO_OLD: dict[tuple[int, int, int, int, int, int], bytes] = {}
-_SRC_COLD_SEED_MEMO: dict[
-    tuple[int, int, int, int, int, int],
-    tuple[tuple[int, int, int, bytes | None], bytes],
-] = {}
 _SRC_CRC_MEMO._companions = (
     _SRC_CRC_MEMO_OLD,
     _SRC_SHA256_MEMO,
     _SRC_SHA256_MEMO_OLD,
-    _SRC_COLD_SEED_MEMO,
 )
 _ZIP_VERIFIED_MEMO: _SyncedMemoDict = _SyncedMemoDict()
 _ZIP_VERIFIED_MEMO_OLD: dict[
     tuple[int, int, int, int, int],
     tuple[int, int, tuple[tuple[str, int, int, int, bytes], ...], str | None],
 ] = {}
-_ZIP_COLD_SEED_MEMO: dict[
-    tuple[int, int, int, int, int],
-    tuple[int, int, tuple[tuple[str, int, int, int, bytes], ...], str | None],
-] = {}
-_ZIP_VERIFIED_MEMO._companions = (
-    _ZIP_VERIFIED_MEMO_OLD,
-    _ZIP_COLD_SEED_MEMO,
-)
+_ZIP_VERIFIED_MEMO._companions = (_ZIP_VERIFIED_MEMO_OLD,)
 
 
 def _src_memo_put_locked(
@@ -187,7 +175,6 @@ def _src_memo_put_locked(
             _SRC_CRC_MEMO_OLD,
             _SRC_SHA256_MEMO,
             _SRC_SHA256_MEMO_OLD,
-            _SRC_COLD_SEED_MEMO,
         )
     _SRC_CRC_MEMO[fkey] = crc_entry
     _SRC_SHA256_MEMO[fkey] = sha_digest
@@ -208,12 +195,6 @@ def _src_memo_get(
             with _SRC_CRC_MEMO_LOCK:
                 _src_memo_put_locked(mkey, old_hit, old_sha)
             return old_hit, old_sha
-    cold_seed = _SRC_COLD_SEED_MEMO.get(mkey)
-    if cold_seed is not None:
-        with _SRC_CRC_MEMO_LOCK:
-            popped = _SRC_COLD_SEED_MEMO.pop(mkey, cold_seed)
-            _src_memo_put_locked(mkey, popped[0], popped[1])
-            return popped
     return None
 
 
@@ -230,19 +211,12 @@ def _zip_memo_put_locked(
     ):
         _ZIP_VERIFIED_MEMO_OLD = dict(_ZIP_VERIFIED_MEMO)
         _ZIP_VERIFIED_MEMO.clear_self_only()
-        _ZIP_VERIFIED_MEMO._companions = (
-            _ZIP_VERIFIED_MEMO_OLD,
-            _ZIP_COLD_SEED_MEMO,
-        )
+        _ZIP_VERIFIED_MEMO._companions = (_ZIP_VERIFIED_MEMO_OLD,)
     _ZIP_VERIFIED_MEMO[zkey] = zval
 
 
 def _zip_memo_has(zkey: tuple[int, int, int, int, int]) -> bool:
-    return (
-        zkey in _ZIP_VERIFIED_MEMO
-        or zkey in _ZIP_VERIFIED_MEMO_OLD
-        or zkey in _ZIP_COLD_SEED_MEMO
-    )
+    return zkey in _ZIP_VERIFIED_MEMO or zkey in _ZIP_VERIFIED_MEMO_OLD
 
 
 def _zip_memo_get(
@@ -261,12 +235,6 @@ def _zip_memo_get(
         with _ZIP_VERIFIED_MEMO_LOCK:
             _zip_memo_put_locked(zkey, norm)
         return norm
-    cold_hit = _ZIP_COLD_SEED_MEMO.get(zkey)
-    if cold_hit is not None:
-        with _ZIP_VERIFIED_MEMO_LOCK:
-            popped = _ZIP_COLD_SEED_MEMO.pop(zkey, cold_hit)
-            _zip_memo_put_locked(zkey, popped)
-            return popped
     return None
 
 
@@ -426,8 +394,10 @@ def _crc32_regular_file_no_follow(
                 lst = None
         if lst is not None and stat.S_ISREG(lst.st_mode):
             l_ctime = lst.st_ctime_ns
+            l_mtime = lst.st_mtime_ns
             if (
-                lst.st_mtime_ns <= check_now_ns
+                l_mtime <= check_now_ns
+                and (check_now_ns - l_mtime) >= 1_000_000_000
                 and (check_now_ns - l_ctime) >= 1_000_000_000
                 and (l_ctime % 1_000_000_000) != 0
             ):
@@ -435,7 +405,7 @@ def _crc32_regular_file_no_follow(
                     lst.st_dev,
                     lst.st_ino,
                     lst.st_size,
-                    lst.st_mtime_ns,
+                    l_mtime,
                     l_ctime,
                     lst.st_mode,
                 )
@@ -481,9 +451,11 @@ def _crc32_regular_file_no_follow(
 
         if can_memo:
             f_ctime = fst.st_ctime_ns
+            f_mtime = fst.st_mtime_ns
             if (
                 fst.st_size == actual_size
-                and fst.st_mtime_ns <= check_now_ns
+                and f_mtime <= check_now_ns
+                and (check_now_ns - f_mtime) >= 1_000_000_000
                 and (check_now_ns - f_ctime) >= 1_000_000_000
                 and (f_ctime % 1_000_000_000) != 0
             ):
@@ -491,7 +463,7 @@ def _crc32_regular_file_no_follow(
                     fst.st_dev,
                     fst.st_ino,
                     fst.st_size,
-                    fst.st_mtime_ns,
+                    f_mtime,
                     f_ctime,
                     fst.st_mode,
                 )
@@ -2884,13 +2856,11 @@ def package_skills(
                         f_ctime = fkey[4]
                         if (
                             f_mtime <= seed_now_ns
+                            and (seed_now_ns - f_mtime) >= 1_000_000_000
                             and (seed_now_ns - f_ctime) >= 1_000_000_000
+                            and (f_ctime % 1_000_000_000) != 0
                         ):
                             _src_memo_put_locked(fkey, crc_ent, fsha)
-                        else:
-                            if len(_SRC_COLD_SEED_MEMO) >= _SRC_CRC_MEMO_MAX_ENTRIES:
-                                _SRC_COLD_SEED_MEMO.clear()
-                            _SRC_COLD_SEED_MEMO[fkey] = (crc_ent, fsha)
 
             with _ZIP_VERIFIED_MEMO_LOCK:
                 for idx in pending_indices:
@@ -2907,24 +2877,20 @@ def package_skills(
                         or (zst.st_ctime_ns % 1_000_000_000) == 0
                     ):
                         continue
-                    zkey = (
-                        zst.st_dev,
-                        zst.st_ino,
-                        zst.st_size,
-                        zst.st_mtime_ns,
-                        zst.st_ctime_ns,
-                    )
-                    zval = (dos_date, dos_time, cd_sha_t, memo_desc)
                     if (
                         zst.st_mtime_ns <= seed_now_ns
                         and (seed_now_ns - zst.st_mtime_ns) >= 1_000_000_000
                         and (seed_now_ns - zst.st_ctime_ns) >= 1_000_000_000
                     ):
+                        zkey = (
+                            zst.st_dev,
+                            zst.st_ino,
+                            zst.st_size,
+                            zst.st_mtime_ns,
+                            zst.st_ctime_ns,
+                        )
+                        zval = (dos_date, dos_time, cd_sha_t, memo_desc)
                         _zip_memo_put_locked(zkey, zval)
-                    else:
-                        if len(_ZIP_COLD_SEED_MEMO) >= _ZIP_VERIFIED_MEMO_MAX_ENTRIES:
-                            _ZIP_COLD_SEED_MEMO.clear()
-                        _ZIP_COLD_SEED_MEMO[zkey] = zval
 
         return PackageResult(
             skill_ids=tuple(skill_ids),

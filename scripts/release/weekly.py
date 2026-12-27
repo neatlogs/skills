@@ -877,8 +877,6 @@ class _PackedRefsReader:
                 if m is None:
                     continue
                 g1, g2, g3 = m.group(1), m.group(2), m.group(3)
-                if len(g1) > 6 or len(g2) > 6 or len(g3) > 6:
-                    return False, b""
                 tag_b = ref_b[10:]
                 if seen_bytes and tag_b in seen_bytes:
                     continue
@@ -929,14 +927,7 @@ class _PackedRefsReader:
             hi_off: int,
         ) -> list[tuple[int, bytes, int, int, bool]] | None:
             """Collect distinct valid `(width, digits, c_lo, c_hi, needs_dot_lb)` in descending order."""
-            by_width: tuple[list[tuple[bytes, int, int, bool]], ...] = (
-                [],
-                [],
-                [],
-                [],
-                [],
-                [],
-            )
+            by_width: dict[int, list[tuple[bytes, int, int, bool]]] = {}
             cur_hi = hi_off
             pfx_len = len(pfx)
             prev_first_ref: bytes | None = None
@@ -969,8 +960,6 @@ class _PackedRefsReader:
                     c_len = len(comp)
                     if c_len > 1 and comp[0] == 48:
                         continue
-                    if c_len > 6:
-                        return None
                     if comp not in seen_local:
                         seen_local.add(comp)
                         last_end_for[comp] = chunk_lo + r_end
@@ -985,27 +974,29 @@ class _PackedRefsReader:
                     if fdot > 0:
                         fcomp = ftail[:fdot]
                         if fcomp.isdigit():
-                            if len(fcomp) > 6:
-                                return None
                             boundary_comp = fcomp
 
                 jumped = False
                 for comp in order:
-                    w_idx = len(comp) - 1
+                    w = len(comp)
+                    bucket = by_width.get(w)
+                    if bucket is None:
+                        bucket = []
+                        by_width[w] = bucket
                     if comp == boundary_comp and chunk_lo > lo_off:
                         next_hi = _gallop_packed_refs_lower_bound_from_hi(
                             fd, st_size, lo_off, chunk_lo, pfx + comp
                         )
                         if next_hi is None or next_hi > chunk_lo:
                             return None
-                        by_width[w_idx].append(
+                        bucket.append(
                             (comp, next_hi, last_end_for[comp], True)
                         )
                         cur_hi = next_hi
                         prev_first_ref = None
                         jumped = True
                         break
-                    by_width[w_idx].append(
+                    bucket.append(
                         (comp, first_start_for[comp], last_end_for[comp], False)
                     )
 
@@ -1027,12 +1018,11 @@ class _PackedRefsReader:
                         cur_hi = chunk_lo
 
             out: list[tuple[int, bytes, int, int, bool]] = []
-            for w in range(6, 0, -1):
-                bucket = by_width[w - 1]
-                if bucket:
-                    bucket.sort(key=lambda item: item[0], reverse=True)
-                    for comp, c_lo, c_hi, need_lb in bucket:
-                        out.append((w, comp, c_lo, c_hi, need_lb))
+            for w in sorted(by_width.keys(), reverse=True):
+                bucket = by_width[w]
+                bucket.sort(key=lambda item: item[0], reverse=True)
+                for comp, c_lo, c_hi, need_lb in bucket:
+                    out.append((w, comp, c_lo, c_hi, need_lb))
             return out
 
         def _max_patch_in_span(
@@ -1049,60 +1039,41 @@ class _PackedRefsReader:
                 return _best_in_validated_records(got[1], got[2])
 
             pfx_len = len(patch_pfx)
-            for w in range(6, 0, -1):
-                lo_num_b = b"0" if w == 1 else str(10 ** (w - 1)).encode("ascii")
-                hi_num_b = str((10**w) - 1).encode("ascii") + b"\xff"
-                lb_w = _bsearch_packed_refs_lower_bound(
-                    fd, st_size, p_lo, p_hi, patch_pfx + lo_num_b
+            cur_hi = p_hi
+            prev_first_ref: bytes | None = None
+            best_key: tuple[int, bytes] | None = None
+            best_rec = b""
+            while cur_hi > p_lo:
+                got = _read_aligned_packed_back_chunk(
+                    fd, p_lo, cur_hi, 65536
                 )
-                if lb_w is None:
+                if got is None:
                     return False, b""
-                s_lo = lb_w[0]
-                if s_lo >= p_hi:
-                    continue
-                ub_w = _bsearch_packed_refs_lower_bound(
-                    fd, st_size, s_lo, p_hi, patch_pfx + hi_num_b
-                )
-                if ub_w is None:
+                chunk_lo, raw, chunk_recs = got
+                if (
+                    prev_first_ref is not None
+                    and chunk_recs[-1][3] >= prev_first_ref
+                ):
                     return False, b""
-                s_hi = ub_w[0]
-                if s_hi <= s_lo:
-                    continue
-
-                cur_hi = s_hi
-                prev_first_ref: bytes | None = None
-                while cur_hi > s_lo:
-                    got = _read_aligned_packed_back_chunk(
-                        fd, s_lo, cur_hi, 4096
-                    )
-                    if got is None:
-                        return False, b""
-                    chunk_lo, raw, chunk_recs = got
-                    if (
-                        prev_first_ref is not None
-                        and chunk_recs[-1][3] >= prev_first_ref
-                    ):
-                        return False, b""
-                    prev_first_ref = chunk_recs[0][3]
-                    for r_start, r_end, _oid_b, ref_b in reversed(chunk_recs):
-                        if not ref_b.startswith(patch_pfx):
-                            continue
-                        tail = ref_b[pfx_len:]
-                        if not tail.isdigit():
-                            continue
-                        t_len = len(tail)
-                        if t_len > 1 and tail[0] == 48:
-                            continue
-                        if t_len > 6:
-                            return False, b""
-                        if t_len != w:
-                            continue
-                        tag_b = ref_b[10:]
-                        if seen_bytes and tag_b in seen_bytes:
-                            continue
-                        return True, raw[r_start:r_end]
-                    cur_hi = chunk_lo
-            return True, b""
+                prev_first_ref = chunk_recs[0][3]
+                for r_start, r_end, _oid_b, ref_b in reversed(chunk_recs):
+                    if not ref_b.startswith(patch_pfx):
+                        continue
+                    tail = ref_b[pfx_len:]
+                    if not tail.isdigit():
+                        continue
+                    t_len = len(tail)
+                    if t_len > 1 and tail[0] == 48:
+                        continue
+                    tag_b = ref_b[10:]
+                    if seen_bytes and tag_b in seen_bytes:
+                        continue
+                    cand_key = (t_len, tail)
+                    if best_key is None or cand_key > best_key:
+                        best_key = cand_key
+                        best_rec = raw[r_start:r_end]
+                cur_hi = chunk_lo
+            return True, best_rec
 
         majors = _collect_distinct_dot_components(
             _SKILL_TAG_PREFIX_KEY, skills_lo, skills_hi

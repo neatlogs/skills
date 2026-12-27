@@ -495,6 +495,11 @@ _STRUCT_ONLY_DELETE = bytes(
     b for b in range(256) if b not in _STRUCT_ONLY_KEEP
 )
 _RE_STR_SPACES = re.compile(rb'" +"')
+_RE_UNQUOTED_NUM_CAND = re.compile(rb"(?:: |\n +)[-0-9]")
+_RE_FLAT_DEPTH3_ITEM = re.compile(
+    rb'\n    \{\n(?:      "": "",\n)*      "": ""\n    \},'
+)
+_RE_FLAT_DEPTH2_STR_ITEMS = re.compile(rb'(?:\n    "",)+')
 
 
 def _key_and_newline_counts(
@@ -506,9 +511,12 @@ def _key_and_newline_counts(
     nls = 1 + (1 + keys if keys else 0)
     dict_t = dict
     list_t = list
+    float_t = float
     stack: list[object] = []
     for tk, val in data.items():
         tv = type(val)
+        if tv is float_t:
+            return -1, -1
         if tk == fast_list_key and tv is list_t and val:
             lm = len(val)
             last_item = val[-1]
@@ -516,7 +524,7 @@ def _key_and_newline_counts(
                 type(last_item) is dict_t
                 and len(last_item) > 0
                 and all(
-                    type(iv) not in (dict_t, list_t)
+                    type(iv) not in (dict_t, list_t, float_t)
                     for iv in last_item.values()
                 )
             ):
@@ -528,13 +536,15 @@ def _key_and_newline_counts(
                     keys += dk
                     nls += (1 + lm) + lm + dk
                     continue
-            elif type(last_item) not in (dict_t, list_t):
+            elif type(last_item) not in (dict_t, list_t, float_t):
                 nls += 1 + lm
                 continue
         if tv is list_t and val:
             nls += 1 + len(val)
             for item in val:
                 ti = type(item)
+                if ti is float_t:
+                    return -1, -1
                 if ti is dict_t:
                     ik = len(item)
                     if ik:
@@ -542,6 +552,8 @@ def _key_and_newline_counts(
                         nls += 1 + ik
                         for iv in item.values():
                             tiv = type(iv)
+                            if tiv is float_t:
+                                return -1, -1
                             if (tiv is dict_t or tiv is list_t) and iv:
                                 stack.append(iv)
                 elif ti is list_t and item:
@@ -557,6 +569,8 @@ def _key_and_newline_counts(
                 nls += 1 + n
                 for cv in cur.values():
                     tcv = type(cv)
+                    if tcv is float_t:
+                        return -1, -1
                     if (tcv is dict_t or tcv is list_t) and cv:
                         stack.append(cv)
         else:
@@ -565,9 +579,61 @@ def _key_and_newline_counts(
                 nls += 1 + n
                 for cv in cur:  # type: ignore[union-attr]
                     tcv = type(cv)
+                    if tcv is float_t:
+                        return -1, -1
                     if (tcv is dict_t or tcv is list_t) and cv:
                         stack.append(cv)
     return keys, nls
+
+
+def _has_exact_indent2_depths(
+    out: bytes,
+    initial_depth: int = 0,
+    final_depth: int = 0,
+) -> bool:
+    """Verify every line in quote-emptied `out` has exact `2 * depth` leading spaces."""
+    trimmed = out[:-1] if out.endswith(b"\n") else out
+    if not trimmed:
+        return initial_depth == final_depth
+    depth = initial_depth
+    for ln in trimmed.split(b"\n"):
+        if not ln:
+            return False
+        stripped = ln.lstrip(b" ")
+        if not stripped:
+            return False
+        sp = len(ln) - len(stripped)
+        c0 = stripped[0]
+        if c0 == 125 or c0 == 93:  # '}' or ']'
+            depth -= 1
+            if depth < 0 or sp != (depth << 1):
+                return False
+            if len(stripped) > 1 and stripped != (
+                b"}," if c0 == 125 else b"],"
+            ):
+                return False
+        else:
+            if sp != (depth << 1):
+                return False
+            last_b = stripped[-1]
+            if last_b == 123 or last_b == 91:  # '{' or '['
+                depth += 1
+    return depth == final_depth
+
+
+def _unquoted_has_float_or_neg_zero(raw: bytes) -> bool:
+    if _RE_UNQUOTED_NUM_CAND.search(raw) is None:
+        return False
+    unquoted = _strip_quoted_interiors(raw)
+    if unquoted is None:
+        return True
+    if b"." in unquoted or b"-0" in unquoted or b"E" in unquoted:
+        return True
+    if b"e" in unquoted:
+        no_bool = unquoted.replace(b"true", b"").replace(b"false", b"")
+        if b"e" in no_bool:
+            return True
+    return False
 
 
 def _is_clean_outside_quotes(out: bytes, raw: bytes) -> bool:
@@ -611,18 +677,29 @@ def _verify_canonical_no_escape_and_unique_keys(
     raw: bytes,
     data: dict,
 ) -> bool:
-    """Verify canonical `indent=2` spacing, no `\\`/`\\r`/`\\t`, and zero duplicate keys in C time."""
+    """Verify canonical `indent=2` spacing, no floats/escapes, and zero duplicate keys in C time."""
     if len(raw) <= 2048:
         if b"\\" in raw or b"\r" in raw or b"\t" in raw:
             return False
+        if _unquoted_has_float_or_neg_zero(raw):
+            return False
         out_small = _strip_quoted_interiors(raw)
-        if out_small is None or not _is_clean_outside_quotes(out_small, raw):
+        if (
+            out_small is None
+            or not _is_clean_outside_quotes(out_small, raw)
+            or not _has_exact_indent2_depths(out_small)
+        ):
             return False
         expected_keys, expected_nls = _key_and_newline_counts(data)
+        if expected_keys < 0:
+            return False
         return (
             out_small.count(b"\n") == expected_nls
             and out_small.count(b":") == expected_keys
         )
+
+    if _unquoted_has_float_or_neg_zero(raw):
+        return False
 
     s = raw.translate(None, _STRUCT_ONLY_DELETE)
     s_len = len(s)
@@ -639,8 +716,12 @@ def _verify_canonical_no_escape_and_unique_keys(
                 pat = s[lb + 1 : end1 + 7]
                 if b"\\" not in pat and b"\r" not in pat and b"\t" not in pat:
                     pat_out = _strip_quoted_interiors(pat)
-                    if pat_out is not None and _is_clean_outside_quotes(
-                        pat_out, pat
+                    if (
+                        pat_out is not None
+                        and _is_clean_outside_quotes(pat_out, pat)
+                        and _has_exact_indent2_depths(
+                            pat_out[1:], initial_depth=2, final_depth=2
+                        )
                     ):
                         pat_len = len(pat)
                         for tk, tv in data.items():
@@ -669,8 +750,12 @@ def _verify_canonical_no_escape_and_unique_keys(
                 pat = s[lb + 1 : end1 + 1]
                 if b"\\" not in pat and b"\r" not in pat and b"\t" not in pat:
                     pat_out = _strip_quoted_interiors(pat)
-                    if pat_out is not None and _is_clean_outside_quotes(
-                        pat_out, pat
+                    if (
+                        pat_out is not None
+                        and _is_clean_outside_quotes(pat_out, pat)
+                        and _has_exact_indent2_depths(
+                            pat_out[1:], initial_depth=2, final_depth=2
+                        )
                     ):
                         pat_len = len(pat)
                         for tk, tv in data.items():
@@ -700,26 +785,24 @@ def _verify_canonical_no_escape_and_unique_keys(
         return False
 
     if len(out_rem) > 2048:
-        l0 = len(out_rem)
-        s1 = out_rem.replace(b'\n      "": "",', b"")
-        dk1 = (l0 - len(s1)) // 14
-        elim_k += dk1
-        elim_nl += dk1
-        l1 = len(s1)
-        s2 = s1.replace(b'\n    {\n      "": ""\n    },', b"")
-        di2 = (l1 - len(s2)) // 26
-        elim_k += di2
-        elim_nl += di2 * 3
-        l2 = len(s2)
-        out_rem = s2.replace(b'\n    "",', b"")
-        elim_nl += (l2 - len(out_rem)) // 8
+        c0_k = out_rem.count(b":")
+        c0_nl = out_rem.count(b"\n")
+        s1 = _RE_FLAT_DEPTH3_ITEM.sub(b"", out_rem)
+        s2 = _RE_FLAT_DEPTH2_STR_ITEMS.sub(b"", s1)
+        elim_k += c0_k - s2.count(b":")
+        elim_nl += c0_nl - s2.count(b"\n")
+        out_rem = s2
 
     expected_keys, expected_nls = _key_and_newline_counts(data, fast_list_key)
+    if expected_keys < 0:
+        return False
     if elim_nl + out_rem.count(b"\n") != expected_nls:
         return False
     if elim_k + out_rem.count(b":") != expected_keys:
         return False
-    return _is_clean_outside_quotes(out_rem, raw)
+    return _is_clean_outside_quotes(out_rem, raw) and _has_exact_indent2_depths(
+        out_rem
+    )
 
 
 def _verify_canonical_no_escape_and_unique_keys_exact(

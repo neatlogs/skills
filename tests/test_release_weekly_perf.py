@@ -4546,9 +4546,41 @@ def test_wave9_packed_refs_digit_width_bsearch_shadowing_and_corrupt_fallbacks(
     _write_version_group_files(repo, version="10.200.9999")
     assert weekly.latest_tag() == ("10.200.9999", "skills-v10.200.9999")
 
-    # 3c. >6-digit semver component (`skills-v1000000.0.0`) fails closed (`None`) and resolves via full buffer:
-    seven_digit_records = [
+    # 3c. QR9-F6: >=7-digit semver components (`skills-v1000000.0.0` AND `skills-v10.200.1000099` vs
+    # `skills-v10.200.999999`) sort numerically directly inside `_PackedRefsReader.max_skill_tag_record`!
+    patch_7d_records = [
         *records,
+        *[
+            (
+                f"refs/tags/skills-v10.200.{20000 + p}",
+                f"{shas['t_1_2_3']} refs/tags/skills-v10.200.{20000 + p}\n^{shas['c_main']}\n",
+            )
+            for p in range(120)
+        ],
+        (
+            "refs/tags/skills-v10.200.999999",
+            f"{shas['t_1_2_3']} refs/tags/skills-v10.200.999999\n^{shas['c_main']}\n",
+        ),
+        (
+            "refs/tags/skills-v10.200.1000099",
+            f"{shas['t_1_2_10']} refs/tags/skills-v10.200.1000099\n^{shas['c_1_2_10']}\n",
+        ),
+    ]
+    patch_7d_records.sort(key=lambda kv: kv[0].encode("ascii"))
+    pr_path.write_bytes(
+        b"# pack-refs with: peeled fully-peeled sorted \n"
+        + "".join(line for _, line in patch_7d_records).encode("ascii")
+    )
+    with weekly._PackedRefsReader(os.fspath(git_dir)) as r_p7:
+        assert r_p7.max_skill_tag_record(set()) == (
+            f"{shas['t_1_2_10']} refs/tags/skills-v10.200.1000099\n^{shas['c_1_2_10']}\n".encode(
+                "ascii"
+            )
+        )
+    assert weekly.latest_tag() == ("10.200.1000099", "skills-v10.200.1000099")
+
+    seven_digit_records = [
+        *patch_7d_records,
         (
             "refs/tags/skills-v1000000.0.0",
             f"{shas['t_1_2_10']} refs/tags/skills-v1000000.0.0\n^{shas['c_1_2_10']}\n",
@@ -4560,7 +4592,11 @@ def test_wave9_packed_refs_digit_width_bsearch_shadowing_and_corrupt_fallbacks(
         + "".join(line for _, line in seven_digit_records).encode("ascii")
     )
     with weekly._PackedRefsReader(os.fspath(git_dir)) as r7:
-        assert r7.max_skill_tag_record(set()) is None
+        assert r7.max_skill_tag_record(set()) == (
+            f"{shas['t_1_2_10']} refs/tags/skills-v1000000.0.0\n^{shas['c_1_2_10']}\n".encode(
+                "ascii"
+            )
+        )
     assert weekly.latest_tag() == ("1000000.0.0", "skills-v1000000.0.0")
 
 
@@ -5336,5 +5372,81 @@ def test_wave9_midx_v1_zero_slurp_loff_unindexed_newer_pack_2slot_mru_and_corrup
                 assert store_2mru._locate_oid(raw_old)[1] >= 0
         # 20 alternating lookups across 12 packs touch at most 2 `.idx` lookups per call (<= 40, vs 120+ with 1-slot MRU)!
         assert find_calls <= 40
+
+
+def test_qr9_f4_versions_float_values_and_even_6space_depth2_misindents_fallback_to_canonical_dumps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vdir = tmp_path / "qr9_f4"
+    vdir.mkdir()
+    monkeypatch.setitem(
+        versions.VERSION_GROUPS,
+        "qr9_f4_grp",
+        {"manifest.json": ("version",)},
+    )
+    mf = vdir / "manifest.json"
+
+    bad_raws: list[tuple[str, bytes]] = [
+        (
+            "float_trailing_zeros",
+            b'{\n  "version": "1.0.0",\n  "ratio": 1.00\n}\n',
+        ),
+        (
+            "float_exponent",
+            b'{\n  "version": "1.0.0",\n  "limit": 1e5\n}\n',
+        ),
+        (
+            "neg_zero_int",
+            b'{\n  "version": "1.0.0",\n  "offset": -0\n}\n',
+        ),
+        (
+            "even_6space_depth2_dict",
+            b'{\n  "version": "1.0.0",\n  "meta": {\n      "k": "v",\n      "k2": "v2"\n  }\n}\n',
+        ),
+        (
+            "even_2space_depth2_dict",
+            b'{\n  "version": "1.0.0",\n  "meta": {\n  "k": "v"\n  }\n}\n',
+        ),
+        (
+            "even_4space_close_brace_depth1",
+            b'{\n  "version": "1.0.0",\n  "meta": {\n    "k": "v"\n    }\n}\n',
+        ),
+    ]
+
+    for label, base_raw in bad_raws:
+        for pad_len in (0, 4_096):
+            raw_in = (
+                base_raw[:-2] + b',\n  "pad": "' + (b"x" * pad_len) + b'"\n}\n'
+                if pad_len
+                else base_raw
+            )
+            mf.write_bytes(raw_in)
+            payloads: dict[str, dict] = {}
+            versions.group_versions(vdir, "qr9_f4_grp", payloads)
+            mut = json.loads(raw_in)
+            mut["version"] = "2.0.0"
+            assert (
+                versions._try_snapshot_verified_splice(
+                    raw_in, mut, ("version",), "1.0.0", "2.0.0", 1
+                )
+                is None
+            ), (label, pad_len)
+            assert (
+                versions._try_surgical_splice(
+                    raw_in,
+                    mut,
+                    ("version",),
+                    "1.0.0",
+                    "2.0.0",
+                    1,
+                    verify_full_loads=True,
+                )
+                is None
+            ), (label, pad_len)
+            versions.set_group_version(vdir, "qr9_f4_grp", "2.0.0", payloads)
+            expected = (
+                json.dumps(mut, indent=2, ensure_ascii=False) + "\n"
+            ).encode("utf-8")
+            assert mf.read_bytes() == expected, (label, pad_len)
 
 

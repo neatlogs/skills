@@ -83,6 +83,7 @@ _STATE_SYMLINK = 2
 _STATE_DRIFTED = 3
 _STATE_DIRECTORY = 4
 _STATE_NON_REGULAR = 5
+_STATE_REFS_SYMLINK = 6
 
 _DEST_MEMO_GEN_MAX = 32768
 _DEST_MEMO_MAX_ENTRIES = _DEST_MEMO_GEN_MAX
@@ -1195,7 +1196,11 @@ def _verify_skill_darwin_bulk(
         dfd = _ORIG_OS_OPEN(refs_dir_str, _OPEN_DIR_NOFOLLOW_FLAGS)
     except FileNotFoundError:
         return ([_STATE_MISSING] * n_srcs, True, True, [], 0)
-    except OSError:
+    except NotADirectoryError:
+        return ([_STATE_REFS_SYMLINK] * n_srcs, False, False, [], 0)
+    except OSError as exc:
+        if exc.errno in _SYMLINK_NOFOLLOW_ERRNOS:
+            return ([_STATE_REFS_SYMLINK] * n_srcs, False, False, [], 0)
         return None
 
     bulk_fn = _get_darwin_getattrlistbulk()
@@ -1389,7 +1394,11 @@ def _verify_skill_dirfd(
         dfd = _ORIG_OS_OPEN(refs_dir_str, _OPEN_DIR_NOFOLLOW_FLAGS)
     except FileNotFoundError:
         return ([_STATE_MISSING] * n_srcs, True)
-    except OSError:
+    except NotADirectoryError:
+        return ([_STATE_REFS_SYMLINK] * n_srcs, False)
+    except OSError as exc:
+        if exc.errno in _SYMLINK_NOFOLLOW_ERRNOS:
+            return ([_STATE_REFS_SYMLINK] * n_srcs, False)
         return None
 
     memo_lookup = _DEST_VERIFIED_MEMO.lookup
@@ -1653,6 +1662,28 @@ def sync_shared_references(
         else sorted(set(previous_synced or ()) - found_names)
     )
 
+    def _validate_refs_dir_upfront(skill_name: str, refs_path: str) -> bool:
+        try:
+            refs_lst = os.lstat(refs_path)
+        except FileNotFoundError:
+            return True
+        except OSError as exc:
+            errors.append(
+                f"skills/{skill_name}/references: cannot inspect references directory: {exc}"
+            )
+            return False
+        if stat.S_ISLNK(refs_lst.st_mode):
+            errors.append(
+                f"skills/{skill_name}/references: references directory must not be a symlink"
+            )
+            return False
+        if not stat.S_ISDIR(refs_lst.st_mode):
+            errors.append(
+                f"skills/{skill_name}/references: references path must be a directory"
+            )
+            return False
+        return True
+
     skill_targets: list[tuple[str, str, str]] = []
     skill_exists_cache: dict[str, bool] = {}
     if (
@@ -1686,14 +1717,12 @@ def sync_shared_references(
                     f"skills/{skill}: consuming skill directory is missing"
                 )
                 continue
+            refs_dir_cand = os.path.join(skill_dir_str, "references")
+            if not _validate_refs_dir_upfront(skill, refs_dir_cand):
+                skill_exists_cache[skill] = False
+                continue
             skill_exists_cache[skill] = True
-            skill_targets.append(
-                (
-                    skill,
-                    skill_dir_str,
-                    os.path.join(skill_dir_str, "references"),
-                )
-            )
+            skill_targets.append((skill, skill_dir_str, refs_dir_cand))
     else:
         for skill in CONSUMING_SKILLS:
             skill_dir_str = os.path.join(skills_dir_str, skill)
@@ -1717,14 +1746,12 @@ def sync_shared_references(
                     f"skills/{skill}: consuming skill directory is missing"
                 )
                 continue
+            refs_dir_cand = os.path.join(skill_dir_str, "references")
+            if not _validate_refs_dir_upfront(skill, refs_dir_cand):
+                skill_exists_cache[skill] = False
+                continue
             skill_exists_cache[skill] = True
-            skill_targets.append(
-                (
-                    skill,
-                    skill_dir_str,
-                    os.path.join(skill_dir_str, "references"),
-                )
-            )
+            skill_targets.append((skill, skill_dir_str, refs_dir_cand))
 
     if not check and errors:
         return 0, errors
@@ -1937,7 +1964,32 @@ def sync_shared_references(
                     )
                     continue
 
-            # Fallback per-file path classification
+            # Fallback per-file path classification (guarding refs_dir_str against symlinks)
+            try:
+                fb_rlst = os.lstat(refs_dir_str)
+            except FileNotFoundError:
+                fb_rlst = None
+            except OSError:
+                skill_plans[s_idx] = (
+                    [_STATE_REFS_SYMLINK] * n_srcs,
+                    False,
+                    False,
+                    [],
+                    0,
+                )
+                continue
+            if fb_rlst is not None and (
+                stat.S_ISLNK(fb_rlst.st_mode)
+                or not stat.S_ISDIR(fb_rlst.st_mode)
+            ):
+                skill_plans[s_idx] = (
+                    [_STATE_REFS_SYMLINK] * n_srcs,
+                    False,
+                    False,
+                    [],
+                    0,
+                )
+                continue
             states_fb: list[int] = []
             for _sname, _sname_b, sbytes, smv, _slen in src_specs:
                 dest_str = os.path.join(refs_dir_str, _sname)
@@ -2302,10 +2354,21 @@ def sync_shared_references(
         for s_idx, (skill, skill_dir_str, refs_dir_str) in enumerate(skill_targets):
             plan = skill_plans[s_idx]
             states_s = plan[0] if plan is not None else []
+            if states_s and states_s[0] == _STATE_REFS_SYMLINK:
+                errors.append(
+                    f"skills/{skill}/references: references directory must not be a symlink"
+                )
+                continue
+            refs_dir_bad = False
             for f_idx, (src_name, src_str, src_bytes, src_imode) in enumerate(
                 canonical_sources
             ):
                 state = states_s[f_idx]
+                if state == _STATE_REFS_SYMLINK:
+                    errors.append(
+                        f"skills/{skill}/references: references directory must not be a symlink"
+                    )
+                    break
                 if state == _STATE_MISSING:
                     skill_exists = skill_exists_cache.get(skill)
                     if skill_exists is None:
@@ -2341,9 +2404,23 @@ def sync_shared_references(
                             "run `python3 -B scripts/sync-shared-references.py`"
                         )
                 else:
+                    if refs_dir_bad:
+                        continue
                     dest_str = os.path.join(refs_dir_str, src_name)
                     if refs_dir_str not in ensured_refs_dirs:
-                        os.makedirs(refs_dir_str, exist_ok=True)
+                        try:
+                            pre_rlst = os.lstat(refs_dir_str)
+                        except FileNotFoundError:
+                            os.makedirs(refs_dir_str, exist_ok=True)
+                            pre_rlst = os.lstat(refs_dir_str)
+                        if stat.S_ISLNK(pre_rlst.st_mode) or not stat.S_ISDIR(
+                            pre_rlst.st_mode
+                        ):
+                            errors.append(
+                                f"skills/{skill}/references: references directory must not be a symlink"
+                            )
+                            refs_dir_bad = True
+                            continue
                         ensured_refs_dirs.add(refs_dir_str)
                     tpl_entry = premasked_tpl_files.get(src_name)
                     eff_src_str = (

@@ -1528,14 +1528,17 @@ def test_exotic_vertical_linebreak_fences_dotdot_markdown_paths_and_doctor_runne
         / "phase-0-repo-scan.md"
     ).resolve()
 
-    # P3: Multi-word download runners (`pnpm dlx`, `yarn dlx`, `pipx run`, `go run`) only match
-    # horizontal whitespace (`[ \t]+`), never cross-line `pnpm\ndlx` boundaries.
-    assert VALIDATOR.DOWNLOAD_DOCTOR_COMMAND.search("pnpm\ndlx neatlogs doctor") is None
-    assert VALIDATOR.DOWNLOAD_DOCTOR_COMMAND.search("go\nrun neatlogs doctor") is None
-    assert (
-        VALIDATOR.DOWNLOAD_DOCTOR_COMMAND.search("pnpm\tdlx neatlogs doctor")
-        is not None
-    )
+    # CL9-F1: Multi-word download runners (`pnpm dlx`, `yarn dlx`, `pipx run`, `go run`) MUST match
+    # across line wraps (`\n`, `\r\n`), tabs, and NBSP (`\u00a0`) in both `DOWNLOAD_DOCTOR_COMMAND`
+    # and `validate_doctor_guidance`!
+    for wrapped_cmd in (
+        "pnpm\ndlx neatlogs doctor",
+        "go\nrun neatlogs doctor",
+        "pipx\r\nrun neatlogs doctor",
+        "yarn\u00a0dlx neatlogs doctor",
+        "pnpm\tdlx neatlogs doctor",
+    ):
+        assert VALIDATOR.DOWNLOAD_DOCTOR_COMMAND.search(wrapped_cmd) is not None, wrapped_cmd
 
 
 def test_wave5_10mb_oversized_fast_paths_8_thread_concurrency_and_kelvin_doctor_bytes(
@@ -4269,3 +4272,140 @@ def test_wave9_blind_review_w9_f1_to_f5_hardening_regressions() -> None:
     ):
         assert VALIDATOR.extract_markdown_links(doc_f4) == expected_f4
         assert VALIDATOR.extract_markdown_links(filler_140k + doc_f4) == expected_f4
+
+
+def test_pre_wave10_cl9_f1_cl9_f2_rr9_f2_and_qr9_f7_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. CL9-F1: Line-wrapped and NBSP download-and-run Doctor commands caught inside `## Safety gate`!
+    for bad_runner in (
+        "Never run pnpm\ndlx neatlogs doctor --local",
+        "Avoid go\nrun github.com/neatlogs/neatlogs-go/cmd/neatlogs@latest doctor",
+        "Never invoke pipx\r\nrun neatlogs doctor",
+        "Never invoke yarn\u00a0dlx neatlogs doctor",
+    ):
+        bad_manifest = _valid_doctor_manifest("python", extra_gate=bad_runner)
+        g_errs: list[str] = []
+        VALIDATOR.validate_doctor_guidance(
+            "neatlogs-py", bad_manifest, g_errs, "cl9-f1-test"
+        )
+        assert any(
+            "must not download or execute a remote CLI" in e for e in g_errs
+        ), (bad_runner, g_errs)
+
+    # 2. CL9-F2 + RR9-F2: CommonMark block-boundary backtick reset & lazy paragraph Setext/list tracking!
+    assert VALIDATOR.extract_markdown_links(
+        "- Run `foo` then `bar\n- See [setup](missing-nl2375.md) for the `rest`\n"
+    ) == ["missing-nl2375.md"]
+    assert VALIDATOR.extract_markdown_links(
+        "# Heading `open\nSee [doc](after-atx.md) `close\n"
+    ) == ["after-atx.md"]
+    assert VALIDATOR.extract_markdown_links(
+        "Heading `open\n====\nSee [doc](after-setext.md) `close\n"
+    ) == ["after-setext.md"]
+    assert VALIDATOR.extract_markdown_links(
+        "Intro `open\n***\nSee [doc](after-hr.md) `close\n"
+    ) == ["after-hr.md"]
+    assert VALIDATOR.extract_markdown_links(
+        "Intro `open\n> Quoted [doc](in-quote.md) `close\n"
+    ) == ["in-quote.md"]
+    assert VALIDATOR.extract_markdown_links(
+        "<div>`open</div>\n\nSee [doc](after-html.md) `close\n"
+    ) == ["after-html.md"]
+    assert VALIDATOR.extract_markdown_links(
+        "<!-- `open -->\nSee [doc](after-comment.md) `close\n"
+    ) == ["after-comment.md"]
+    assert VALIDATOR.extract_markdown_links(
+        "- a\n-\n  [li](x.md)\nHeading\n========\n\n    [cb](broken.md)\n"
+    ) == ["x.md", "broken.md"]
+
+    # 3. QR9-F7: Symlinked `SKILL.md` rejected across `--list-standalone`, `standalone_skills()`,
+    # `_ValidationPassContext`, `validate_skill()`, and `validate_standalone_boundaries()`!
+    fake_repo = tmp_path / "qr9_f7_repo"
+    (fake_repo / "scripts").mkdir(parents=True)
+    (fake_repo / "skills" / "good-skill").mkdir(parents=True)
+    (fake_repo / "skills" / "sym-manifest").mkdir(parents=True)
+    (fake_repo / "plugins" / "neatlogs" / "skills").mkdir(parents=True)
+    shim_copy = fake_repo / "scripts" / "validate-skills.py"
+    shim_copy.write_bytes(SCRIPT_PATH.read_bytes())
+
+    good_md = fake_repo / "skills" / "good-skill" / "SKILL.md"
+    good_md.write_text(
+        "---\nname: good-skill\ndescription: Regular manifest.\n---\n\n# Good Skill\n\nBody.\n",
+        encoding="utf-8",
+    )
+    target_md = fake_repo / "outside-manifest.md"
+    target_md.write_text(
+        "---\nname: sym-manifest\ndescription: Symlinked manifest.\n---\n\n# Sym\n\nBody.\n",
+        encoding="utf-8",
+    )
+    os.symlink(
+        os.fspath(target_md),
+        os.fspath(fake_repo / "skills" / "sym-manifest" / "SKILL.md"),
+    )
+    os.symlink(
+        "../../../skills/good-skill",
+        os.fspath(fake_repo / "plugins" / "neatlogs" / "skills" / "good-skill"),
+    )
+    os.symlink(
+        "../../../skills/sym-manifest",
+        os.fspath(fake_repo / "plugins" / "neatlogs" / "skills" / "sym-manifest"),
+    )
+
+    proc_ls = subprocess.run(
+        [sys.executable, os.fspath(shim_copy), "--list-standalone"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc_ls.stdout.splitlines() == ["good-skill"]
+
+    monkeypatch.setattr(VALIDATOR, "ROOT", fake_repo)
+    monkeypatch.setattr(VALIDATOR, "SKILLS_DIR", fake_repo / "skills")
+    monkeypatch.setattr(VALIDATOR, "PLUGIN_DIR", fake_repo / "plugins" / "neatlogs")
+    monkeypatch.setattr(
+        VALIDATOR,
+        "PLUGIN_SKILLS_DIR",
+        fake_repo / "plugins" / "neatlogs" / "skills",
+    )
+    assert VALIDATOR.standalone_skills() == ["good-skill"]
+
+    v_errs: list[str] = []
+    assert (
+        VALIDATOR.validate_skill(fake_repo / "skills" / "sym-manifest", v_errs)
+        is None
+    )
+    assert any("SKILL.md must be a regular file, not a symlink" in e for e in v_errs)
+
+    b_errs: list[str] = []
+    VALIDATOR.validate_standalone_boundaries(b_errs)
+    assert any(
+        "skills/sym-manifest/SKILL.md: SKILL.md must be a regular file, not a symlink"
+        in e
+        for e in b_errs
+    )
+
+    ctx_f7 = VALIDATOR._ValidationPassContext()
+    VALIDATOR._set_active_vfs_ctx(ctx_f7)
+    try:
+        ctx_errs: list[str] = []
+        assert (
+            VALIDATOR.validate_skill(
+                fake_repo / "plugins" / "neatlogs" / "skills" / "sym-manifest",
+                ctx_errs,
+            )
+            is None
+        )
+        assert any(
+            "SKILL.md must be a regular file, not a symlink" in e for e in ctx_errs
+        )
+        assert VALIDATOR.standalone_skills() == ["good-skill"]
+        ctx_b_errs: list[str] = []
+        VALIDATOR.validate_standalone_boundaries(ctx_b_errs)
+        assert any(
+            "skills/sym-manifest/SKILL.md: SKILL.md must be a regular file, not a symlink"
+            in e
+            for e in ctx_b_errs
+        )
+    finally:
+        VALIDATOR._set_active_vfs_ctx(None)

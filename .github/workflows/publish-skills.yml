@@ -154,7 +154,7 @@ jobs:
             expected_count=$(wc -l < "$RUNNER_TEMP/standalone-skills.txt" | tr -d '[:space:]')
             test "$expected_count" -gt 0
             python scripts/package-skills.py --skills-dir skills --skills-file "$RUNNER_TEMP/standalone-skills.txt" --out-dir skills --menu-out skills/skill-menu.json --version "$SKILLS_VERSION" --jobs 4
-          elif [[ -f scripts/validate-skills.py ]] && python scripts/validate-skills.py --list-standalone > "$RUNNER_TEMP/standalone-skills.txt" 2>/dev/null && [[ -s "$RUNNER_TEMP/standalone-skills.txt" ]]; then
+          elif [[ -f scripts/validate-skills.py ]] && grep -q -- '--list-standalone' scripts/validate-skills.py && python scripts/validate-skills.py --list-standalone > "$RUNNER_TEMP/standalone-skills.txt" 2>/dev/null && [[ -s "$RUNNER_TEMP/standalone-skills.txt" ]]; then
             expected_count=$(wc -l < "$RUNNER_TEMP/standalone-skills.txt" | tr -d '[:space:]')
             test "$expected_count" -gt 0
             python "$RUNNER_TEMP/package-skills.py" --skills-dir skills --skills-file "$RUNNER_TEMP/standalone-skills.txt" --out-dir skills --menu-out skills/skill-menu.json --version "$SKILLS_VERSION" --jobs 4

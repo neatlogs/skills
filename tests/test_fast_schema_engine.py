@@ -5564,3 +5564,131 @@ def test_wave9_unevaluated_properties_static_pattern_memo_indexed_union_dispatch
         assert fv_u600._fallback_validator is None
 
     assert _best_of_ms(_run_unused_defs_cycle, repeats=3) < 2000.0
+
+
+def test_qr9_f1_lean_core_oneof_nullable_allof_if_then_required_and_contains_parity() -> None:
+    import importlib.util
+    from decimal import Decimal
+
+    core_path = VALIDATOR.ROOT / "scripts" / "_validate_skills_core.py"
+    spec = importlib.util.spec_from_file_location("_cold_core_qr9_f1", core_path)
+    assert spec is not None and spec.loader is not None
+    cold_core = importlib.util.module_from_spec(spec)
+    sys.modules["_cold_core_qr9_f1"] = cold_core
+    try:
+        spec.loader.exec_module(cold_core)
+    finally:
+        sys.modules.pop("_cold_core_qr9_f1", None)
+
+    class _SubDict(dict):
+        pass
+
+    class _SubStr(str):
+        pass
+
+    # 1. oneOf nullable collapse: union ["integer", "null"] arm or impure {"type": "null", "const": 1}
+    sc_union_null = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "oneOf": [
+            {"type": ["integer", "null"], "minimum": 5},
+            {"type": "string"},
+        ],
+    }
+    sc_impure_null = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "oneOf": [
+            {"type": "null", "const": 1},
+            {"type": "string"},
+        ],
+    }
+    for sc in (sc_union_null, sc_impure_null):
+        lean_v = cold_core._get_fast_validator(sc)
+        stock_v = Draft202012Validator(sc)
+        for sample in (None, 3, 7, "ok", True, _SubStr("ok"), Decimal("7")):
+            assert lean_v.is_valid(sample) is stock_v.is_valid(sample), (sc, sample)
+            assert [e.validator for e in lean_v.iter_errors(sample)] == [
+                e.validator for e in stock_v.iter_errors(sample)
+            ]
+
+    # 2. allOf if/then with required on non-objects (vacuous True unless if has "type": "object")
+    # and dict/str subclasses raising _LeanUnsupportedInstance cleanly to fallback!
+    sc_if_req_no_type = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "allOf": [
+            {
+                "if": {
+                    "properties": {"k": {"const": "a"}},
+                    "required": ["k"],
+                },
+                "then": {"type": "object", "required": ["must"]},
+            }
+        ],
+    }
+    sc_if_req_obj_type = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "allOf": [
+            {
+                "if": {
+                    "type": "object",
+                    "properties": {"k": {"const": "a"}},
+                    "required": ["k"],
+                },
+                "then": {"type": "object", "required": ["must"]},
+            }
+        ],
+    }
+    for sc in (sc_if_req_no_type, sc_if_req_obj_type):
+        lean_v = cold_core._get_fast_validator(sc)
+        stock_v = Draft202012Validator(sc)
+        for sample in (
+            123,
+            "not-an-obj",
+            None,
+            [1],
+            {},
+            {"k": "b"},
+            {"k": "a"},
+            {"k": "a", "must": 1},
+            _SubDict({"k": "a"}),
+            {"k": _SubStr("a")},
+            Decimal("1"),
+        ):
+            assert lean_v.is_valid(sample) is stock_v.is_valid(sample), (sc, sample)
+            assert [e.validator for e in lean_v.iter_errors(sample)] == [
+                e.validator for e in stock_v.iter_errors(sample)
+            ]
+
+    # 3. contains fast-path: requires c_sub.get("type") == "object" and delegates non-exact JSON types!
+    sc_cont_no_obj = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "array",
+        "contains": {
+            "properties": {"id": {"const": "ok"}},
+            "required": ["id"],
+        },
+    }
+    sc_cont_with_obj = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "array",
+        "contains": {
+            "type": "object",
+            "properties": {"id": {"const": "ok"}},
+            "required": ["id"],
+        },
+    }
+    for sc in (sc_cont_no_obj, sc_cont_with_obj):
+        lean_v = cold_core._get_fast_validator(sc)
+        stock_v = Draft202012Validator(sc)
+        for sample in (
+            [42],
+            ["scalar"],
+            [{"id": "no"}],
+            [{"id": "ok"}],
+            [_SubDict({"id": "ok"})],
+            [{"id": _SubStr("ok")}],
+            [Decimal("5")],
+        ):
+            assert lean_v.is_valid(sample) is stock_v.is_valid(sample), (sc, sample)
+            assert [e.validator for e in lean_v.iter_errors(sample)] == [
+                e.validator for e in stock_v.iter_errors(sample)
+            ]

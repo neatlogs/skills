@@ -607,12 +607,11 @@ def _find_escaping_markdown_links(
                     clean_para = VALIDATOR._strip_fenced_code_blocks(
                         text[ctx_start:para_end]
                     )[len(prefix_stripped) :]
-                    if has_inline_marker and "](" in para:
-                        if doc_has_fences is None:
-                            doc_has_fences = "```" in text or "~~~" in text
-                        inline_para = clean_para if doc_has_fences else para
-                    else:
-                        inline_para = ""
+                    inline_para = (
+                        clean_para
+                        if (has_inline_marker and "](" in clean_para)
+                        else ""
+                    )
                 else:
                     clean_para = para
                     inline_para = para

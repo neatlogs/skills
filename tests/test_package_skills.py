@@ -2340,9 +2340,9 @@ def test_wave9_64k_2gen_cold_seeded_memos_4350_files_write_through_verify_and_re
     PACKAGER._SRC_CRC_MEMO.clear()
     PACKAGER._ZIP_VERIFIED_MEMO.clear()
     assert len(PACKAGER._SRC_CRC_MEMO_OLD) == 0
-    assert len(PACKAGER._SRC_COLD_SEED_MEMO) == 0
     assert len(PACKAGER._ZIP_VERIFIED_MEMO_OLD) == 0
-    assert len(PACKAGER._ZIP_COLD_SEED_MEMO) == 0
+    assert not hasattr(PACKAGER, "_SRC_COLD_SEED_MEMO")
+    assert not hasattr(PACKAGER, "_ZIP_COLD_SEED_MEMO")
 
     # 3. >4,200-file (`1,420` skills * 3 files = `4,260` files > 4,096!) cold-seeded build ->
     # aged warm (`>= 1.05s`) Stage-1 hit with cached descriptions + 1-skill-changed incremental rebuild!
@@ -2376,19 +2376,33 @@ def test_wave9_64k_2gen_cold_seeded_memos_4350_files_write_through_verify_and_re
         for idx in range(1420)
     }
 
-    # Wait >= 1.05s once so strict 1s causality window makes cold-seeded memos eligible!
+    # QR9-F3: Freshly created (< 1s old) source files and ZIPs MUST NOT be cached or promoted!
+    assert len(PACKAGER._SRC_CRC_MEMO) == 0
+    assert len(PACKAGER._ZIP_VERIFIED_MEMO) == 0
+
+    # Wait >= 1.05s once so strict 1s causality window makes files & ZIPs eligible on warm observation!
     time.sleep(1.05)
 
-    encode_calls: list[int] = []
+    # First aged warm pass reads and verifies all >=1s-aged 4,260 files (> 4,096!) and 1,420 zips,
+    # populating the 64K memos without overwriting unchanged ZIPs!
+    PACKAGER.package_skills(
+        skills_dir=big_skills,
+        out_dir=big_out,
+        menu_out=menu_file,
+        version="1.0.0",
+        jobs=4,
+    )
+    assert len(PACKAGER._SRC_CRC_MEMO) >= 4260
+    assert len(PACKAGER._ZIP_VERIFIED_MEMO) == 1420
+
     started_threads: list[str] = []
-    real_encode = PACKAGER._encode_pkzip_archive
     real_th_start = threading.Thread.start
 
     def tracking_th_start(self_t: threading.Thread) -> None:
         started_threads.append(self_t.name)
         real_th_start(self_t)
 
-    # First aged warm pass promotes all 4,260 files (> 4,096!) and 1,420 zips from cold-seed memos
+    # Subsequent aged warm pass hits Stage-1 main-thread memos for all 4,260 files and 1,420 zips
     # with ZERO worker threads and ZERO deflate rebuilds!
     with pytest.MonkeyPatch.context() as mp_w:
         mp_w.setattr(threading.Thread, "start", tracking_th_start)
@@ -2448,3 +2462,21 @@ def test_wave9_64k_2gen_cold_seeded_memos_4350_files_write_through_verify_and_re
             jobs=1,
         )
     assert len(verify_invocations) == 1
+
+    # 5. QR9-F3 sub-second mtime/ctime non-caching + RR9-F1 publish-skills.yml `--list-standalone` grep guard:
+    PACKAGER._SRC_CRC_MEMO.clear()
+    fresh_f = tmp_path / "fresh_subsec.md"
+    fresh_f.write_text("subsecond content\n", encoding="utf-8")
+    now_subsec = os.lstat(fresh_f).st_ctime_ns + 100_000_000  # 0.1s (< 1.0s!)
+    PACKAGER._crc32_regular_file_no_follow(
+        os.fspath(fresh_f), keep_bytes=True, now_ns=now_subsec
+    )
+    assert len(PACKAGER._SRC_CRC_MEMO) == 0
+
+    wf_text = (
+        Path(__file__).resolve().parents[1]
+        / ".github"
+        / "workflows"
+        / "publish-skills.yml"
+    ).read_text(encoding="utf-8")
+    assert "grep -q -- '--list-standalone' scripts/validate-skills.py" in wf_text

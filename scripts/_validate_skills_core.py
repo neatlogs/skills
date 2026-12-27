@@ -391,12 +391,11 @@ def _try_fast_split_inline_links(out: str) -> tuple[str, ...] | None:
         return ()
     has_cr = "\r" in out
     has_bt_any = "`" in out
-    check_para_break = has_bt_any and (
-        "\n " in out
-        or "\n\t" in out
-        or "\\\n" in out
-        or (has_cr and ("\\\r" in out or "\n\r\n" in out))
-    )
+    if has_bt_any and (
+        "``" in out or "`" in _SIMPLE_INLINE_BT_NO_BRACKET_RE.sub("", out)
+    ):
+        return None
+    check_para_break = False
 
     def _valid_left_tail(seg_str: str, start_idx: int) -> bool:
         lb = seg_str.rfind("[", start_idx)
@@ -500,29 +499,61 @@ def _try_fast_anchor_conserving_inline_links(
 
 
 def _scan_inline_markdown_links(
-    text: str, *, _fences_stripped: bool = False
+    text: str,
+    *,
+    _fences_stripped: bool = False,
+    _block_breaks_marked: bool = False,
 ) -> tuple[str, ...]:
     if not _has_inline_link_marker(text):
         return ()
-    if not _fences_stripped and ("```" in text or "~~~" in text):
-        if len(text) >= 1024:
-            fast_parts = _try_fast_lf_fence_parts(text)
-            if fast_parts is not None:
-                return _extract_links_from_fast_fence_parts(
-                    fast_parts, include_ref_links=False
-                )
-        text = _strip_fenced_code_blocks(text)
+    if not _fences_stripped:
+        has_fences = "```" in text or "~~~" in text
+        has_indent = "\t" in text or "    " in text
+        has_html_blk = (
+            "<" in text and _HTML_BLOCK_LINE_RE.search(text) is not None
+        )
+        if has_fences:
+            if len(text) >= 1024 and not has_html_blk:
+                fast_parts = _try_fast_lf_fence_parts(text)
+                if fast_parts is not None:
+                    return _extract_links_from_fast_fence_parts(
+                        fast_parts, include_ref_links=False
+                    )
+            text = _strip_fenced_code_blocks_linewise(
+                text, _mark_block_breaks=True
+            )
+            _block_breaks_marked = True
+        elif has_html_blk or (
+            has_indent
+            and (
+                "\t" in text
+                or _has_exotic_linebreaks(text)
+                or not _prose_has_no_cm44_indented_code(text)
+            )
+        ):
+            text = _strip_fenced_code_blocks_linewise(
+                text, _mark_block_breaks=True
+            )
+            _block_breaks_marked = True
     last_anchor = text.rfind("](")
     if last_anchor == -1:
         return ()
-    if len(text) >= 256:
-        fast_ac = _try_fast_anchor_conserving_inline_links(text)
-        if fast_ac is not None:
-            return fast_ac
+    fast_ac = _try_fast_anchor_conserving_inline_links(text)
+    if fast_ac is not None:
+        return fast_ac
     if last_anchor > 131_072:
         fast_res = _try_fast_split_inline_links(text)
         if fast_res is not None:
             return fast_res
+    if not _block_breaks_marked and (
+        "\n" in text or "\r" in text or _has_exotic_linebreaks(text)
+    ):
+        text = _strip_fenced_code_blocks_linewise(
+            text, _mark_block_breaks=True
+        )
+        last_anchor = text.rfind("](")
+        if last_anchor == -1:
+            return ()
     n = len(text)
     results: list[str] = []
     bracket_stack: list[int] = []
@@ -1919,13 +1950,13 @@ DOCTOR_PROBE_COMMANDS = {
     for language, commands in DOCTOR_COMMANDS.items()
 }
 _RAW_DOWNLOAD_DOCTOR_COMMAND_RE = re.compile(
-    r"(?:\bnpx\b|\bpnpm[ \t]+dlx\b|\byarn[ \t]+dlx\b|\bbunx\b|\buvx\b|"
-    r"\bpipx[ \t]+run\b|\bgo[ \t]+run\b)[^\n`]*\bdoctor\b",
+    r"(?:\bnpx\b|\bpnpm\s+dlx\b|\byarn\s+dlx\b|\bbunx\b|\buvx\b|"
+    r"\bpipx\s+run\b|\bgo\s+run\b)[^\n`]*\bdoctor\b",
     re.IGNORECASE,
 )
 _DOWNLOAD_DOCTOR_RUNNER_RE = re.compile(
-    r"\bnpx\b|\bpnpm[ \t]+dlx\b|\byarn[ \t]+dlx\b|\bbunx\b|\buvx\b|"
-    r"\bpipx[ \t]+run\b|\bgo[ \t]+run\b",
+    r"\bnpx\b|\bpnpm\s+dlx\b|\byarn\s+dlx\b|\bbunx\b|\buvx\b|"
+    r"\bpipx\s+run\b|\bgo\s+run\b",
     re.IGNORECASE,
 )
 _DOCTOR_WORD_CI_RE = _LazyRegex(r"\bdoctor\b", re.IGNORECASE)
@@ -1985,30 +2016,50 @@ class _DownloadDoctorCommandScanner:
                         last_doc_start = nxt
                     scan_d = nxt + 6
 
-                if last_doc_start > seg_start:
-                    rm = _DOWNLOAD_DOCTOR_RUNNER_RE.search(
-                        text, seg_start, last_doc_start
-                    )
-                    if rm is not None:
-                        m = _RAW_DOWNLOAD_DOCTOR_COMMAND_RE.search(
-                            text, rm.start(), seg_end
-                        )
-                        if m is not None:
-                            yield m
-                seg_floor = seg_end + 1
-                scan_pos = seg_floor
+                look_start = seg_start
+                if look_start > cur and text[look_start - 1] == "\n":
+                    ws_start = look_start - 1
+                    while ws_start > cur and text[ws_start - 1].isspace():
+                        ws_start -= 1
+                    look_start = max(cur, ws_start - 5)
+                    if bt_b >= look_start:
+                        look_start = bt_b + 1
+
+                if last_doc_start > look_start:
+                    for rm in _DOWNLOAD_DOCTOR_RUNNER_RE.finditer(
+                        text, look_start, last_doc_start
+                    ):
+                        if rm.end() >= seg_start and rm.start() >= seg_floor:
+                            m = _RAW_DOWNLOAD_DOCTOR_COMMAND_RE.search(
+                                text, rm.start(), seg_end
+                            )
+                            if m is not None:
+                                yield m
+                                seg_floor = m.end()
+                                scan_pos = seg_floor
+                            else:
+                                seg_floor = seg_end + 1
+                                scan_pos = seg_floor
+                            break
+                    else:
+                        seg_floor = seg_end + 1
+                        scan_pos = seg_floor
+                else:
+                    seg_floor = seg_end + 1
+                    scan_pos = seg_floor
             return
 
+        floor_pos = cur
         while cur < lim:
             dm = _DOCTOR_WORD_CI_RE.search(text, cur, lim)
             if dm is None:
                 return
             doc_start = dm.start()
             doc_end = dm.end()
-            nl_b = text.rfind("\n", cur, doc_start)
-            bt_b = text.rfind("`", cur, doc_start)
+            nl_b = text.rfind("\n", floor_pos, doc_start)
+            bt_b = text.rfind("`", floor_pos, doc_start)
             sep_b = nl_b if nl_b > bt_b else bt_b
-            seg_start = cur if sep_b == -1 else sep_b + 1
+            seg_start = floor_pos if sep_b == -1 else sep_b + 1
 
             nl_a = text.find("\n", doc_end, lim)
             bt_a = text.find("`", doc_end, lim)
@@ -2026,15 +2077,37 @@ class _DownloadDoctorCommandScanner:
                 last_doc_start = next_dm.start()
                 last_doc_end = next_dm.end()
 
-            if last_doc_start > seg_start:
-                rm = _DOWNLOAD_DOCTOR_RUNNER_RE.search(text, seg_start, last_doc_start)
-                if rm is not None:
-                    m = _RAW_DOWNLOAD_DOCTOR_COMMAND_RE.search(
-                        text, rm.start(), seg_end
-                    )
-                    if m is not None:
-                        yield m
-            cur = seg_end + 1
+            look_start = seg_start
+            if look_start > pos and text[look_start - 1] == "\n":
+                ws_start = look_start - 1
+                while ws_start > max(0, pos) and text[ws_start - 1].isspace():
+                    ws_start -= 1
+                look_start = max(0 if pos < 0 else pos, ws_start - 5)
+                if bt_b >= look_start:
+                    look_start = bt_b + 1
+
+            if last_doc_start > look_start:
+                for rm in _DOWNLOAD_DOCTOR_RUNNER_RE.finditer(
+                    text, look_start, last_doc_start
+                ):
+                    if rm.end() >= seg_start and rm.start() >= floor_pos:
+                        m = _RAW_DOWNLOAD_DOCTOR_COMMAND_RE.search(
+                            text, rm.start(), seg_end
+                        )
+                        if m is not None:
+                            yield m
+                            floor_pos = m.end()
+                            cur = floor_pos
+                        else:
+                            floor_pos = seg_end + 1
+                            cur = floor_pos
+                        break
+                else:
+                    floor_pos = seg_end + 1
+                    cur = floor_pos
+            else:
+                floor_pos = seg_end + 1
+                cur = floor_pos
 
     def search(
         self, text: str, pos: int = 0, endpos: int = sys.maxsize
@@ -2699,7 +2772,62 @@ def _html_block_closes_on_line(stripped_body: str, end_kind: str) -> bool:
     return end_kind in stripped_body
 
 
-def _strip_fenced_code_blocks_linewise(text: str) -> str:
+def _line_interrupts_cm_paragraph(
+    stripped_body: str,
+    line: str,
+    idx: int,
+    col: int,
+    eff_base: int,
+    unmatched_container: bool,
+) -> bool:
+    """Return True iff `line` at `col` interrupts an open CommonMark paragraph at `eff_base`."""
+    if col > eff_base + 3:
+        return False
+    c0 = stripped_body[0]
+    if c0 == ">":
+        return True
+    if c0 in ("`", "~") and (
+        stripped_body.startswith("```") or stripped_body.startswith("~~~")
+    ):
+        k = 3
+        n_sb = len(stripped_body)
+        while k < n_sb and stripped_body[k] == c0:
+            k += 1
+        return c0 == "~" or "`" not in stripped_body[k:]
+    if (
+        c0 == "<"
+        and _match_cm_html_block_start(
+            stripped_body, not unmatched_container
+        )
+        is not None
+    ):
+        return True
+    if _CM_BLOCK_BREAK_RE.match(stripped_body) is not None:
+        return True
+    if (
+        unmatched_container
+        and c0 == "["
+        and "]:" in stripped_body
+        and _CM_SINGLE_LINE_REF_DEF_RE.match(stripped_body)
+    ):
+        return True
+    lm = _CM_LIST_MARKER_RE.match(stripped_body)
+    if lm is not None:
+        if unmatched_container:
+            return True
+        marker_str = lm.group(0)
+        after_m = line[idx + lm.end() :].lstrip(" \t").rstrip(_CM_EOL_CHARS)
+        if not after_m:
+            return False
+        if marker_str[0].isdigit() and marker_str[:-1] != "1":
+            return False
+        return True
+    return False
+
+
+def _strip_fenced_code_blocks_linewise(
+    text: str, *, _mark_block_breaks: bool = False
+) -> str:
     """Strip CommonMark §4.5 fenced code blocks (0..3 cols), §4.4 indented code blocks (>=4 cols), and track §4.6/§5 containers."""
     out: list[str] = []
     fence_char: str | None = None
@@ -2711,7 +2839,9 @@ def _strip_fenced_code_blocks_linewise(text: str) -> str:
     html_quote_depth = 0
     html_base_col = 0
     in_paragraph = False
-    list_stack: list[tuple[int, int]] = []
+    para_qdepth = 0
+    # Each entry is [qdepth, item_indent, has_content (0 or 1)]
+    list_stack: list[list[int]] = []
 
     for line in text.splitlines(keepends=True):
         qdepth, col, idx = _peel_cm_blockquotes_and_columns(line)
@@ -2724,6 +2854,8 @@ def _strip_fenced_code_blocks_linewise(text: str) -> str:
                 fence_char = None
                 fence_len = 0
                 in_paragraph = False
+                if _mark_block_breaks:
+                    out.append("\n\n")
             else:
                 if (
                     qdepth == fence_quote_depth
@@ -2738,6 +2870,8 @@ def _strip_fenced_code_blocks_linewise(text: str) -> str:
                         fence_char = None
                         fence_len = 0
                         in_paragraph = False
+                        if _mark_block_breaks:
+                            out.append("\n\n")
                 continue
 
         if html_end_kind is not None:
@@ -2746,13 +2880,17 @@ def _strip_fenced_code_blocks_linewise(text: str) -> str:
             ):
                 html_end_kind = None
                 in_paragraph = False
+                if _mark_block_breaks:
+                    out.append("\n\n")
             elif html_end_kind == "blank" and not stripped_body:
                 html_end_kind = None
                 in_paragraph = False
-                out.append(line)
+                out.append("\n\n" if _mark_block_breaks else line)
                 continue
             else:
-                if stripped_body.startswith("```") or stripped_body.startswith(
+                if _mark_block_breaks:
+                    out.append("\n\n")
+                elif stripped_body.startswith("```") or stripped_body.startswith(
                     "~~~"
                 ):
                     out.append("\n")
@@ -2761,32 +2899,124 @@ def _strip_fenced_code_blocks_linewise(text: str) -> str:
                 if _html_block_closes_on_line(stripped_body, html_end_kind):
                     html_end_kind = None
                     in_paragraph = False
+                    if _mark_block_breaks:
+                        out.append("\n\n")
                 continue
 
-        while list_stack and list_stack[-1][0] > qdepth:
-            list_stack.pop()
-
         if not stripped_body:
+            while list_stack and list_stack[-1][0] > qdepth:
+                list_stack.pop()
+            if (
+                list_stack
+                and list_stack[-1][0] == qdepth
+                and list_stack[-1][2] == 0
+            ):
+                list_stack.pop()
             in_paragraph = False
-            out.append(line)
+            out.append("\n\n" if _mark_block_breaks else line)
             continue
 
-        while (
-            list_stack
-            and list_stack[-1][0] == qdepth
-            and col < list_stack[-1][1]
-        ):
-            list_stack.pop()
+        if in_paragraph and qdepth > para_qdepth:
+            in_paragraph = False
+            if _mark_block_breaks:
+                out.append("\n\n")
+
+        if qdepth > 0 and list_stack:
+            outer_col, _ = _leading_cm_columns(line)
+            cut_idx = len(list_stack)
+            for ls_i, ent in enumerate(list_stack):
+                if ent[0] == 0 and outer_col < ent[1]:
+                    cut_idx = ls_i
+                    break
+            if cut_idx < len(list_stack):
+                del list_stack[cut_idx:]
+
+        if not in_paragraph:
+            while list_stack and list_stack[-1][0] > qdepth:
+                list_stack.pop()
+            while (
+                list_stack
+                and list_stack[-1][0] == qdepth
+                and col < list_stack[-1][1]
+            ):
+                list_stack.pop()
+        else:
+            # Check if this line interrupts the open paragraph rather than continuing lazily.
+            surviving_idx = len(list_stack) - 1
+            while surviving_idx >= 0 and (
+                list_stack[surviving_idx][0] > qdepth
+                or (
+                    list_stack[surviving_idx][0] == qdepth
+                    and col < list_stack[surviving_idx][1]
+                )
+            ):
+                surviving_idx -= 1
+            eff_base = (
+                list_stack[surviving_idx][1]
+                if (
+                    surviving_idx >= 0
+                    and list_stack[surviving_idx][0] == qdepth
+                )
+                else 0
+            )
+            unmatched_container = (qdepth < para_qdepth) or any(
+                ent[0] > qdepth or (ent[0] == qdepth and col < ent[1])
+                for ent in list_stack
+            )
+            if (
+                qdepth == para_qdepth
+                and eff_base == (
+                    list_stack[-1][1]
+                    if (list_stack and list_stack[-1][0] == qdepth)
+                    else 0
+                )
+                and eff_base <= col <= eff_base + 3
+                and stripped_body[0] in ("=", "-")
+                and stripped_body.rstrip(" \t")
+                == stripped_body[0] * len(stripped_body.rstrip(" \t"))
+            ):
+                # Setext heading underline on current paragraph container
+                pass
+            elif _line_interrupts_cm_paragraph(
+                stripped_body,
+                line,
+                idx,
+                col,
+                eff_base,
+                unmatched_container,
+            ):
+                while len(list_stack) - 1 > surviving_idx:
+                    list_stack.pop()
+                in_paragraph = False
+                if _mark_block_breaks:
+                    out.append("\n\n")
+
         base_col = (
             list_stack[-1][1]
             if (list_stack and list_stack[-1][0] == qdepth)
             else 0
         )
+        if list_stack and list_stack[-1][0] == qdepth and col >= base_col:
+            list_stack[-1][2] = 1
         code_thresh = base_col + 4
 
         if not in_paragraph and col >= code_thresh:
-            out.append("\n")
+            out.append("\n\n" if _mark_block_breaks else "\n")
             continue
+
+        if (
+            in_paragraph
+            and qdepth == para_qdepth
+            and base_col <= col <= base_col + 3
+            and stripped_body[0] in ("=", "-")
+        ):
+            sb_r = stripped_body.rstrip(" \t")
+            if sb_r == stripped_body[0] * len(sb_r):
+                in_paragraph = False
+                out.append(line)
+                if _mark_block_breaks:
+                    out.append("\n\n")
+                continue
 
         if col <= base_col + 3:
             if stripped_body.startswith("```") or stripped_body.startswith(
@@ -2805,63 +3035,73 @@ def _strip_fenced_code_blocks_linewise(text: str) -> str:
                     fence_base_col = base_col
                     fence_max_col = base_col + 3
                     in_paragraph = False
-                    out.append("\n")
+                    out.append("\n\n" if _mark_block_breaks else "\n")
                     continue
 
             if stripped_body.startswith("<"):
                 h_kind = _match_cm_html_block_start(stripped_body, in_paragraph)
                 if h_kind is not None:
                     in_paragraph = False
-                    out.append(line)
+                    if _mark_block_breaks:
+                        out.append("\n\n")
+                    else:
+                        out.append(line)
                     if not _html_block_closes_on_line(stripped_body, h_kind):
                         html_end_kind = h_kind
                         html_quote_depth = qdepth
                         html_base_col = base_col
                     continue
 
-        lm = _CM_LIST_MARKER_RE.match(stripped_body)
-        if lm is not None:
-            m_end_idx = idx + lm.end()
-            m_col = col + lm.end()
-            ws_col = m_col
-            j = m_end_idx
-            n_ln = len(line)
-            while j < n_ln:
-                c_ws = line[j]
-                if c_ws == " ":
-                    ws_col += 1
-                    j += 1
-                elif c_ws == "\t":
-                    ws_col = (ws_col // 4 + 1) * 4
-                    j += 1
+        if col <= base_col + 3:
+            lm = _CM_LIST_MARKER_RE.match(stripped_body)
+            if lm is not None and (
+                not in_paragraph
+                or _line_interrupts_cm_paragraph(
+                    stripped_body, line, idx, col, base_col, False
+                )
+            ):
+                if _mark_block_breaks:
+                    out.append("\n\n")
+                m_end_idx = idx + lm.end()
+                m_col = col + lm.end()
+                ws_col = m_col
+                j = m_end_idx
+                n_ln = len(line)
+                while j < n_ln:
+                    c_ws = line[j]
+                    if c_ws == " ":
+                        ws_col += 1
+                        j += 1
+                    elif c_ws == "\t":
+                        ws_col = (ws_col // 4 + 1) * 4
+                        j += 1
+                    else:
+                        break
+                after_marker = line[j:].rstrip(_CM_EOL_CHARS)
+                if not after_marker or (ws_col - m_col) > 4:
+                    item_indent = m_col + 1
                 else:
-                    break
-            after_marker = line[j:].rstrip(_CM_EOL_CHARS)
-            if not after_marker or (ws_col - m_col) > 4:
-                item_indent = m_col + 1
-            else:
-                item_indent = ws_col
-            list_stack.append((qdepth, item_indent))
-            in_paragraph = bool(after_marker) and not _CM_BLOCK_BREAK_RE.match(
-                after_marker
-            )
-            out.append(line)
-            continue
-
-        if (
-            in_paragraph
-            and col <= base_col + 3
-            and stripped_body[0] in ("=", "-")
-        ):
-            sb_r = stripped_body.rstrip(" \t")
-            if sb_r == stripped_body[0] * len(sb_r):
-                in_paragraph = False
+                    item_indent = ws_col
+                has_init_content = 1 if after_marker else 0
+                list_stack.append([qdepth, item_indent, has_init_content])
+                is_atx_or_hr = bool(after_marker) and bool(
+                    _CM_BLOCK_BREAK_RE.match(after_marker)
+                )
+                in_paragraph = bool(after_marker) and not is_atx_or_hr
+                if in_paragraph:
+                    para_qdepth = qdepth
                 out.append(line)
+                if is_atx_or_hr and _mark_block_breaks:
+                    out.append("\n\n")
                 continue
 
-        if _CM_BLOCK_BREAK_RE.match(stripped_body):
+        if col <= base_col + 3 and _CM_BLOCK_BREAK_RE.match(stripped_body):
+            if _mark_block_breaks:
+                out.append("\n\n")
             in_paragraph = False
             out.append(line)
+            if _mark_block_breaks:
+                out.append("\n\n")
             continue
 
         if (
@@ -2871,11 +3111,17 @@ def _strip_fenced_code_blocks_linewise(text: str) -> str:
             and "]:" in stripped_body
             and _CM_SINGLE_LINE_REF_DEF_RE.match(stripped_body)
         ):
+            if _mark_block_breaks:
+                out.append("\n\n")
             in_paragraph = False
             out.append(line)
+            if _mark_block_breaks:
+                out.append("\n\n")
             continue
 
-        in_paragraph = True
+        if not in_paragraph:
+            in_paragraph = True
+            para_qdepth = qdepth
         out.append(line)
     return "".join(out)
 
@@ -3260,32 +3506,62 @@ def _extract_markdown_links_uncached(text: str) -> tuple[str, ...]:
         return ()
     has_fences = "```" in text or "~~~" in text
     has_indent = "\t" in text or "    " in text
+    use_default_strip = (
+        _strip_fenced_code_blocks is _DEFAULT_STRIP_FENCED_CODE_BLOCKS
+    )
+    has_html_blk = (
+        use_default_strip
+        and "<" in text
+        and _HTML_BLOCK_LINE_RE.search(text) is not None
+    )
     if (
         has_fences
+        and not has_html_blk
         and len(text) >= 1024
-        and _strip_fenced_code_blocks is _DEFAULT_STRIP_FENCED_CODE_BLOCKS
+        and use_default_strip
     ):
         fast_parts = _try_fast_lf_fence_parts(text)
         if fast_parts is not None:
             return _extract_links_from_fast_fence_parts(
                 fast_parts, include_ref_links=True
             )
+    block_breaks_marked = False
     if has_fences:
-        outside_fences = _strip_fenced_code_blocks(text)
+        if use_default_strip:
+            outside_fences = _strip_fenced_code_blocks_linewise(
+                text, _mark_block_breaks=True
+            )
+            block_breaks_marked = True
+        else:
+            outside_fences = _strip_fenced_code_blocks(text)
+    elif has_html_blk:
+        outside_fences = _strip_fenced_code_blocks_linewise(
+            text, _mark_block_breaks=True
+        )
+        block_breaks_marked = True
     elif has_indent:
         if (
-            _strip_fenced_code_blocks is _DEFAULT_STRIP_FENCED_CODE_BLOCKS
+            use_default_strip
             and "\t" not in text
             and not _has_exotic_linebreaks(text)
             and _prose_has_no_cm44_indented_code(text)
         ):
             outside_fences = text
+        elif use_default_strip:
+            outside_fences = _strip_fenced_code_blocks_linewise(
+                text, _mark_block_breaks=True
+            )
+            block_breaks_marked = True
         else:
             outside_fences = _strip_fenced_code_blocks(text)
     else:
         outside_fences = text
     inline_links = (
-        _scan_inline_markdown_links(outside_fences, _fences_stripped=True)
+        _scan_inline_markdown_links(
+            outside_fences,
+            _fences_stripped=True,
+            _block_breaks_marked=block_breaks_marked,
+        )
         if _has_inline_link_marker(outside_fences)
         else ()
     )
@@ -4890,12 +5166,20 @@ def _read_raw_file_bytes(path_str: str, size_hint: int = -1) -> bytes:
         os.close(fd)
 
 
+def _is_regular_file_no_follow(path: str | os.PathLike[str]) -> bool:
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
 class _SkillVFS:
     """In-memory single-pass snapshot of one skill directory tree."""
 
     __slots__ = (
         "_skill_root",
         "_scan_dir",
+        "manifest_is_symlink",
         "manifest_bytes",
         "_manifest_text",
         "manifest_sha16",
@@ -4922,6 +5206,7 @@ class _SkillVFS:
     def __init__(self, skill_root: Path | None) -> None:
         self._skill_root = skill_root
         self._scan_dir: Path | None = None
+        self.manifest_is_symlink: bool = False
         self.manifest_bytes: bytes = b""
         self._manifest_text: str | None = None
         self.manifest_sha16: bytes = b""
@@ -5089,10 +5374,14 @@ def _walk_skill_vfs(
     if manifest_entry is None:
         return None
     manifest_is_sym = manifest_entry.is_symlink()
-    manifest_size_hint = -1
     if manifest_is_sym:
-        manifest_is_file = _direntry_is_file_following(manifest_entry)
-    elif can_stat_cache:
+        vfs = _SkillVFS(skill_root)
+        vfs._scan_dir = Path(raw_dir_str)
+        vfs.manifest_is_symlink = True
+        vfs.frontmatter_error = "SKILL.md must be a regular file, not a symlink"
+        return vfs
+    manifest_size_hint = -1
+    if can_stat_cache:
         try:
             m_st = manifest_entry.stat(follow_symlinks=False)
             manifest_is_file = stat.S_ISREG(m_st.st_mode)
@@ -5721,12 +6010,14 @@ class _ValidationPassContext:
         vfs_path_map = self.vfs_by_root
         for name, dir_str, resolved_str in self._standalone_dir_entry_strs:
             if resolved_str in vfs_str_map:
-                if vfs_str_map[resolved_str] is not None:
+                v_hit = vfs_str_map[resolved_str]
+                if v_hit is not None and not v_hit.manifest_is_symlink:
                     names.append(name)
             elif vfs_path_map and Path(resolved_str) in vfs_path_map:
-                if vfs_path_map[Path(resolved_str)] is not None:
+                v_hit = vfs_path_map[Path(resolved_str)]
+                if v_hit is not None and not v_hit.manifest_is_symlink:
                     names.append(name)
-            elif os.path.isfile(f"{dir_str}{sep}SKILL.md"):
+            elif _is_regular_file_no_follow(f"{dir_str}{sep}SKILL.md"):
                 names.append(name)
         self._standalone_names_cache = names
         return list(names)
@@ -6380,21 +6671,7 @@ def _segment_has_download_doctor_command(seg: str, seg_low: str) -> bool:
 def _guidance_has_download_doctor_command(guidance: str, guidance_low: str) -> bool:
     if "doctor" not in guidance_low:
         return False
-    for line in guidance.split("\n"):
-        if "`" in line:
-            for seg in line.split("`"):
-                seg_low = seg.lower()
-                if "doctor" in seg_low and _segment_has_download_doctor_command(
-                    seg, seg_low
-                ):
-                    return True
-        else:
-            seg_low = line.lower()
-            if "doctor" in seg_low and _segment_has_download_doctor_command(
-                line, seg_low
-            ):
-                return True
-    return False
+    return DOWNLOAD_DOCTOR_COMMAND.search(guidance) is not None
 
 
 def _extract_fast_safety_gate_slice(manifest_text: str) -> tuple[bool, str] | None:
@@ -8867,17 +9144,19 @@ def _compile_lean_allof_rules(
     root_defs: dict,
     req_prop_fns: dict | None = None,
 ):
-    by_prop: dict[str, list[tuple[frozenset[str], bool, object]]] = {}
+    by_prop: dict[str, list[tuple[frozenset[str], bool, bool, object]]] = {}
     other_fns = []
     for rule in rules:
         ar = _lean_active_dict(rule)
         if set(ar.keys()) == {"if", "then"} and type(ar["if"]) is dict:
             aif = _lean_active_dict(ar["if"])
             if (
-                set(aif.keys()) <= {"properties", "required"}
+                set(aif.keys()) <= {"type", "properties", "required"}
+                and aif.get("type") in (None, "object")
                 and type(aif.get("properties")) is dict
                 and len(aif["properties"]) == 1
             ):
+                if_obj_only = aif.get("type") == "object"
                 dk, dpv = next(iter(aif["properties"].items()))
                 if_req = aif.get("required")
                 if (if_req is None or if_req == [dk]) and type(dpv) is dict:
@@ -8925,22 +9204,25 @@ def _compile_lean_allof_rules(
                                         exp_t = dinfo[1][tpv["$ref"]]
                                         th_fn = (
                                             lambda x, _p=tpk, _sdk=sub_dk, _et=exp_t: (
-                                                type(x) is not dict
-                                                or (_p not in x)
-                                                or (
-                                                    type(sv := x[_p]) is dict
-                                                    and type(
-                                                        tg := sv.get(_sdk)
+                                                _lean_true_or_unsupported(x)
+                                                if type(x) is not dict
+                                                else (
+                                                    (_p not in x)
+                                                    or (
+                                                        type(sv := x[_p]) is dict
+                                                        and type(
+                                                            tg := sv.get(_sdk)
+                                                        )
+                                                        is str
+                                                        and tg in _et
                                                     )
-                                                    is str
-                                                    and tg in _et
                                                 )
                                             )
                                         )
                         if th_fn is None:
                             th_fn = compile_sub_fn(th_s)
                         by_prop.setdefault(dk, []).append(
-                            (tags, if_req == [dk], th_fn)
+                            (tags, if_req == [dk], if_obj_only, th_fn)
                         )
                         continue
         other_fns.append(compile_sub_fn(rule))
@@ -8948,21 +9230,24 @@ def _compile_lean_allof_rules(
     check_fns = list(other_fns)
     for dk, entries in by_prop.items():
         tag_map: dict[str, object] = {}
-        all_no_req = all(not rq for _, rq, _ in entries)
+        all_no_req = all(not rq for _, rq, _, _ in entries)
+        all_no_obj_only = all(not obj_o for _, _, obj_o, _ in entries)
         disjoint = True
-        for tset, _, tfn in entries:
+        for tset, _, _, tfn in entries:
             if any(t in tag_map for t in tset):
                 disjoint = False
                 break
             for t in tset:
                 tag_map[t] = tfn
-        if disjoint and all_no_req:
-            all_thens = tuple(tfn for _, _, tfn in entries)
+        if disjoint and all_no_req and all_no_obj_only:
+            all_thens = tuple(tfn for _, _, _, tfn in entries)
 
             def _switch_no_req(
                 x: object, _dk=dk, _tm=tag_map, _at=all_thens
             ) -> bool:
                 if type(x) is not dict:
+                    if type(x) not in _LEAN_EXACT_JSON_TYPES_SET:
+                        raise _LeanUnsupportedInstance
                     for tf in _at:
                         if not tf(x):  # type: ignore[misc]
                             return False
@@ -8976,33 +9261,59 @@ def _compile_lean_allof_rules(
                 if type(v) is str:
                     tf = _tm.get(v)
                     return True if tf is None else tf(x)  # type: ignore[misc]
+                if type(v) not in _LEAN_EXACT_JSON_TYPES_SET:
+                    raise _LeanUnsupportedInstance
                 return True
 
             check_fns.append(_switch_no_req)
         else:
-            for tset, rq, tfn in entries:
+            for tset, rq, obj_o, tfn in entries:
                 if rq:
-                    check_fns.append(
-                        lambda x, _dk=dk, _ts=tset, _tf=tfn: (
-                            type(x) is not dict
-                        )
-                        or (type(v := x.get(_dk)) is not str)
-                        or (v not in _ts)
-                        or _tf(x)  # type: ignore[misc]
-                    )
+
+                    def _chk_if_req(
+                        x: object,
+                        _dk=dk,
+                        _ts=tset,
+                        _oo=obj_o,
+                        _tf=tfn,
+                    ) -> bool:
+                        if type(x) is not dict:
+                            if type(x) not in _LEAN_EXACT_JSON_TYPES_SET:
+                                raise _LeanUnsupportedInstance
+                            return True if _oo else _tf(x)  # type: ignore[misc]
+                        v = x.get(_dk, _LEAN_MISSING)
+                        if v is _LEAN_MISSING:
+                            return True
+                        if type(v) is str:
+                            return (v not in _ts) or _tf(x)  # type: ignore[misc]
+                        if type(v) not in _LEAN_EXACT_JSON_TYPES_SET:
+                            raise _LeanUnsupportedInstance
+                        return True
+
+                    check_fns.append(_chk_if_req)
                 else:
-                    check_fns.append(
-                        lambda x, _dk=dk, _ts=tset, _tf=tfn: (
-                            _tf(x)  # type: ignore[misc]
-                            if (
-                                type(x) is not dict
-                                or (v := x.get(_dk, _LEAN_MISSING))
-                                is _LEAN_MISSING
-                                or (type(v) is str and v in _ts)
-                            )
-                            else True
-                        )
-                    )
+
+                    def _chk_if_opt(
+                        x: object,
+                        _dk=dk,
+                        _ts=tset,
+                        _oo=obj_o,
+                        _tf=tfn,
+                    ) -> bool:
+                        if type(x) is not dict:
+                            if type(x) not in _LEAN_EXACT_JSON_TYPES_SET:
+                                raise _LeanUnsupportedInstance
+                            return True if _oo else _tf(x)  # type: ignore[misc]
+                        v = x.get(_dk, _LEAN_MISSING)
+                        if v is _LEAN_MISSING:
+                            return _tf(x)  # type: ignore[misc]
+                        if type(v) is str:
+                            return (v not in _ts) or _tf(x)  # type: ignore[misc]
+                        if type(v) not in _LEAN_EXACT_JSON_TYPES_SET:
+                            raise _LeanUnsupportedInstance
+                        return True
+
+                    check_fns.append(_chk_if_opt)
 
     if len(check_fns) == 1:
         return check_fns[0]
@@ -9247,20 +9558,27 @@ def _compile_lean_core_body(schema: dict, *, allow_specialize: bool):
                         type_map[pt] = arm_fn
                 if disjoint_ok:
                     if len(arms) == 2 and type(None) in type_map:
-                        non_null = (
-                            ofns[0]
-                            if _lean_active_dict(
-                                _resolve_lean_ref(arms[1], root_defs)
-                            )
-                            == {"type": "null"}
-                            else ofns[1]
+                        resolved_arm0 = _lean_active_dict(
+                            _resolve_lean_ref(arms[0], root_defs)
                         )
+                        resolved_arm1 = _lean_active_dict(
+                            _resolve_lean_ref(arms[1], root_defs)
+                        )
+                        if resolved_arm1 == {"type": "null"}:
+                            non_null = ofns[0]
+                        elif resolved_arm0 == {"type": "null"}:
+                            non_null = ofns[1]
+                        else:
+                            non_null = None
+                        if non_null is not None:
 
-                        def _oneof_nullable(x: object, _nn=non_null) -> bool:
-                            return True if x is None else _nn(x)
+                            def _oneof_nullable(
+                                x: object, _nn=non_null
+                            ) -> bool:
+                                return True if x is None else _nn(x)
 
-                        _oneof_nullable._non_null_fn = non_null  # type: ignore[attr-defined]
-                        return _oneof_nullable
+                            _oneof_nullable._non_null_fn = non_null  # type: ignore[attr-defined]
+                            return _oneof_nullable
 
                     def _oneof_pytype(x: object, _tm=type_map) -> bool:
                         fn = _tm.get(type(x))
@@ -9707,59 +10025,71 @@ def _compile_lean_core_body(schema: dict, *, allow_specialize: bool):
                 or all(_ifn(el) for el in x)
             )
         if "contains" in node:
-            c_sub = node["contains"]
+            c_sub = _lean_active_dict(node["contains"]) if type(node["contains"]) is dict else node["contains"]
             c_props = c_sub.get("properties") if type(c_sub) is dict else None
             c_req = c_sub.get("required") if type(c_sub) is dict else None
             if (
                 allow_specialize
                 and type(c_sub) is dict
-                and set(c_sub.keys()) <= {"properties", "required"}
+                and c_sub.get("type") == "object"
+                and set(c_sub.keys()) <= {"type", "properties", "required"}
                 and type(c_props) is dict
                 and len(c_props) == 1
                 and c_req == list(c_props.keys())
             ):
                 ck, cpv = next(iter(c_props.items()))
+                cpv_act = _lean_active_dict(cpv) if type(cpv) is dict else cpv
                 if (
-                    type(cpv) is dict
-                    and _lean_type_permits_string(cpv)
+                    type(cpv_act) is dict
+                    and _lean_type_permits_string(cpv_act)
                     and (
                         (
-                            "const" in cpv
-                            and type(cpv["const"]) is str
-                            and set(cpv.keys()) <= {"type", "const"}
+                            "const" in cpv_act
+                            and type(cpv_act["const"]) is str
+                            and set(cpv_act.keys()) <= {"type", "const"}
                         )
                         or (
-                            "enum" in cpv
-                            and all(type(e) is str for e in cpv["enum"])
-                            and set(cpv.keys()) <= {"type", "enum"}
+                            "enum" in cpv_act
+                            and all(type(e) is str for e in cpv_act["enum"])
+                            and set(cpv_act.keys()) <= {"type", "enum"}
                         )
                     )
                 ):
                     c_set = (
-                        frozenset((cpv["const"],))
-                        if "const" in cpv
-                        else frozenset(cpv["enum"])
+                        frozenset((cpv_act["const"],))
+                        if "const" in cpv_act
+                        else frozenset(cpv_act["enum"])
                     )
 
                     def _chk_cont(x: object, _k=ck, _cs=c_set) -> bool:
                         if type(x) is not list:
+                            if type(x) not in _LEAN_EXACT_JSON_TYPES_SET:
+                                raise _LeanUnsupportedInstance
                             return True
+                        matched = False
                         for el in x:
-                            if type(el) is dict:
-                                v = el.get(_k)
-                                if type(v) is str and v in _cs:
-                                    return True
-                        return False
+                            tel = type(el)
+                            if tel not in _LEAN_EXACT_JSON_TYPES_SET:
+                                raise _LeanUnsupportedInstance
+                            if tel is dict:
+                                v = el.get(_k, _LEAN_MISSING)
+                                if v is not _LEAN_MISSING:
+                                    if type(v) is str:
+                                        if v in _cs:
+                                            matched = True
+                                    elif type(v) not in _LEAN_EXACT_JSON_TYPES_SET:
+                                        raise _LeanUnsupportedInstance
+                        return matched
 
                     checks.append(_chk_cont)
                 else:
-                    cfn = _compile_sub(c_sub)
+                    cfn = _compile_sub(node["contains"])
                     checks.append(
                         lambda x, _cfn=cfn: (type(x) is not list)
                         or any(_cfn(el) for el in x)
                     )
             else:
-                cfn = _compile_sub(c_sub)
+                cfn = _compile_sub(node["contains"])
                 checks.append(
                     lambda x, _cfn=cfn: (type(x) is not list)
                     or any(_cfn(el) for el in x)
@@ -12428,7 +12758,7 @@ def standalone_skills() -> list[str]:
             if (
                 not entry.is_symlink()
                 and entry.is_dir(follow_symlinks=False)
-                and os.path.isfile(f"{entry.path}/SKILL.md")
+                and _is_regular_file_no_follow(f"{entry.path}/SKILL.md")
             ):
                 names.append(entry.name)
     names.sort()
@@ -12445,6 +12775,25 @@ def validate_standalone_boundaries(errors: list[str]) -> None:
             errors.append(
                 f"skills/{sym_name}: standalone skill entries under skills/ must not be symlinks"
             )
+        sep = os.sep
+        vfs_str_map = ctx.vfs_by_root_str
+        for s_name, dir_str, resolved_str in ctx._standalone_dir_entry_strs:
+            v_hit = vfs_str_map.get(resolved_str)
+            if v_hit is not None:
+                if v_hit.manifest_is_symlink:
+                    errors.append(
+                        f"skills/{s_name}/SKILL.md: SKILL.md must be a regular file, not a symlink"
+                    )
+            else:
+                m_path = f"{dir_str}{sep}SKILL.md"
+                try:
+                    m_lst = os.lstat(m_path)
+                except OSError:
+                    m_lst = None
+                if m_lst is not None and stat.S_ISLNK(m_lst.st_mode):
+                    errors.append(
+                        f"skills/{s_name}/SKILL.md: SKILL.md must be a regular file, not a symlink"
+                    )
         root_strs = ctx._standalone_root_strs_by_name
         out_str_map = ctx.outside_md_links_by_root_str
         out_path_map = ctx.outside_md_links_by_root
@@ -12462,21 +12811,33 @@ def validate_standalone_boundaries(errors: list[str]) -> None:
                 )
         return
     sym_entries: list[str] = []
+    sym_manifests: list[str] = []
     skill_items: list[tuple[str, str]] = []
     try:
         with os.scandir(SKILLS_DIR) as it:
             for entry in it:
                 if entry.is_symlink():
                     sym_entries.append(entry.name)
-                elif entry.is_dir(follow_symlinks=False) and os.path.isfile(
-                    f"{entry.path}/SKILL.md"
-                ):
-                    skill_items.append((entry.name, entry.path))
+                elif entry.is_dir(follow_symlinks=False):
+                    m_path = f"{entry.path}/SKILL.md"
+                    try:
+                        m_lst = os.lstat(m_path)
+                    except OSError:
+                        m_lst = None
+                    if m_lst is not None:
+                        if stat.S_ISLNK(m_lst.st_mode):
+                            sym_manifests.append(entry.name)
+                        elif stat.S_ISREG(m_lst.st_mode):
+                            skill_items.append((entry.name, entry.path))
     except OSError:
         pass
     for sym_name in sorted(sym_entries):
         errors.append(
             f"skills/{sym_name}: standalone skill entries under skills/ must not be symlinks"
+        )
+    for sym_m_name in sorted(sym_manifests):
+        errors.append(
+            f"skills/{sym_m_name}/SKILL.md: SKILL.md must be a regular file, not a symlink"
         )
     if (
         links_outside is _DEFAULT_LINKS_OUTSIDE
@@ -12543,7 +12904,9 @@ def validate_plugin_skills(errors: list[str]) -> None:
                 if is_sym
                 else entry.is_dir(follow_symlinks=False)
             )
-            if is_dir and os.path.isfile(os.path.join(entry.path, "SKILL.md")):
+            if is_dir and _is_regular_file_no_follow(
+                os.path.join(entry.path, "SKILL.md")
+            ):
                 public.add(entry.name)
                 if not is_sym:
                     non_sym_public.add(entry.name)

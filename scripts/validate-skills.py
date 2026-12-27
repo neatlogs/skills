@@ -9,18 +9,18 @@ if __name__ == "__main__":
         print("usage: validate-skills.py [--list-standalone]")
         raise SystemExit(0)
     if sys.argv[1:] == ["--list-standalone"]:
-        _skills_dir = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "skills"
-        )
-        with os.scandir(_skills_dir) as _entries:
-            _names = sorted(
-                _e.name
-                for _e in _entries
-                if (not _e.is_symlink())
-                and _e.is_dir(follow_symlinks=False)
-                and os.path.isfile(f"{_e.path}/SKILL.md")
-            )
-        sys.stdout.write("\n".join(_names) + ("\n" if _names else ""))
+        from _stat import S_ISREG
+
+        def _is_reg(path: str) -> bool:
+            try:
+                return S_ISREG(os.lstat(path).st_mode)
+            except OSError:
+                return False
+
+        _sdir = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "skills")
+        with os.scandir(_sdir) as _it:
+            _ns = sorted(e.name for e in _it if not e.is_symlink() and e.is_dir(follow_symlinks=False) and _is_reg(f"{e.path}/SKILL.md"))
+        sys.stdout.write("\n".join(_ns) + ("\n" if _ns else ""))
         raise SystemExit(0)
 
 _SCRIPTS_DIR = os.path.dirname(os.path.realpath(__file__))

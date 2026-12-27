@@ -2715,3 +2715,123 @@ def test_cross_device_exdev_intra_stage_cow_umask077_bulk_donor_and_deep_dirfd_r
         assert not stale_deep_inside.exists()
         assert _snapshot_tree(warm_deep_out) == clean_snap
         assert protected_keep.read_text(encoding="utf-8") == "untouched\n"
+
+
+def test_qr9_f2_and_qr9_f5_sync_refs_symlink_fail_closed_and_deferred_warm_heal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    import time
+
+    # 1. QR9-F2: skills/<skill>/references symlink to an outside directory MUST fail closed in
+    # BOTH --check and write modes (across >=16-skill Darwin bulk/dirfd AND <16-skill fallback)
+    # without writing or overwriting any file outside the repo!
+    outside_victim = tmp_path / "outside_victim"
+    outside_victim.mkdir()
+    victim_file = outside_victim / "cli-readability-gate.md"
+    victim_file.write_text("DO_NOT_OVERWRITE\n", encoding="utf-8")
+
+    for n_consuming in (2, 18):
+        repo_sym = tmp_path / f"qr9_f2_{n_consuming}"
+        (repo_sym / "shared").mkdir(parents=True)
+        (repo_sym / "skills").mkdir(parents=True)
+        for req_name in SYNCER.REQUIRED_SHARED_FILES:
+            (repo_sym / "shared" / req_name).write_text(
+                f"# Shared {req_name}\n", encoding="utf-8"
+            )
+        skills_names = tuple(f"skill-{i:02d}" for i in range(n_consuming))
+        for s_name in skills_names:
+            s_dir = repo_sym / "skills" / s_name
+            if s_name == skills_names[0]:
+                os.symlink(os.fspath(outside_victim), os.fspath(s_dir))
+                continue
+            s_dir.mkdir(parents=True)
+            if s_name == skills_names[-1]:
+                os.symlink(os.fspath(outside_victim), os.fspath(s_dir / "references"))
+            else:
+                (s_dir / "references").mkdir()
+                for req_name in SYNCER.REQUIRED_SHARED_FILES:
+                    (s_dir / "references" / req_name).write_text(
+                        f"# Shared {req_name}\n", encoding="utf-8"
+                    )
+        with pytest.MonkeyPatch.context() as mp_s:
+            mp_s.setattr(SYNCER, "CONSUMING_SKILLS", skills_names)
+            c_chk, errs_chk = SYNCER.sync_shared_references(repo_sym, check=True)
+            assert any("consuming skill directory must not be a symlink" in e for e in errs_chk)
+            assert any("references directory must not be a symlink" in e for e in errs_chk)
+            c_wr, errs_wr = SYNCER.sync_shared_references(repo_sym, check=False)
+            assert c_wr == 0
+            assert any("consuming skill directory must not be a symlink" in e for e in errs_wr)
+            assert any("references directory must not be a symlink" in e for e in errs_wr)
+        assert victim_file.read_text(encoding="utf-8") == "DO_NOT_OVERWRITE\n"
+
+    # 2. QR9-F5a: Deferred warm ctime healing must NOT heal earlier files if a later source entry
+    # fails validation (e.g. broken symlink in preview plugin source), and MUST heal once clean!
+    src_root = tmp_path / "qr9_f5_src"
+    prev_dir = src_root / "preview"
+    plug_dir = src_root / "plugins" / "neatlogs"
+    (prev_dir / ".claude-plugin").mkdir(parents=True)
+    (prev_dir / ".agents" / "plugins").mkdir(parents=True)
+    (plug_dir / "skills" / "alpha").mkdir(parents=True)
+    (plug_dir / "skills" / "zeta").mkdir(parents=True)
+    (prev_dir / ".claude-plugin" / "marketplace.json").write_text("{}\n", encoding="utf-8")
+    (prev_dir / ".agents" / "plugins" / "marketplace.json").write_text("{}\n", encoding="utf-8")
+    alpha_src = plug_dir / "skills" / "alpha" / "SKILL.md"
+    alpha_src.write_text("---\nname: alpha\ndescription: A.\n---\n", encoding="utf-8")
+    zeta_src = plug_dir / "skills" / "zeta" / "SKILL.md"
+    zeta_src.write_text("---\nname: zeta\ndescription: Z.\n---\n", encoding="utf-8")
+
+    out_dir = tmp_path / "qr9_f5_out"
+    with pytest.MonkeyPatch.context() as mp_b:
+        mp_b.setattr(BUILDER, "PREVIEW", prev_dir)
+        mp_b.setattr(BUILDER, "PLUGIN", plug_dir)
+        BUILDER.build(out_dir)
+
+        old_ts = time.time_ns() - 10_000_000_000
+        if (old_ts % 1_000_000_000) == 0:
+            old_ts += 123_456
+        os.utime(alpha_src, ns=(old_ts, old_ts))
+        alpha_dst = out_dir / "neatlogs" / "skills" / "alpha" / "SKILL.md"
+        os.utime(alpha_dst, ns=(old_ts, old_ts))
+        # Touch alpha_src mode in-place so src_ctime_ns > dst_ctime_ns while bytes & mtime match,
+        # and advance `BUILDER.time.time_ns` by +2s so `now_ns - src_ctime_ns >= 1s` (`can_heal == True`)!
+        os.chmod(alpha_src, os.lstat(alpha_src).st_mode & 0o777)
+        real_time_ns = BUILDER.time.time_ns
+        mp_b.setattr(BUILDER.time, "time_ns", lambda: real_time_ns() + 2_000_000_000)
+        BUILDER._WARM_PAIR_MEMO.clear()
+
+        # Plant broken symlink in later directory `zeta` so warm validation aborts!
+        bad_link = plug_dir / "skills" / "zeta" / "broken.md"
+        os.symlink(os.fspath(tmp_path / "does_not_exist"), os.fspath(bad_link))
+
+        heal_calls: list[str] = []
+        orig_heal = BUILDER._apply_heal_dst_ctime
+
+        def spy_heal(dst_p, *rest):
+            heal_calls.append(dst_p)
+            return orig_heal(dst_p, *rest)
+
+        mp_b.setattr(BUILDER, "_apply_heal_dst_ctime", spy_heal)
+        with pytest.raises((SystemExit, FileNotFoundError)):
+            BUILDER.build(out_dir)
+        assert heal_calls == []
+
+        bad_link.unlink()
+        BUILDER.build(out_dir)
+        assert any(p.endswith("alpha/SKILL.md") for p in heal_calls)
+
+    # 3. QR9-F5b: Undocumented bare positional `DIR` CLI invocation is rejected (`--out` required)!
+    bare_out = tmp_path / "bare_cli_out"
+    proc_bare = subprocess.run(
+        [
+            sys.executable,
+            os.fspath(ROOT / "scripts" / "build-preview-marketplace.py"),
+            os.fspath(bare_out),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_bare.returncode != 0
+    assert "--out" in proc_bare.stderr
+    assert not bare_out.exists()

@@ -2226,7 +2226,12 @@ def _check_warm_file_pair(
 
     if can_heal:
         eff_atime = dst_atime_ns if dst_atime_ns is not None else probed_atime
-        _apply_heal_dst_ctime(dst_path, eff_atime, dst_mtime_ns, pair_key)
+        if deferred_ops is not None:
+            deferred_ops.append(
+                ("heal", dst_path, eff_atime, dst_mtime_ns, pair_key)
+            )
+        else:
+            _apply_heal_dst_ctime(dst_path, eff_atime, dst_mtime_ns, pair_key)
     return True
 
 
@@ -2270,13 +2275,20 @@ def _sync_file_entry_warm(
     unmasked: list[int],
     now_ns: int,
     link_ctime_ns: int = 0,
+    deferred_ops: list[tuple[object, ...]] | None = None,
 ) -> None:
     dst_is_dir = False
     if dst_entry is not None:
         if dst_entry.is_file(follow_symlinks=False):
             dst_st = dst_entry.stat(follow_symlinks=False)
             if _warm_file_unchanged(
-                src_path, src_st, dst_entry.path, dst_st, now_ns, link_ctime_ns
+                src_path,
+                src_st,
+                dst_entry.path,
+                dst_st,
+                now_ns,
+                link_ctime_ns,
+                deferred_ops,
             ):
                 return
         elif dst_entry.is_dir(follow_symlinks=False):
@@ -2299,6 +2311,7 @@ def _sync_single_file_dir_warm(
     target_name: str,
     unmasked: list[int],
     now_ns: int,
+    deferred_ops: list[tuple[object, ...]] | None = None,
 ) -> None:
     target_entry: os.DirEntry[str] | None = None
     stale_dirs: list[str] = []
@@ -2332,6 +2345,7 @@ def _sync_single_file_dir_warm(
         unmasked,
         now_ns,
         link_ctime_ns,
+        deferred_ops,
     )
 
     for path in stale_files:
@@ -2977,7 +2991,11 @@ def _sync_plugin_dir_warm(
     parent_dev: int | None = None,
     ancestor_inos: frozenset[int] | None = None,
     dir_link_ctime_ns: int = 0,
+    deferred_ops: list[tuple[object, ...]] | None = None,
 ) -> None:
+    own_deferred = deferred_ops is None
+    if own_deferred:
+        deferred_ops = []
     sep = _SEP
     os_stat = os.stat
     s_isdir = stat.S_ISDIR
@@ -3047,6 +3065,7 @@ def _sync_plugin_dir_warm(
                                 None,
                                 now_ns,
                                 dir_link_ctime_ns,
+                                deferred_ops,
                             ):
                                 continue
                             _atomic_replace_regular(
@@ -3169,6 +3188,7 @@ def _sync_plugin_dir_warm(
                                 None,
                                 now_ns,
                                 entry_link_ctime_ns,
+                                deferred_ops,
                             ):
                                 continue
                         _atomic_replace_regular(
@@ -3242,6 +3262,7 @@ def _sync_plugin_dir_warm(
                 for idx_s in range(n_warm_b):
                     if exc_per_sub[idx_s] is not None:
                         raise exc_per_sub[idx_s]  # type: ignore[misc]
+                for idx_s in range(n_warm_b):
                     sub_ops = ops_per_sub[idx_s]
                     if sub_ops:
                         _replay_warm_diff_ops(
@@ -3265,6 +3286,7 @@ def _sync_plugin_dir_warm(
                         cfr_disabled,
                         parent_dev=child_dev,
                         dir_link_ctime_ns=child_link_ctime_ns,
+                        deferred_ops=deferred_ops,
                     )
 
             for (
@@ -3298,6 +3320,10 @@ def _sync_plugin_dir_warm(
                     _rmtree(stale_path)
                 else:
                     _unlink_force(stale_path, dst_dir)
+            if own_deferred and deferred_ops:
+                _replay_warm_diff_ops(
+                    deferred_ops, unmasked, clone_disabled, cfr_disabled
+                )
             return
 
     if ancestor_inos is None:
@@ -3350,6 +3376,7 @@ def _sync_plugin_dir_warm(
                         dst_st,
                         now_ns,
                         dir_link_ctime_ns,
+                        deferred_ops,
                     ):
                         continue
                 _atomic_replace_regular(
@@ -3462,6 +3489,7 @@ def _sync_plugin_dir_warm(
                             dst_st,
                             now_ns,
                             eff_link_ctime,
+                            deferred_ops,
                         ):
                             continue
                     _atomic_replace_regular(
@@ -3522,6 +3550,7 @@ def _sync_plugin_dir_warm(
                         unmasked,
                         now_ns,
                         dir_link_ctime_ns,
+                        deferred_ops,
                     )
                 else:
                     raise SystemExit(
@@ -3580,6 +3609,7 @@ def _sync_plugin_dir_warm(
         for idx_s in range(n_warm):
             if exc_per_sub_s[idx_s] is not None:
                 raise exc_per_sub_s[idx_s]  # type: ignore[misc]
+        for idx_s in range(n_warm):
             sub_ops_s = ops_per_sub_s[idx_s]
             if sub_ops_s:
                 _replay_warm_diff_ops(
@@ -3605,6 +3635,7 @@ def _sync_plugin_dir_warm(
                 parent_dev=child_dev,
                 ancestor_inos=next_inos,
                 dir_link_ctime_ns=child_link_ctime_ns,
+                deferred_ops=deferred_ops,
             )
 
     for child_src, child_dst, name, prev_dst_entry, next_ancestors in subdirs_new:
@@ -3630,6 +3661,10 @@ def _sync_plugin_dir_warm(
             _rmtree(stale_entry.path)
         else:
             _unlink_force(stale_entry.path, dst_dir)
+    if own_deferred and deferred_ops:
+        _replay_warm_diff_ops(
+            deferred_ops, unmasked, clone_disabled, cfr_disabled
+        )
 
 
 def _ensure_real_subdir(
@@ -3843,6 +3878,7 @@ def build(out: Path) -> Path:
 
     # Warm incremental rebuild: NEVER unlink .neatlogs-preview.
     now_ns = time.time_ns()
+    deferred_heals: list[tuple[object, ...]] = []
     marker_entry = root_entries.pop(_MARKER_NAME)
     if not _marker_matches_expected_bytes(marker_entry):
         _write_marker_atomic(out_str)
@@ -3856,6 +3892,7 @@ def build(out: Path) -> Path:
         "marketplace.json",
         unmasked,
         now_ns,
+        deferred_heals,
     )
 
     agents_dir = _ensure_real_subdir(
@@ -3882,6 +3919,7 @@ def build(out: Path) -> Path:
         "marketplace.json",
         unmasked,
         now_ns,
+        deferred_heals,
     )
     for path in agents_stale_files:
         _unlink_force(path, agents_dir)
@@ -3904,6 +3942,7 @@ def build(out: Path) -> Path:
             parent_dev=plugin_st.st_dev,
             ancestor_inos=initial_inos,
             dir_link_ctime_ns=plugin_link_ctime_ns,
+            deferred_ops=deferred_heals,
         )
     else:
         tmp_nl = _mkdir_exclusive_tmp(out_str, ".neatlogs-tmp-", "neatlogs")
@@ -3929,6 +3968,10 @@ def build(out: Path) -> Path:
         else:
             _unlink_force(stale_entry.path, out_str)
 
+    if deferred_heals:
+        _replay_warm_diff_ops(
+            deferred_heals, unmasked, clone_disabled, cfr_disabled
+        )
     return out
 
 
@@ -3946,12 +3989,6 @@ def main(argv: list[str] | None = None) -> int:
         and raw_args[0][6:]
     ):
         out_path = Path(raw_args[0][6:]).resolve()
-    elif (
-        len(raw_args) == 1
-        and raw_args[0]
-        and not raw_args[0].startswith("-")
-    ):
-        out_path = Path(raw_args[0]).resolve()
     else:
         import argparse
 
