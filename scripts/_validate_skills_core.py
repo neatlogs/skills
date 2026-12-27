@@ -1388,7 +1388,15 @@ def _get_cli_valid_shell_line_sieve_re() -> re.Pattern[str] | None:
         safe_flags = sorted(
             fl
             for fl in SHIPPED_CLI_040_FLAGS
-            if fl not in ("--dry-run", "--allow-file-credentials")
+            if fl
+            not in (
+                "--dry-run",
+                "--allow-file-credentials",
+                "--help",
+                "-h",
+                "--version",
+                "-V",
+            )
             and CLI_FLAG_TOKEN_RE.fullmatch(fl)
         )
         if not safe_cmds or not safe_flags:

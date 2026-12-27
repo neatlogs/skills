@@ -4971,3 +4971,28 @@ def test_wave10a_audit_cl10_f1_qr10_f2_qr10_f3_and_lean_lazy_boot_invariants(
         e_wf2: list[str] = []
         VALIDATOR.validate_publishing_workflow(e_wf2)
         assert len(e_wf2) >= 1
+
+    # BLIND10-F1: Invalid subcommand help queries (`neatlogs traces list bogus --help`,
+    # `neatlogs ping delete -h`) inside multi-block Markdown docs MUST NOT be stripped by
+    # `_get_cli_valid_shell_line_sieve_re` or poison `_CLI_BODY_MEMO`!
+    single_help_doc = "```bash\nneatlogs traces list bogus --help\n```\n"
+    two_block_help_doc = (
+        "```bash\nneatlogs ping --json\n```\n\n"
+        "```bash\nneatlogs traces list bogus --help\n```\n"
+    )
+    short_h_two_block = (
+        "```bash\nneatlogs ping --json\n```\n\n"
+        "```bash\nneatlogs ping delete -h\n```\n"
+    )
+    VALIDATOR._find_disallowed_cli_040_commands_cached.cache_clear()
+    VALIDATOR._CLI_BODY_MEMO.clear()
+    assert VALIDATOR.find_disallowed_cli_040_commands(two_block_help_doc) == [
+        "neatlogs traces list bogus"
+    ]
+    VALIDATOR._find_disallowed_cli_040_commands_cached.cache_clear()
+    assert VALIDATOR.find_disallowed_cli_040_commands(single_help_doc) == [
+        "neatlogs traces list bogus"
+    ]
+    assert VALIDATOR.find_disallowed_cli_040_commands(short_h_two_block) == [
+        "neatlogs ping delete"
+    ]
