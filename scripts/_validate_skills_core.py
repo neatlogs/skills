@@ -6837,8 +6837,18 @@ _BUCKET_TO_TYPES = {
 }
 _META_ID_RE = re.compile(r"^[^#]*#?$")
 _META_ANCHOR_RE = re.compile(r"^[A-Za-z_][-A-Za-z0-9._]*$")
-_META_BAILOUT_KEYS = frozenset(
-    "$vocabulary $dynamicAnchor $dynamicRef $recursiveAnchor $recursiveRef dependencies".split()
+_META_BAILOUT_KEYS = frozenset(("$vocabulary",))
+_OFFICIAL_202012_META_PROPS = frozenset(
+    "$id $schema $ref $anchor $dynamicRef $dynamicAnchor $vocabulary $comment $defs "
+    "prefixItems items contains additionalProperties properties patternProperties "
+    "dependentSchemas propertyNames if then else allOf anyOf oneOf not "
+    "unevaluatedItems unevaluatedProperties "
+    "type const enum multipleOf maximum exclusiveMaximum minimum exclusiveMinimum "
+    "maxLength minLength pattern maxItems minItems uniqueItems maxContains minContains "
+    "maxProperties minProperties required dependentRequired "
+    "title description default deprecated readOnly writeOnly examples "
+    "format contentEncoding contentMediaType contentSchema "
+    "definitions dependencies $recursiveAnchor $recursiveRef".split()
 )
 _META_SINGLE_SUBSCHEMA_KEYS = frozenset(
     "items contains additionalProperties propertyNames if then else not "
@@ -6855,12 +6865,14 @@ _META_STR_KEYS = frozenset(
 )
 _PURE_REF_ALLOWED_KEYS = frozenset("$ref $comment title description".split())
 _SUPPORTED_COMPILE_KEYS = frozenset(
-    "$schema $id $defs $comment title description default deprecated readOnly writeOnly "
+    "$schema $id $defs definitions $anchor $dynamicAnchor $dynamicRef "
+    "$comment title description default deprecated readOnly writeOnly "
     "examples format contentEncoding contentMediaType contentSchema then else minContains "
     "maxContains $ref type const enum minimum maximum exclusiveMinimum exclusiveMaximum "
     "multipleOf minLength maxLength pattern minItems maxItems uniqueItems prefixItems items "
     "contains minProperties maxProperties required dependentRequired dependentSchemas "
-    "propertyNames properties patternProperties additionalProperties allOf anyOf oneOf not if".split()
+    "propertyNames properties patternProperties additionalProperties "
+    "unevaluatedItems unevaluatedProperties allOf anyOf oneOf not if".split()
 )
 
 
@@ -6995,7 +7007,12 @@ def _is_unique_str_array(val: object) -> bool:
     )
 
 
-def _fast_is_valid_draft202012_schema(schema: object, _depth: int = 0) -> bool:
+def _fast_is_valid_draft202012_schema(
+    schema: object,
+    _depth: int = 0,
+    _is_root: bool = True,
+    _verified: set[int] | None = None,
+) -> bool:
     """Return True only when ``schema`` is provably valid under Draft 2020-12."""
     if _depth > 128:
         return False
@@ -7003,10 +7020,35 @@ def _fast_is_valid_draft202012_schema(schema: object, _depth: int = 0) -> bool:
         return True
     if not isinstance(schema, dict):
         return False
+    sid = id(schema)
+    if _is_root:
+        if "$vocabulary" in schema:
+            return False
+        sc = schema.get("$schema")
+        if sc is not None and sc not in (
+            "https://json-schema.org/draft/2020-12/schema",
+            "https://json-schema.org/draft/2020-12/schema#",
+        ):
+            return False
+        _verified = set()
+    elif _verified is not None and sid in _verified:
+        return True
     nd = _depth + 1
     for k, v in schema.items():
-        if not isinstance(k, str) or k in _META_BAILOUT_KEYS:
+        if not isinstance(k, str):
             return False
+        if k == "$vocabulary":
+            if not isinstance(v, dict) or not all(
+                isinstance(vk, str)
+                and "://" in vk
+                and not any(c.isspace() for c in vk)
+                and isinstance(vv, bool)
+                for vk, vv in v.items()
+            ):
+                return False
+            continue
+        if k not in _OFFICIAL_202012_META_PROPS:
+            continue
         if k in _META_STR_KEYS:
             ok = isinstance(v, str)
         elif k in _META_BOOL_KEYS:
@@ -7037,24 +7079,37 @@ def _fast_is_valid_draft202012_schema(schema: object, _depth: int = 0) -> bool:
         elif k in ("enum", "examples"):
             ok = isinstance(v, list)
         elif k in _META_SINGLE_SUBSCHEMA_KEYS:
-            ok = _fast_is_valid_draft202012_schema(v, nd)
+            ok = _fast_is_valid_draft202012_schema(v, nd, False, _verified)
         elif k in _META_NONEMPTY_SCHEMA_ARRAY_KEYS:
             ok = (
                 isinstance(v, list)
                 and bool(v)
-                and all(_fast_is_valid_draft202012_schema(el, nd) for el in v)
+                and all(
+                    _fast_is_valid_draft202012_schema(el, nd, False, _verified)
+                    for el in v
+                )
             )
         elif k in ("properties", "$defs", "definitions", "dependentSchemas"):
             ok = isinstance(v, dict) and all(
-                isinstance(pk, str) and _fast_is_valid_draft202012_schema(pv, nd)
+                isinstance(pk, str)
+                and _fast_is_valid_draft202012_schema(pv, nd, False, _verified)
                 for pk, pv in v.items()
             )
         elif k == "patternProperties":
             ok = isinstance(v, dict) and all(
                 isinstance(pk, str)
                 and _compile_cached_regex(pk) is not None
-                and _fast_is_valid_draft202012_schema(pv, nd)
+                and _fast_is_valid_draft202012_schema(pv, nd, False, _verified)
                 for pk, pv in v.items()
+            )
+        elif k == "dependencies":
+            ok = isinstance(v, dict) and all(
+                isinstance(dk, str)
+                and (
+                    _is_unique_str_array(dv)
+                    or _fast_is_valid_draft202012_schema(dv, nd, False, _verified)
+                )
+                for dk, dv in v.items()
             )
         elif k == "$id":
             ok = (
@@ -7064,18 +7119,16 @@ def _fast_is_valid_draft202012_schema(schema: object, _depth: int = 0) -> bool:
             )
         elif k == "$schema":
             ok = isinstance(v, str) and "://" in v and not any(ch.isspace() for ch in v)
-        elif k == "$ref":
+        elif k in ("$ref", "$dynamicRef", "$recursiveRef"):
             ok = isinstance(v, str) and not any(ch.isspace() for ch in v)
-        elif k == "$anchor":
-            ok = (
-                isinstance(v, str)
-                and "\n" not in v
-                and _META_ANCHOR_RE.search(v) is not None
-            )
+        elif k in ("$anchor", "$dynamicAnchor", "$recursiveAnchor"):
+            ok = isinstance(v, str) and _META_ANCHOR_RE.search(v) is not None
         else:
-            ok = k.startswith("x-")
+            ok = False
         if not ok:
             return False
+    if _verified is not None and _depth <= 64:
+        _verified.add(sid)
     return True
 
 
@@ -7114,14 +7167,10 @@ def _is_valid_schema_keyword_leaf(k: str, v: object) -> bool | None:
         )
     if k == "$schema":
         return isinstance(v, str) and "://" in v and not any(ch.isspace() for ch in v)
-    if k == "$ref":
+    if k in ("$ref", "$dynamicRef", "$recursiveRef"):
         return isinstance(v, str) and not any(ch.isspace() for ch in v)
-    if k == "$anchor":
-        return (
-            isinstance(v, str)
-            and "\n" not in v
-            and _META_ANCHOR_RE.search(v) is not None
-        )
+    if k in ("$anchor", "$dynamicAnchor", "$recursiveAnchor"):
+        return isinstance(v, str) and _META_ANCHOR_RE.search(v) is not None
     return None
 
 
@@ -7133,30 +7182,102 @@ def _prune_inner(node: object, depth: int = 0) -> tuple[bool, bool, object]:
         return (True, False, node)
     if not isinstance(node, dict):
         return (False, False, node)
+    if depth == 0 and (
+        "$vocabulary" in node
+        or node.get("$schema")
+        not in (
+            None,
+            "https://json-schema.org/draft/2020-12/schema",
+            "https://json-schema.org/draft/2020-12/schema#",
+        )
+    ):
+        return (False, True, node)
     nd = depth + 1
     out: dict[object, object] = {}
     all_ok = True
     has_bailout = False
     for k, v in node.items():
-        if not isinstance(k, str) or k in _META_BAILOUT_KEYS:
+        if not isinstance(k, str):
             all_ok = False
             has_bailout = True
             out[k] = v
+            continue
+        if k == "$vocabulary":
+            ok_voc = isinstance(v, dict) and all(
+                isinstance(vk, str)
+                and "://" in vk
+                and not any(c.isspace() for c in vk)
+                and isinstance(vv, bool)
+                for vk, vv in v.items()
+            )
+            if not ok_voc:
+                all_ok = False
+                if isinstance(v, dict) and all(
+                    isinstance(vk, str) and isinstance(vv, bool)
+                    for vk, vv in v.items()
+                ):
+                    has_bailout = True
+                out[k] = v
+            continue
+        if k not in _OFFICIAL_202012_META_PROPS:
+            continue
+        if k in ("$anchor", "$dynamicAnchor", "$recursiveAnchor"):
+            if not (isinstance(v, str) and _META_ANCHOR_RE.search(v) is not None):
+                all_ok = False
+                out[k] = v
+            continue
+        if k in ("$ref", "$dynamicRef", "$recursiveRef"):
+            if not isinstance(v, str):
+                all_ok = False
+                out[k] = v
+            elif any(ch.isspace() for ch in v):
+                all_ok = False
+                has_bailout = True
+                out[k] = v
+            continue
+        if k == "pattern":
+            if not (isinstance(v, str) and _compile_cached_regex(v) is not None):
+                all_ok = False
+                out[k] = v
             continue
         leaf_ok = _is_valid_schema_keyword_leaf(k, v)
         if leaf_ok is not None:
             if not leaf_ok:
                 all_ok = False
-                if (
-                    k in ("$id", "$schema", "$ref", "$anchor", "pattern")
-                    and isinstance(v, str)
-                ) or (
+                if (k in ("$id", "$schema") and isinstance(v, str)) or (
                     k in (*_META_NUM_KEYS, "multipleOf")
                     and isinstance(v, float)
                     and not math.isfinite(v)
                 ):
                     has_bailout = True
                 out[k] = v
+            continue
+        if k == "dependencies":
+            if not isinstance(v, dict):
+                all_ok = False
+                out[k] = v
+            else:
+                bad_deps: dict[object, object] = {}
+                non_str_deps = [dk for dk in v if not isinstance(dk, str)]
+                for dk, dv in v.items():
+                    if isinstance(dk, str) and not (
+                        _is_unique_str_array(dv)
+                        or _fast_is_valid_draft202012_schema(dv, nd, False)
+                    ):
+                        bad_deps[dk] = dv
+                if bad_deps:
+                    all_ok = False
+                    if len(bad_deps) == 1:
+                        out[k] = bad_deps
+                    else:
+                        first_dk = next(
+                            dk for dk in set(mk for mk in v) if dk in bad_deps
+                        )
+                        out[k] = {first_dk: bad_deps[first_dk]}
+                elif non_str_deps:
+                    all_ok = False
+                    has_bailout = True
+                    out[k] = {dk: [] for dk in non_str_deps}
             continue
         if k == "dependentRequired":
             if not isinstance(v, dict):
@@ -7259,7 +7380,7 @@ def _prune_inner(node: object, depth: int = 0) -> tuple[bool, bool, object]:
                         bad_pat_vals[pk] = pv_pruned
                         if pv_bail:
                             sub_bail = True
-                    elif not pk_ok:
+                    if not pk_ok:
                         bad_pat_keys.append(pk)
                         if not isinstance(pk, str):
                             sub_bail = True
@@ -7286,13 +7407,12 @@ def _prune_inner(node: object, depth: int = 0) -> tuple[bool, bool, object]:
                         out[k] = {first_pk: bad_pat_vals[first_pk]}
                 elif bad_pat_keys:
                     all_ok = False
-                    has_bailout = True
-                    out[k] = {pk: True for pk in bad_pat_keys}
+                    if sub_bail:
+                        has_bailout = True
+                        out[k] = {pk: True for pk in v}
+                    else:
+                        out[k] = {pk: True for pk in bad_pat_keys}
             continue
-        if not k.startswith("x-"):
-            all_ok = False
-            has_bailout = True
-            out[k] = v
     return (all_ok, has_bailout, out)
 
 
@@ -7315,13 +7435,39 @@ def _collect_valid_draft202012_node_ids(
     nd = _depth + 1
     all_ok = True
     for k, v in node.items():
-        if not isinstance(k, str) or k in _META_BAILOUT_KEYS:
+        if not isinstance(k, str):
             all_ok = False
+            continue
+        if k == "$vocabulary":
+            if not isinstance(v, dict) or not all(
+                isinstance(vk, str)
+                and "://" in vk
+                and not any(c.isspace() for c in vk)
+                and isinstance(vv, bool)
+                for vk, vv in v.items()
+            ):
+                all_ok = False
+            continue
+        if k not in _OFFICIAL_202012_META_PROPS:
             continue
         leaf_ok = _is_valid_schema_keyword_leaf(k, v)
         if leaf_ok is not None:
             if not leaf_ok:
                 all_ok = False
+            continue
+        if k == "dependencies":
+            if not isinstance(v, dict):
+                all_ok = False
+            else:
+                for dk, dv in v.items():
+                    if isinstance(dv, dict):
+                        dv_ok = _collect_valid_draft202012_node_ids(
+                            dv, valid_ids, nd
+                        )
+                    else:
+                        dv_ok = isinstance(dv, bool) or _is_unique_str_array(dv)
+                    if not (isinstance(dk, str) and dv_ok):
+                        all_ok = False
             continue
         if k == "dependentRequired":
             if not isinstance(v, dict) or not all(
@@ -7364,8 +7510,6 @@ def _collect_valid_draft202012_node_ids(
                     if not (pk_ok and pv_ok):
                         all_ok = False
             continue
-        if not k.startswith("x-"):
-            all_ok = False
     if all_ok:
         valid_ids.add(id(node))
     return all_ok
@@ -7379,15 +7523,41 @@ def _prune_valid_subschemas(schema: dict, _depth: int = 0) -> dict:
     return pruned  # type: ignore[return-value]
 
 
+_CACHED_META_VALIDATOR_TRIPLE: tuple[object, object, object] | None = None
+
+
+def _run_stock_check_schema(validator_cls, target: object) -> None:
+    global _CACHED_META_VALIDATOR_TRIPLE
+    chk_fn = getattr(getattr(validator_cls, "check_schema", None), "__func__", None)
+    if chk_fn is not None and hasattr(validator_cls, "META_SCHEMA"):
+        triple = _CACHED_META_VALIDATOR_TRIPLE
+        if triple is None or triple[0] is not validator_cls or triple[1] is not chk_fn:
+            from jsonschema.validators import validator_for
+
+            v_cls = validator_for(validator_cls.META_SCHEMA, default=validator_cls)
+            meta_v = v_cls(
+                schema=validator_cls.META_SCHEMA,
+                format_checker=v_cls.FORMAT_CHECKER,
+            )
+            triple = (validator_cls, chk_fn, meta_v)
+            _CACHED_META_VALIDATOR_TRIPLE = triple
+        from jsonschema.exceptions import SchemaError
+
+        for error in triple[2].iter_errors(target):  # type: ignore[attr-defined]
+            raise SchemaError.create_from(error)
+        return
+    validator_cls.check_schema(target)
+
+
 def _fast_check_schema(schema: object) -> None:
     if not _fast_is_valid_draft202012_schema(schema):
         target = (
             _prune_valid_subschemas(schema) if isinstance(schema, dict) else schema
         )
         validator_cls = _get_draft202012_validator()
-        validator_cls.check_schema(target)
+        _run_stock_check_schema(validator_cls, target)
         if target is not schema:
-            validator_cls.check_schema(schema)
+            _run_stock_check_schema(validator_cls, schema)
 
 
 def _always_true(_x: object) -> bool:
@@ -7535,7 +7705,7 @@ _SCALAR_ITEM_ALLOWED_TYPES: dict[str, frozenset[type]] = {
     "null": _FAST_NULL_TYPES,
 }
 _LOCALIZER_SUBRESOURCE_KEYS: frozenset[str] = frozenset(
-    ("$id", "$schema", "$dynamicAnchor", "$recursiveAnchor", "$vocabulary")
+    ("$id", "$schema", "$recursiveAnchor", "$vocabulary")
 )
 _LOCALIZER_DIRECT_FALLBACK_KEYS: frozenset[str] = frozenset(
     (
@@ -7839,6 +8009,24 @@ def _pure_simple_type_of_subschema(sub: object) -> str | None:
     return tv
 
 
+def _slow_multi_type_predicate(ts: list[str]):
+    preds = tuple(_check_type_predicate(t) for t in ts)
+    if len(preds) == 2:
+        p0, p1 = preds
+        return lambda x, _p0=p0, _p1=p1: _p0(x) or _p1(x)
+    if len(preds) == 3:
+        p0, p1, p2 = preds
+        return lambda x, _p0=p0, _p1=p1, _p2=p2: _p0(x) or _p1(x) or _p2(x)
+
+    def _multi_type(x: object, _p=preds) -> bool:
+        for fn in _p:
+            if fn(x):
+                return True
+        return False
+
+    return _multi_type
+
+
 def _check_type_predicate(ts: str | list[str]):
     if isinstance(ts, str):
         if ts == "string":
@@ -7866,21 +8054,147 @@ def _check_type_predicate(ts: str | list[str]):
             return lambda x: x is None or isinstance(x, dict)
         if "array" in tset:
             return lambda x: x is None or isinstance(x, list)
-    preds = tuple(_check_type_predicate(t) for t in ts)
-    if len(preds) == 2:
-        p0, p1 = preds
-        return lambda x, _p0=p0, _p1=p1: _p0(x) or _p1(x)
-    if len(preds) == 3:
-        p0, p1, p2 = preds
-        return lambda x, _p0=p0, _p1=p1, _p2=p2: _p0(x) or _p1(x) or _p2(x)
+    slow = _slow_multi_type_predicate(ts)
+    exact: set[type] = set()
+    if "string" in tset:
+        exact.add(str)
+    if "boolean" in tset:
+        exact.add(bool)
+    if "null" in tset:
+        exact.add(type(None))
+    if "object" in tset:
+        exact.add(dict)
+    if "array" in tset:
+        exact.add(list)
+    if "number" in tset:
+        exact.add(int)
+        exact.add(float)
+        ok_num = frozenset(exact)
 
-    def _multi_type(x: object, _p=preds) -> bool:
-        for fn in _p:
-            if fn(x):
+        def _tset_num(
+            x: object,
+            _ok: frozenset = ok_num,
+            _cjs: frozenset = _CONCRETE_JSON_TYPES_SET,
+            _fb=slow,
+        ) -> bool:
+            tx = type(x)
+            if tx in _ok:
                 return True
-        return False
+            if tx in _cjs:
+                return False
+            return _fb(x)
 
-    return _multi_type
+        return _tset_num
+    if "integer" in tset:
+        exact.add(int)
+        ok_int = frozenset(exact)
+
+        def _tset_int(
+            x: object,
+            _ok: frozenset = ok_int,
+            _cjs: frozenset = _CONCRETE_JSON_TYPES_SET,
+            _fb=slow,
+        ) -> bool:
+            tx = type(x)
+            if tx in _ok:
+                return True
+            if tx is float:
+                return x.is_integer()
+            if tx in _cjs:
+                return False
+            return _fb(x)
+
+        return _tset_int
+    ok_other = frozenset(exact)
+
+    def _tset_other(
+        x: object,
+        _ok: frozenset = ok_other,
+        _cjs: frozenset = _CONCRETE_JSON_TYPES_SET,
+        _fb=slow,
+    ) -> bool:
+        tx = type(x)
+        if tx in _ok:
+            return True
+        if tx in _cjs:
+            return False
+        return _fb(x)
+
+    return _tset_other
+
+
+_SCALAR4_EXACT_TYPES: frozenset[type] = frozenset((str, int, float, bool))
+
+
+def _unconditional_exact_types(sub: object) -> frozenset[type]:
+    """Return concrete scalar Python types unconditionally valid under ``sub``."""
+    if sub is True:
+        return _CONCRETE_JSON_TYPES_SET
+    if not isinstance(sub, dict):
+        return frozenset()
+    vkeys = {
+        k
+        for k in sub
+        if k not in _ANNOTATION_ONLY_KEYS and not k.startswith("x-")
+    }
+    if not vkeys:
+        return _CONCRETE_JSON_TYPES_SET
+    if vkeys != {"type"}:
+        return frozenset()
+    tv = sub["type"]
+    tlist = (tv,) if isinstance(tv, str) else tv
+    if not isinstance(tlist, (list, tuple)):
+        return frozenset()
+    out: set[type] = set()
+    for t in tlist:
+        if t == "string":
+            out.add(str)
+        elif t == "integer":
+            out.add(int)
+        elif t == "number":
+            out.update((int, float))
+        elif t == "boolean":
+            out.add(bool)
+        elif t == "null":
+            out.add(type(None))
+    return frozenset(out)
+
+
+def _build_c_set_prop_names_validator(pn_fn):
+    """Lock-free bounded ``x.keys() <= valid_keys`` memoizer for ``propertyNames``."""
+    vk_box: list[frozenset[str]] = [frozenset()]
+
+    def _pn_check(x: object, _fn=pn_fn, _box=vk_box) -> bool:
+        if type(x) is dict:
+            vk = _box[0]
+            if x.keys() <= vk:
+                return True
+            added: list[str] = []
+            for k in x:
+                if type(k) is str and k in vk:
+                    continue
+                if not _fn(k):
+                    return False
+                if type(k) is str and len(k) <= 256:
+                    added.append(k)
+            if added:
+                _box[0] = (
+                    frozenset(added)
+                    if (len(vk) + len(added) > 4096)
+                    else (vk | frozenset(added))
+                )
+            return True
+        if not isinstance(x, dict):
+            return True
+        vk = _box[0]
+        for k in x:
+            if type(k) is str and k in vk:
+                continue
+            if not _fn(k):
+                return False
+        return True
+
+    return _pn_check
 
 
 def _scalar_bucket(val: object) -> str | None:
@@ -8054,11 +8368,169 @@ def _compile_enum_matcher(ev: list):
     return _compile_enum_matcher_info(ev)[0]
 
 
+_INVALID_JSON_PTR_TILDE_RE = re.compile(r"~(?![01])")
+_PY_TYPE_TO_SCHEMA_BUCKET: dict[type, str] = {
+    type(None): "null",
+    bool: "boolean",
+    int: "number",
+    float: "number",
+    str: "string",
+    list: "array",
+    dict: "object",
+}
+
+
+def _unquote_fragment(s: str) -> str:
+    if "%" not in s:
+        return s
+    from urllib.parse import unquote as _uq
+
+    return _uq(s)
+
+
+def _subtree_has_nested_id(node: object) -> bool:
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            if "$id" in cur:
+                return True
+            stack.extend(v for v in cur.values() if isinstance(v, (dict, list)))
+        elif isinstance(cur, list):
+            stack.extend(el for el in cur if isinstance(el, (dict, list)))
+    return False
+
+
+def _index_schema_anchors_and_ids(
+    root_schema: dict,
+) -> tuple[dict[str, dict], bool]:
+    """Index official Draft 2020-12 ``$anchor``/``$dynamicAnchor`` targets and detect nested ``$id``."""
+    anchors: dict[str, dict] = {}
+    dup_names: set[str] = set()
+    has_nested_id = False
+    stack: list[tuple[dict, bool]] = [(root_schema, True)]
+    seen_ids: set[int] = set()
+    while stack:
+        d, is_root = stack.pop()
+        did = id(d)
+        if did in seen_ids:
+            continue
+        seen_ids.add(did)
+        if not is_root and "$id" in d:
+            has_nested_id = True
+            continue
+        for ak in ("$anchor", "$dynamicAnchor"):
+            av = d.get(ak)
+            if isinstance(av, str):
+                prev = anchors.get(av)
+                if prev is not None and prev is not d:
+                    dup_names.add(av)
+                else:
+                    anchors[av] = d
+        for sk in _META_SINGLE_SUBSCHEMA_KEYS:
+            sv = d.get(sk)
+            if isinstance(sv, dict):
+                stack.append((sv, False))
+        for lk in _META_NONEMPTY_SCHEMA_ARRAY_KEYS:
+            lv = d.get(lk)
+            if isinstance(lv, list):
+                for el in lv:
+                    if isinstance(el, dict):
+                        stack.append((el, False))
+        for mk in (
+            "properties",
+            "$defs",
+            "definitions",
+            "dependentSchemas",
+            "patternProperties",
+        ):
+            mv = d.get(mk)
+            if isinstance(mv, dict):
+                for el in mv.values():
+                    if isinstance(el, dict):
+                        stack.append((el, False))
+        for k, kv in d.items():
+            if isinstance(k, str) and k.startswith("x-") and isinstance(kv, (dict, list)):
+                if _subtree_has_nested_id(kv):
+                    has_nested_id = True
+    for dn in dup_names:
+        anchors.pop(dn, None)
+    return anchors, has_nested_id
+
+
+def _resolve_internal_ref(
+    root_schema: dict,
+    ref: object,
+    anchors: dict[str, dict],
+    has_nested_id: bool,
+    *,
+    is_dynamic: bool = False,
+) -> dict | bool | None:
+    """Resolve ``#``, ``#anchor``, or ``#/json/pointer`` safely within a single Draft 2020-12 resource."""
+    if not isinstance(ref, str) or not ref.startswith("#"):
+        return None
+    if is_dynamic and has_nested_id:
+        return None
+    if ref == "#":
+        return root_schema
+    frag = _unquote_fragment(ref[1:])
+    if not frag.startswith("/"):
+        if has_nested_id:
+            return None
+        return anchors.get(frag)
+    cur: object = root_schema
+    for raw_part in frag[1:].split("/"):
+        if "~" in raw_part:
+            if _INVALID_JSON_PTR_TILDE_RE.search(raw_part) is not None:
+                return None
+            part = raw_part.replace("~1", "/").replace("~0", "~")
+        else:
+            part = raw_part
+        if isinstance(cur, dict):
+            if part not in cur:
+                return None
+            cur = cur[part]
+        elif isinstance(cur, list):
+            if not (
+                part == "0"
+                or (part.isascii() and part.isdigit() and part[0] != "0")
+            ):
+                return None
+            p_i = int(part)
+            if p_i < 0 or p_i >= len(cur):
+                return None
+            cur = cur[p_i]
+        else:
+            return None
+        if isinstance(cur, dict) and cur is not root_schema and "$id" in cur:
+            return None
+    return cur if isinstance(cur, (dict, bool)) else None
+
+
+def _lookup_ref_for_analysis(
+    ref: object,
+    root_defs: dict[str, object],
+    resolve_ref=None,
+) -> object:
+    if resolve_ref is not None:
+        return resolve_ref(ref)
+    if (
+        isinstance(ref, str)
+        and ref.startswith("#/$defs/")
+        and "/" not in ref[8:]
+        and "~" not in ref[8:]
+        and "%" not in ref[8:]
+    ):
+        return root_defs.get(ref[8:])
+    return None
+
+
 def _inferred_type_buckets(
     sub: object,
     root_defs: dict[str, object],
     depth: int = 0,
     memo: dict[int, object] | None = None,
+    resolve_ref=None,
 ) -> set[str] | frozenset[str] | None:
     if depth > 64 or not isinstance(sub, dict):
         return None
@@ -8096,18 +8568,11 @@ def _inferred_type_buckets(
             eb.add(b)
         if eb:
             res = frozenset(eb)
-    if res is None:
-        ref = sub.get("$ref")
-        if (
-            isinstance(ref, str)
-            and ref.startswith("#/$defs/")
-            and "/" not in ref[8:]
-            and "~" not in ref[8:]
-            and "%" not in ref[8:]
-            and ref[8:] in root_defs
-        ):
+    if res is None and "$ref" in sub:
+        tgt = _lookup_ref_for_analysis(sub.get("$ref"), root_defs, resolve_ref)
+        if tgt is not None:
             rb = _inferred_type_buckets(
-                root_defs[ref[8:]], root_defs, depth + 1, memo
+                tgt, root_defs, depth + 1, memo, resolve_ref
             )
             if rb:
                 res = frozenset(rb)
@@ -8116,7 +8581,9 @@ def _inferred_type_buckets(
         if isinstance(a_arms, list) and a_arms:
             inter: set[str] | None = None
             for arm in a_arms:
-                ab = _inferred_type_buckets(arm, root_defs, depth + 1, memo)
+                ab = _inferred_type_buckets(
+                    arm, root_defs, depth + 1, memo, resolve_ref
+                )
                 if ab:
                     inter = set(ab) if inter is None else (inter & set(ab))
             if inter:
@@ -8128,7 +8595,9 @@ def _inferred_type_buckets(
                 ub: set[str] = set()
                 ok_arms = True
                 for arm in arms:
-                    ab = _inferred_type_buckets(arm, root_defs, depth + 1, memo)
+                    ab = _inferred_type_buckets(
+                        arm, root_defs, depth + 1, memo, resolve_ref
+                    )
                     if not ab:
                         ok_arms = False
                         break
@@ -8184,12 +8653,13 @@ def _extract_conjunctive_prop_tags(
     psub: object,
     root_defs: dict[str, object],
     depth: int = 0,
+    resolve_ref=None,
 ) -> dict[object, object] | None:
     """Return finite scalar tag map ``{tag_key: raw_val}`` required by ``psub``, or None."""
     if depth > 5 or not isinstance(psub, dict):
         return None
     if depth > 0 and any(
-        sk in psub for sk in ("$id", "$schema", "$defs", "$dynamicAnchor", "$recursiveAnchor", "$vocabulary")
+        sk in psub for sk in ("$id", "$schema", "$recursiveAnchor", "$vocabulary")
     ):
         return None
     tags: dict[object, object] | None = None
@@ -8223,28 +8693,24 @@ def _extract_conjunctive_prop_tags(
                 if tags is None
                 else {tk: rv for tk, rv in tags.items() if tk in etags}
             )
-    ref = psub.get("$ref")
-    if (
-        isinstance(ref, str)
-        and ref.startswith("#/$defs/")
-        and "/" not in ref[8:]
-        and "~" not in ref[8:]
-        and "%" not in ref[8:]
-        and ref[8:] in root_defs
-    ):
-        rtags = _extract_conjunctive_prop_tags(
-            root_defs[ref[8:]], root_defs, depth + 1
-        )
-        if rtags is not None:
-            tags = (
-                dict(rtags)
-                if tags is None
-                else {tk: rv for tk, rv in tags.items() if tk in rtags}
+    if "$ref" in psub:
+        rtgt = _lookup_ref_for_analysis(psub.get("$ref"), root_defs, resolve_ref)
+        if rtgt is not None:
+            rtags = _extract_conjunctive_prop_tags(
+                rtgt, root_defs, depth + 1, resolve_ref
             )
+            if rtags is not None:
+                tags = (
+                    dict(rtags)
+                    if tags is None
+                    else {tk: rv for tk, rv in tags.items() if tk in rtags}
+                )
     aof = psub.get("allOf")
     if isinstance(aof, list):
         for arm in aof:
-            atags = _extract_conjunctive_prop_tags(arm, root_defs, depth + 1)
+            atags = _extract_conjunctive_prop_tags(
+                arm, root_defs, depth + 1, resolve_ref
+            )
             if atags is not None:
                 tags = (
                     dict(atags)
@@ -8261,6 +8727,7 @@ def _extract_conjunctive_arm_shape(
     root_defs: dict[str, object],
     memo: dict[int, object] | None = None,
     depth: int = 0,
+    resolve_ref=None,
 ) -> tuple[bool, frozenset[str], tuple[dict[str, object], ...]] | None:
     """Collect conjunctive ``(requires_object, required_keys, properties_dicts)`` across ``$ref``/``allOf``."""
     if depth > 6 or not isinstance(node, dict):
@@ -8270,8 +8737,6 @@ def _extract_conjunctive_arm_shape(
         for sk in (
             "$id",
             "$schema",
-            "$defs",
-            "$dynamicAnchor",
             "$recursiveAnchor",
             "$vocabulary",
         )
@@ -8298,28 +8763,22 @@ def _extract_conjunctive_arm_shape(
     if isinstance(raw_props, dict) and raw_props:
         prop_dicts.append(raw_props)
 
-    ref = node.get("$ref")
-    if (
-        isinstance(ref, str)
-        and ref.startswith("#/$defs/")
-        and "/" not in ref[8:]
-        and "~" not in ref[8:]
-        and "%" not in ref[8:]
-        and ref[8:] in root_defs
-    ):
-        rshape = _extract_conjunctive_arm_shape(
-            root_defs[ref[8:]], root_defs, memo, depth + 1
-        )
-        if rshape is not None:
-            req_obj = req_obj or rshape[0]
-            req_set |= rshape[1]
-            prop_dicts.extend(rshape[2])
+    if "$ref" in node:
+        rtgt = _lookup_ref_for_analysis(node.get("$ref"), root_defs, resolve_ref)
+        if rtgt is not None:
+            rshape = _extract_conjunctive_arm_shape(
+                rtgt, root_defs, memo, depth + 1, resolve_ref
+            )
+            if rshape is not None:
+                req_obj = req_obj or rshape[0]
+                req_set |= rshape[1]
+                prop_dicts.extend(rshape[2])
 
     aof = node.get("allOf")
     if isinstance(aof, list):
         for arm in aof:
             ashape = _extract_conjunctive_arm_shape(
-                arm, root_defs, memo, depth + 1
+                arm, root_defs, memo, depth + 1, resolve_ref
             )
             if ashape is not None:
                 req_obj = req_obj or ashape[0]
@@ -8335,20 +8794,20 @@ def _extract_conjunctive_arm_shape(
     return res
 
 
-def _resolve_pure_null_arm(sub: object, root_defs: dict[str, object]) -> bool:
+def _resolve_pure_null_arm(
+    sub: object, root_defs: dict[str, object], resolve_ref=None
+) -> bool:
     cur = sub
     for _ in range(4):
         if (
             isinstance(cur, dict)
             and "$ref" in cur
             and cur.keys() <= _PURE_REF_ALLOWED_KEYS
-            and isinstance(cur["$ref"], str)
-            and cur["$ref"].startswith("#/$defs/")
-            and "/" not in cur["$ref"][8:]
-            and "~" not in cur["$ref"][8:]
-            and "%" not in cur["$ref"][8:]
         ):
-            cur = root_defs.get(cur["$ref"][8:])
+            nxt = _lookup_ref_for_analysis(cur["$ref"], root_defs, resolve_ref)
+            if nxt is None:
+                break
+            cur = nxt
         else:
             break
     return _pure_simple_type_of_subschema(cur) == "null"
@@ -8451,6 +8910,334 @@ def _eval_one_of_fns(x: object, fns: tuple) -> bool:
     return m == 1
 
 
+def _extract_2lvl_or_opt_arm_info(
+    node: object,
+    root_defs: dict[str, object],
+    disc_memo: dict[int, object] | None = None,
+    resolve_ref=None,
+):
+    shape = _extract_conjunctive_arm_shape(
+        node, root_defs, disc_memo, 0, resolve_ref
+    )
+    if shape is None:
+        return None
+    req_obj, req_keys, pdicts = shape
+    lvl1_tags: dict[str, dict[object, object]] = {}
+    lvl2_tags: dict[tuple[str, str], tuple[bool, bool, dict[object, object]]] = {}
+    lvl1_obj_flags: dict[str, bool] = {}
+    lvl1_sub_reqs: dict[str, set[str]] = {}
+    for pd in pdicts:
+        for pk, psub in pd.items():
+            pt = _extract_conjunctive_prop_tags(psub, root_defs, 0, resolve_ref)
+            if pt is not None:
+                lvl1_tags[pk] = (
+                    dict(pt)
+                    if pk not in lvl1_tags
+                    else {tk: rv for tk, rv in lvl1_tags[pk].items() if tk in pt}
+                )
+            else:
+                sub_shape = _extract_conjunctive_arm_shape(
+                    psub, root_defs, disc_memo, 0, resolve_ref
+                )
+                if sub_shape is not None:
+                    sub_ro, sub_req, sub_pds = sub_shape
+                    if sub_ro:
+                        lvl1_obj_flags[pk] = True
+                    if sub_req:
+                        lvl1_sub_reqs.setdefault(pk, set()).update(sub_req)
+                    for spd in sub_pds:
+                        for spk, spsub in spd.items():
+                            spt = _extract_conjunctive_prop_tags(
+                                spsub, root_defs, 0, resolve_ref
+                            )
+                            if spt is not None:
+                                pair = (pk, spk)
+                                prev = lvl2_tags.get(pair)
+                                if prev is None:
+                                    lvl2_tags[pair] = (False, False, dict(spt))
+                                else:
+                                    lvl2_tags[pair] = (
+                                        False,
+                                        False,
+                                        {
+                                            tk: rv
+                                            for tk, rv in prev[2].items()
+                                            if tk in spt
+                                        },
+                                    )
+    for (pk, spk), (_, _, tmap) in list(lvl2_tags.items()):
+        lvl2_tags[(pk, spk)] = (
+            lvl1_obj_flags.get(pk, False),
+            spk in lvl1_sub_reqs.get(pk, ()),
+            tmap,
+        )
+    return (req_obj, req_keys, lvl1_tags, lvl2_tags)
+
+
+def _analyze_generalized_hybrid_union(
+    subs: list[object],
+    root_defs: dict[str, object],
+    disc_memo: dict[int, object] | None = None,
+    resolve_ref=None,
+):
+    """Analyze hybrid type-bucket + optional/parent-required + 2-level nested discriminator union."""
+    if len(subs) < 4:
+        return None
+    m_key = ("gen_hybrid", id(subs))
+    if disc_memo is not None and m_key in disc_memo:
+        return disc_memo[m_key]
+
+    bucket_memo: dict[int, object] = {}
+    by_bucket: dict[str, list[int]] = {
+        b: [] for b in ("null", "boolean", "number", "string", "array", "object")
+    }
+    unknown_idxs: list[int] = []
+    for idx, sub in enumerate(subs):
+        bs = _inferred_type_buckets(sub, root_defs, 0, bucket_memo, resolve_ref)
+        if not bs:
+            unknown_idxs.append(idx)
+        else:
+            for b in bs:
+                by_bucket[b].append(idx)
+
+    if unknown_idxs:
+        u_set = set(unknown_idxs)
+        for b in by_bucket:
+            by_bucket[b] = sorted(set(by_bucket[b]) | u_set)
+
+    obj_idxs = by_bucket["object"]
+    obj_cand_lookup = None
+    if len(obj_idxs) >= 4:
+        infos = []
+        ok_obj = True
+        for i in obj_idxs:
+            inf = _extract_2lvl_or_opt_arm_info(
+                subs[i], root_defs, disc_memo, resolve_ref
+            )
+            if inf is None:
+                ok_obj = False
+                break
+            infos.append((i, *inf))
+        if ok_obj:
+            cand_k1s = set(infos[0][3].keys())
+            for _, _, _, l1, _ in infos[1:]:
+                cand_k1s &= l1.keys()
+                if not cand_k1s:
+                    break
+            for dk in sorted(cand_k1s):
+                buckets1: dict[object, list[int]] = {}
+                not_req_idxs: list[int] = []
+                for arm_i, _, rkeys, l1, _ in infos:
+                    if dk not in rkeys:
+                        not_req_idxs.append(arm_i)
+                    for tk in l1[dk]:
+                        buckets1.setdefault(tk, []).append(arm_i)
+                if buckets1 and max(len(v) for v in buckets1.values()) <= 4 and max(
+                    len(v) for v in buckets1.values()
+                ) < len(obj_idxs):
+                    has_num1 = any(tk[0] == "n" for tk in buckets1)  # type: ignore[index]
+                    frz1 = {tk: tuple(v) for tk, v in buckets1.items()}
+                    nreq1_t = tuple(not_req_idxs)
+
+                    def _l1_cands(
+                        d: dict,
+                        _k: str = dk,
+                        _b: dict = frz1,
+                        _nr: tuple = nreq1_t,
+                        _hn: bool = has_num1,
+                    ) -> tuple[int, ...]:
+                        if _k not in d:
+                            return _nr
+                        tk = _disc_runtime_tag_key(d[_k], _hn)
+                        if tk is _UNCOMPILED:
+                            return ()
+                        return _b.get(tk, ())
+
+                    obj_cand_lookup = _l1_cands
+                    break
+
+            if obj_cand_lookup is None:
+                cand_k2s = set(infos[0][4].keys())
+                for _, _, _, _, l2 in infos[1:]:
+                    cand_k2s &= l2.keys()
+                    if not cand_k2s:
+                        break
+                for k1, k2 in sorted(cand_k2s):
+                    buckets2: dict[object, list[int]] = {}
+                    k1_not_req: list[int] = []
+                    k1_non_obj_ok: list[int] = []
+                    k2_not_req: list[int] = []
+                    for arm_i, _, rkeys, _, l2 in infos:
+                        sub_ro, spk_req, tag_map = l2[(k1, k2)]
+                        if k1 not in rkeys:
+                            k1_not_req.append(arm_i)
+                        if not sub_ro:
+                            k1_non_obj_ok.append(arm_i)
+                        if not spk_req:
+                            k2_not_req.append(arm_i)
+                        for tk in tag_map:
+                            buckets2.setdefault(tk, []).append(arm_i)
+                    if buckets2 and max(
+                        len(v) for v in buckets2.values()
+                    ) <= 4 and max(len(v) for v in buckets2.values()) < len(
+                        obj_idxs
+                    ):
+                        has_num2 = any(tk[0] == "n" for tk in buckets2)  # type: ignore[index]
+                        frz2 = {tk: tuple(v) for tk, v in buckets2.items()}
+                        k1_nr_t = tuple(k1_not_req)
+                        k1_no_t = tuple(k1_non_obj_ok)
+                        k2_nr_t = tuple(k2_not_req)
+
+                        def _l2_cands(
+                            d: dict,
+                            _k1: str = k1,
+                            _k2: str = k2,
+                            _b: dict = frz2,
+                            _hn: bool = has_num2,
+                            _k1nr: tuple = k1_nr_t,
+                            _k1no: tuple = k1_no_t,
+                            _k2nr: tuple = k2_nr_t,
+                        ) -> tuple[int, ...]:
+                            if _k1 not in d:
+                                return _k1nr
+                            sub_d = d[_k1]
+                            if not isinstance(sub_d, dict):
+                                return _k1no
+                            if _k2 not in sub_d:
+                                return _k2nr
+                            tk = _disc_runtime_tag_key(sub_d[_k2], _hn)
+                            if tk is _UNCOMPILED:
+                                return ()
+                            return _b.get(tk, ())
+
+                        obj_cand_lookup = _l2_cands
+                        break
+
+    if obj_cand_lookup is None and (
+        len(subs) < 6 or max(len(v) for v in by_bucket.values()) >= len(subs)
+    ):
+        if disc_memo is not None:
+            disc_memo[m_key] = None
+        return None
+
+    res = (
+        {b: tuple(idxs) for b, idxs in by_bucket.items()},
+        obj_cand_lookup,
+    )
+    if disc_memo is not None:
+        disc_memo[m_key] = res
+    return res
+
+
+def _build_generalized_hybrid_union(
+    subs: list[object],
+    fns: list[object],
+    root_defs: dict[str, object],
+    *,
+    is_one_of: bool,
+    disc_memo: dict[int, object] | None = None,
+    resolve_ref=None,
+):
+    gen_info = _analyze_generalized_hybrid_union(
+        subs, root_defs, disc_memo, resolve_ref
+    )
+    if gen_info is None:
+        return None
+    by_bucket, obj_cand_lookup = gen_info
+    bucket_fns = {b: tuple(fns[i] for i in idxs) for b, idxs in by_bucket.items()}
+    idx_to_fn = tuple(fns)
+
+    def _eval_gen_union(
+        x: object,
+        _ptb: dict = _PY_TYPE_TO_SCHEMA_BUCKET,
+        _bfns: dict = bucket_fns,
+        _ocl=obj_cand_lookup,
+        _ifn: tuple = idx_to_fn,
+        _is_one: bool = is_one_of,
+    ) -> bool:
+        b = _ptb.get(type(x))
+        if b is not None:
+            if b == "object" and _ocl is not None:
+                c_idxs = _ocl(x)
+                if _is_one:
+                    m = 0
+                    for ci in c_idxs:
+                        if _ifn[ci](x):
+                            m += 1
+                            if m > 1:
+                                return False
+                    return m == 1
+                for ci in c_idxs:
+                    if _ifn[ci](x):
+                        return True
+                return False
+            cfns = _bfns[b]
+            if _is_one:
+                return _eval_one_of_fns(x, cfns)
+            for fn in cfns:
+                if fn(x):
+                    return True
+            return False
+        if isinstance(x, dict) and _ocl is not None:
+            c_idxs = _ocl(x)
+            if _is_one:
+                m = 0
+                for ci in c_idxs:
+                    if _ifn[ci](x):
+                        m += 1
+                        if m > 1:
+                            return False
+                return m == 1
+            for ci in c_idxs:
+                if _ifn[ci](x):
+                    return True
+            return False
+        if _is_one:
+            return _eval_one_of_fns(x, _ifn)
+        for fn in _ifn:
+            if fn(x):
+                return True
+        return False
+
+    return _eval_gen_union
+
+
+def _build_localizer_generalized_hybrid_candidates_fn(
+    subs: list[object],
+    root_defs: dict[str, object],
+    disc_memo: dict[int, object] | None = None,
+    resolve_ref=None,
+):
+    gen_info = _analyze_generalized_hybrid_union(
+        subs, root_defs, disc_memo, resolve_ref
+    )
+    if gen_info is None:
+        return None
+    by_bucket, obj_cand_lookup = gen_info
+    idx_to_pair = tuple((i, subs[i]) for i in range(len(subs)))
+    bucket_pairs = {
+        b: tuple(idx_to_pair[i] for i in idxs) for b, idxs in by_bucket.items()
+    }
+
+    def _lookup_gen_cands(
+        subinstance: object,
+        _ptb: dict = _PY_TYPE_TO_SCHEMA_BUCKET,
+        _bp: dict = bucket_pairs,
+        _ocl=obj_cand_lookup,
+        _ip: tuple = idx_to_pair,
+    ) -> tuple:
+        b = _ptb.get(type(subinstance))
+        if b is not None:
+            if b == "object" and _ocl is not None:
+                return tuple(_ip[ci] for ci in _ocl(subinstance))
+            return _bp[b]
+        if isinstance(subinstance, dict) and _ocl is not None:
+            return tuple(_ip[ci] for ci in _ocl(subinstance))
+        return _ip
+
+    return _lookup_gen_cands
+
+
 def _build_discriminator_union(
     subs: list[object],
     fns: list[object],
@@ -8458,6 +9245,7 @@ def _build_discriminator_union(
     *,
     is_one_of: bool,
     disc_memo: dict[int, object] | None = None,
+    resolve_ref=None,
 ):
     info = _analyze_discriminator_union(subs, root_defs, disc_memo)
     if info is None:
@@ -8466,12 +9254,22 @@ def _build_discriminator_union(
         )
         if sc_fn is not None:
             return sc_fn
-        return _build_required_partition_union(
+        rp_fn = _build_required_partition_union(
             subs,
             fns,
             root_defs,
             is_one_of=is_one_of,
             disc_memo=disc_memo,
+        )
+        if rp_fn is not None:
+            return rp_fn
+        return _build_generalized_hybrid_union(
+            subs,
+            fns,
+            root_defs,
+            is_one_of=is_one_of,
+            disc_memo=disc_memo,
+            resolve_ref=resolve_ref,
         )
     disc_key, buckets, all_req_obj, null_indices, max_b = info
     all_fns = tuple(fns)
@@ -10009,31 +10807,257 @@ def _combine_check_list(checks: list):
     return _run_all
 
 
-class _SchemaMemoTLS(threading.local):
-    """Per-thread isolated `$defs` memo state with direct C slot access."""
+_FUSED_KEY_PLAN_MISS = object()
 
-    __slots__ = ("active", "cells", "pool")
+
+def _build_c_fused_prop_pat_ap_validator(
+    pn_fn,
+    props_compiled: dict[str, tuple[object, frozenset[type]]],
+    pats_compiled: list[tuple[int, str, object, object, frozenset[type]]],
+    has_ap: bool,
+    ap_forbid: bool,
+    ap_fn,
+    ap_uncond: frozenset[type],
+    comb_match_fn,
+    dict_subclass_fallback,
+):
+    """Fused C-level ``x.keys() <= all_vk`` + per-key dispatch plan cache for ``type(x) is dict``."""
+    use_indexed_pats = len(pats_compiled) >= 8
+    idx_tables = (
+        _build_indexed_pattern_tables(
+            [
+                (pidx, pk, sfn, (vfn, vu))
+                for pidx, pk, sfn, vfn, vu in pats_compiled
+            ]
+        )
+        if use_indexed_pats
+        else None
+    )
+    pats_tuple = tuple(pats_compiled)
+    state_box: list[
+        tuple[
+            dict[str, object],
+            frozenset[str],
+            frozenset[str],
+            frozenset[str],
+            frozenset[str],
+        ]
+    ] = [({}, frozenset(), frozenset(), frozenset(), frozenset())]
+
+    def _resolve_key(k: object) -> tuple[object, frozenset[type]]:
+        if pn_fn is not _always_true and not pn_fn(k):
+            return (False, frozenset())
+        if not isinstance(k, str):
+            return (False, frozenset()) if ap_forbid else (ap_fn, ap_uncond)
+        fns = []
+        uncond = _CONCRETE_JSON_TYPES_SET
+        in_props = k in props_compiled
+        if in_props:
+            pfn, pu = props_compiled[k]
+            uncond = uncond & pu
+            if pfn is not _always_true:
+                fns.append(pfn)
+        if idx_tables is not None:
+            pg, sg, pf, gt, fb_t = idx_tables
+            nk = len(k)
+            seen_pidx: set[int] = set()
+            matched_hits: list[tuple[int, object, frozenset[type]]] = []
+            for plen, ptbl in pg:
+                if nk >= plen:
+                    hits = ptbl.get(k[:plen])
+                    if hits is not None:
+                        for exact_ok, (pidx, _, sfn, (vfn, vu)) in hits:
+                            if pidx not in seen_pidx and (
+                                exact_ok or sfn(k) is not None
+                            ):
+                                seen_pidx.add(pidx)
+                                matched_hits.append((pidx, vfn, vu))
+            if sg:
+                if nk and k[-1] == "\n":
+                    k_nl = k[:-1]
+                    nk_nl = nk - 1
+                    for slen, stbl in sg:
+                        if nk >= slen:
+                            hits = stbl.get(k[-slen:])
+                            if hits is not None:
+                                for pidx, _, sfn, (vfn, vu) in hits:
+                                    if pidx not in seen_pidx and sfn(k) is not None:
+                                        seen_pidx.add(pidx)
+                                        matched_hits.append((pidx, vfn, vu))
+                        if nk_nl >= slen:
+                            hits2 = stbl.get(k_nl[-slen:])
+                            if hits2 is not None:
+                                for pidx, _, sfn, (vfn, vu) in hits2:
+                                    if pidx not in seen_pidx and sfn(k) is not None:
+                                        seen_pidx.add(pidx)
+                                        matched_hits.append((pidx, vfn, vu))
+                else:
+                    for slen, stbl in sg:
+                        if nk >= slen:
+                            hits = stbl.get(k[-slen:])
+                            if hits is not None:
+                                for pidx, _, sfn, (vfn, vu) in hits:
+                                    if pidx not in seen_pidx and sfn(k) is not None:
+                                        seen_pidx.add(pidx)
+                                        matched_hits.append((pidx, vfn, vu))
+            if pf and nk >= 4 and any(pfs(k) is not None for pfs in pf):
+                for j in range(nk - 3):
+                    hits = gt.get(k[j : j + 4])
+                    if hits is not None:
+                        for pidx, _, sfn, (vfn, vu) in hits:
+                            if pidx not in seen_pidx and sfn(k) is not None:
+                                seen_pidx.add(pidx)
+                                matched_hits.append((pidx, vfn, vu))
+            for pidx, _, sfn, (vfn, vu) in fb_t:
+                if pidx not in seen_pidx and sfn(k) is not None:
+                    seen_pidx.add(pidx)
+                    matched_hits.append((pidx, vfn, vu))
+            if len(matched_hits) > 1:
+                matched_hits.sort(key=lambda item: item[0])
+            for _, vfn, vu in matched_hits:
+                uncond = uncond & vu
+                if vfn is not _always_true:
+                    fns.append(vfn)
+        else:
+            for _, _, sfn, vfn, vu in pats_tuple:
+                if sfn(k) is not None:  # type: ignore[operator]
+                    uncond = uncond & vu
+                    if vfn is not _always_true:
+                        fns.append(vfn)
+        if has_ap and not in_props and (comb_match_fn is None or not comb_match_fn(k)):
+            if ap_forbid:
+                return (False, frozenset())
+            uncond = uncond & ap_uncond
+            if ap_fn is not _always_true:
+                fns.append(ap_fn)
+        if not fns:
+            return (True, _CONCRETE_JSON_TYPES_SET)
+        return (_combine_check_list(fns), uncond)
+
+    def _check_fused_obj(
+        x: object,
+        _sbox: list = state_box,
+        _rk=_resolve_key,
+        _sub_fb=dict_subclass_fallback,
+        _str_only: frozenset = _FAST_STR_TYPES,
+        _sc4: frozenset = _SCALAR4_EXACT_TYPES,
+        _miss: object = _FUSED_KEY_PLAN_MISS,
+    ) -> bool:
+        if type(x) is not dict:
+            if not isinstance(x, dict):
+                return True
+            return _sub_fb(x)
+        plans, all_vk, str_uk, sc4_uk, bad_vk = _sbox[0]
+        xks = x.keys()
+        if xks <= all_vk:
+            if xks <= str_uk:
+                vtypes = set(map(type, x.values()))
+                if vtypes <= _str_only:
+                    return True
+                if xks <= sc4_uk and vtypes <= _sc4:
+                    return True
+            for k, v in x.items():
+                p = plans[k]
+                if p is not True and not p(v):  # type: ignore[operator]
+                    return False
+            return True
+
+        keep_existing = len(plans) < 4096
+        new_plans = dict(plans) if keep_existing else {}
+        new_vk = set(all_vk) if keep_existing else set()
+        new_str = set(str_uk) if keep_existing else set()
+        new_sc4 = set(sc4_uk) if keep_existing else set()
+        new_bad = set(bad_vk) if (keep_existing and len(bad_vk) < 1024) else set()
+        changed = False
+        ok_all = True
+        for k, v in x.items():
+            if type(k) is str and k in new_bad:
+                ok_all = False
+                break
+            p = new_plans.get(k, _miss)
+            if p is _miss:
+                if type(k) is str:
+                    p, unc = _rk(k)
+                    if len(k) <= 256:
+                        if p is False:
+                            new_bad.add(k)
+                        else:
+                            new_plans[k] = p
+                            new_vk.add(k)
+                            if str in unc:
+                                new_str.add(k)
+                            if _sc4 <= unc:
+                                new_sc4.add(k)
+                        changed = True
+                else:
+                    p, _ = _rk(k)
+            if p is False or (p is not True and not p(v)):  # type: ignore[operator]
+                ok_all = False
+                break
+        if changed:
+            _sbox[0] = (
+                new_plans,
+                frozenset(new_vk),
+                frozenset(new_str),
+                frozenset(new_sc4),
+                frozenset(new_bad),
+            )
+        return ok_all
+
+    return _check_fused_obj
+
+
+class _SchemaMemoTLS(threading.local):
+    """Per-thread generation-counted ``$defs``/``$ref`` memo state with O(1) entry/teardown and zero object retention."""
+
+    __slots__ = ("active", "gen", "cur_gen", "cells", "pool")
 
     def __init__(self) -> None:
         self.active: bool = False
+        self.gen: int = 0
+        self.cur_gen: int = 0
         self.cells: list[list[object]] | None = None
         self.pool: list[list[object]] | None = None
 
 
-def _count_schema_def_refs(node: object, counts: dict[str, int]) -> None:
-    if isinstance(node, dict):
-        for k, v in node.items():
-            if k == "$ref" and isinstance(v, str) and v.startswith("#/$defs/"):
-                dn = v[8:]
-                counts[dn] = counts.get(dn, 0) + 1
-            elif k not in ("const", "enum", "default", "examples") and isinstance(
-                v, (dict, list)
-            ):
-                _count_schema_def_refs(v, counts)
-    elif isinstance(node, list):
-        for el in node:
-            if isinstance(el, (dict, list)):
-                _count_schema_def_refs(el, counts)
+def _count_internal_ref_targets(
+    root_schema: dict,
+    anchors: dict[str, dict],
+    has_nested_id: bool,
+) -> dict[int, int]:
+    """Iteratively count reference multiplicities by ``id(target_node)`` without deep Python stack recursion."""
+    counts: dict[int, int] = {}
+    stack: list[object] = [root_schema]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            cid = id(cur)
+            if cid in seen:
+                continue
+            seen.add(cid)
+            for rk, is_dyn in (("$ref", False), ("$dynamicRef", True)):
+                if rk in cur:
+                    tgt = _resolve_internal_ref(
+                        root_schema,
+                        cur[rk],
+                        anchors,
+                        has_nested_id,
+                        is_dynamic=is_dyn,
+                    )
+                    if isinstance(tgt, dict):
+                        tid = id(tgt)
+                        counts[tid] = counts.get(tid, 0) + 1
+            for k, v in cur.items():
+                if k not in ("const", "enum", "default", "examples") and isinstance(
+                    v, (dict, list)
+                ):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for el in cur:
+                if isinstance(el, (dict, list)):
+                    stack.append(el)
+    return counts
 
 
 def _compile_fast_draft202012(
@@ -10060,11 +11084,7 @@ def _compile_fast_draft202012(
         "https://json-schema.org/draft/2020-12/schema#",
     ):
         return None
-    if partial_mode and (
-        "$vocabulary" in schema
-        or "$dynamicAnchor" in schema
-        or "$recursiveAnchor" in schema
-    ):
+    if "$vocabulary" in schema or "$recursiveAnchor" in schema or "$recursiveRef" in schema:
         return None
     if not partial_mode:
         all_meta_valid = True
@@ -10084,19 +11104,59 @@ def _compile_fast_draft202012(
             )
             _localizer_ctx["valid_node_ids"] = valid_node_ids
             _localizer_ctx["all_meta_valid"] = all_meta_valid
+
+    if partial_mode and "anchors" in _localizer_ctx:  # type: ignore[operator]
+        anchors: dict[str, dict] = _localizer_ctx["anchors"]  # type: ignore[index,assignment]
+        has_nested_id: bool = bool(_localizer_ctx["has_nested_id"])  # type: ignore[index]
+    else:
+        anchors, has_nested_id = _index_schema_anchors_and_ids(schema)
+        if partial_mode:
+            assert _localizer_ctx is not None
+            _localizer_ctx["anchors"] = anchors
+            _localizer_ctx["has_nested_id"] = has_nested_id
+
     raw_defs = schema.get("$defs")
     root_defs: dict[str, object] = raw_defs if isinstance(raw_defs, dict) else {}
+    raw_definitions = schema.get("definitions")
+    root_definitions: dict[str, object] = (
+        raw_definitions if isinstance(raw_definitions, dict) else {}
+    )
+    def_name_by_id: dict[int, tuple[str, str]] = {}
+    for dn, dv in root_defs.items():
+        if isinstance(dv, dict):
+            def_name_by_id[id(dv)] = ("$defs", dn)
+    for dn, dv in root_definitions.items():
+        if isinstance(dv, dict) and id(dv) not in def_name_by_id:
+            def_name_by_id[id(dv)] = ("definitions", dn)
+
+    def _resolve_static_ref(ref_str: object, *, is_dynamic: bool = False):
+        return _resolve_internal_ref(
+            schema, ref_str, anchors, has_nested_id, is_dynamic=is_dynamic
+        )
+
     bucket_memo: dict[int, object] = {}
     disc_memo: dict[int, object] = (
         _localizer_ctx.setdefault("disc_memo", {})  # type: ignore[assignment]
         if partial_mode
         else {}
     )
-    def_ref_counts: dict[str, int] = {}
-    if root_defs:
-        _count_schema_def_refs(schema, def_ref_counts)
+    if partial_mode and "ref_target_counts" in _localizer_ctx:  # type: ignore[operator]
+        ref_target_counts: dict[int, int] = _localizer_ctx["ref_target_counts"]  # type: ignore[index,assignment]
+    else:
+        ref_target_counts = _count_internal_ref_targets(
+            schema, anchors, has_nested_id
+        )
+        if partial_mode:
+            assert _localizer_ctx is not None
+            _localizer_ctx["ref_target_counts"] = ref_target_counts
+
     root_slot: list[object] = [None]
-    def_slots: dict[str, list[object]] = {}
+    ref_slots: dict[int, list[object]] = {}
+    pending_targets: list[tuple[dict, list[object]]] = []
+    ref_stack_depth: list[int] = [0]
+    inline_node_memo: dict[int, object] = {}
+    eval_props_fns: dict[int, object] = {}
+    eval_items_fns: dict[int, object] = {}
     memo_tls = _SchemaMemoTLS()
     memo_count: list[int] = [0]
 
@@ -10113,59 +11173,70 @@ def _compile_fast_draft202012(
         _localizer_ctx["tls"] if partial_mode else None  # type: ignore[index,assignment]
     )
     forbid_root_ref = bool(_localizer_ctx.get("forbid_root_ref")) if partial_mode else False  # type: ignore[union-attr]
-    forbid_defs: frozenset[str] = (
-        _localizer_ctx.get("forbid_defs", frozenset()) if partial_mode else frozenset()  # type: ignore[union-attr,assignment]
+    forbid_target_ids: frozenset[int] = (
+        _localizer_ctx.get("forbid_target_ids", frozenset()) if partial_mode else frozenset()  # type: ignore[union-attr,assignment]
     )
     allow_root_ref = (not forbid_root_ref) and not any(
         k not in _SUPPORTED_COMPILE_KEYS and not k.startswith("x-") for k in schema
     )
     used_lazy_root: list[bool] = [False]
-    used_lazy_defs: set[str] = set()
+    used_lazy_targets: set[int] = set()
     failed_partial_ids: set[int] = set()
 
-    def _compile_ref(ref: str):
-        if ref == "#":
-            if not allow_root_ref:
-                return None
-            if root_slot[0] is None:
-                used_lazy_root[0] = True
-            return root_slot[0] or (lambda x, _s=root_slot: _s[0](x))
-        if not ref.startswith("#/$defs/"):
-            return None
-        dn = ref[8:]
-        if (
-            "/" in dn
-            or "~" in dn
-            or "%" in dn
-            or dn not in root_defs
-            or dn in forbid_defs
-        ):
-            return None
-        if dn in def_slots:
-            s = def_slots[dn]
-            if s is _FAILED_DEF_SLOT:
-                return None
-            if s[0] is None:
-                used_lazy_defs.add(dn)
-            return s[0] or (lambda x, _s=s: _s[0](x))
-        slot: list[object] = [None]
-        def_slots[dn] = slot
-        def_node = root_defs[dn]
-        if _is_recursive_json_value_def(def_node, dn):
-            slot[0] = _fast_json_value
-            if partial_mode and isinstance(def_node, dict):
-                _record_partial_fn(def_node, _fast_json_value)
-                _walk_partial_children(def_node)
-            return _fast_json_value
-        c_def = _compile_node(def_node, is_root=False)
+    def _is_recursive_json_value_target(tgt: dict) -> bool:
+        info = def_name_by_id.get(id(tgt))
+        if info is None:
+            return False
+        sec, dn = info
+        if sec == "$defs":
+            return _is_recursive_json_value_def(tgt, dn)
+        core = {
+            k: v
+            for k, v in tgt.items()
+            if k not in ("$comment", "title", "description")
+        }
+        comb = (
+            core.get("oneOf")
+            if core.keys() == {"oneOf"}
+            else core.get("anyOf")
+            if core.keys() == {"anyOf"}
+            else None
+        )
+        if not isinstance(comb, list) or len(comb) != 6:
+            return False
+        self_ref = {"$ref": f"#/{sec}/{dn}"}
+        expected = [
+            {"type": "null"},
+            {"type": "boolean"},
+            {"type": "number"},
+            {"type": "string"},
+            {"type": "array", "items": self_ref},
+            {"type": "object", "additionalProperties": self_ref},
+        ]
+        cleaned = [
+            {
+                k: v
+                for k, v in arm.items()
+                if k not in ("$comment", "title", "description")
+            }
+            for arm in comb
+            if isinstance(arm, dict)
+        ]
+        return len(cleaned) == 6 and all(req in cleaned for req in expected)
+
+    def _finalize_target_slot(tgt_node: dict, slot: list[object]) -> object:
+        tid = id(tgt_node)
+        c_def = _compile_node(tgt_node, is_root=False)
         if c_def is None:
-            def_slots[dn] = _FAILED_DEF_SLOT
+            ref_slots[tid] = _FAILED_DEF_SLOT
             return None
         if c_def in (_always_true, _always_false):
             slot[0] = c_def
             return c_def
-        if def_ref_counts.get(dn, 0) >= 2:
-            buckets = _inferred_type_buckets(def_node, root_defs, 0, bucket_memo)
+        if ref_target_counts.get(tid, 0) >= 2:
+            buckets = _inferred_type_buckets(
+                tgt_node, root_defs, 0, bucket_memo, _resolve_static_ref
+            )
             if buckets is None or "object" in buckets or "array" in buckets:
                 cell_idx = memo_count[0]
                 memo_count[0] = cell_idx + 1
@@ -10179,12 +11250,14 @@ def _compile_fast_draft202012(
                     cells = _tls.cells
                     if cells is not None:
                         cell = cells[_idx]
+                        g = _tls.cur_gen
                         oid = id(x)
-                        if cell[0] == oid:
-                            return cell[1]  # type: ignore[return-value]
+                        if cell[0] == g and cell[1] == oid:
+                            return cell[2]  # type: ignore[return-value]
                         res = _fn(x)
-                        cell[0] = oid
-                        cell[1] = res
+                        cell[0] = g
+                        cell[1] = oid
+                        cell[2] = res
                         return res
                     return _fn(x)
 
@@ -10192,6 +11265,46 @@ def _compile_fast_draft202012(
                 return _memo_def
         slot[0] = c_def
         return c_def
+
+    def _compile_ref(ref: object, *, is_dynamic: bool = False):
+        tgt = _resolve_static_ref(ref, is_dynamic=is_dynamic)
+        if tgt is None:
+            return None
+        if isinstance(tgt, bool):
+            return _always_true if tgt else _always_false
+        if tgt is schema:
+            if not allow_root_ref:
+                return None
+            if root_slot[0] is None:
+                used_lazy_root[0] = True
+            return root_slot[0] or (lambda x, _s=root_slot: _s[0](x))
+        tid = id(tgt)
+        if tid in forbid_target_ids:
+            return None
+        if tid in ref_slots:
+            s = ref_slots[tid]
+            if s is _FAILED_DEF_SLOT:
+                return None
+            if s[0] is None:
+                used_lazy_targets.add(tid)
+            return s[0] or (lambda x, _s=s: _s[0](x))
+        slot: list[object] = [None]
+        ref_slots[tid] = slot
+        if _is_recursive_json_value_target(tgt):
+            slot[0] = _fast_json_value
+            if partial_mode:
+                _record_partial_fn(tgt, _fast_json_value)
+                _walk_partial_children(tgt)
+            return _fast_json_value
+        if ref_stack_depth[0] >= 32:
+            used_lazy_targets.add(tid)
+            pending_targets.append((tgt, slot))
+            return lambda x, _s=slot: _s[0](x)
+        ref_stack_depth[0] += 1
+        try:
+            return _finalize_target_slot(tgt, slot)
+        finally:
+            ref_stack_depth[0] -= 1
 
     def _record_partial_fn(node: dict, raw_fn: object) -> object:
         assert loc_node_fns is not None and loc_raw_fns is not None
@@ -10222,7 +11335,9 @@ def _compile_fast_draft202012(
             loc_node_fns[nid] = raw_fn
             return raw_fn
         else:
-            nbuckets = _inferred_type_buckets(node, root_defs, 0, bucket_memo)
+            nbuckets = _inferred_type_buckets(
+                node, root_defs, 0, bucket_memo, _resolve_static_ref
+            )
             if (
                 nbuckets is not None
                 and "object" not in nbuckets
@@ -10232,16 +11347,9 @@ def _compile_fast_draft202012(
                 return raw_fn
         cid = nid
         if "$ref" in node and node.keys() <= _PURE_REF_ALLOWED_KEYS:
-            rv = node["$ref"]
-            if (
-                isinstance(rv, str)
-                and rv.startswith("#/$defs/")
-                and "/" not in rv[8:]
-                and "~" not in rv[8:]
-                and "%" not in rv[8:]
-                and isinstance(root_defs.get(rv[8:]), dict)
-            ):
-                cid = id(root_defs[rv[8:]])
+            rtgt_c = _resolve_static_ref(node["$ref"], is_dynamic=False)
+            if isinstance(rtgt_c, dict):
+                cid = id(rtgt_c)
 
         def _cached_loc_fn(
             x: object,
@@ -10289,12 +11397,326 @@ def _compile_fast_draft202012(
                 for el in lv:
                     if isinstance(el, dict):
                         _compile_node(el, is_root=False)
-        for mk in ("properties", "patternProperties", "dependentSchemas"):
+        for mk in (
+            "properties",
+            "patternProperties",
+            "dependentSchemas",
+            "$defs",
+            "definitions",
+        ):
             mv = d.get(mk)
             if isinstance(mv, dict):
                 for el in mv.values():
                     if isinstance(el, dict):
                         _compile_node(el, is_root=False)
+
+    def _static_evaluated_props(
+        node: object, visited: set[int] | None = None
+    ) -> tuple[bool, set[str], list[re.Pattern[str]]]:
+        if isinstance(node, bool):
+            return (True, set(), [])
+        if not isinstance(node, dict):
+            return (False, set(), [])
+        nid = id(node)
+        if visited is not None:
+            if nid in visited:
+                return (False, set(), [])
+            up_c = node.get("unevaluatedProperties")
+            if up_c is not None and up_c is not False:
+                return (False, set(), [])
+            next_vis = visited | {nid}
+        else:
+            next_vis = {nid}
+        for dyn_kw in ("anyOf", "oneOf", "if", "dependentSchemas"):
+            if dyn_kw in node:
+                return (False, set(), [])
+        ap_c = node.get("additionalProperties")
+        if ap_c is not None and ap_c is not False:
+            return (False, set(), [])
+        keys: set[str] = set()
+        pats: list[re.Pattern[str]] = []
+        pm_c = node.get("properties")
+        if isinstance(pm_c, dict):
+            keys.update(pm_c.keys())
+        patm_c = node.get("patternProperties")
+        if isinstance(patm_c, dict):
+            for pk in patm_c:
+                rx = _compile_cached_regex(pk)
+                if rx is None:
+                    return (False, set(), [])
+                pats.append(rx)
+        for rk, is_dyn in (("$ref", False), ("$dynamicRef", True)):
+            if rk in node:
+                tgt = _resolve_static_ref(node[rk], is_dynamic=is_dyn)
+                if tgt is None:
+                    return (False, set(), [])
+                ok_r, r_k, r_p = _static_evaluated_props(tgt, next_vis)
+                if not ok_r:
+                    return (False, set(), [])
+                keys |= r_k
+                pats.extend(r_p)
+        if "allOf" in node:
+            for arm in node["allOf"]:
+                ok_a, a_k, a_p = _static_evaluated_props(arm, next_vis)
+                if not ok_a:
+                    return (False, set(), [])
+                keys |= a_k
+                pats.extend(a_p)
+        return (True, keys, pats)
+
+    def _compile_sub_for_collector(sub: object):
+        if sub is schema:
+            if not allow_root_ref:
+                return None
+            if root_slot[0] is None:
+                used_lazy_root[0] = True
+            return root_slot[0] or (lambda x, _s=root_slot: _s[0](x))
+        return _compile_node(sub, is_root=False)
+
+    def _build_eval_props_collector(node: object):
+        if isinstance(node, bool):
+            return lambda _x, _out: None
+        if not isinstance(node, dict):
+            return None
+        nid = id(node)
+        existing_c = eval_props_fns.get(nid)
+        if existing_c is not None:
+            return None if existing_c is False else existing_c
+        box: list[object] = [None]
+        fn_proxy = lambda x, out, _b=box: _b[0](x, out)
+        eval_props_fns[nid] = fn_proxy
+
+        def _fail():
+            eval_props_fns[nid] = False
+            return None
+
+        steps = []
+        for rk, is_dyn in (("$ref", False), ("$dynamicRef", True)):
+            if rk in node:
+                tgt = _resolve_static_ref(node[rk], is_dynamic=is_dyn)
+                if tgt is None:
+                    return _fail()
+                sub_c = _build_eval_props_collector(tgt)
+                if sub_c is None:
+                    return _fail()
+                steps.append(sub_c)
+        pm_c = node.get("properties")
+        if isinstance(pm_c, dict) and pm_c:
+            pks = frozenset(pm_c.keys())
+            steps.append(
+                lambda x, out, _pks=pks: out.update(_pks & x.keys())
+                if type(x) is dict
+                else out.update(_pks & set(x.keys()))
+            )
+        for kw in ("additionalProperties", "unevaluatedProperties"):
+            if kw in node and node[kw] is not False:
+                sub_vfn = _compile_sub_for_collector(node[kw])
+                if sub_vfn is None:
+                    return _fail()
+                if sub_vfn is _always_true:
+                    steps.append(
+                        lambda x, out: out.update(x)
+                        if type(x) is dict
+                        else out.update(k for k, _ in x.items())
+                    )
+                else:
+                    steps.append(
+                        lambda x, out, _vf=sub_vfn: out.update(
+                            k for k, v in x.items() if _vf(v)
+                        )
+                    )
+        patm_c = node.get("patternProperties")
+        if isinstance(patm_c, dict) and patm_c:
+            rxs_list = []
+            for pk in patm_c:
+                rx = _compile_cached_regex(pk)
+                if rx is None:
+                    return _fail()
+                rxs_list.append(rx.search)
+            rxs_t = tuple(rxs_list)
+            steps.append(
+                lambda x, out, _rxs=rxs_t: out.update(
+                    k for k in x if any(s(k) for s in _rxs)
+                )
+            )
+        ds_c = node.get("dependentSchemas")
+        if isinstance(ds_c, dict) and ds_c:
+            ds_pairs = []
+            for dk, dv in ds_c.items():
+                dcf = _build_eval_props_collector(dv)
+                if dcf is None:
+                    return _fail()
+                ds_pairs.append((dk, dcf))
+            ds_t = tuple(ds_pairs)
+
+            def _ds_step(x: dict, out: set, _dsc: tuple = ds_t) -> None:
+                for dk, cf in _dsc:
+                    if dk in x:
+                        cf(x, out)
+
+            steps.append(_ds_step)
+        for comb_kw in ("allOf", "oneOf", "anyOf"):
+            if comb_kw in node:
+                arms_pairs = []
+                for arm in node[comb_kw]:
+                    avf = _compile_sub_for_collector(arm)
+                    acf = _build_eval_props_collector(arm)
+                    if avf is None or acf is None:
+                        return _fail()
+                    arms_pairs.append((avf, acf))
+                arms_t = tuple(arms_pairs)
+
+                def _comb_step(x: dict, out: set, _ac: tuple = arms_t) -> None:
+                    for vf, cf in _ac:
+                        if vf(x):
+                            cf(x, out)
+
+                steps.append(_comb_step)
+        if "if" in node:
+            if_vf = _compile_sub_for_collector(node["if"])
+            if_cf = _build_eval_props_collector(node["if"])
+            if if_vf is None or if_cf is None:
+                return _fail()
+            th_cf = None
+            if "then" in node:
+                th_cf = _build_eval_props_collector(node["then"])
+                if th_cf is None:
+                    return _fail()
+            el_cf = None
+            if "else" in node:
+                el_cf = _build_eval_props_collector(node["else"])
+                if el_cf is None:
+                    return _fail()
+
+            def _if_step(
+                x: dict,
+                out: set,
+                _iv=if_vf,
+                _ic=if_cf,
+                _tc=th_cf,
+                _ec=el_cf,
+            ) -> None:
+                if _iv(x):
+                    _ic(x, out)
+                    if _tc is not None:
+                        _tc(x, out)
+                elif _ec is not None:
+                    _ec(x, out)
+
+            steps.append(_if_step)
+        st = tuple(steps)
+
+        def _run_collect(x: dict, out: set, _st: tuple = st) -> None:
+            for s in _st:
+                s(x, out)
+
+        box[0] = _run_collect
+        eval_props_fns[nid] = _run_collect
+        return _run_collect
+
+    def _build_eval_items_collector(node: object):
+        if isinstance(node, bool):
+            return lambda _x, _out: None
+        if not isinstance(node, dict):
+            return None
+        nid = id(node)
+        existing_i = eval_items_fns.get(nid)
+        if existing_i is not None:
+            return None if existing_i is False else existing_i
+        if "items" in node:
+            fn_all = lambda x, out: out.update(range(len(x)))
+            eval_items_fns[nid] = fn_all
+            return fn_all
+        box: list[object] = [None]
+        eval_items_fns[nid] = lambda x, out, _b=box: _b[0](x, out)
+
+        def _fail_i():
+            eval_items_fns[nid] = False
+            return None
+
+        steps = []
+        for rk, is_dyn in (("$ref", False), ("$dynamicRef", True)):
+            if rk in node:
+                tgt = _resolve_static_ref(node[rk], is_dynamic=is_dyn)
+                if tgt is None:
+                    return _fail_i()
+                sub_ic = _build_eval_items_collector(tgt)
+                if sub_ic is None:
+                    return _fail_i()
+                steps.append(sub_ic)
+        if "prefixItems" in node:
+            plen_c = len(node["prefixItems"])
+            steps.append(
+                lambda x, out, _p=plen_c: out.update(range(min(_p, len(x))))
+            )
+        if "if" in node:
+            if_vf = _compile_sub_for_collector(node["if"])
+            if_cf = _build_eval_items_collector(node["if"])
+            if if_vf is None or if_cf is None:
+                return _fail_i()
+            th_cf = None
+            if "then" in node:
+                th_cf = _build_eval_items_collector(node["then"])
+                if th_cf is None:
+                    return _fail_i()
+            el_cf = None
+            if "else" in node:
+                el_cf = _build_eval_items_collector(node["else"])
+                if el_cf is None:
+                    return _fail_i()
+
+            def _if_i(
+                x: list,
+                out: set,
+                _iv=if_vf,
+                _ic=if_cf,
+                _tc=th_cf,
+                _ec=el_cf,
+            ) -> None:
+                if _iv(x):
+                    _ic(x, out)
+                    if _tc is not None:
+                        _tc(x, out)
+                elif _ec is not None:
+                    _ec(x, out)
+
+            steps.append(_if_i)
+        for kw in ("contains", "unevaluatedItems"):
+            if kw in node and node[kw] is not False:
+                cvf = _compile_sub_for_collector(node[kw])
+                if cvf is None:
+                    return _fail_i()
+                steps.append(
+                    lambda x, out, _vf=cvf: out.update(
+                        i for i, el in enumerate(x) if _vf(el)
+                    )
+                )
+        for comb_kw in ("allOf", "oneOf", "anyOf"):
+            if comb_kw in node:
+                arms_pairs_i = []
+                for arm in node[comb_kw]:
+                    avf = _compile_sub_for_collector(arm)
+                    acf = _build_eval_items_collector(arm)
+                    if avf is None or acf is None:
+                        return _fail_i()
+                    arms_pairs_i.append((avf, acf))
+                arms_ti = tuple(arms_pairs_i)
+
+                def _comb_i(x: list, out: set, _ac: tuple = arms_ti) -> None:
+                    for vf, cf in _ac:
+                        if vf(x):
+                            cf(x, out)
+
+                steps.append(_comb_i)
+        st_i = tuple(steps)
+
+        def _run_items(x: list, out: set, _st: tuple = st_i) -> None:
+            for s in _st:
+                s(x, out)
+
+        box[0] = _run_items
+        eval_items_fns[nid] = _run_items
+        return _run_items
 
     def _compile_fused_leaf(node: dict) -> tuple[bool, object]:
         vkeys = node.keys() - _ANNOTATION_ONLY_KEYS
@@ -10456,7 +11878,15 @@ def _compile_fast_draft202012(
         if not isinstance(node, dict):
             return None
         if not partial_mode:
-            return _compile_dict_inner(node, is_root=is_root)
+            if not is_root:
+                nid = id(node)
+                cached_in = inline_node_memo.get(nid, _UNCOMPILED)
+                if cached_in is not _UNCOMPILED:
+                    return cached_in
+                res_in = _compile_dict_inner(node, is_root=False)
+                inline_node_memo[nid] = res_in
+                return res_in
+            return _compile_dict_inner(node, is_root=True)
         assert loc_node_fns is not None
         if not is_root and (node.keys() & _LOCALIZER_SUBRESOURCE_KEYS):
             return None
@@ -10480,7 +11910,13 @@ def _compile_fast_draft202012(
         return _record_partial_fn(node, built_fn)
 
     def _compile_dict_inner(node: dict, *, is_root: bool):
-        if not is_root and ("$id" in node or "$schema" in node or "$defs" in node):
+        if not is_root and (
+            "$id" in node
+            or "$schema" in node
+            or "$vocabulary" in node
+            or "$recursiveAnchor" in node
+            or "$recursiveRef" in node
+        ):
             return None
         if not (node.keys() <= _SUPPORTED_COMPILE_KEYS) and any(
             not k.startswith("x-") for k in (node.keys() - _SUPPORTED_COMPILE_KEYS)
@@ -10625,11 +12061,17 @@ def _compile_fast_draft202012(
                         checks.append(_closed_opt_obj)
 
         if "$ref" in node:
-            rf = _compile_ref(node["$ref"])
+            rf = _compile_ref(node["$ref"], is_dynamic=False)
             if rf is None:
                 return None
             if rf is not _always_true:
                 checks.append(rf)
+        if "$dynamicRef" in node:
+            drf = _compile_ref(node["$dynamicRef"], is_dynamic=True)
+            if drf is None:
+                return None
+            if drf is not _always_true:
+                checks.append(drf)
         if not closed_obj and "type" in node:
             checks.append(_check_type_predicate(node["type"]))
         if "const" in node:
@@ -11000,30 +12442,31 @@ def _compile_fast_draft202012(
                         return True
 
                     checks.append(_dep_sch)
+        pnf = _always_true
+        pn_chk_fn = None
         if "propertyNames" in node:
             pnf = _compile_node(node["propertyNames"], is_root=False)
             if pnf is None:
                 return None
             if pnf is not _always_true:
-
-                def _prop_names(x: object, _fn=pnf) -> bool:
-                    if not isinstance(x, dict):
-                        return True
-                    for k in x:
-                        if not _fn(k):
-                            return False
-                    return True
-
-                checks.append(_prop_names)
+                pn_chk_fn = _build_c_set_prop_names_validator(pnf)
+                if closed_obj or not isinstance(node.get("patternProperties"), dict) or not node.get("patternProperties"):
+                    checks.append(pn_chk_fn)
 
         if not closed_obj:
             pm = node.get("properties")
+            patm = node.get("patternProperties")
+            has_patm = isinstance(patm, dict) and bool(patm)
+            props_compiled_map: dict[str, tuple[object, frozenset[type]]] = {}
+            open_props_fn = None
             if isinstance(pm, dict) and pm:
                 pl = []
                 for pk, pv in pm.items():
                     pf = _compile_node(pv, is_root=False)
                     if pf is None:
                         return None
+                    if has_patm:
+                        props_compiled_map[pk] = (pf, _unconditional_exact_types(pv))
                     if pf is not _always_true:
                         pl.append((pk, pf))
                 if pl:
@@ -11059,7 +12502,7 @@ def _compile_fast_draft202012(
                                     return False
                             return True
 
-                        checks.append(_open_props_wide)
+                        open_props_fn = _open_props_wide
                     else:
 
                         def _open_props(x: object, _pt=plt) -> bool:
@@ -11070,11 +12513,14 @@ def _compile_fast_draft202012(
                                     return False
                             return True
 
-                        checks.append(_open_props)
-            patm = node.get("patternProperties")
-            compiled_pat_all: list[tuple[int, str, re.Pattern[str], object]] = []
+                        open_props_fn = _open_props
+                    if not has_patm:
+                        checks.append(open_props_fn)
+
+            compiled_pat_all: list[tuple[int, str, re.Pattern[str], object, frozenset[type]]] = []
             pat_check_fn = None
-            if isinstance(patm, dict) and patm:
+            if has_patm:
+                assert isinstance(patm, dict)
                 use_direct_rx = len(patm) > 64
                 patl = []
                 pat_idx_entries_valid: list[tuple[int, str, object, object]] = []
@@ -11087,7 +12533,9 @@ def _compile_fast_draft202012(
                     pf = _compile_node(pv, is_root=False)
                     if rx is None or pf is None:
                         return None
-                    compiled_pat_all.append((pidx, pk, rx, pf))
+                    compiled_pat_all.append(
+                        (pidx, pk, rx, pf, _unconditional_exact_types(pv))
+                    )
                     if pf is not _always_true:
                         patl.append((rx, pf))
                         pat_idx_entries_valid.append((pidx, pk, rx.search, pf))
@@ -11109,13 +12557,16 @@ def _compile_fast_draft202012(
                             return True
 
                         pat_check_fn = _pat_props
-            fused_pat_ap = False
-            if "additionalProperties" in node:
-                ap = node["additionalProperties"]
+
+            has_ap_kw = "additionalProperties" in node
+            ap = node.get("additionalProperties", True)
+            ap_check_fn = None
+            apf = _always_true
+            comb_match_fn = None
+            if has_ap_kw:
                 kk = frozenset(pm.keys()) if isinstance(pm, dict) else frozenset()
-                comb_match_fn = None
-                can_fuse_pat_ap = False
-                if isinstance(patm, dict) and patm:
+                if has_patm:
+                    assert isinstance(patm, dict)
                     joined_pat = "|".join(patm)
                     if joined_pat:
                         comb_rx = (
@@ -11130,11 +12581,10 @@ def _compile_fast_draft202012(
                             and "(?" not in joined_pat
                             and not _PAT_BACKREF_RE.search(joined_pat)
                         ):
-                            can_fuse_pat_ap = True
                             ap_tables = _build_indexed_pattern_tables(
                                 [
                                     (pidx, pk, rx.search, None)
-                                    for pidx, pk, rx, _ in compiled_pat_all
+                                    for pidx, pk, rx, _, _ in compiled_pat_all
                                 ]
                             )
                             comb_match_fn = _build_pattern_key_matcher_from_tables(
@@ -11152,7 +12602,7 @@ def _compile_fast_draft202012(
                                 return True
                             return all(k in _kk for k in x)
 
-                        checks.append(_ap_false)
+                        ap_check_fn = _ap_false
                     else:
 
                         def _ap_false_pat(
@@ -11165,21 +12615,7 @@ def _compile_fast_draft202012(
                                     return False
                             return True
 
-                        if can_fuse_pat_ap and pat_check_fn is not None:
-                            checks.append(
-                                _build_fused_pattern_and_ap_validator(
-                                    [
-                                        (pidx, pk, rx.search, pf)
-                                        for pidx, pk, rx, pf in compiled_pat_all
-                                    ],
-                                    kk,
-                                    False,
-                                    (pat_check_fn, _ap_false_pat),
-                                )
-                            )
-                            fused_pat_ap = True
-                        else:
-                            checks.append(_ap_false_pat)
+                        ap_check_fn = _ap_false_pat
                 elif isinstance(ap, dict):
                     apf = _compile_node(ap, is_root=False)
                     if apf is None:
@@ -11200,7 +12636,7 @@ def _compile_fast_draft202012(
                                         return False
                                 return True
 
-                            checks.append(_ap_schema)
+                            ap_check_fn = _ap_schema
                         else:
 
                             def _ap_schema_pat(
@@ -11226,43 +12662,51 @@ def _compile_fast_draft202012(
                                         return False
                                 return True
 
-                            if can_fuse_pat_ap and pat_check_fn is not None:
-                                checks.append(
-                                    _build_fused_pattern_and_ap_validator(
-                                        [
-                                            (pidx, pk, rx.search, pf)
-                                            for pidx, pk, rx, pf in compiled_pat_all
-                                        ],
-                                        kk,
-                                        apf,
-                                        (pat_check_fn, _ap_schema_pat),
-                                    )
-                                )
-                                fused_pat_ap = True
-                            else:
-                                checks.append(_ap_schema_pat)
-            if not fused_pat_ap and pat_check_fn is not None:
-                checks.append(pat_check_fn)
+                            ap_check_fn = _ap_schema_pat
+
+            if has_patm:
+                sub_checks = [
+                    fn
+                    for fn in (pn_chk_fn, open_props_fn, pat_check_fn, ap_check_fn)
+                    if fn is not None
+                ]
+                if sub_checks:
+                    checks.append(
+                        _build_c_fused_prop_pat_ap_validator(
+                            pnf,
+                            props_compiled_map,
+                            [
+                                (pidx, pk, rx.search, pf, pu)
+                                for pidx, pk, rx, pf, pu in compiled_pat_all
+                            ],
+                            has_ap=(has_ap_kw and ap is not True),
+                            ap_forbid=(ap is False),
+                            ap_fn=apf,
+                            ap_uncond=_unconditional_exact_types(ap),
+                            comb_match_fn=comb_match_fn,
+                            dict_subclass_fallback=_combine_check_list(sub_checks),
+                        )
+                    )
+            elif ap_check_fn is not None:
+                checks.append(ap_check_fn)
 
         if "allOf" in node:
             asubs = node["allOf"]
-            afns_raw = [_compile_node(s, is_root=False) for s in asubs]
-            if any(f is None for f in afns_raw):
-                return None
-            disc_groups: dict[str, list[tuple[tuple[str, ...], object, object]]] = {}
-            req_if_entries: list[tuple[tuple[str, ...], bool, object, object]] = []
+            disc_groups: dict[str, list[tuple[tuple[str, ...], object, dict]]] = {}
+            req_if_entries: list[tuple[tuple[str, ...], bool, object, dict]] = []
+            pure_mixin_targets: list[dict] = []
             other_afns = []
-            for s, fn in zip(asubs, afns_raw):
-                if fn is _always_true:
-                    continue
+            for s in asubs:
                 arm = _extract_allof_if_then_disc_arm(s)
                 if arm is not None:
                     dk, vals, then_sub = arm
                     tfn = _compile_node(then_sub, is_root=False)
                     if tfn is None:
                         return None
+                    if partial_mode and _compile_node(s, is_root=False) is None:
+                        return None
                     if tfn is not _always_true:
-                        disc_groups.setdefault(dk, []).append((vals, tfn, fn))
+                        disc_groups.setdefault(dk, []).append((vals, tfn, s))
                     continue
                 req_arm = _extract_allof_if_then_req_arm(s)
                 if req_arm is not None:
@@ -11270,21 +12714,105 @@ def _compile_fast_draft202012(
                     tfn_r = _compile_node(then_sub_r, is_root=False)
                     if tfn_r is None:
                         return None
+                    if partial_mode and _compile_node(s, is_root=False) is None:
+                        return None
                     if tfn_r is not _always_true:
-                        req_if_entries.append((req_keys, has_type_obj, tfn_r, fn))
+                        req_if_entries.append((req_keys, has_type_obj, tfn_r, s))
                     continue
-                other_afns.append(fn)
+                if not partial_mode and isinstance(s, dict):
+                    cand_m: object = s
+                    if "$ref" in s and s.keys() <= _PURE_REF_ALLOWED_KEYS:
+                        cand_m = _resolve_static_ref(s["$ref"], is_dynamic=False)
+                    if (
+                        isinstance(cand_m, dict)
+                        and cand_m is not schema
+                        and (
+                            cand_m.keys()
+                            - _ANNOTATION_ONLY_KEYS
+                            - {"type", "required", "properties"}
+                        )
+                        <= {k for k in cand_m if k.startswith("x-")}
+                        and ("type" not in cand_m or cand_m["type"] == "object")
+                    ):
+                        pure_mixin_targets.append(cand_m)
+                        continue
+                fn = _compile_node(s, is_root=False)
+                if fn is None:
+                    return None
+                if fn is not _always_true:
+                    other_afns.append(fn)
+
+            if len(pure_mixin_targets) >= 2:
+                mix_req: set[str] = set()
+                mix_any_obj = False
+                mix_props: dict[str, list] = {}
+                for mt in pure_mixin_targets:
+                    if mt.get("type") == "object":
+                        mix_any_obj = True
+                    if "required" in mt and mt["required"]:
+                        mix_req.update(mt["required"])
+                    mpm = mt.get("properties")
+                    if isinstance(mpm, dict):
+                        for mpk, mpv in mpm.items():
+                            mpf = _compile_node(mpv, is_root=False)
+                            if mpf is None:
+                                return None
+                            if mpf is not _always_true:
+                                mix_props.setdefault(mpk, []).append(mpf)
+                m_rfs = frozenset(mix_req)
+                m_rt = tuple(mix_req)
+                m_pt = tuple(
+                    (mpk, _combine_check_list(mfl))
+                    for mpk, mfl in mix_props.items()
+                )
+
+                def _flat_allof_mixins(
+                    x: object,
+                    _ro: bool = mix_any_obj,
+                    _rfs: frozenset = m_rfs,
+                    _rt: tuple = m_rt,
+                    _pt: tuple = m_pt,
+                ) -> bool:
+                    if type(x) is dict:
+                        if _rfs and not (_rfs <= x.keys()):
+                            return False
+                        for k, fn in _pt:
+                            if k in x and not fn(x[k]):
+                                return False
+                        return True
+                    if not isinstance(x, dict):
+                        return not _ro
+                    if _rt and not all(k in x for k in _rt):
+                        return False
+                    for k, fn in _pt:
+                        if k in x and not fn(x[k]):
+                            return False
+                    return True
+
+                other_afns.append(_flat_allof_mixins)
+            elif len(pure_mixin_targets) == 1:
+                only_mfn = _compile_node(pure_mixin_targets[0], is_root=False)
+                if only_mfn is None:
+                    return None
+                if only_mfn is not _always_true:
+                    other_afns.append(only_mfn)
+
             final_afns = []
             for dk, entries in disc_groups.items():
                 if len(entries) >= 2:
                     by_val: dict[str, list] = {}
-                    for vals, tfn, _orig_fn in entries:
+                    orig_list = []
+                    for vals, tfn, s_raw in entries:
                         for v in vals:
                             by_val.setdefault(v, []).append(tfn)
+                        ofn_d = _compile_node(s_raw, is_root=False)
+                        if ofn_d is None:
+                            return None
+                        orig_list.append(ofn_d)
                     val_table = {
                         v: _combine_check_list(flist) for v, flist in by_val.items()
                     }
-                    orig_tuple = tuple(orig_fn for _, _, orig_fn in entries)
+                    orig_tuple = tuple(orig_list)
 
                     def _allof_disc(
                         x: object,
@@ -11305,26 +12833,33 @@ def _compile_fast_draft202012(
 
                     final_afns.append(_allof_disc)
                 else:
-                    final_afns.append(entries[0][2])
+                    ofn_single = _compile_node(entries[0][2], is_root=False)
+                    if ofn_single is None:
+                        return None
+                    if ofn_single is not _always_true:
+                        final_afns.append(ofn_single)
             if len(req_if_entries) >= 8:
                 rk_freq: dict[str, int] = {}
                 for rks, _, _, _ in req_if_entries:
                     for rk in set(rks):
                         rk_freq[rk] = rk_freq.get(rk, 0) + 1
-                by_sig: dict[str, list[tuple[tuple[str, ...], object, object]]] = {}
-                for rks, _, tfn_r, orig_fn_r in req_if_entries:
+                by_sig: dict[str, list[tuple[tuple[str, ...], object, dict]]] = {}
+                for rks, _, tfn_r, s_raw_r in req_if_entries:
                     sig_rk = min(rks, key=lambda rk: (rk_freq[rk], rk))
-                    by_sig.setdefault(sig_rk, []).append((rks, tfn_r, orig_fn_r))
+                    by_sig.setdefault(sig_rk, []).append((rks, tfn_r, s_raw_r))
                 if len(by_sig) >= 2:
-                    req_tbl_allof = {
-                        sig_rk: _combine_check_list(
-                            [
-                                (tfn_r if len(set(rks)) == 1 else orig_fn_r)
-                                for rks, tfn_r, orig_fn_r in g_list
-                            ]
-                        )
-                        for sig_rk, g_list in by_sig.items()
-                    }
+                    req_tbl_allof: dict[str, object] = {}
+                    for sig_rk, g_list in by_sig.items():
+                        compiled_g = []
+                        for rks, tfn_r, s_raw_r in g_list:
+                            if len(set(rks)) == 1:
+                                compiled_g.append(tfn_r)
+                            else:
+                                ofn_r = _compile_node(s_raw_r, is_root=False)
+                                if ofn_r is None:
+                                    return None
+                                compiled_g.append(ofn_r)
+                        req_tbl_allof[sig_rk] = _combine_check_list(compiled_g)
                     req_items_allof = tuple(req_tbl_allof.items())
                     req_half_allof = len(req_tbl_allof) >> 1
                     nd_tfns = tuple(
@@ -11363,9 +12898,19 @@ def _compile_fast_draft202012(
 
                     final_afns.append(_allof_req_if)
                 else:
-                    final_afns.extend(orig_r for _, _, _, orig_r in req_if_entries)
+                    for _, _, _, s_raw_r in req_if_entries:
+                        ofn_r = _compile_node(s_raw_r, is_root=False)
+                        if ofn_r is None:
+                            return None
+                        if ofn_r is not _always_true:
+                            final_afns.append(ofn_r)
             else:
-                final_afns.extend(orig_r for _, _, _, orig_r in req_if_entries)
+                for _, _, _, s_raw_r in req_if_entries:
+                    ofn_r = _compile_node(s_raw_r, is_root=False)
+                    if ofn_r is None:
+                        return None
+                    if ofn_r is not _always_true:
+                        final_afns.append(ofn_r)
             final_afns.extend(other_afns)
             if len(final_afns) == 1:
                 checks.append(final_afns[0])
@@ -11382,7 +12927,11 @@ def _compile_fast_draft202012(
                     if _pure_simple_type_of_subschema(ysubs[null_idx]) == "null":
                         other_idx = 1 - null_idx
                         ob = _inferred_type_buckets(
-                            ysubs[other_idx], root_defs, 0, bucket_memo
+                            ysubs[other_idx],
+                            root_defs,
+                            0,
+                            bucket_memo,
+                            _resolve_static_ref,
                         )
                         if ob and "null" not in ob:
                             ofn = yfns[other_idx]
@@ -11397,7 +12946,9 @@ def _compile_fast_draft202012(
                 ydisjoint = True
                 for sub, fn in zip(ysubs, yfns):
                     bs = (
-                        _inferred_type_buckets(sub, root_defs, 0, bucket_memo)
+                        _inferred_type_buckets(
+                            sub, root_defs, 0, bucket_memo, _resolve_static_ref
+                        )
                         if ydisjoint
                         else None
                     )
@@ -11429,6 +12980,7 @@ def _compile_fast_draft202012(
                         root_defs,
                         is_one_of=False,
                         disc_memo=disc_memo,
+                        resolve_ref=_resolve_static_ref,
                     )
                     if ydisc_fn is not None:
                         checks.append(ydisc_fn)
@@ -11452,7 +13004,11 @@ def _compile_fast_draft202012(
                     if _pure_simple_type_of_subschema(osubs[null_idx]) == "null":
                         other_idx = 1 - null_idx
                         ob = _inferred_type_buckets(
-                            osubs[other_idx], root_defs, 0, bucket_memo
+                            osubs[other_idx],
+                            root_defs,
+                            0,
+                            bucket_memo,
+                            _resolve_static_ref,
                         )
                         if ob and "null" not in ob:
                             ofn = ofns[other_idx]
@@ -11467,7 +13023,9 @@ def _compile_fast_draft202012(
                 disjoint = True
                 for sub, fn in zip(osubs, ofns):
                     bs = (
-                        _inferred_type_buckets(sub, root_defs, 0, bucket_memo)
+                        _inferred_type_buckets(
+                            sub, root_defs, 0, bucket_memo, _resolve_static_ref
+                        )
                         if disjoint
                         else None
                     )
@@ -11502,6 +13060,7 @@ def _compile_fast_draft202012(
                         root_defs,
                         is_one_of=True,
                         disc_memo=disc_memo,
+                        resolve_ref=_resolve_static_ref,
                     )
                     if disc_fn is not None:
                         checks.append(disc_fn)
@@ -11539,22 +13098,157 @@ def _compile_fast_draft202012(
                 else:
                     checks.append(lambda x, _i=ifn, _t=tfn, _e=efn: _t(x) if _i(x) else _e(x))
 
+        if "unevaluatedProperties" in node:
+            up = node["unevaluatedProperties"]
+            up_fn = (
+                _always_false
+                if up is False
+                else (_always_true if up is True else _compile_node(up, is_root=False))
+            )
+            if up_fn is None:
+                return None
+            if up_fn is not _always_true:
+                is_stat, stat_keys, stat_pats = _static_evaluated_props(node)
+                if is_stat and not stat_pats:
+                    sk_fs = frozenset(stat_keys)
+                    if up is False:
+
+                        def _up_static_false(
+                            x: object, _sk: frozenset = sk_fs
+                        ) -> bool:
+                            if type(x) is dict:
+                                return x.keys() <= _sk
+                            if not isinstance(x, dict):
+                                return True
+                            ev_k = _sk & set(x.keys())
+                            return all(k in ev_k for k in x)
+
+                        checks.append(_up_static_false)
+                    else:
+
+                        def _up_static_fn(
+                            x: object, _sk: frozenset = sk_fs, _fn=up_fn
+                        ) -> bool:
+                            if type(x) is dict:
+                                for k, v in x.items():
+                                    if k not in _sk and not _fn(v):
+                                        return False
+                                return True
+                            if not isinstance(x, dict):
+                                return True
+                            ev_k = (_sk & set(x.keys())) | {
+                                k for k, v in x.items() if _fn(v)
+                            }
+                            return all((k in ev_k or _fn(x[k])) for k in x)
+
+                        checks.append(_up_static_fn)
+                else:
+                    col_p = _build_eval_props_collector(node)
+                    if col_p is None:
+                        return None
+                    if up is False:
+
+                        def _up_dyn_false(x: object, _col=col_p) -> bool:
+                            if not isinstance(x, dict):
+                                return True
+                            ev: set = set()
+                            _col(x, ev)
+                            return all(k in ev for k in x)
+
+                        checks.append(_up_dyn_false)
+                    else:
+
+                        def _up_dyn_fn(
+                            x: object, _col=col_p, _fn=up_fn
+                        ) -> bool:
+                            if not isinstance(x, dict):
+                                return True
+                            ev: set = set()
+                            _col(x, ev)
+                            return all((k in ev or _fn(x[k])) for k in x)
+
+                        checks.append(_up_dyn_fn)
+
+        if "unevaluatedItems" in node:
+            ui = node["unevaluatedItems"]
+            ui_fn = (
+                _always_false
+                if ui is False
+                else (_always_true if ui is True else _compile_node(ui, is_root=False))
+            )
+            if ui_fn is None:
+                return None
+            if ui_fn is not _always_true and "items" not in node:
+                has_dyn_items = any(
+                    kw in node
+                    for kw in (
+                        "$ref",
+                        "$dynamicRef",
+                        "if",
+                        "contains",
+                        "allOf",
+                        "oneOf",
+                        "anyOf",
+                    )
+                )
+                if not has_dyn_items:
+                    if ui is False:
+                        checks.append(
+                            lambda x, _p=plen: (not isinstance(x, list))
+                            or len(x) <= _p
+                        )
+                    else:
+                        checks.append(
+                            lambda x, _p=plen, _fn=ui_fn: (
+                                not isinstance(x, list)
+                            )
+                            or all(_fn(x[i]) for i in range(_p, len(x)))
+                        )
+                else:
+                    icol = _build_eval_items_collector(node)
+                    if icol is None:
+                        return None
+
+                    def _ui_dyn(x: object, _ic=icol) -> bool:
+                        if not isinstance(x, list):
+                            return True
+                        ev_i: set[int] = set()
+                        _ic(x, ev_i)
+                        return len(ev_i) == len(x)
+
+                    checks.append(_ui_dyn)
+
         return _combine_check_list(checks)
 
     compiled_root = _compile_node(schema, is_root=True)
+    while pending_targets:
+        tgt_p, slot_p = pending_targets.pop()
+        c_p = _finalize_target_slot(tgt_p, slot_p)
+        if c_p is None and not partial_mode:
+            return None
     if partial_mode:
         assert _localizer_ctx is not None
-        for dn in def_ref_counts:
-            if dn in root_defs:
-                _compile_ref(f"#/$defs/{dn}")
+        for d_sec in (root_defs, root_definitions):
+            for dv in d_sec.values():
+                if isinstance(dv, dict) and id(dv) not in ref_slots:
+                    _compile_node(dv, is_root=False)
+                    while pending_targets:
+                        tgt_p, slot_p = pending_targets.pop()
+                        _finalize_target_slot(tgt_p, slot_p)
         root_slot[0] = compiled_root
-        bad_defs = frozenset(
-            dn for dn, s in def_slots.items() if s is _FAILED_DEF_SLOT or s[0] is None
+        bad_target_ids = frozenset(
+            tid
+            for tid, s in ref_slots.items()
+            if s is _FAILED_DEF_SLOT or s[0] is None
         )
-        if (used_lazy_root[0] and compiled_root is None) or (used_lazy_defs & bad_defs):
+        if (used_lazy_root[0] and compiled_root is None) or (
+            used_lazy_targets & bad_target_ids
+        ):
             _localizer_ctx["needs_retry"] = True
             _localizer_ctx["retry_forbid_root_ref"] = compiled_root is None
-            _localizer_ctx["retry_forbid_defs"] = forbid_defs | bad_defs
+            _localizer_ctx["retry_forbid_target_ids"] = (
+                forbid_target_ids | bad_target_ids
+            )
         _localizer_ctx["memo_tls"] = memo_tls
         _localizer_ctx["n_memo_cells"] = memo_count[0]
         return compiled_root
@@ -11565,34 +13259,46 @@ def _compile_fast_draft202012(
     if n_memo_cells == 0:
         return compiled_root
 
+    root_req_py_t = (
+        dict
+        if schema.get("type") == "object"
+        else (list if schema.get("type") == "array" else None)
+    )
+
     def _entry_with_memo(
         instance: object,
         _root=compiled_root,
         _tls: _SchemaMemoTLS = memo_tls,
         _n_cells: int = n_memo_cells,
+        _req_t=root_req_py_t,
     ) -> bool:
+        if _req_t is not None and not isinstance(instance, _req_t):
+            return False
         if _tls.active:
             prev_cells = _tls.cells
-            reentrant_cells = [[0, False] for _ in range(_n_cells)]
-            _tls.cells = reentrant_cells
+            prev_gen = _tls.cur_gen
+            g = _tls.gen + 1
+            _tls.gen = g
+            _tls.cur_gen = g
+            _tls.cells = [[0, 0, False] for _ in range(_n_cells)]
             try:
                 return _root(instance)
             finally:
-                for cell in reentrant_cells:
-                    cell[0] = 0
                 _tls.cells = prev_cells
+                _tls.cur_gen = prev_gen
         cur_cells = _tls.pool
         if cur_cells is None:
-            cur_cells = [[0, False] for _ in range(_n_cells)]
+            cur_cells = [[0, 0, False] for _ in range(_n_cells)]
             _tls.pool = cur_cells
+        g = _tls.gen + 1
+        _tls.gen = g
+        _tls.cur_gen = g
         _tls.active = True
         _tls.cells = cur_cells
         try:
             return _root(instance)
         finally:
             _tls.active = False
-            for cell in cur_cells:
-                cell[0] = 0
             _tls.cells = None
 
     return _entry_with_memo
@@ -11612,10 +13318,24 @@ def _compile_schema_localizer(
         return None
     if (
         "$vocabulary" in root_schema
-        or "$dynamicAnchor" in root_schema
         or "$recursiveAnchor" in root_schema
+        or "$recursiveRef" in root_schema
     ):
         return None
+
+    anchors_loc, has_nested_id_loc = _index_schema_anchors_and_ids(root_schema)
+    ref_target_counts_loc = _count_internal_ref_targets(
+        root_schema, anchors_loc, has_nested_id_loc
+    )
+
+    def _resolve_loc_ref(ref_str: object, *, is_dynamic: bool = False):
+        return _resolve_internal_ref(
+            root_schema,
+            ref_str,
+            anchors_loc,
+            has_nested_id_loc,
+            is_dynamic=is_dynamic,
+        )
 
     loc_tls = _LocalizerCacheTLS()
     node_fns: dict[int, object] = {}
@@ -11628,40 +13348,53 @@ def _compile_schema_localizer(
         "kept_nodes": kept_nodes,
         "tls": loc_tls,
         "forbid_root_ref": False,
-        "forbid_defs": frozenset(),
+        "forbid_target_ids": frozenset(),
         "disc_memo": loc_disc_memo,
+        "anchors": anchors_loc,
+        "has_nested_id": has_nested_id_loc,
+        "ref_target_counts": ref_target_counts_loc,
     }
     forbid_root_acc = False
-    forbid_defs_acc: frozenset[str] = frozenset()
-    max_retries = len(root_schema.get("$defs", {})) + 2 if isinstance(root_schema.get("$defs"), dict) else 2
-    _compile_fast_draft202012(
-        root_schema, _prevalidated=_prevalidated, _localizer_ctx=ctx
-    )
-    retries = 0
-    while ctx.get("needs_retry") and retries < max_retries:
-        retries += 1
-        forbid_root_acc = forbid_root_acc or bool(ctx.get("retry_forbid_root_ref"))
-        forbid_defs_acc = forbid_defs_acc | ctx.get("retry_forbid_defs", frozenset())  # type: ignore[operator]
-        node_fns = {}
-        raw_fns = {}
-        kept_nodes = []
-        prev_valid_ids = ctx.get("valid_node_ids")
-        prev_all_valid = ctx.get("all_meta_valid")
-        ctx = {
-            "node_fns": node_fns,
-            "raw_fns": raw_fns,
-            "kept_nodes": kept_nodes,
-            "tls": loc_tls,
-            "forbid_root_ref": forbid_root_acc,
-            "forbid_defs": forbid_defs_acc,
-            "disc_memo": loc_disc_memo,
-        }
-        if prev_valid_ids is not None:
-            ctx["valid_node_ids"] = prev_valid_ids
-            ctx["all_meta_valid"] = prev_all_valid
+    forbid_targets_acc: frozenset[int] = frozenset()
+    max_retries = len(ref_target_counts_loc) + 3
+    try:
         _compile_fast_draft202012(
             root_schema, _prevalidated=_prevalidated, _localizer_ctx=ctx
         )
+        retries = 0
+        while ctx.get("needs_retry") and retries < max_retries:
+            retries += 1
+            forbid_root_acc = forbid_root_acc or bool(
+                ctx.get("retry_forbid_root_ref")
+            )
+            forbid_targets_acc = forbid_targets_acc | ctx.get(  # type: ignore[operator]
+                "retry_forbid_target_ids", frozenset()
+            )
+            node_fns = {}
+            raw_fns = {}
+            kept_nodes = []
+            prev_valid_ids = ctx.get("valid_node_ids")
+            prev_all_valid = ctx.get("all_meta_valid")
+            ctx = {
+                "node_fns": node_fns,
+                "raw_fns": raw_fns,
+                "kept_nodes": kept_nodes,
+                "tls": loc_tls,
+                "forbid_root_ref": forbid_root_acc,
+                "forbid_target_ids": forbid_targets_acc,
+                "disc_memo": loc_disc_memo,
+                "anchors": anchors_loc,
+                "has_nested_id": has_nested_id_loc,
+                "ref_target_counts": ref_target_counts_loc,
+            }
+            if prev_valid_ids is not None:
+                ctx["valid_node_ids"] = prev_valid_ids
+                ctx["all_meta_valid"] = prev_all_valid
+            _compile_fast_draft202012(
+                root_schema, _prevalidated=_prevalidated, _localizer_ctx=ctx
+            )
+    except RecursionError:
+        return None
 
     memo_tls: _SchemaMemoTLS = ctx["memo_tls"]  # type: ignore[assignment]
     n_memo_cells: int = int(ctx["n_memo_cells"])  # type: ignore[arg-type]
@@ -11676,6 +13409,7 @@ def _compile_schema_localizer(
     enum_info_cache: dict[int, list[object]] = {}
     req_set_cache: dict[int, frozenset[str]] = {}
     union_disc_cache: dict[int, object] = {}
+    pn_valid_keys_cache: dict[int, list[frozenset[str]]] = {}
 
     if n_memo_cells == 0:
 
@@ -11690,28 +13424,21 @@ def _compile_schema_localizer(
             _mtls: _SchemaMemoTLS = memo_tls,
             _nc: int = n_memo_cells,
         ) -> bool:
-            if _mtls.active:
-                prev = _mtls.cells
-                rcells = [[0, False] for _ in range(_nc)]
-                _mtls.cells = rcells
-                try:
-                    return bool(fn(x))
-                finally:
-                    for c in rcells:
-                        c[0] = 0
-                    _mtls.cells = prev
+            if _mtls.cells is not None:
+                return bool(fn(x))
             pcells = _mtls.pool
             if pcells is None:
-                pcells = [[0, False] for _ in range(_nc)]
+                pcells = [[0, 0, False] for _ in range(_nc)]
                 _mtls.pool = pcells
+            g = _mtls.gen + 1
+            _mtls.gen = g
+            _mtls.cur_gen = g
             _mtls.active = True
             _mtls.cells = pcells
             try:
                 return bool(fn(x))
             finally:
                 _mtls.active = False
-                for c in pcells:
-                    c[0] = 0
                 _mtls.cells = None
 
     def _safe_check(subschema: object, subinstance: object) -> bool | None:
@@ -11751,7 +13478,13 @@ def _compile_schema_localizer(
             sc_cands = _build_localizer_scalar_const_candidates_fn(
                 arms, root_defs
             )
-            res = False if sc_cands is None else (False, sc_cands)
+            if sc_cands is not None:
+                res = (False, sc_cands)
+            else:
+                gen_cands = _build_localizer_generalized_hybrid_candidates_fn(
+                    arms, root_defs, loc_disc_memo, _resolve_loc_ref
+                )
+                res = False if gen_cands is None else (False, gen_cands)
         union_disc_cache[aid] = res
         return res
 
@@ -11760,7 +13493,6 @@ def _compile_schema_localizer(
         cached = pat_router_cache.get(vid)
         if cached is not None:
             return cached
-        use_raw = n_memo_cells == 0
         use_direct = len(pat_dict) > 64
         if len(pat_dict) >= 8:
             raw_entries: list[tuple[int, str, object, object]] = []
@@ -11777,7 +13509,7 @@ def _compile_schema_localizer(
                 )
                 raw_pfn = (
                     raw_fns.get(id(p_sub))
-                    if (use_raw and isinstance(p_sub, dict))
+                    if isinstance(p_sub, dict)
                     else None
                 )
                 raw_entries.append((pidx, pat, sfn, (p_sub, raw_pfn)))
@@ -11796,7 +13528,7 @@ def _compile_schema_localizer(
                 )
                 raw_pfn = (
                     raw_fns.get(id(p_sub))
-                    if (use_raw and isinstance(p_sub, dict))
+                    if isinstance(p_sub, dict)
                     else None
                 )
                 small_entries.append((pat, p_sub, sfn, raw_pfn))
@@ -11990,14 +13722,13 @@ def _compile_schema_localizer(
                             vid = id(v)
                             p_map = prop_map_cache.get(vid)
                             if p_map is None:
-                                use_raw = n_memo_cells == 0
                                 p_map = {
                                     prop: (
                                         idx,
                                         prop,
                                         p_sub,
                                         raw_fns.get(id(p_sub))
-                                        if (use_raw and isinstance(p_sub, dict))
+                                        if isinstance(p_sub, dict)
                                         else None,
                                     )
                                     for idx, (prop, p_sub) in enumerate(v.items())
@@ -12191,11 +13922,56 @@ def _compile_schema_localizer(
                                 )
                 elif k == "propertyNames":
                     if isinstance(subinstance, dict):
-                        for prop in subinstance:
-                            for err in _descend(prop, v):
-                                yield _finish_kw_error(
-                                    err, k, v, subinstance, subschema
+                        raw_pn_fn = (
+                            raw_fns.get(id(v)) if isinstance(v, dict) else None
+                        )
+                        if raw_pn_fn is not None:
+                            vid_pn = id(v)
+                            vk_box_loc = pn_valid_keys_cache.get(vid_pn)
+                            if vk_box_loc is None:
+                                vk_box_loc = [frozenset()]
+                                pn_valid_keys_cache[vid_pn] = vk_box_loc
+                            vk_cur = vk_box_loc[0]
+                            if (
+                                type(subinstance) is dict
+                                and subinstance.keys() <= vk_cur
+                            ):
+                                continue
+                            added_pn: list[str] = []
+                            for prop in subinstance:
+                                if type(prop) is str and prop in vk_cur:
+                                    continue
+                                ok_pn = False
+                                try:
+                                    if raw_pn_fn(prop):  # type: ignore[operator]
+                                        ok_pn = True
+                                except (
+                                    RecursionError,
+                                    ArithmeticError,
+                                    ValueError,
+                                    TypeError,
+                                ):
+                                    ok_pn = False
+                                if ok_pn:
+                                    if type(prop) is str and len(prop) <= 256:
+                                        added_pn.append(prop)
+                                    continue
+                                for err in _descend(prop, v):
+                                    yield _finish_kw_error(
+                                        err, k, v, subinstance, subschema
+                                    )
+                            if added_pn:
+                                vk_box_loc[0] = (
+                                    frozenset(added_pn)
+                                    if (len(vk_cur) + len(added_pn) > 4096)
+                                    else (vk_cur | frozenset(added_pn))
                                 )
+                        else:
+                            for prop in subinstance:
+                                for err in _descend(prop, v):
+                                    yield _finish_kw_error(
+                                        err, k, v, subinstance, subschema
+                                    )
                 elif k == "dependentSchemas":
                     if isinstance(subinstance, dict):
                         if (
@@ -12206,14 +13982,13 @@ def _compile_schema_localizer(
                             vid = id(v)
                             ds_map = dep_sch_map_cache.get(vid)
                             if ds_map is None:
-                                use_raw = n_memo_cells == 0
                                 ds_map = {
                                     prop: (
                                         idx,
                                         prop,
                                         d_sub,
                                         raw_fns.get(id(d_sub))
-                                        if (use_raw and isinstance(d_sub, dict))
+                                        if isinstance(d_sub, dict)
                                         else None,
                                     )
                                     for idx, (prop, d_sub) in enumerate(v.items())
@@ -12313,7 +14088,7 @@ def _compile_schema_localizer(
                             else:
                                 raw_ifn = (
                                     raw_fns.get(id(v))
-                                    if (n_memo_cells == 0 and isinstance(v, dict))
+                                    if isinstance(v, dict)
                                     else None
                                 )
                                 if raw_ifn is not None:
@@ -12392,7 +14167,7 @@ def _compile_schema_localizer(
                             if isinstance(v, bool)
                             else (
                                 raw_fns.get(id(v))
-                                if (n_memo_cells == 0 and isinstance(v, dict))
+                                if isinstance(v, dict)
                                 else None
                             )
                         )
@@ -12790,21 +14565,12 @@ def _compile_schema_localizer(
                             yield _finish_kw_error(
                                 err, k, v, subinstance, subschema
                             )
-                elif k == "$ref":
-                    if v == "#":
-                        for err in _descend(subinstance, root_schema):
-                            yield _finish_kw_error(
-                                err, k, v, subinstance, subschema
-                            )
-                    elif (
-                        isinstance(v, str)
-                        and v.startswith("#/$defs/")
-                        and "/" not in v[8:]
-                        and "~" not in v[8:]
-                        and "%" not in v[8:]
-                        and v[8:] in root_defs
-                    ):
-                        for err in _descend(subinstance, root_defs[v[8:]]):
+                elif k in ("$ref", "$dynamicRef"):
+                    tgt_r = _resolve_loc_ref(
+                        v, is_dynamic=(k == "$dynamicRef")
+                    )
+                    if tgt_r is not None:
+                        for err in _descend(subinstance, tgt_r):
                             yield _finish_kw_error(
                                 err, k, v, subinstance, subschema
                             )
@@ -12822,6 +14588,90 @@ def _compile_schema_localizer(
                             yield _finish_kw_error(
                                 err, k, v, subinstance, subschema
                             )
+                elif k == "unevaluatedProperties":
+                    if isinstance(subinstance, dict):
+                        ev_keys: set = set()
+                        if _collect_eval_props_loc(subschema, subinstance, ev_keys):
+                            uneval_keys = []
+                            for prop in subinstance:
+                                if prop not in ev_keys:
+                                    if v is False:
+                                        uneval_keys.append(prop)
+                                    elif v is not True:
+                                        if _safe_check(v, subinstance[prop]) is True:
+                                            continue
+                                        for _ in _descend(
+                                            subinstance[prop],
+                                            v,
+                                            path=prop,
+                                            schema_path=prop,
+                                        ):
+                                            uneval_keys.append(prop)
+                            if uneval_keys:
+                                if v is False:
+                                    msg_up = (
+                                        "Unevaluated properties are not allowed (%s %s unexpected)"
+                                        % _stock_extras_msg(
+                                            sorted(uneval_keys, key=str)
+                                        )
+                                    )
+                                else:
+                                    msg_up = (
+                                        "Unevaluated properties are not valid under the given schema (%s %s unevaluated and invalid)"
+                                        % _stock_extras_msg(uneval_keys)
+                                    )
+                                yield _finish_kw_error(
+                                    ValidationError(msg_up),
+                                    k,
+                                    v,
+                                    subinstance,
+                                    subschema,
+                                )
+                        else:
+                            if not evolved_box:
+                                fb = _get_fb()
+                                evolved_box.append(
+                                    fb
+                                    if subschema is root_schema
+                                    else fb.evolve(schema=subschema)
+                                )
+                            for err in vfn(evolved_box[0], v, subinstance, subschema) or ():
+                                yield _finish_kw_error(
+                                    err, k, v, subinstance, subschema
+                                )
+                elif k == "unevaluatedItems":
+                    if isinstance(subinstance, list):
+                        ev_idxs: set[int] = set()
+                        if _collect_eval_items_loc(subschema, subinstance, ev_idxs):
+                            if len(ev_idxs) < len(subinstance):
+                                uneval_items = [
+                                    item
+                                    for idx, item in enumerate(subinstance)
+                                    if idx not in ev_idxs
+                                ]
+                                if uneval_items:
+                                    yield _finish_kw_error(
+                                        ValidationError(
+                                            "Unevaluated items are not allowed (%s %s unexpected)"
+                                            % _stock_extras_msg(uneval_items)
+                                        ),
+                                        k,
+                                        v,
+                                        subinstance,
+                                        subschema,
+                                    )
+                        else:
+                            if not evolved_box:
+                                fb = _get_fb()
+                                evolved_box.append(
+                                    fb
+                                    if subschema is root_schema
+                                    else fb.evolve(schema=subschema)
+                                )
+                            for err in vfn(evolved_box[0], v, subinstance, subschema) or ():
+                                yield _finish_kw_error(
+                                    err, k, v, subinstance, subschema
+                                )
                 elif k == "enum":
                     if isinstance(v, list):
                         vid = id(v)
@@ -12991,6 +14841,139 @@ def _compile_schema_localizer(
                     for err in vfn(evolved_box[0], v, subinstance, subschema) or ():
                         yield _finish_kw_error(err, k, v, subinstance, subschema)
 
+        def _collect_eval_props_loc(
+            s_node: object, inst_d: dict, out_k: set
+        ) -> bool:
+            if isinstance(s_node, bool):
+                return True
+            if not isinstance(s_node, dict):
+                return False
+            if s_node is not root_schema and (
+                s_node.keys() & _LOCALIZER_SUBRESOURCE_KEYS
+            ):
+                return False
+            for rk, is_dyn in (("$ref", False), ("$dynamicRef", True)):
+                if rk in s_node:
+                    rtgt = _resolve_loc_ref(s_node[rk], is_dynamic=is_dyn)
+                    if rtgt is None or not _collect_eval_props_loc(
+                        rtgt, inst_d, out_k
+                    ):
+                        return False
+            pm_l = s_node.get("properties")
+            if isinstance(pm_l, dict):
+                if type(inst_d) is dict:
+                    out_k.update(pm_l.keys() & inst_d.keys())
+                else:
+                    out_k.update(pm_l.keys() & set(inst_d.keys()))
+            for kw_l in ("additionalProperties", "unevaluatedProperties"):
+                sub_l = s_node.get(kw_l)
+                if sub_l is not None and sub_l is not False:
+                    if sub_l is True:
+                        if type(inst_d) is dict:
+                            out_k.update(inst_d)
+                        else:
+                            out_k.update(mk for mk, _ in inst_d.items())
+                    else:
+                        for mk, mv in inst_d.items():
+                            if _eval_bool(sub_l, mv):
+                                out_k.add(mk)
+            patm_l = s_node.get("patternProperties")
+            if isinstance(patm_l, dict) and patm_l:
+                rxs_l = []
+                for pk in patm_l:
+                    rx = _compile_cached_regex(pk)
+                    if rx is None:
+                        return False
+                    rxs_l.append(rx.search)
+                for mk in inst_d:
+                    if any(s(mk) for s in rxs_l):
+                        out_k.add(mk)
+            ds_l = s_node.get("dependentSchemas")
+            if isinstance(ds_l, dict):
+                for dk, dv in ds_l.items():
+                    if dk in inst_d and not _collect_eval_props_loc(
+                        dv, inst_d, out_k
+                    ):
+                        return False
+            for comb_l in ("allOf", "oneOf", "anyOf"):
+                arms_l = s_node.get(comb_l)
+                if isinstance(arms_l, list):
+                    for arm_l in arms_l:
+                        if _eval_bool(arm_l, inst_d) and not _collect_eval_props_loc(
+                            arm_l, inst_d, out_k
+                        ):
+                            return False
+            if "if" in s_node:
+                if _eval_bool(s_node["if"], inst_d):
+                    if not _collect_eval_props_loc(
+                        s_node["if"], inst_d, out_k
+                    ):
+                        return False
+                    if "then" in s_node and not _collect_eval_props_loc(
+                        s_node["then"], inst_d, out_k
+                    ):
+                        return False
+                elif "else" in s_node and not _collect_eval_props_loc(
+                    s_node["else"], inst_d, out_k
+                ):
+                    return False
+            return True
+
+        def _collect_eval_items_loc(
+            s_node: object, inst_a: list, out_i: set[int]
+        ) -> bool:
+            if isinstance(s_node, bool):
+                return True
+            if not isinstance(s_node, dict):
+                return False
+            if s_node is not root_schema and (
+                s_node.keys() & _LOCALIZER_SUBRESOURCE_KEYS
+            ):
+                return False
+            if "items" in s_node:
+                out_i.update(range(len(inst_a)))
+                return True
+            for rk, is_dyn in (("$ref", False), ("$dynamicRef", True)):
+                if rk in s_node:
+                    rtgt = _resolve_loc_ref(s_node[rk], is_dynamic=is_dyn)
+                    if rtgt is None or not _collect_eval_items_loc(
+                        rtgt, inst_a, out_i
+                    ):
+                        return False
+            if "prefixItems" in s_node and isinstance(s_node["prefixItems"], list):
+                out_i.update(
+                    range(min(len(s_node["prefixItems"]), len(inst_a)))
+                )
+            if "if" in s_node:
+                if _eval_bool(s_node["if"], inst_a):
+                    if not _collect_eval_items_loc(
+                        s_node["if"], inst_a, out_i
+                    ):
+                        return False
+                    if "then" in s_node and not _collect_eval_items_loc(
+                        s_node["then"], inst_a, out_i
+                    ):
+                        return False
+                elif "else" in s_node and not _collect_eval_items_loc(
+                    s_node["else"], inst_a, out_i
+                ):
+                    return False
+            for kw_i in ("contains", "unevaluatedItems"):
+                if kw_i in s_node and s_node[kw_i] is not False:
+                    sub_i = s_node[kw_i]
+                    for idx_i, el_i in enumerate(inst_a):
+                        if _eval_bool(sub_i, el_i):
+                            out_i.add(idx_i)
+            for comb_i in ("allOf", "oneOf", "anyOf"):
+                arms_i = s_node.get(comb_i)
+                if isinstance(arms_i, list):
+                    for arm_i in arms_i:
+                        if _eval_bool(arm_i, inst_a) and not _collect_eval_items_loc(
+                            arm_i, inst_a, out_i
+                        ):
+                            return False
+            return True
+
         if loc_tls.active:
             prev_c = loc_tls.current_cache
             prev_fi = loc_tls.current_fail_idx
@@ -13011,6 +14994,31 @@ def _compile_schema_localizer(
             loc_tls.current_fail_idx = local_fi
             own_tls = True
 
+        own_memo = False
+        prev_m_cells = None
+        prev_m_gen = 0
+        local_m_cells: list[list[object]] | None = None
+        if n_memo_cells > 0:
+            if memo_tls.active:
+                prev_m_cells = memo_tls.cells
+                prev_m_gen = memo_tls.cur_gen
+                local_m_cells = [[0, 0, False] for _ in range(n_memo_cells)]
+                mg = memo_tls.gen + 1
+                memo_tls.gen = mg
+                memo_tls.cur_gen = mg
+                memo_tls.cells = local_m_cells
+            else:
+                local_m_cells = memo_tls.pool
+                if local_m_cells is None:
+                    local_m_cells = [[0, 0, False] for _ in range(n_memo_cells)]
+                    memo_tls.pool = local_m_cells
+                mg = memo_tls.gen + 1
+                memo_tls.gen = mg
+                memo_tls.cur_gen = mg
+                memo_tls.active = True
+                memo_tls.cells = local_m_cells
+                own_memo = True
+
         try:
             for top_err in _iter_dict_errors(instance, root_schema):
                 local_c.clear()
@@ -13019,6 +15027,11 @@ def _compile_schema_localizer(
                 loc_tls.current_fail_idx = prev_fi
                 if own_tls:
                     loc_tls.active = False
+                if n_memo_cells > 0:
+                    memo_tls.cells = prev_m_cells
+                    memo_tls.cur_gen = prev_m_gen
+                    if own_memo:
+                        memo_tls.active = False
                 yield top_err
                 if own_tls:
                     if loc_tls.active:
@@ -13031,6 +15044,21 @@ def _compile_schema_localizer(
                         loc_tls.active = True
                 loc_tls.current_cache = local_c
                 loc_tls.current_fail_idx = local_fi
+                if n_memo_cells > 0:
+                    if own_memo:
+                        if memo_tls.active:
+                            prev_m_cells = memo_tls.cells
+                            prev_m_gen = memo_tls.cur_gen
+                            local_m_cells = [
+                                [0, 0, False] for _ in range(n_memo_cells)
+                            ]
+                            own_memo = False
+                        else:
+                            memo_tls.active = True
+                    mg2 = memo_tls.gen + 1
+                    memo_tls.gen = mg2
+                    memo_tls.cur_gen = mg2
+                    memo_tls.cells = local_m_cells
         finally:
             local_c.clear()
             local_fi.clear()
@@ -13041,6 +15069,13 @@ def _compile_schema_localizer(
             else:
                 loc_tls.current_cache = prev_c
                 loc_tls.current_fail_idx = prev_fi
+            if n_memo_cells > 0:
+                if own_memo:
+                    memo_tls.cells = None
+                    memo_tls.active = False
+                else:
+                    memo_tls.cells = prev_m_cells
+                    memo_tls.cur_gen = prev_m_gen
 
     return _localize_errors
 
@@ -13225,9 +15260,13 @@ class _FastDraft202012Validator:
 
     def __init__(self, schema: object, _compiled_fn: object = _UNCOMPILED) -> None:
         self.schema = schema
-        self._fast_fn = (
-            _compile_fast_draft202012(schema) if _compiled_fn is _UNCOMPILED else _compiled_fn
-        )
+        if _compiled_fn is _UNCOMPILED:
+            try:
+                self._fast_fn = _compile_fast_draft202012(schema)
+            except RecursionError:
+                self._fast_fn = None
+        else:
+            self._fast_fn = _compiled_fn
         self._fallback_validator = None
         self._localizer = None
 

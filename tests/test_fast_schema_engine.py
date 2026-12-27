@@ -1049,18 +1049,36 @@ def test_const_nan_identity_direct_false_zero_jsonschema_and_thread_safe_memo(
             assert fv.is_valid(sample) is exp, (nan_schema, sample)
 
     # 2. Direct `False` return in `is_valid` never invokes `_get_draft202012_validator` / `jsonschema`,
-    # while unsupported keywords (e.g. `unevaluatedProperties`) cleanly bail out to stock fallback.
+    # `unevaluatedProperties` compiles natively without fallback, and custom `$vocabulary` cleanly bails out.
     uneval_schema = {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {"a": {"type": "string"}},
         "unevaluatedProperties": False,
     }
-    assert VALIDATOR._compile_fast_draft202012(uneval_schema) is None
+    assert callable(VALIDATOR._compile_fast_draft202012(uneval_schema))
     uneval_fast = VALIDATOR._get_fast_validator(uneval_schema)
     uneval_stock = Draft202012Validator(uneval_schema)
     for obj in ({"a": "ok"}, {"a": "ok", "extra": 1}, {"a": 123}):
         assert uneval_fast.is_valid(obj) is uneval_stock.is_valid(obj)
+    assert uneval_fast._fallback_validator is None
+
+    vocab_fallback_schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$vocabulary": {
+            "https://json-schema.org/draft/2020-12/vocab/core": True,
+            "https://json-schema.org/draft/2020-12/vocab/applicator": True,
+            "https://json-schema.org/draft/2020-12/vocab/validation": True,
+        },
+        "type": "object",
+        "properties": {"a": {"type": "string"}},
+    }
+    assert VALIDATOR._compile_fast_draft202012(vocab_fallback_schema) is None
+    vocab_fast = VALIDATOR._get_fast_validator(vocab_fallback_schema)
+    vocab_stock = Draft202012Validator(vocab_fallback_schema)
+    for obj in ({"a": "ok"}, {"a": 123}):
+        assert vocab_fast.is_valid(obj) is vocab_stock.is_valid(obj)
+    assert vocab_fast._fallback_validator is not None
 
     compiled_schema = {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1295,7 +1313,7 @@ def test_f5_strip_x_metadata_guards_x_refs_and_anchors_while_stripping_repo_sche
         assert VALIDATOR._can_safely_strip_x_metadata(guarded) is False
         assert VALIDATOR._strip_x_metadata(guarded) is guarded
         fv = VALIDATOR._get_fast_validator(guarded)
-        sv = Draft202012Validator(guarded)
+        sv = Draft202012Validator(guarded, registry=VALIDATOR._get_offline_registry())
         for sample in ("ok", 7, True, None):
             _assert_full_validator_parity(fv, sv, sample)
     assert VALIDATOR._validation_schema_digest(
@@ -2459,7 +2477,8 @@ def test_universal_discriminator_anyof_oneof_vacuous_truth_context_and_lazy_fall
         _assert_full_validator_parity(fv_mix, sv_mix, sample)
     assert fv_mix._fallback_validator is None
 
-    # Unhandled keyword (unevaluatedProperties) lazily instantiates fallback when needed
+    # Native `unevaluatedProperties` compiles and localizes errors with zero fallback,
+    # while custom `$vocabulary` lazily instantiates stock fallback when needed.
     s_with_uneval = {
         "type": "object",
         "properties": {"a": {"type": "integer"}},
@@ -2467,8 +2486,25 @@ def test_universal_discriminator_anyof_oneof_vacuous_truth_context_and_lazy_fall
     }
     fv_uneval = VALIDATOR._FastDraft202012Validator(s_with_uneval)
     sv_uneval = Draft202012Validator(s_with_uneval)
+    assert callable(fv_uneval._fast_fn)
     _assert_full_validator_parity(fv_uneval, sv_uneval, {"a": 1, "extra": 2})
-    assert fv_uneval._fallback_validator is not None
+    assert fv_uneval._fallback_validator is None
+
+    s_with_vocab = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$vocabulary": {
+            "https://json-schema.org/draft/2020-12/vocab/core": True,
+            "https://json-schema.org/draft/2020-12/vocab/applicator": True,
+            "https://json-schema.org/draft/2020-12/vocab/validation": True,
+        },
+        "type": "object",
+        "properties": {"a": {"type": "integer"}},
+    }
+    fv_vocab = VALIDATOR._FastDraft202012Validator(s_with_vocab)
+    sv_vocab = Draft202012Validator(s_with_vocab)
+    assert fv_vocab._fast_fn is None
+    _assert_full_validator_parity(fv_vocab, sv_vocab, {"a": "bad"})
+    assert fv_vocab._fallback_validator is not None
 
     hit_any = {"tool_name": "tool_399", "arg": 500}
     hit_int = {"code": 299, "payload": "ok"}
@@ -3397,6 +3433,986 @@ def test_qr_f1_multichar_regex_escapes_in_pattern_properties_router_parity() -> 
         ]
         for doc in probes:
             _assert_full_validator_parity(fv, sv, doc)
+
+
+def test_wave8_single_pass_nested_allof_if_then_and_400_deep_defs_worklist_parity_and_perf(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. 14-level nested allOf if/then tree: O(N) single-pass cold compile without O(2^D) blowup
+    nested_14: dict[str, object] = {
+        "type": "object",
+        "properties": {"v": {"type": "integer", "minimum": 0}},
+    }
+    for lvl in range(14):
+        nested_14 = {
+            "allOf": [
+                {
+                    "if": {"properties": {"k": {"const": f"L{lvl}"}}},
+                    "then": nested_14,
+                },
+                {
+                    "if": {"properties": {"k": {"const": f"R{lvl}"}}},
+                    "then": {"type": "object", "required": ["v"]},
+                },
+            ]
+        }
+    assert (
+        _best_of_ms(
+            lambda: VALIDATOR._FastDraft202012Validator(nested_14), repeats=3
+        )
+        < 2000.0
+    )
+    fv_n14 = VALIDATOR._FastDraft202012Validator(nested_14)
+    sv_n14 = Draft202012Validator(nested_14)
+    assert callable(fv_n14._fast_fn)
+    for sample in (
+        {"k": "other", "v": -1},
+        {"k": "R13", "v": 10},
+        {"k": "R13"},
+        {"v": -1},
+        {"v": True},
+        {"v": 10},
+        42,
+        "str",
+        None,
+    ):
+        _assert_full_validator_parity(fv_n14, sv_n14, sample)
+    assert fv_n14._fallback_validator is None
+
+    # 2. 450-deep $defs chain compiles iteratively via worklist without RecursionError
+    defs_450 = {
+        f"Def_{i}": {
+            "type": "object",
+            "required": ["id", "next"],
+            "properties": {
+                "id": {"type": "string", "minLength": 1},
+                "next": (
+                    {"$ref": f"#/$defs/Def_{i + 1}"}
+                    if i < 449
+                    else {"type": "null"}
+                ),
+            },
+        }
+        for i in range(450)
+    }
+    s_deep_450 = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$ref": "#/$defs/Def_0",
+        "$defs": defs_450,
+    }
+    assert (
+        _best_of_ms(
+            lambda: VALIDATOR._FastDraft202012Validator(s_deep_450), repeats=3
+        )
+        < 2000.0
+    )
+    fv_450 = VALIDATOR._FastDraft202012Validator(s_deep_450)
+    assert callable(fv_450._fast_fn)
+    assert fv_450.is_valid({"id": "", "next": None}) is False
+    assert fv_450.is_valid(42) is False
+    assert fv_450._fallback_validator is None
+
+    # Full parity across the 32-frame worklist boundary (40-deep chain)
+    defs_40 = {
+        f"Def_{i}": {
+            "type": "object",
+            "required": ["id", "next"],
+            "properties": {
+                "id": {"type": "string", "minLength": 1},
+                "next": (
+                    {"$ref": f"#/$defs/Def_{i + 1}"}
+                    if i < 39
+                    else {"type": "null"}
+                ),
+            },
+        }
+        for i in range(40)
+    }
+    s_deep_40 = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$ref": "#/$defs/Def_0",
+        "$defs": defs_40,
+    }
+    fv_40 = VALIDATOR._FastDraft202012Validator(s_deep_40)
+    sv_40 = Draft202012Validator(s_deep_40)
+    valid_chain_40: object = None
+    bad_chain_40: object = "not_null_at_leaf"
+    for i in range(39, -1, -1):
+        valid_chain_40 = {"id": f"n_{i}", "next": valid_chain_40}
+        bad_chain_40 = {"id": f"n_{i}", "next": bad_chain_40}
+    _assert_full_validator_parity(fv_40, sv_40, valid_chain_40)
+    _assert_full_validator_parity(fv_40, sv_40, bad_chain_40)
+    assert fv_40._fallback_validator is None
+
+    # Fail-safe RecursionError guard in _FastDraft202012Validator.__init__
+    def _raise_rec_err(_s: object, **_kw: object):
+        raise RecursionError("simulated compile stack overflow")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(VALIDATOR, "_compile_fast_draft202012", _raise_rec_err)
+        fv_guarded = VALIDATOR._FastDraft202012Validator({"type": "integer"})
+        assert fv_guarded._fast_fn is None
+    assert fv_guarded.is_valid(7) is True
+    assert fv_guarded.is_valid("x") is False
+
+
+def test_wave8_fast_check_schema_openapi_extensions_dynamic_anchors_dependencies_and_singleton_meta_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ent_defs_500 = {
+        f"Def_{i}": {
+            "type": "object",
+            "required": ["id", "val"],
+            "properties": {
+                "id": {"type": "string", "minLength": 1},
+                "val": {"type": "integer", "minimum": 0},
+            },
+        }
+        for i in range(500)
+    }
+    s_ent_openapi = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$dynamicAnchor": "rootNode",
+        "$recursiveAnchor": "recNode\n",
+        "example": {"field_0": {"id": "a", "val": 1}},
+        "externalDocs": {"url": "https://example.com/docs"},
+        "discriminator": {"propertyName": "kind"},
+        "type": "object",
+        "properties": {
+            f"field_{j}": {"$ref": f"#/$defs/Def_{j % 500}"}
+            for j in range(1_000)
+        },
+        "definitions": {"LegacyItem": {"$dynamicRef": "#rootNode"}},
+        "dependencies": {
+            "field_0": ["field_1"],
+            "field_2": {"type": "object", "required": ["field_3"]},
+        },
+        "$defs": ent_defs_500,
+    }
+    Draft202012Validator.check_schema(s_ent_openapi)
+    assert VALIDATOR._fast_is_valid_draft202012_schema(s_ent_openapi) is True
+    assert (
+        _best_of_ms(
+            lambda: VALIDATOR._fast_check_schema(s_ent_openapi), repeats=3
+        )
+        < 2000.0
+    )
+
+    s_bad_rx = copy.deepcopy(s_ent_openapi)
+    s_bad_rx["properties"]["field_999"] = {
+        "type": "string",
+        "pattern": "[unclosed",
+    }
+    s_bad_dyn_anc = {**s_ent_openapi, "$dynamicAnchor": "999-invalid"}
+    s_bad_dep = {
+        **s_ent_openapi,
+        "dependencies": {
+            "ok": ["field_0"],
+            "broken": {
+                "properties": {"preserve_repr_key": {"type": "string"}},
+                "type": "not-a-valid-type",
+            },
+        },
+    }
+    for bad_s in (s_bad_rx, s_bad_dyn_anc, s_bad_dep):
+        assert VALIDATOR._fast_is_valid_draft202012_schema(bad_s) is False
+        with pytest.raises(SchemaError) as stock_exc:
+            Draft202012Validator.check_schema(bad_s)
+        with pytest.raises(SchemaError) as fast_exc:
+            VALIDATOR._fast_check_schema(bad_s)
+        assert fast_exc.value.message == stock_exc.value.message
+        assert list(fast_exc.value.path) == list(stock_exc.value.path)
+        assert list(fast_exc.value.absolute_schema_path) == list(
+            stock_exc.value.absolute_schema_path
+        )
+        assert str(fast_exc.value) == str(stock_exc.value)
+
+    def _run_pruned_bad_rx() -> None:
+        with pytest.raises(SchemaError):
+            VALIDATOR._fast_check_schema(s_bad_rx)
+
+    assert _best_of_ms(_run_pruned_bad_rx, repeats=3) < 2000.0
+
+    # Custom validator class monkeypatch compatibility on _run_stock_check_schema
+    seen_targets: list[object] = []
+
+    class _CustomValidatorStub:
+        @classmethod
+        def check_schema(cls, target: object) -> None:
+            seen_targets.append(target)
+            raise SchemaError("custom-meta-error")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            VALIDATOR,
+            "_get_draft202012_validator",
+            lambda: _CustomValidatorStub,
+        )
+        with pytest.raises(SchemaError, match="custom-meta-error"):
+            VALIDATOR._fast_check_schema({"type": "bogus"})
+    assert len(seen_targets) == 1
+
+
+def test_wave8_generalized_hybrid_optional_and_2lvl_nested_discriminator_unions_parity_and_perf() -> None:
+    from decimal import Decimal, InvalidOperation
+
+    class _HostileKeysDict(dict):
+        def keys(self):  # type: ignore[override]
+            return frozenset(("bogus_unrelated_key",))
+
+        def items(self):  # type: ignore[override]
+            return [("bogus_unrelated_key", "corrupt")]
+
+    hybrid_arms = [
+        {"type": "string", "minLength": 2},
+        {"type": "number", "minimum": 0},
+        {"type": "array", "items": {"type": "string"}},
+        {"type": "null"},
+        *[
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["kind", "val"],
+                "properties": {
+                    "kind": {"const": f"op_{i}"},
+                    "val": {"type": "integer", "minimum": 0},
+                },
+            }
+            for i in range(200)
+        ],
+    ]
+    parent_req_arms = [
+        *[
+            {
+                "properties": {
+                    "kind": {"const": f"ev_{i}"},
+                    "payload": {"type": "integer", "minimum": 0},
+                },
+                "required": ["payload"],
+            }
+            for i in range(200)
+        ],
+        {
+            "properties": {
+                "kind": {"const": "dup_ev"},
+                "payload": {"type": "integer", "multipleOf": 2},
+            },
+            "required": ["payload"],
+        },
+        {
+            "properties": {
+                "kind": {"const": "dup_ev"},
+                "payload": {"type": "integer", "multipleOf": 3},
+            },
+            "required": ["payload"],
+        },
+    ]
+    nested_2lvl_arms = [
+        *[
+            {
+                "type": "object",
+                "required": ["meta", "data"],
+                "properties": {
+                    "meta": {
+                        "type": "object",
+                        "required": ["kind"],
+                        "properties": {
+                            "kind": {"enum": [f"msg_{i}_a", f"msg_{i}_b"]}
+                        },
+                    },
+                    "data": {"type": "integer", "minimum": 0},
+                },
+            }
+            for i in range(200)
+        ],
+        {
+            "type": "object",
+            "required": ["meta", "data"],
+            "properties": {
+                "meta": {
+                    "type": "object",
+                    "required": ["kind"],
+                    "properties": {"kind": {"const": "dup_msg"}},
+                },
+                "data": {"type": "integer", "multipleOf": 2},
+            },
+        },
+        {
+            "type": "object",
+            "required": ["meta", "data"],
+            "properties": {
+                "meta": {
+                    "type": "object",
+                    "required": ["kind"],
+                    "properties": {"kind": {"const": "dup_msg"}},
+                },
+                "data": {"type": "integer", "multipleOf": 3},
+            },
+        },
+    ]
+
+    suites = [
+        (
+            hybrid_arms,
+            [
+                "ok",
+                "x",
+                0,
+                -0.0,
+                3.5,
+                -1.5,
+                True,
+                False,
+                ["a"],
+                [1],
+                None,
+                {"kind": "op_199", "val": 5},
+                {"kind": "op_199", "val": -1},
+                {"kind": "op_199", "val": True},
+                {"kind": "unknown", "val": 1},
+                {},
+                _HostileKeysDict({"kind": "op_0", "val": 1}),
+                _HostileKeysDict({"kind": "op_0", "val": -1}),
+                Decimal("sNaN"),
+            ],
+        ),
+        (
+            parent_req_arms,
+            [
+                {"kind": "ev_199", "payload": 10},
+                {"kind": "ev_199", "payload": -1},
+                {"kind": "ev_199", "payload": True},
+                {"kind": "dup_ev", "payload": 4},
+                {"kind": "dup_ev", "payload": 6},
+                {"kind": "dup_ev", "payload": 5},
+                {"payload": 10},
+                {},
+                42,
+                None,
+                "scalar",
+                _HostileKeysDict({"kind": "ev_0", "payload": 0}),
+            ],
+        ),
+        (
+            nested_2lvl_arms,
+            [
+                {"meta": {"kind": "msg_199_b"}, "data": 7},
+                {"meta": {"kind": "msg_199_b"}, "data": -1},
+                {"meta": {"kind": "dup_msg"}, "data": 4},
+                {"meta": {"kind": "dup_msg"}, "data": 6},
+                {"meta": {"kind": "unknown"}, "data": 1},
+                {"meta": {}, "data": 1},
+                {"meta": "not_dict", "data": 1},
+                {"data": 1},
+                42,
+                _HostileKeysDict(
+                    {"meta": _HostileKeysDict({"kind": "msg_0_a"}), "data": 0}
+                ),
+            ],
+        ),
+    ]
+
+    for arms, probes in suites:
+        for kw in ("oneOf", "anyOf"):
+            u_schema = {kw: arms}
+            fv = VALIDATOR._FastDraft202012Validator(u_schema)
+            sv = Draft202012Validator(u_schema)
+            assert callable(fv._fast_fn)
+            for p in probes:
+                _assert_full_validator_parity(fv, sv, p)
+            if arms is not hybrid_arms:
+                assert fv._fallback_validator is None
+
+    fv_hyb_clean = VALIDATOR._FastDraft202012Validator(
+        {"type": "array", "items": {"oneOf": hybrid_arms}}
+    )
+    fv_n2_arr = VALIDATOR._FastDraft202012Validator(
+        {"type": "array", "items": {"oneOf": nested_2lvl_arms}}
+    )
+    hyb_1k = [
+        {"kind": "op_199", "val": i} if (i % 4 != 0) else "str_lit"
+        for i in range(1_000)
+    ]
+    n2_1k = [{"meta": {"kind": "msg_199_b"}, "data": i} for i in range(1_000)]
+    n2_1k_bad0 = [{"meta": {"kind": "msg_199_b"}, "data": -1}, *n2_1k[1:]]
+
+    assert fv_hyb_clean.is_valid(hyb_1k) is True
+    assert fv_n2_arr.is_valid(n2_1k) is True
+    assert len(list(fv_n2_arr.iter_errors(n2_1k_bad0))) == 1
+    assert fv_hyb_clean._fallback_validator is None
+    assert fv_n2_arr._fallback_validator is None
+    assert _best_of_ms(lambda: fv_hyb_clean.is_valid(hyb_1k), repeats=3) < 2000.0
+    assert _best_of_ms(lambda: fv_n2_arr.is_valid(n2_1k), repeats=3) < 2000.0
+    assert (
+        _best_of_ms(lambda: list(fv_n2_arr.iter_errors(n2_1k_bad0)), repeats=3)
+        < 2000.0
+    )
+    with pytest.raises(InvalidOperation):
+        fv_hyb_clean.is_valid([Decimal("sNaN")])
+
+
+def test_wave8_native_unevaluated_properties_and_items_static_dynamic_hostile_and_perf() -> None:
+    class _HostileKeysDict(dict):
+        def keys(self):  # type: ignore[override]
+            return frozenset(("bogus_unrelated_key",))
+
+        def items(self):  # type: ignore[override]
+            return [("bogus_unrelated_key", "corrupt")]
+
+    class _HostileIterDict(dict):
+        def __iter__(self):
+            return iter(())
+
+    s_up_static = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "allOf": [
+            {"$ref": "#/$defs/BaseMeta"},
+            {"$ref": "#/$defs/TimingMixin"},
+        ],
+        "required": ["kind"],
+        "properties": {
+            "kind": {"type": "string", "enum": ["LLM", "TOOL"]},
+            "status": {"type": "string"},
+        },
+        "unevaluatedProperties": False,
+        "$defs": {
+            "BaseMeta": {
+                "required": ["trace_id"],
+                "properties": {
+                    "trace_id": {"type": "string", "minLength": 4},
+                    "parent_id": {"type": ["string", "null"]},
+                },
+            },
+            "TimingMixin": {
+                "required": ["start_ns"],
+                "properties": {"start_ns": {"type": "integer", "minimum": 0}},
+            },
+        },
+    }
+    s_up_multi_err_sub = {
+        "properties": {"a": {"type": "integer"}},
+        "unevaluatedProperties": {"minimum": 0, "multipleOf": 2},
+    }
+    s_up_dynamic = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {"mode": {"type": "string"}},
+        "patternProperties": {"^p_": {"type": "string"}},
+        "if": {"properties": {"mode": {"const": "pro"}}, "required": ["mode"]},
+        "then": {"properties": {"pro_token": {"type": "string"}}},
+        "else": {"properties": {"free_tier": {"type": "boolean"}}},
+        "dependentSchemas": {
+            "trigger": {"properties": {"dep_extra": {"type": "integer"}}}
+        },
+        "unevaluatedProperties": {"type": "integer", "minimum": 10},
+    }
+    s_up_nested_uneval = {
+        "allOf": [
+            {
+                "properties": {"a": {"type": "integer"}},
+                "unevaluatedProperties": {"type": "string"},
+            }
+        ],
+        "unevaluatedProperties": False,
+    }
+    s_ui_complex = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "prefixItems": [{"type": "string"}, {"type": "integer"}],
+        "contains": {"const": "MAGIC"},
+        "if": {"minItems": 4},
+        "then": {
+            "prefixItems": [
+                {"type": "string"},
+                {"type": "integer"},
+                {"type": "string"},
+                {"const": "FOURTH_OK"},
+            ]
+        },
+        "unevaluatedItems": {"type": "boolean"},
+    }
+
+    test_matrix: list[tuple[dict, list[object]]] = [
+        (
+            s_up_static,
+            [
+                {"trace_id": "abcd", "start_ns": 10, "kind": "LLM"},
+                {
+                    "trace_id": "abcd",
+                    "parent_id": None,
+                    "start_ns": 0,
+                    "kind": "TOOL",
+                    "status": "ok",
+                },
+                {
+                    "trace_id": "abcd",
+                    "start_ns": 10,
+                    "kind": "LLM",
+                    "zeta_extra": 1,
+                    "alpha_extra": 2,
+                },
+                {"trace_id": "abcd", "start_ns": "not_int", "kind": "LLM"},
+                {"trace_id": "abcd", "start_ns": True, "kind": "LLM"},
+                _HostileKeysDict(
+                    {"trace_id": "abcd", "start_ns": 10, "kind": "LLM"}
+                ),
+                _HostileKeysDict(
+                    {
+                        "trace_id": "abcd",
+                        "start_ns": 10,
+                        "kind": "LLM",
+                        "extra": 1,
+                    }
+                ),
+                _HostileIterDict(
+                    {
+                        "trace_id": "abcd",
+                        "start_ns": 10,
+                        "kind": "LLM",
+                        "extra": 1,
+                    }
+                ),
+                42,
+                "not_obj",
+                None,
+            ],
+        ),
+        (
+            s_up_multi_err_sub,
+            [
+                {"a": 1, "b": 4},
+                {"a": 1, "b": -3},
+                {"a": 1, "z": -3, "b": -1},
+                _HostileKeysDict({"a": 1, "b": 4}),
+                _HostileKeysDict({"a": 1, "b": -3}),
+                99,
+            ],
+        ),
+        (
+            s_up_dynamic,
+            [
+                {"mode": "pro", "pro_token": "tok", "p_tag": "ok", "bonus": 20},
+                {"mode": "pro", "free_tier": True},
+                {"mode": "basic", "free_tier": True, "trigger": 99, "dep_extra": 1},
+                {"mode": "basic", "z_bad": "no", "a_bad": 5},
+                _HostileKeysDict({"mode": "pro", "pro_token": "tok", "bonus": 20}),
+                _HostileKeysDict({"mode": "pro", "free_tier": True}),
+                42,
+                [1, 2],
+            ],
+        ),
+        (
+            s_up_nested_uneval,
+            [
+                {"a": 1, "b": "str_ok"},
+                {"a": 1, "b": 999},
+                {"a": "bad_a", "b": "str_ok"},
+            ],
+        ),
+        (
+            s_ui_complex,
+            [
+                ["a", 1, "MAGIC"],
+                ["a", 1, "MAGIC", "FOURTH_OK"],
+                ["a", 1, "MAGIC", "FOURTH_OK", True, False],
+                ["a", 1, "MAGIC", "FOURTH_OK", "EXTRA_STR", 99],
+                ["a", True, "MAGIC"],
+                "not_list",
+                {"k": 1},
+            ],
+        ),
+    ]
+
+    for sc, samples in test_matrix:
+        fv = VALIDATOR._FastDraft202012Validator(sc)
+        sv = Draft202012Validator(sc)
+        assert callable(fv._fast_fn)
+        for inst in samples:
+            _assert_full_validator_parity(fv, sv, inst)
+        assert fv._fallback_validator is None
+
+    s_up_arr = {"type": "array", "items": s_up_static, "$defs": s_up_static["$defs"]}
+    s_up_arr_clean = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "array",
+        "items": {k: v for k, v in s_up_static.items() if k not in ("$schema", "$defs")},
+        "$defs": s_up_static["$defs"],
+    }
+    fv_up_arr = VALIDATOR._FastDraft202012Validator(s_up_arr_clean)
+    payload_2k = [
+        {"trace_id": "abcd1234", "parent_id": None, "start_ns": i, "kind": "LLM", "status": "OK"}
+        for i in range(2_000)
+    ]
+    bad0_2k = [{**payload_2k[0], "unexpected": 1}, *payload_2k[1:]]
+    assert fv_up_arr.is_valid(payload_2k) is True
+    assert len(list(fv_up_arr.iter_errors(bad0_2k))) == 1
+    assert fv_up_arr._fallback_validator is None
+    assert _best_of_ms(lambda: fv_up_arr.is_valid(payload_2k), repeats=3) < 2000.0
+    assert (
+        _best_of_ms(lambda: list(fv_up_arr.iter_errors(bad0_2k)), repeats=3)
+        < 2000.0
+    )
+
+
+def test_wave8_definitions_nested_defs_escaped_json_pointers_anchors_and_dynamic_ref_parity_and_perf() -> None:
+    s_defs_ptr = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "array",
+        "prefixItems": [{"type": "string", "minLength": 2}],
+        "items": {"$ref": "#/definitions/ns~1group~0v1/Item%20Spec"},
+        "definitions": {
+            "ns/group~v1": {
+                "Item Spec": {
+                    "type": "object",
+                    "$defs": {
+                        "LocalVal": {"type": "integer", "minimum": 0}
+                    },
+                    "additionalProperties": False,
+                    "required": ["tag", "val"],
+                    "properties": {
+                        "tag": {"$ref": "#/prefixItems/0"},
+                        "val": {
+                            "$ref": "#/definitions/ns~1group~0v1/Item%20Spec%2F$defs/LocalVal"
+                        },
+                    },
+                }
+            }
+        },
+    }
+    s_anchor = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "array",
+        "items": {"$ref": "#item_anchor"},
+        "$defs": {
+            "Item": {
+                "$anchor": "item_anchor",
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["id", "val"],
+                "properties": {
+                    "id": {"type": "string"},
+                    "val": {"type": "integer", "minimum": 0},
+                },
+            }
+        },
+    }
+    s_dyn = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://example.com/schemas/tree.json",
+        "$dynamicAnchor": "node",
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["name", "children"],
+        "properties": {
+            "name": {"type": "string", "minLength": 1},
+            "children": {"type": "array", "items": {"$dynamicRef": "#node"}},
+        },
+    }
+
+    for sc, probes in (
+        (
+            s_defs_ptr,
+            [
+                ["head", {"tag": "ok", "val": 5}],
+                ["head", {"tag": "x", "val": 5}],
+                ["head", {"tag": "ok", "val": -1}],
+                ["head", {"tag": "ok", "val": True}],
+                42,
+            ],
+        ),
+        (
+            s_anchor,
+            [
+                [{"id": "k1", "val": 0}],
+                [{"id": "k1", "val": -1}],
+                [{"id": 123, "val": 0}],
+                None,
+            ],
+        ),
+        (
+            s_dyn,
+            [
+                {"name": "root", "children": [{"name": "leaf", "children": []}]},
+                {"name": "root", "children": [{"name": "", "children": []}]},
+                {"name": "root", "children": [{"name": 99, "children": [], "extra": 1}]},
+                "not_obj",
+            ],
+        ),
+    ):
+        fv = VALIDATOR._FastDraft202012Validator(sc)
+        sv = Draft202012Validator(sc)
+        assert callable(fv._fast_fn)
+        for p in probes:
+            _assert_full_validator_parity(fv, sv, p)
+        assert fv._fallback_validator is None
+
+    # Nested $id shadowing $dynamicAnchor fails closed cleanly to stock fallback
+    s_shadow_dyn = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://example.com/schemas/outer.json",
+        "$dynamicAnchor": "node",
+        "type": "object",
+        "properties": {
+            "inner": {
+                "$id": "https://example.com/schemas/inner.json",
+                "$dynamicAnchor": "node",
+                "type": "integer",
+                "$dynamicRef": "#node",
+            }
+        },
+    }
+    assert VALIDATOR._compile_fast_draft202012(s_shadow_dyn) is None
+    fv_sh = VALIDATOR._FastDraft202012Validator(s_shadow_dyn)
+    sv_sh = Draft202012Validator(s_shadow_dyn)
+    for sample in ({"inner": 10}, {"inner": "bad"}):
+        _assert_full_validator_parity(fv_sh, sv_sh, sample)
+
+    fv_anc = VALIDATOR._FastDraft202012Validator(s_anchor)
+    fv_dyn = VALIDATOR._FastDraft202012Validator(s_dyn)
+    anc_3k = [{"id": f"k_{i}", "val": i} for i in range(3_000)]
+    dyn_2k = {
+        "name": "root",
+        "children": [
+            {"name": f"c_{i}", "children": [{"name": "leaf", "children": []}]}
+            for i in range(1_000)
+        ],
+    }
+    assert _best_of_ms(lambda: fv_anc.is_valid(anc_3k), repeats=3) < 2000.0
+    assert _best_of_ms(lambda: fv_dyn.is_valid(dyn_2k), repeats=3) < 2000.0
+
+
+def test_wave8_c_set_property_names_multi_type_predicates_and_fused_key_plan_cache_parity_threads_and_perf() -> None:
+    from decimal import Decimal
+
+    class _HostileKeysDict(dict):
+        def keys(self):  # type: ignore[override]
+            return frozenset(("bogus_unrelated_key",))
+
+        def items(self):  # type: ignore[override]
+            return [("bogus_unrelated_key", "corrupt")]
+
+    class _HostileIterDict(dict):
+        def __iter__(self):
+            return iter(())
+
+    class _SubStr(str):
+        pass
+
+    class _SubInt(int):
+        pass
+
+    s_otel = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "array",
+        "items": {
+            "type": "object",
+            "propertyNames": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 64,
+                "pattern": "^[a-z][a-z0-9_.]*[a-z0-9]$",
+            },
+            "properties": {
+                "service.name": {"type": "string", "minLength": 1},
+                "service.version": {"type": "string"},
+            },
+            "patternProperties": {
+                "^gen_ai\\.": {"type": ["string", "integer", "number", "boolean"]},
+                "^http\\.": {"type": ["string", "integer"]},
+                "^custom\\.": {"type": ["string", "boolean"]},
+                "^service\\.": {"type": "string", "maxLength": 32},
+            },
+            "additionalProperties": False,
+        },
+    }
+    fv = VALIDATOR._FastDraft202012Validator(s_otel)
+    sv = Draft202012Validator(s_otel)
+    assert callable(fv._fast_fn)
+
+    probes = [
+        [{"service.name": "api", "gen_ai.model": "m", "http.status": 200, "http.float_int": 200.0}],
+        [{"gen_ai.tokens": True, "gen_ai.temp": 0.7, "gen_ai.dec": Decimal("1.25")}],
+        [{"http.status": True}],
+        [{"http.status": 200.5}],
+        [{"http.status": _SubInt(200), "service.name": _SubStr("api")}],
+        [{"custom.flag": 1}],
+        [{"service.name": ""}],
+        [{"service.name": "x" * 40}],
+        [{"BAD_UPPER": "ok"}],
+        [{"valid.unmatched": "ok"}],
+        [_HostileKeysDict({"service.name": "api", "http.code": 200})],
+        [_HostileKeysDict({"service.name": "api", "http.code": True})],
+        [_HostileIterDict({"service.name": "api", "BAD": 1})],
+        [{_SubStr("service.name"): "api", _SubStr("unmatched.key"): "x"}],
+        42,
+    ]
+    for p in probes:
+        _assert_full_validator_parity(fv, sv, p)
+    assert fv._fallback_validator is None
+
+    # 8-thread concurrency + >4096 key cache rollover stress
+    barrier = threading.Barrier(8)
+    t_errs: list[BaseException] = []
+
+    def _worker(tid: int) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            for step in range(120):
+                k_idx = (tid * 700 + step) % 5200
+                ok_doc = [{f"gen_ai.k_{k_idx}": step, "service.name": "svc"}]
+                bad_doc = [{f"http.k_{k_idx}": True, "service.name": "svc"}]
+                assert fv.is_valid(ok_doc) is True
+                assert fv.is_valid(bad_doc) is False
+        except BaseException as exc:  # pragma: no cover
+            t_errs.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+    assert t_errs == []
+
+    keys_40 = (
+        ["service.name", "service.version"]
+        + [f"gen_ai.attr_{i}" for i in range(16)]
+        + [f"http.attr_{i}" for i in range(12)]
+        + [f"custom.attr_{i}" for i in range(10)]
+    )
+    homog_3k = [{k: "val" for k in keys_40} for _ in range(3_000)]
+    homog_bad0 = [{**homog_3k[0], "BAD_KEY": "v"}, *homog_3k[1:]]
+    assert _best_of_ms(lambda: fv.is_valid(homog_3k), repeats=3) < 2000.0
+    assert (
+        _best_of_ms(lambda: list(fv.iter_errors(homog_bad0)), repeats=3)
+        < 2000.0
+    )
+    assert fv._fallback_validator is None
+
+
+def test_wave8_generation_counted_memo_tls_zero_retention_mid_iter_mutation_and_allof_mixin_flattening() -> None:
+    import gc
+    import weakref
+
+    class _TrackedDict(dict):
+        pass
+
+    class _HostileKeysDict(dict):
+        def keys(self):  # type: ignore[override]
+            return frozenset(("bogus_unrelated_key",))
+
+        def items(self):  # type: ignore[override]
+            return [("bogus_unrelated_key", "corrupt")]
+
+    # 1. 500 shared $defs: O(1) generation-counted TLS memo + mid-iteration mutation + zero retention
+    defs_500 = {
+        f"D_{i}": {
+            "type": "object",
+            "required": ["id"],
+            "properties": {"id": {"type": "string", "minLength": 2}},
+        }
+        for i in range(500)
+    }
+    s_500 = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": ["first", "second", "events"],
+        "properties": {
+            "first": {"$ref": "#/$defs/D_0"},
+            "second": {"$ref": "#/$defs/D_0"},
+            "events": {"type": "array", "items": {"$ref": "#/$defs/D_0"}},
+            **{f"a_{i}": {"$ref": f"#/$defs/D_{i}"} for i in range(500)},
+            **{f"b_{i}": {"$ref": f"#/$defs/D_{i}"} for i in range(500)},
+        },
+        "$defs": defs_500,
+    }
+    fv_500 = VALIDATOR._FastDraft202012Validator(s_500)
+    sv_500 = Draft202012Validator(s_500)
+    assert callable(fv_500._fast_fn)
+
+    # Shared sub-dict evaluated under first (invalid), then mutated in-place during yield before second!
+    shared_sub = _TrackedDict({"id": "x"})
+    doc_mut = _TrackedDict(
+        {"first": shared_sub, "second": shared_sub, "events": []}
+    )
+    sub_wref = weakref.ref(shared_sub)
+    doc_wref = weakref.ref(doc_mut)
+
+    it = fv_500.iter_errors(doc_mut)
+    err1 = next(it)
+    assert list(err1.absolute_path) == ["first", "id"]
+    # Mutate shared_sub to valid while generator is paused at yield: second MUST see updated valid state!
+    shared_sub["id"] = "valid_now"
+    with pytest.raises(StopIteration):
+        next(it)
+    del err1, it, doc_mut, shared_sub
+    gc.collect()
+    assert sub_wref() is None
+    assert doc_wref() is None
+
+    small_valid = {"first": {"id": "ok"}, "second": {"id": "ok"}, "events": []}
+    arr_5k_bad0 = {
+        "first": {"id": "ok"},
+        "second": {"id": "ok"},
+        "events": [{"id": 123}] + [{"id": "ok"} for _ in range(4_999)],
+    }
+    _assert_full_validator_parity(fv_500, sv_500, small_valid)
+    _assert_full_validator_parity(fv_500, sv_500, arr_5k_bad0)
+    assert fv_500._fallback_validator is None
+    assert (
+        _best_of_ms(
+            lambda: [
+                (fv_500.is_valid(42), fv_500.is_valid(small_valid))
+                for _ in range(5_000)
+            ],
+            repeats=3,
+        )
+        < 2000.0
+    )
+    assert (
+        _best_of_ms(lambda: list(fv_500.iter_errors(arr_5k_bad0)), repeats=3)
+        < 2000.0
+    )
+
+    # 2. Conjunctive allOf 10-$ref object mixin flattening parity & perf
+    mixin_defs = {
+        f"Mixin_{m}": {
+            "type": "object",
+            "required": [f"m_{m}_a", f"m_{m}_b"],
+            "properties": {
+                f"m_{m}_a": {"type": "string"},
+                f"m_{m}_b": {"type": "integer", "minimum": 0},
+            },
+        }
+        for m in range(10)
+    }
+    s_mixins = {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "allOf": [{"$ref": f"#/$defs/Mixin_{m}"} for m in range(10)],
+            "required": ["id"],
+            "properties": {"id": {"type": "string"}},
+        },
+        "$defs": mixin_defs,
+    }
+    fv_mix = VALIDATOR._FastDraft202012Validator(s_mixins)
+    sv_mix = Draft202012Validator(s_mixins)
+    mixin_obj = (
+        {"id": "x"}
+        | {f"m_{m}_a": "s" for m in range(10)}
+        | {f"m_{m}_b": m for m in range(10)}
+    )
+    for mp in (
+        [mixin_obj],
+        [{**mixin_obj, "m_9_b": True}],
+        [{k: v for k, v in mixin_obj.items() if k != "m_9_a"}],
+        [_HostileKeysDict(mixin_obj)],
+        [_HostileKeysDict({**mixin_obj, "m_0_b": -1})],
+        42,
+    ):
+        _assert_full_validator_parity(fv_mix, sv_mix, mp)
+    assert fv_mix._fallback_validator is None
+    mixin_3k = [dict(mixin_obj) for _ in range(3_000)]
+    assert _best_of_ms(lambda: fv_mix.is_valid(mixin_3k), repeats=3) < 2000.0
+
 
 
 
