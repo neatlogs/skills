@@ -6684,3 +6684,104 @@ def test_wave10b_cached_unevaluated_properties_loc_ref_cache_finish_kw_error_and
                 inst_z["ref_def"] = _gen_val()
             _assert_full_validator_parity(fv_z, sv_z, inst_z)
         assert fv_z._fallback_validator is None
+
+
+def test_lazy_absent_setattr_lifo_stack_and_module_qualified_teardown_frames() -> None:
+    import unittest.mock
+
+    core_mod = sys.modules["_validate_skills_core"]
+
+    class _DummyV1:
+        pass
+
+    class _DummyV2:
+        pass
+
+    def _reset_unmaterialized() -> None:
+        core_mod.__dict__.pop("Draft202012Validator", None)
+        VALIDATOR.__dict__.pop("Draft202012Validator", None)
+        core_mod._DELETED_LAZY_ATTRS.discard("Draft202012Validator")
+        core_mod._LAZY_ABSENT_SETATTR_STACK.pop("Draft202012Validator", None)
+
+    try:
+        for target_mod in (VALIDATOR, core_mod):
+            # (a) Single MonkeyPatch: setattr(D1) -> delattr -> setattr(D2, raising=False) -> undo()
+            _reset_unmaterialized()
+            mp = pytest.MonkeyPatch()
+            mp.setattr(target_mod, "Draft202012Validator", _DummyV1)
+            assert target_mod.Draft202012Validator is _DummyV1
+            mp.delattr(target_mod, "Draft202012Validator")
+            assert not hasattr(target_mod, "Draft202012Validator")
+            mp.setattr(target_mod, "Draft202012Validator", _DummyV2, raising=False)
+            assert target_mod.Draft202012Validator is _DummyV2
+            mp.undo()
+            assert hasattr(target_mod, "Draft202012Validator") is True
+            assert target_mod.Draft202012Validator is Draft202012Validator
+
+            # (b1) Nested mp1.setattr(D1) -> mp2.delattr -> mp2.setattr(D2, raising=False) -> mp2.undo() -> mp1.undo()
+            _reset_unmaterialized()
+            mp1 = pytest.MonkeyPatch()
+            mp2 = pytest.MonkeyPatch()
+            mp1.setattr(target_mod, "Draft202012Validator", _DummyV1)
+            mp2.delattr(target_mod, "Draft202012Validator")
+            assert not hasattr(target_mod, "Draft202012Validator")
+            mp2.setattr(target_mod, "Draft202012Validator", _DummyV2, raising=False)
+            assert target_mod.Draft202012Validator is _DummyV2
+            mp2.undo()
+            assert hasattr(target_mod, "Draft202012Validator") is True
+            assert target_mod.Draft202012Validator is _DummyV1
+            mp1.undo()
+            assert hasattr(target_mod, "Draft202012Validator") is True
+            assert target_mod.Draft202012Validator is Draft202012Validator
+
+            # (b2) Nested mp1.delattr -> mp2.setattr(D2, raising=False) -> mp2.undo() (hasattr False inside mp1) -> mp1.undo() (hasattr True)
+            _reset_unmaterialized()
+            mp1 = pytest.MonkeyPatch()
+            mp2 = pytest.MonkeyPatch()
+            mp1.delattr(target_mod, "Draft202012Validator")
+            assert hasattr(target_mod, "Draft202012Validator") is False
+            mp2.setattr(target_mod, "Draft202012Validator", _DummyV2, raising=False)
+            assert hasattr(target_mod, "Draft202012Validator") is True
+            assert target_mod.Draft202012Validator is _DummyV2
+            mp2.undo()
+            assert hasattr(target_mod, "Draft202012Validator") is False
+            mp1.undo()
+            assert hasattr(target_mod, "Draft202012Validator") is True
+            assert target_mod.Draft202012Validator is Draft202012Validator
+
+            # (c1) User helper function named `def undo():` calling `mp.delattr` deletes the attribute (`hasattr is False`)
+            _reset_unmaterialized()
+            mp_u = pytest.MonkeyPatch()
+            mp_u.setattr(target_mod, "Draft202012Validator", _DummyV1)
+
+            def undo() -> None:
+                mp_u.delattr(target_mod, "Draft202012Validator")
+
+            undo()
+            assert hasattr(target_mod, "Draft202012Validator") is False
+            mp_u.undo()
+            assert hasattr(target_mod, "Draft202012Validator") is True
+            assert target_mod.Draft202012Validator is Draft202012Validator
+
+            # (c2) User helper function named `def undo():` calling raw `delattr` after `setattr` properly deletes (`hasattr is False`)
+            _reset_unmaterialized()
+            setattr(target_mod, "Draft202012Validator", _DummyV1)
+            assert target_mod.Draft202012Validator is _DummyV1
+
+            def undo() -> None:  # noqa: F811
+                delattr(target_mod, "Draft202012Validator")
+
+            undo()
+            assert hasattr(target_mod, "Draft202012Validator") is False
+            assert "Draft202012Validator" in core_mod._DELETED_LAZY_ATTRS
+
+            # Also verify `unittest.mock.patch.object` teardown restores unmaterialized lazy attr cleanly:
+            _reset_unmaterialized()
+            with unittest.mock.patch.object(
+                target_mod, "Draft202012Validator", _DummyV1
+            ):
+                assert target_mod.Draft202012Validator is _DummyV1
+            assert hasattr(target_mod, "Draft202012Validator") is True
+            assert target_mod.Draft202012Validator is Draft202012Validator
+    finally:
+        _reset_unmaterialized()

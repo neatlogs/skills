@@ -99,11 +99,20 @@ jobs:
           ):
               print("incomplete")
           else:
+              def _asset_is_uploaded(a: dict) -> bool:
+                  st = a.get("state")
+                  return st == "uploaded" if st is not None else True
+
+              all_uploaded = all(
+                  isinstance(a, dict) and _asset_is_uploaded(a)
+                  for a in assets
+              )
               has_menu = any(
                   isinstance(a, dict)
                   and a.get("name") == "skill-menu.json"
                   and type(a.get("size")) is int
                   and a["size"] > 0
+                  and _asset_is_uploaded(a)
                   for a in assets
               )
               zip_assets = [
@@ -116,11 +125,14 @@ jobs:
               nonzero_zip_names = {
                   a["name"]
                   for a in zip_assets
-                  if type(a.get("size")) is int and a["size"] > 0
+                  if type(a.get("size")) is int
+                  and a["size"] > 0
+                  and _asset_is_uploaded(a)
               }
               expected_zip_names = {f"{sid}.zip" for sid in standalone_ids}
               if (
-                  has_menu
+                  all_uploaded
+                  and has_menu
                   and len(zip_assets) == expected_zips
                   and len(nonzero_zip_names) == expected_zips
                   and nonzero_zip_names == expected_zip_names
@@ -169,6 +181,8 @@ jobs:
       - name: Validate release inputs
         if: steps.plan.outputs.action == 'publish'
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.plan.outputs.version }}
         run: |
           set -euo pipefail
           if [[ -f requirements-ci.txt ]]; then
@@ -180,9 +194,9 @@ jobs:
           python -m pytest -q
           rm -rf "$RUNNER_TEMP/preflight-dist"
           if [[ -f scripts/package-skills.py ]]; then
-            python scripts/package-skills.py --out-dir "$RUNNER_TEMP/preflight-dist" --menu-out "$RUNNER_TEMP/preflight-dist/skill-menu.json" --version "${{ steps.plan.outputs.version }}"
+            python scripts/package-skills.py --skills-dir skills --out-dir "$RUNNER_TEMP/preflight-dist" --menu-out "$RUNNER_TEMP/preflight-dist/skill-menu.json" --version "$RELEASE_VERSION"
           else
-            python "$RUNNER_TEMP/package-skills.py" --out-dir "$RUNNER_TEMP/preflight-dist" --menu-out "$RUNNER_TEMP/preflight-dist/skill-menu.json" --version "${{ steps.plan.outputs.version }}"
+            python "$RUNNER_TEMP/package-skills.py" --skills-dir skills --out-dir "$RUNNER_TEMP/preflight-dist" --menu-out "$RUNNER_TEMP/preflight-dist/skill-menu.json" --version "$RELEASE_VERSION"
           fi
           rm -rf "$RUNNER_TEMP/preflight-dist"
 
@@ -284,6 +298,23 @@ jobs:
             skills/skill-menu.json
           make_latest: true
 
+      - name: Prune unexpected release assets on retry
+        if: steps.plan.outputs.action == 'publish' && steps.plan.outputs.retry == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.release-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="skills-v${RELEASE_VERSION}"
+          expected_zips_json=$(jq -c '[.categories.setup[].id + ".zip"]' skills/skill-menu.json)
+          release_assets=$(gh release view "$tag" --json assets)
+          while IFS= read -r stale_zip; do
+            [[ -n "$stale_zip" ]] || continue
+            gh release delete-asset "$tag" "$stale_zip" --yes
+          done < <(jq -r --argjson expected "$expected_zips_json" '.assets[].name | select(endswith(".zip") and ((. as $n | $expected | index($n)) == null))' <<< "$release_assets")
+
       - name: Verify the published release and assets
         if: steps.plan.outputs.action == 'publish'
         id: verify-release
@@ -295,16 +326,17 @@ jobs:
         run: |
           set -euo pipefail
           tag="skills-v${RELEASE_VERSION}"
-          expected_zips=$(jq '.categories.setup | length' skills/skill-menu.json)
+          expected_zip_names=$(jq -c '[.categories.setup[].id + ".zip"] | sort' skills/skill-menu.json)
+          expected_zips=$(jq 'length' <<< "$expected_zip_names")
           test "$expected_zips" -gt 0
           release=$(gh release view "$tag" --json url,tagName,isDraft,isPrerelease,assets)
-          jq -e --arg tag "$tag" --argjson expected_zips "$expected_zips" '
+          jq -e --arg tag "$tag" --argjson expected_zips "$expected_zips" --argjson expected_zip_names "$expected_zip_names" '
             .tagName == $tag and
             .isDraft == false and
             .isPrerelease == false and
-            any(.assets[]; .name == "skill-menu.json" and .size > 0) and
-            ([.assets[] | select((.name | endswith(".zip")) and (.size > 0))] | length) == $expected_zips and
-            ([.assets[] | select(.name | endswith(".zip"))] | length) == $expected_zips
+            any(.assets[]; .name == "skill-menu.json" and .size > 0 and ((.state // "uploaded") == "uploaded")) and
+            ([.assets[] | select((.name | endswith(".zip")) and (.size > 0) and ((.state // "uploaded") == "uploaded")) | .name] | sort) == $expected_zip_names and
+            ([.assets[] | select(.name | endswith(".zip")) | .name] | sort) == $expected_zip_names
           ' <<< "$release" >/dev/null
           remote_tag=$(git ls-remote --tags origin "refs/tags/${tag}" | cut -f1)
           test -n "$remote_tag"

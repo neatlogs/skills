@@ -766,13 +766,14 @@ def test_workflows_and_publishing_validator_contract() -> None:
     assert 'trap \'git remote set-url origin "$clean_origin"\' EXIT' in publish_wf
     assert 'git remote set-url origin "$clean_origin"' in publish_wf
     assert (
-        "expected_zips=$(jq '.categories.setup | length' skills/skill-menu.json)"
+        "expected_zip_names=$(jq -c '[.categories.setup[].id + \".zip\"] | sort' skills/skill-menu.json)"
         in publish_wf
     )
     assert (
-        '([.assets[] | select((.name | endswith(".zip")) and (.size > 0))] | length) == $expected_zips'
+        '([.assets[] | select((.name | endswith(".zip")) and (.size > 0) and ((.state // "uploaded") == "uploaded")) | .name] | sort) == $expected_zip_names'
         in publish_wf
     )
+    assert 'gh release delete-asset "$tag" "$stale_zip" --yes' in publish_wf
     assert (
         'cp scripts/package-skills.py "$RUNNER_TEMP/package-skills.py"'
         in publish_wf
@@ -2845,12 +2846,92 @@ def test_publish_workflow_preflight_packaging_and_partial_draft_release_retry(
     tag_idx = publish_wf.index("- name: Commit version and tag exact release source")
     assert val_idx < tok_idx < tag_idx
     val_block = publish_wf[val_idx:tok_idx]
+    assert "RELEASE_VERSION: ${{ steps.plan.outputs.version }}" in val_block
     assert (
-        'python scripts/package-skills.py --out-dir "$RUNNER_TEMP/preflight-dist" '
+        'python scripts/package-skills.py --skills-dir skills '
+        '--out-dir "$RUNNER_TEMP/preflight-dist" '
         '--menu-out "$RUNNER_TEMP/preflight-dist/skill-menu.json" '
-        '--version "${{ steps.plan.outputs.version }}"' in val_block
+        '--version "$RELEASE_VERSION"' in val_block
+    )
+    assert (
+        'python "$RUNNER_TEMP/package-skills.py" --skills-dir skills '
+        '--out-dir "$RUNNER_TEMP/preflight-dist" '
+        '--menu-out "$RUNNER_TEMP/preflight-dist/skill-menu.json" '
+        '--version "$RELEASE_VERSION"' in val_block
     )
     assert 'rm -rf "$RUNNER_TEMP/preflight-dist"' in val_block
+
+    # 1b. Rung 4 subprocess proof for historical-tag preflight fallback:
+    # In GitHub Actions for repo `neatlogs/skills`, `RUNNER_TEMP` is `<work>/_temp` while
+    # the checkout `cwd` is `<work>/skills`. Without `--skills-dir skills`,
+    # `Path(__file__).resolve().parents[1] / "skills"` resolves to `<work>/skills` (the checkout root)
+    # instead of `<work>/skills/skills`!
+    import shutil
+
+    ga_work = tmp_path / "work"
+    ga_runner_temp = ga_work / "_temp"
+    ga_checkout = ga_work / "skills"
+    ga_runner_temp.mkdir(parents=True)
+    (ga_checkout / "skills").mkdir(parents=True)
+    (ga_checkout / "contracts").mkdir(parents=True)
+    copied_packager = ga_runner_temp / "package-skills.py"
+    shutil.copy2(ROOT / "scripts" / "package-skills.py", copied_packager)
+    for sid, desc in (("alpha", "Alpha setup skill."), ("beta", "Beta setup skill.")):
+        sdir = ga_checkout / "skills" / sid
+        sdir.mkdir(parents=True)
+        (sdir / "SKILL.md").write_text(
+            f"---\nname: {sid}\ndescription: {desc}\n---\n\n# {sid}\n",
+            encoding="utf-8",
+        )
+
+    bad_preflight = ga_runner_temp / "preflight-bad"
+    proc_no_flag = subprocess.run(
+        [
+            sys.executable,
+            str(copied_packager),
+            "--out-dir",
+            str(bad_preflight),
+            "--menu-out",
+            str(bad_preflight / "skill-menu.json"),
+            "--version",
+            "1.2.3",
+        ],
+        cwd=ga_checkout,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_no_flag.returncode != 0
+
+    ok_preflight = ga_runner_temp / "preflight-dist"
+    proc_with_flag = subprocess.run(
+        [
+            sys.executable,
+            str(copied_packager),
+            "--skills-dir",
+            "skills",
+            "--out-dir",
+            str(ok_preflight),
+            "--menu-out",
+            str(ok_preflight / "skill-menu.json"),
+            "--version",
+            "1.2.3",
+        ],
+        cwd=ga_checkout,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc_with_flag.returncode == 0
+    assert sorted(p.name for p in ok_preflight.glob("*.zip")) == [
+        "alpha.zip",
+        "beta.zip",
+    ]
+    menu_payload = json.loads((ok_preflight / "skill-menu.json").read_text(encoding="utf-8"))
+    assert menu_payload["version"] == "1.2.3"
+    assert [item["id"] for item in menu_payload["categories"]["setup"]] == [
+        "alpha",
+        "beta",
+    ]
 
     # 2. Extract and run the inline Python release-completeness check from "Plan the daily release".
     assert (
@@ -2939,5 +3020,202 @@ def test_publish_workflow_preflight_packaging_and_partial_draft_release_retry(
                 {"name": "wrong.zip", "size": 640},
             ],
         },
+        {
+            "isDraft": False,
+            "isPrerelease": False,
+            "assets": [
+                {"name": "skill-menu.json", "size": 128, "state": "starter"},
+                healthy_assets[1],
+                healthy_assets[2],
+            ],
+        },
+        {
+            "isDraft": False,
+            "isPrerelease": False,
+            "assets": [
+                healthy_assets[0],
+                healthy_assets[1],
+                {"name": "beta.zip", "size": 640, "state": "starter"},
+            ],
+        },
+        {
+            "isDraft": False,
+            "isPrerelease": False,
+            "assets": [
+                healthy_assets[0],
+                healthy_assets[1],
+                {"name": "beta.zip", "size": 640, "state": ""},
+            ],
+        },
     ):
         assert _eval_release(incomplete_payload) == "incomplete"
+
+    assert (
+        _eval_release(
+            {
+                "isDraft": False,
+                "isPrerelease": False,
+                "assets": [
+                    {**a, "state": "uploaded"} for a in healthy_assets
+                ],
+            }
+        )
+        == "healthy"
+    )
+
+    # 3. Executed bash + jq tests for "Prune unexpected release assets on retry" and
+    #    "Verify the published release and assets" using a stubbed `gh` binary.
+    bash_bin = shutil.which("bash")
+    jq_bin = shutil.which("jq")
+    assert bash_bin is not None and jq_bin is not None
+
+    prune_idx = publish_wf.index("- name: Prune unexpected release assets on retry")
+    verify_idx = publish_wf.index("- name: Verify the published release and assets")
+    notify_idx = publish_wf.index("  notify-slack:")
+    assert prune_idx < verify_idx < notify_idx
+
+    prune_step = publish_wf[prune_idx:verify_idx]
+    prune_run_marker = "        run: |\n"
+    prune_script = textwrap.dedent(
+        prune_step[prune_step.index(prune_run_marker) + len(prune_run_marker) :]
+    )
+
+    verify_step = publish_wf[verify_idx:notify_idx]
+    verify_full_script = textwrap.dedent(
+        verify_step[verify_step.index(prune_run_marker) + len(prune_run_marker) :]
+    )
+    verify_jq_end = verify_full_script.index("remote_tag=$(")
+    verify_assets_script = verify_full_script[:verify_jq_end]
+
+    stub_bin = tmp_path / "stub_bin"
+    stub_bin.mkdir()
+    gh_stub = stub_bin / "gh"
+    gh_stub.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, pathlib, sys\n"
+        "state_path = pathlib.Path(os.environ['STUB_GH_STATE'])\n"
+        "log_path = pathlib.Path(os.environ['STUB_GH_LOG'])\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] == ['release', 'view']:\n"
+        "    sys.stdout.write(state_path.read_text(encoding='utf-8'))\n"
+        "    raise SystemExit(0)\n"
+        "if args[:2] == ['release', 'delete-asset']:\n"
+        "    tag, asset_name = args[2], args[3]\n"
+        "    assert '--yes' in args[4:], args\n"
+        "    with log_path.open('a', encoding='utf-8') as fh:\n"
+        "        fh.write(f'{tag}\\t{asset_name}\\n')\n"
+        "    data = json.loads(state_path.read_text(encoding='utf-8'))\n"
+        "    data['assets'] = [a for a in data['assets'] if a.get('name') != asset_name]\n"
+        "    state_path.write_text(json.dumps(data), encoding='utf-8')\n"
+        "    raise SystemExit(0)\n"
+        "raise SystemExit(f'unexpected gh invocation: {args!r}')\n",
+        encoding="utf-8",
+    )
+    gh_stub.chmod(0o755)
+
+    sim_repo = tmp_path / "sim_release_repo"
+    (sim_repo / "skills").mkdir(parents=True)
+    shutil.copy2(ok_preflight / "skill-menu.json", sim_repo / "skills" / "skill-menu.json")
+    gh_state_file = tmp_path / "gh_release_state.json"
+    gh_log_file = tmp_path / "gh_delete_log.txt"
+
+    base_env = dict(os.environ)
+    base_env["PATH"] = f"{stub_bin}{os.pathsep}{base_env.get('PATH', '')}"
+    base_env["RELEASE_VERSION"] = "1.2.3"
+    base_env["STUB_GH_STATE"] = str(gh_state_file)
+    base_env["STUB_GH_LOG"] = str(gh_log_file)
+
+    # Prior partial release had stale `extra.zip` and `wrong.zip`; verification MUST fail before pruning:
+    gh_state_file.write_text(
+        json.dumps(
+            {
+                "url": "https://example.invalid/releases/skills-v1.2.3",
+                "tagName": "skills-v1.2.3",
+                "isDraft": False,
+                "isPrerelease": False,
+                "assets": [
+                    {"name": "skill-menu.json", "size": 128, "state": "uploaded"},
+                    {"name": "alpha.zip", "size": 512, "state": "uploaded"},
+                    {"name": "beta.zip", "size": 640, "state": "uploaded"},
+                    {"name": "extra.zip", "size": 300, "state": "uploaded"},
+                    {"name": "wrong.zip", "size": 400, "state": "uploaded"},
+                    {"name": "checksums.txt", "size": 64, "state": "uploaded"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    gh_log_file.write_text("", encoding="utf-8")
+
+    pre_prune_verify = subprocess.run(
+        [bash_bin, "-c", verify_assets_script],
+        cwd=sim_repo,
+        env=base_env,
+        capture_output=True,
+        text=True,
+    )
+    assert pre_prune_verify.returncode != 0
+
+    # Running the prune step deletes ONLY `extra.zip` and `wrong.zip`, leaving expected `.zip`s + non-zips intact:
+    subprocess.run(
+        [bash_bin, "-c", prune_script],
+        cwd=sim_repo,
+        env=base_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    deleted_lines = gh_log_file.read_text(encoding="utf-8").strip().splitlines()
+    assert deleted_lines == [
+        "skills-v1.2.3\textra.zip",
+        "skills-v1.2.3\twrong.zip",
+    ]
+
+    # After pruning stale `.zip`s, exact-name verification passes:
+    post_prune_verify = subprocess.run(
+        [bash_bin, "-c", verify_assets_script],
+        cwd=sim_repo,
+        env=base_env,
+        capture_output=True,
+        text=True,
+    )
+    assert post_prune_verify.returncode == 0
+
+    # Same-count `wrong.zip` (replacing `beta.zip`) and non-`"uploaded"` state both fail verification:
+    for bad_verify_assets in (
+        [
+            {"name": "skill-menu.json", "size": 128, "state": "uploaded"},
+            {"name": "alpha.zip", "size": 512, "state": "uploaded"},
+            {"name": "wrong.zip", "size": 640, "state": "uploaded"},
+        ],
+        [
+            {"name": "skill-menu.json", "size": 128, "state": "uploaded"},
+            {"name": "alpha.zip", "size": 512, "state": "uploaded"},
+            {"name": "beta.zip", "size": 640, "state": "starter"},
+        ],
+        [
+            {"name": "skill-menu.json", "size": 128, "state": "starter"},
+            {"name": "alpha.zip", "size": 512, "state": "uploaded"},
+            {"name": "beta.zip", "size": 640, "state": "uploaded"},
+        ],
+    ):
+        gh_state_file.write_text(
+            json.dumps(
+                {
+                    "url": "https://example.invalid/releases/skills-v1.2.3",
+                    "tagName": "skills-v1.2.3",
+                    "isDraft": False,
+                    "isPrerelease": False,
+                    "assets": bad_verify_assets,
+                }
+            ),
+            encoding="utf-8",
+        )
+        bad_res = subprocess.run(
+            [bash_bin, "-c", verify_assets_script],
+            cwd=sim_repo,
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        assert bad_res.returncode != 0

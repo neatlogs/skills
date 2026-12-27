@@ -2029,4 +2029,100 @@ def test_wave8a_vfs_stat_cache_causality_guard_short_reads_and_memoized_version_
         assert fast_vg_errs == ref_vg_errs and len(fast_vg_errs) == 1
 
 
+def test_inline_html_bracket_paren_decoys_abrupt_empty_comments_and_lazy_dedup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ast
 
+    VALIDATOR._markdown_links.cache_clear()
+    big_pad = "Plain prose line without angle brackets or backticks.\n" * 2600
+    assert len(big_pad) > 135_000
+
+    # 1. HTML comment, tag attribute, and autolink containing an unmatched `](` before `[evil](../../outside.md)`
+    #    must NOT jump inside `<...>` when no backtick precedes `](` (including >131 KiB oversized files).
+    decoy_cases = [
+        "<!-- hello ]( [evil](../../outside.md) -->",
+        "See <!-- hello ]( [evil](../../outside.md) -->\n",
+        '<span title="]( [evil](../../outside.md)">x</span>',
+        'See <span title="]( [evil](../../outside.md)">x</span>\n',
+        "<https://example.com/]([evil](../../outside.md)>",
+        "See <https://example.com/]([evil](../../outside.md)>\n",
+        big_pad + "See <!-- hello ]( [evil](../../outside.md) -->\n",
+        big_pad + 'See <span title="]( [evil](../../outside.md)">x</span>\n',
+        big_pad + "See <https://example.com/]([evil](../../outside.md)>\n",
+    ]
+    for snippet in decoy_cases:
+        assert VALIDATOR.MARKDOWN_LINK.findall(snippet) == [], snippet[:80]
+        assert VALIDATOR.extract_markdown_links(snippet) == [], snippet[:80]
+
+    # 2. CommonMark §6.5 abrupt-closed empty HTML comments `<!-->` and `<!--->` self-close immediately
+    #    and must NOT swallow subsequent links up to a later `-->`.
+    abrupt_cases = [
+        "See <!--> then [doc](../../outside.md) and later -->.",
+        "See <!--> then [doc](../../outside.md) and later -->.\n",
+        "See <!---> then [doc](../../outside.md) and later -->.",
+        "See <!---> then [doc](../../outside.md) and later -->.\n",
+        big_pad + "See <!--> then [doc](../../outside.md) and later -->.\n",
+        big_pad + "See <!---> then [doc](../../outside.md) and later -->.\n",
+    ]
+    for snippet in abrupt_cases:
+        assert VALIDATOR.MARKDOWN_LINK.findall(snippet) == ["../../outside.md"]
+        assert VALIDATOR.extract_markdown_links(snippet) == ["../../outside.md"]
+
+    # End-to-end VFS + standalone boundary rejection for `<!-->` / `<!--->` escaping links
+    # and zero false positives for `<!-- hello ]( [evil](../../outside.md) -->`:
+    _patch_minimal_repo_gates(monkeypatch, tmp_path)
+    (tmp_path / "outside.md").write_text("# Outside\n", encoding="utf-8")
+
+    clean_decoy_skill = _write_skill(
+        tmp_path / "skills",
+        "neatlogs-clean-decoy",
+        body=(
+            "# Clean\n\n"
+            "Note <!-- hello ]( [evil](../../outside.md) --> and "
+            '<span title="]( [evil](../../outside.md)">x</span> and '
+            "<https://example.com/]([evil](../../outside.md)>.\n"
+        ),
+    )
+    clean_errs: list[str] = []
+    VALIDATOR.validate_skill(clean_decoy_skill, clean_errs)
+    assert clean_errs == []
+    assert VALIDATOR.links_outside(clean_decoy_skill) == set()
+
+    for idx, marker in enumerate(("<!-->", "<!--->")):
+        esc_skill = _write_skill(
+            tmp_path / "skills",
+            f"neatlogs-abrupt-{idx}",
+            body=f"# Abrupt\n\nSee {marker} then [doc](../../outside.md) and later -->.\n",
+        )
+        esc_errs: list[str] = []
+        VALIDATOR.validate_skill(esc_skill, esc_errs)
+        assert any(
+            "escapes its published skill directory" in e for e in esc_errs
+        ), esc_errs
+        assert VALIDATOR.links_outside(esc_skill) == {"outside.md"}
+
+    # 3. Verify `_validate_skills_lazy.py` contains zero duplicated `def` copies of Section 1 core helpers
+    #    and re-exports identical function objects from `_validate_skills_core`.
+    lazy_src = (ROOT / "scripts" / "_validate_skills_lazy.py").read_text(
+        encoding="utf-8"
+    )
+    lazy_defs = {
+        node.name
+        for node in ast.parse(lazy_src).body
+        if isinstance(node, ast.FunctionDef)
+    }
+    deduped_names = (
+        "_compute_run_paren_matches",
+        "_skip_optional_link_ws",
+        "_parse_inline_link_target",
+        "_is_image_bracket_opener",
+        "_scan_inline_markdown_links_slow",
+    )
+    for fn_name in deduped_names:
+        assert fn_name not in lazy_defs, fn_name
+
+    core_mod = sys.modules["_validate_skills_core"]
+    lazy_mod = core_mod._load_lazy_helpers()
+    for fn_name in deduped_names:
+        assert getattr(lazy_mod, fn_name) is getattr(core_mod, fn_name), fn_name

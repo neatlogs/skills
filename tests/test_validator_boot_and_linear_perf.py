@@ -5006,7 +5006,7 @@ def test_pytest9_lazy_setattr_undo_fence_dedent_html_links_and_standalone_symlin
     core_mod.__dict__.pop("Draft202012Validator", None)
     VALIDATOR.__dict__.pop("Draft202012Validator", None)
     core_mod._DELETED_LAZY_ATTRS.discard("Draft202012Validator")
-    core_mod._OVERRIDDEN_LAZY_ATTRS.discard("Draft202012Validator")
+    core_mod._LAZY_ABSENT_SETATTR_STACK.pop("Draft202012Validator", None)
 
     class _DummyValidatorCls:
         pass
@@ -5014,25 +5014,29 @@ def test_pytest9_lazy_setattr_undo_fence_dedent_html_links_and_standalone_symlin
     with pytest.MonkeyPatch.context() as mp_p9:
         mp_p9.setattr(VALIDATOR, "Draft202012Validator", _DummyValidatorCls)
         assert VALIDATOR.Draft202012Validator is _DummyValidatorCls
-        assert "Draft202012Validator" in core_mod._OVERRIDDEN_LAZY_ATTRS
+        assert core_mod._LAZY_ABSENT_SETATTR_STACK.get("Draft202012Validator") == [
+            False
+        ]
 
     assert "Draft202012Validator" not in core_mod._DELETED_LAZY_ATTRS
     assert VALIDATOR.Draft202012Validator is Draft202012Validator
 
-    # Also exercise the exact pytest 9 `undo()` -> `delattr(VALIDATOR, name)` frame directly
+    # User-defined `def undo()` calling `delattr` is NOT a `_pytest.monkeypatch` teardown frame,
+    # so it genuinely deletes the attribute (and cleanup restores unmaterialized PEP 562 lookup).
     core_mod.__dict__.pop("Draft202012Validator", None)
     VALIDATOR.__dict__.pop("Draft202012Validator", None)
     core_mod._DELETED_LAZY_ATTRS.discard("Draft202012Validator")
-    core_mod._OVERRIDDEN_LAZY_ATTRS.discard("Draft202012Validator")
+    core_mod._LAZY_ABSENT_SETATTR_STACK.pop("Draft202012Validator", None)
     setattr(VALIDATOR, "Draft202012Validator", _DummyValidatorCls)
-    assert "Draft202012Validator" in core_mod._OVERRIDDEN_LAZY_ATTRS
 
     def undo() -> None:
         delattr(VALIDATOR, "Draft202012Validator")
 
     undo()
-    assert "Draft202012Validator" not in core_mod._DELETED_LAZY_ATTRS
-    assert "Draft202012Validator" not in core_mod._OVERRIDDEN_LAZY_ATTRS
+    assert "Draft202012Validator" in core_mod._DELETED_LAZY_ATTRS
+    assert not hasattr(VALIDATOR, "Draft202012Validator")
+    core_mod._DELETED_LAZY_ATTRS.discard("Draft202012Validator")
+    core_mod._LAZY_ABSENT_SETATTR_STACK.pop("Draft202012Validator", None)
     assert VALIDATOR.Draft202012Validator is Draft202012Validator
 
     # Explicit delattr / MonkeyPatch.delattr still deletes and adds to _DELETED_LAZY_ATTRS

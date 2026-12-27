@@ -81,7 +81,7 @@ class _LazyRegex:
 
 _MD_INLINE_SCAN_TOKEN_RE = _LazyRegex(
     r"\\[\s\S]|`+|\[+|\]|\r?\n[ \t]*\r?\n"
-    r"|<!--(?:(?![ \t]*\r?\n[ \t]*\r?\n)[\s\S])*?-->"
+    r"|<!---?>|<!--(?:(?![ \t]*\r?\n[ \t]*\r?\n)[\s\S])*?-->"
     r"|<\?(?:(?![ \t]*\r?\n[ \t]*\r?\n)[\s\S])*?\?>"
     r"|<![A-Za-z](?:(?![ \t]*\r?\n[ \t]*\r?\n)[^>])*>"
     r"|<!\[CDATA\[(?:(?![ \t]*\r?\n[ \t]*\r?\n)[\s\S])*?\]\]>"
@@ -336,12 +336,14 @@ def _scan_inline_markdown_links_slow(
             first_b = text.find("[", pos, anchor)
             p_guard = pos - 1 if pos > 0 else 0
             if first_b == -1:
-                if text.find("`", pos, anchor) == -1 or (
-                    text.find("``", pos, anchor) == -1
-                    and text.find("<", pos, anchor) == -1
-                    and text.find("\\`", p_guard, anchor) == -1
-                    and (text.count("`", pos, anchor) & 1) == 0
-                    and para_break_re.search(text, pos, anchor) is None
+                if text.find("<", pos, anchor) == -1 and (
+                    text.find("`", pos, anchor) == -1
+                    or (
+                        text.find("``", pos, anchor) == -1
+                        and text.find("\\`", p_guard, anchor) == -1
+                        and (text.count("`", pos, anchor) & 1) == 0
+                        and para_break_re.search(text, pos, anchor) is None
+                    )
                 ):
                     pos = anchor + 2
                     continue
@@ -8368,8 +8370,7 @@ _LAZY_MODULE_ATTRS: frozenset[str] = (
     | _LAZY_HELPER_ATTRS
 )
 _DELETED_LAZY_ATTRS: set[str] = set()
-_OVERRIDDEN_LAZY_ATTRS: set[str] = set()
-_PRE_DELATTR_OVERRIDDEN_LAZY_ATTRS: set[str] = set()
+_LAZY_ABSENT_SETATTR_STACK: dict[str, list[bool]] = {}
 
 
 def _load_lazy_helpers():
@@ -11459,9 +11460,11 @@ def validate_publishing_workflow(errors: list[str]) -> None:
         "Existing ${tag} points to another commit",
         "gh release view",
         'gh release view "skills-v${version}" --json isDraft,isPrerelease,assets',
+        "gh release delete-asset",
         "python scripts/validate-skills.py",
         "python -m pytest -q",
-        'python scripts/package-skills.py --out-dir "$RUNNER_TEMP/preflight-dist" --menu-out "$RUNNER_TEMP/preflight-dist/skill-menu.json" --version "${{ steps.plan.outputs.version }}"',
+        'python scripts/package-skills.py --skills-dir skills --out-dir "$RUNNER_TEMP/preflight-dist" --menu-out "$RUNNER_TEMP/preflight-dist/skill-menu.json" --version "$RELEASE_VERSION"',
+        'python "$RUNNER_TEMP/package-skills.py" --skills-dir skills --out-dir "$RUNNER_TEMP/preflight-dist" --menu-out "$RUNNER_TEMP/preflight-dist/skill-menu.json" --version "$RELEASE_VERSION"',
         "python scripts/validate-skills.py --list-standalone",
     ):
         if required not in workflow:
@@ -12713,10 +12716,13 @@ def _sync_derived_policy_tables_and_caches(name: str) -> None:
     _doctor_guidance_errors_cached.cache_clear()
 
 
-def _called_from_monkeypatch_undo() -> bool:
+def _is_teardown_restore_frame() -> bool:
     frame = sys._getframe(1)
     while frame is not None:
-        if frame.f_code.co_name == "undo":
+        co_name = frame.f_code.co_name
+        if co_name == "undo" and frame.f_globals.get("__name__") == "_pytest.monkeypatch":
+            return True
+        if co_name == "__exit__" and frame.f_globals.get("__name__") == "unittest.mock":
             return True
         frame = frame.f_back
     return False
@@ -12726,18 +12732,14 @@ class _CoreSyncModule(types.ModuleType):
     """Synchronizes direct attribute mutations on _validate_skills_core to all live proxies."""
 
     def __setattr__(self, name: str, value: object) -> None:
-        if name in _LAZY_MODULE_ATTRS:
-            if name not in self.__dict__ and name not in _DELETED_LAZY_ATTRS:
-                _OVERRIDDEN_LAZY_ATTRS.add(name)
-                _PRE_DELATTR_OVERRIDDEN_LAZY_ATTRS.discard(name)
-            elif (
-                name in _PRE_DELATTR_OVERRIDDEN_LAZY_ATTRS
-                and _called_from_monkeypatch_undo()
-            ):
-                _OVERRIDDEN_LAZY_ATTRS.add(name)
-                _PRE_DELATTR_OVERRIDDEN_LAZY_ATTRS.discard(name)
-            elif not _called_from_monkeypatch_undo():
-                _PRE_DELATTR_OVERRIDDEN_LAZY_ATTRS.discard(name)
+        if (
+            name in _LAZY_MODULE_ATTRS
+            and not _is_teardown_restore_frame()
+            and name not in self.__dict__
+        ):
+            _LAZY_ABSENT_SETATTR_STACK.setdefault(name, []).append(
+                name in _DELETED_LAZY_ATTRS
+            )
         _DELETED_LAZY_ATTRS.discard(name)
         super().__setattr__(name, value)
         if name not in _PROXY_OWN_DUNDERS:
@@ -12748,19 +12750,26 @@ class _CoreSyncModule(types.ModuleType):
     def __delattr__(self, name: str) -> None:
         in_dict = name in self.__dict__
         is_live_lazy = name in _LAZY_MODULE_ATTRS and name not in _DELETED_LAZY_ATTRS
-        if not in_dict and not is_live_lazy:
+        is_teardown = _is_teardown_restore_frame()
+        stack = (
+            _LAZY_ABSENT_SETATTR_STACK.get(name)
+            if name in _LAZY_MODULE_ATTRS
+            else None
+        )
+        if not in_dict and not is_live_lazy and not (is_teardown and bool(stack)):
             super().__delattr__(name)
             return
         if in_dict:
             super().__delattr__(name)
         if name in _LAZY_MODULE_ATTRS:
-            if name in _OVERRIDDEN_LAZY_ATTRS and _called_from_monkeypatch_undo():
-                _OVERRIDDEN_LAZY_ATTRS.discard(name)
-                _PRE_DELATTR_OVERRIDDEN_LAZY_ATTRS.discard(name)
+            if is_teardown and stack:
+                if stack.pop():
+                    _DELETED_LAZY_ATTRS.add(name)
+                else:
+                    _DELETED_LAZY_ATTRS.discard(name)
+                if not stack:
+                    _LAZY_ABSENT_SETATTR_STACK.pop(name, None)
             else:
-                if name in _OVERRIDDEN_LAZY_ATTRS:
-                    _PRE_DELATTR_OVERRIDDEN_LAZY_ATTRS.add(name)
-                _OVERRIDDEN_LAZY_ATTRS.discard(name)
                 _DELETED_LAZY_ATTRS.add(name)
         if name not in _PROXY_OWN_DUNDERS:
             for proxy in list(_LIVE_PROXIES):
@@ -12795,8 +12804,14 @@ class _CoreProxyModule(types.ModuleType):
         if name in _PROXY_OWN_DUNDERS:
             super().__delattr__(name)
             return
-        if name in _CORE_MODULE.__dict__ or (
-            name in _LAZY_MODULE_ATTRS and name not in _DELETED_LAZY_ATTRS
+        if (
+            name in _CORE_MODULE.__dict__
+            or (name in _LAZY_MODULE_ATTRS and name not in _DELETED_LAZY_ATTRS)
+            or (
+                name in _LAZY_MODULE_ATTRS
+                and bool(_LAZY_ABSENT_SETATTR_STACK.get(name))
+                and _is_teardown_restore_frame()
+            )
         ):
             delattr(_CORE_MODULE, name)
         elif name in self.__dict__:
