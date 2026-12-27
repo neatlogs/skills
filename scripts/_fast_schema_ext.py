@@ -798,11 +798,71 @@ def _json_equal(one: object, two: object) -> bool:
 
 _UNBOOL_TRUE = object()
 _UNBOOL_FALSE = object()
+_PURE_DYN_REF_ALLOWED_KEYS = frozenset("$dynamicRef $comment title description".split())
 _FAST_DICT_TYPES: frozenset[type] = frozenset((dict, OrderedDict))
 _SCALAR_JSON_TYPES_SET: frozenset[type] = frozenset(_SCALAR_JSON_TYPES)
 _EXTENDED_UNIQ_TYPES_SET: frozenset[type] = frozenset(
     (dict, OrderedDict, list, tuple, str, int, float, Decimal, bool, type(None))
 )
+_SAFE_UNIQ_SUBCLASS_METHODS: tuple[str, ...] = (
+    "items",
+    "keys",
+    "values",
+    "get",
+    "__len__",
+    "__getitem__",
+    "__contains__",
+    "__iter__",
+    "__eq__",
+    "__ne__",
+    "__lt__",
+    "__le__",
+    "__gt__",
+    "__ge__",
+    "__hash__",
+)
+_SAFE_UNIQ_SUBCLASS_BASES: tuple[tuple[type, str], ...] = (
+    (dict, "dict"),
+    (list, "list"),
+    (tuple, "tuple"),
+    (str, "str"),
+    (int, "int"),
+)
+_SAFE_UNIQ_SUBCLASS_CACHE: dict[type, str | None] = {}
+_MISSING_METHOD = object()
+
+
+def _classify_safe_uniq_subclass(tp: type) -> str | None:
+    cached = _SAFE_UNIQ_SUBCLASS_CACHE.get(tp, _UNCOMPILED)
+    if cached is not _UNCOMPILED:
+        return cached  # type: ignore[return-value]
+    res: str | None = None
+    if type(tp) is type and not issubclass(tp, (bool, float)):
+        for base_cls, kind in _SAFE_UNIQ_SUBCLASS_BASES:
+            if issubclass(tp, base_cls):
+                if all(
+                    getattr(tp, m, _MISSING_METHOD)
+                    is getattr(base_cls, m, _MISSING_METHOD)
+                    for m in _SAFE_UNIQ_SUBCLASS_METHODS
+                ):
+                    res = kind
+                break
+    if len(_SAFE_UNIQ_SUBCLASS_CACHE) >= 512:
+        _SAFE_UNIQ_SUBCLASS_CACHE.clear()
+    _SAFE_UNIQ_SUBCLASS_CACHE[tp] = res
+    return res
+
+
+def _unbool_elem(
+    val: object,
+    _t: object = _UNBOOL_TRUE,
+    _f: object = _UNBOOL_FALSE,
+) -> object:
+    if val is True:
+        return _t
+    if val is False:
+        return _f
+    return val
 
 
 def _lazy_stock_uniq(seq: list) -> bool:
@@ -903,10 +963,55 @@ def _strict_uniq_key(val: object) -> object:
     if tv is list or tv is tuple:
         return ("a", tuple(_strict_uniq_key(el) for el in val))
     if tv is dict or tv is OrderedDict:
+        has_sub_k = False
         for k in val:
-            if type(k) is not str:
-                raise _UniqBailout
-        return ("o", tuple((k, _strict_uniq_key(val[k])) for k in sorted(val)))
+            tk = type(k)
+            if tk is not str:
+                if _classify_safe_uniq_subclass(tk) == "str":
+                    has_sub_k = True
+                else:
+                    raise _UniqBailout
+        if not has_sub_k:
+            return ("o", tuple((k, _strict_uniq_key(val[k])) for k in sorted(val)))
+        return (
+            "o",
+            tuple(
+                (str(k) if type(k) is not str else k, _strict_uniq_key(val[k]))
+                for k in sorted(val)
+            ),
+        )
+    sub_kind = _classify_safe_uniq_subclass(tv)
+    if sub_kind is not None:
+        if sub_kind == "str":
+            return ("s", str(val))
+        if sub_kind == "int":
+            return ("d", int(val))
+        if sub_kind == "list" or sub_kind == "tuple":
+            return ("a", tuple(_strict_uniq_key(el) for el in val))
+        if sub_kind == "dict":
+            has_sub_k = False
+            for k in val:  # type: ignore[union-attr]
+                tk = type(k)
+                if tk is not str:
+                    if _classify_safe_uniq_subclass(tk) == "str":
+                        has_sub_k = True
+                    else:
+                        raise _UniqBailout
+            if not has_sub_k:
+                return (
+                    "o",
+                    tuple((k, _strict_uniq_key(val[k])) for k in sorted(val)),  # type: ignore[index,arg-type]
+                )
+            return (
+                "o",
+                tuple(
+                    (
+                        str(k) if type(k) is not str else k,
+                        _strict_uniq_key(val[k]),  # type: ignore[index]
+                    )
+                    for k in sorted(val)  # type: ignore[arg-type]
+                ),
+            )
     raise _UniqBailout
 
 
@@ -948,14 +1053,32 @@ def _uniq_key_qnan(
             ),
         )
     if tv is dict or tv is OrderedDict:
+        has_sub_k = False
         for k in val:
-            if type(k) is not str:
-                raise _UniqBailout
+            tk = type(k)
+            if tk is not str:
+                if _classify_safe_uniq_subclass(tk) == "str":
+                    has_sub_k = True
+                else:
+                    raise _UniqBailout
+        if not has_sub_k:
+            return (
+                "o",
+                tuple(
+                    (
+                        k,
+                        _uniq_key_qnan(
+                            val[k], allow_dec_qnan, live_nans, hit_qnan
+                        ),
+                    )
+                    for k in sorted(val)
+                ),
+            )
         return (
             "o",
             tuple(
                 (
-                    k,
+                    str(k) if type(k) is not str else k,
                     _uniq_key_qnan(
                         val[k], allow_dec_qnan, live_nans, hit_qnan
                     ),
@@ -963,6 +1086,54 @@ def _uniq_key_qnan(
                 for k in sorted(val)
             ),
         )
+    sub_kind = _classify_safe_uniq_subclass(tv)
+    if sub_kind is not None:
+        if sub_kind == "str":
+            return ("s", str(val))
+        if sub_kind == "int":
+            return ("d", int(val))
+        if sub_kind == "list" or sub_kind == "tuple":
+            return (
+                "a",
+                tuple(
+                    _uniq_key_qnan(el, allow_dec_qnan, live_nans, hit_qnan)
+                    for el in val  # type: ignore[union-attr]
+                ),
+            )
+        if sub_kind == "dict":
+            has_sub_k = False
+            for k in val:  # type: ignore[union-attr]
+                tk = type(k)
+                if tk is not str:
+                    if _classify_safe_uniq_subclass(tk) == "str":
+                        has_sub_k = True
+                    else:
+                        raise _UniqBailout
+            if not has_sub_k:
+                return (
+                    "o",
+                    tuple(
+                        (
+                            k,
+                            _uniq_key_qnan(
+                                val[k], allow_dec_qnan, live_nans, hit_qnan  # type: ignore[index]
+                            ),
+                        )
+                        for k in sorted(val)  # type: ignore[arg-type]
+                    ),
+                )
+            return (
+                "o",
+                tuple(
+                    (
+                        str(k) if type(k) is not str else k,
+                        _uniq_key_qnan(
+                            val[k], allow_dec_qnan, live_nans, hit_qnan  # type: ignore[index]
+                        ),
+                    )
+                    for k in sorted(val)  # type: ignore[arg-type]
+                ),
+            )
     raise _UniqBailout
 
 
@@ -984,10 +1155,20 @@ def _fast_uniq_parity(seq: list, fallback_uniq) -> bool:
                 return len(set(seq)) == n
         except OverflowError:
             pass
-    if not (tset <= _EXTENDED_UNIQ_TYPES_SET):
-        return fallback_uniq(seq)
-    dict_mode = tset <= _FAST_DICT_TYPES
-    pure_scalar_mode = tset <= _SCALAR_JSON_TYPES_SET
+    extra_types = tset - _EXTENDED_UNIQ_TYPES_SET
+    if extra_types:
+        for et in extra_types:
+            if _classify_safe_uniq_subclass(et) is None:
+                return fallback_uniq(seq)
+    dict_mode = (
+        (tset <= _FAST_DICT_TYPES)
+        if not extra_types
+        else all(
+            (t in _FAST_DICT_TYPES or _classify_safe_uniq_subclass(t) == "dict")
+            for t in tset
+        )
+    )
+    pure_scalar_mode = (not extra_types) and (tset <= _SCALAR_JSON_TYPES_SET)
     try:
         seen: set[object] = set()
         for idx, item in enumerate(seq):
@@ -1002,33 +1183,27 @@ def _fast_uniq_parity(seq: list, fallback_uniq) -> bool:
     except _UniqBailout:
         pass
 
+    if not dict_mode:
+        try:
+            sort = sorted(_unbool_elem(i) for i in seq)
+        except (NotImplementedError, TypeError):
+            pass
+        else:
+            for idx_s in range(len(sort) - 1):
+                if _json_equal(sort[idx_s], sort[idx_s + 1]):
+                    return False
+            return True
+
     live_nans: list[object] = []
     hit_qnan = [False]
     try:
         seen_q: set[object] = set()
-        if dict_mode:
-            for item in seq:
-                key = _uniq_key_qnan(item, True, live_nans, hit_qnan)
-                if key in seen_q:
-                    return False
-                seen_q.add(key)
-            return True
-        nan_elems = 0
-        dup_found = False
         for item in seq:
-            hit_qnan[0] = False
-            key = _uniq_key_qnan(item, False, live_nans, hit_qnan)
-            if hit_qnan[0]:
-                nan_elems += 1
-                if nan_elems >= 2 or dup_found:
-                    return fallback_uniq(seq)
+            key = _uniq_key_qnan(item, True, live_nans, hit_qnan)
             if key in seen_q:
-                if nan_elems >= 1:
-                    return fallback_uniq(seq)
-                dup_found = True
-            else:
-                seen_q.add(key)
-        return not dup_found
+                return False
+            seen_q.add(key)
+        return True
     except _UniqBailout:
         return fallback_uniq(seq)
 
@@ -1658,11 +1833,19 @@ def _lookup_ref_for_analysis(
     ref: object,
     root_defs: dict[str, object],
     resolve_ref=None,
+    *,
+    is_dynamic: bool = False,
 ) -> object:
     if resolve_ref is not None:
+        if is_dynamic:
+            try:
+                return resolve_ref(ref, is_dynamic=True)
+            except TypeError:
+                return None
         return resolve_ref(ref)
     if (
-        isinstance(ref, str)
+        not is_dynamic
+        and isinstance(ref, str)
         and ref.startswith("#/$defs/")
         and "/" not in ref[8:]
         and "~" not in ref[8:]
@@ -1715,14 +1898,22 @@ def _inferred_type_buckets(
             eb.add(b)
         if eb:
             res = frozenset(eb)
-    if res is None and "$ref" in sub:
-        tgt = _lookup_ref_for_analysis(sub.get("$ref"), root_defs, resolve_ref)
-        if tgt is not None:
-            rb = _inferred_type_buckets(
-                tgt, root_defs, depth + 1, memo, resolve_ref
-            )
-            if rb:
-                res = frozenset(rb)
+    if res is None:
+        for rk, is_dyn in (("$ref", False), ("$dynamicRef", True)):
+            if rk in sub:
+                tgt = _lookup_ref_for_analysis(
+                    sub.get(rk), root_defs, resolve_ref, is_dynamic=is_dyn
+                )
+                if tgt is not None:
+                    rb = _inferred_type_buckets(
+                        tgt, root_defs, depth + 1, memo, resolve_ref
+                    )
+                    if rb:
+                        res = (
+                            frozenset(rb)
+                            if res is None
+                            else (res & frozenset(rb))
+                        )
     if res is None:
         a_arms = sub.get("allOf")
         if isinstance(a_arms, list) and a_arms:
@@ -1753,10 +1944,7 @@ def _inferred_type_buckets(
                     res = frozenset(ub)
                     break
     if memo is not None:
-        if depth <= 48 or res is not None:
-            memo[sid] = res
-        else:
-            memo.pop(sid, None)
+        memo[sid] = res
     return res
 
 
@@ -1805,7 +1993,7 @@ def _extract_conjunctive_prop_tags(
     """Return finite scalar tag map ``{tag_key: raw_val}`` required by ``psub``, or None."""
     if depth > 5 or not isinstance(psub, dict):
         return None
-    if depth > 0 and any(
+    if any(
         sk in psub for sk in ("$id", "$schema", "$recursiveAnchor", "$vocabulary")
     ):
         return None
@@ -1840,18 +2028,21 @@ def _extract_conjunctive_prop_tags(
                 if tags is None
                 else {tk: rv for tk, rv in tags.items() if tk in etags}
             )
-    if "$ref" in psub:
-        rtgt = _lookup_ref_for_analysis(psub.get("$ref"), root_defs, resolve_ref)
-        if rtgt is not None:
-            rtags = _extract_conjunctive_prop_tags(
-                rtgt, root_defs, depth + 1, resolve_ref
+    for rk, is_dyn in (("$ref", False), ("$dynamicRef", True)):
+        if rk in psub:
+            rtgt = _lookup_ref_for_analysis(
+                psub.get(rk), root_defs, resolve_ref, is_dynamic=is_dyn
             )
-            if rtags is not None:
-                tags = (
-                    dict(rtags)
-                    if tags is None
-                    else {tk: rv for tk, rv in tags.items() if tk in rtags}
+            if rtgt is not None:
+                rtags = _extract_conjunctive_prop_tags(
+                    rtgt, root_defs, depth + 1, resolve_ref
                 )
+                if rtags is not None:
+                    tags = (
+                        dict(rtags)
+                        if tags is None
+                        else {tk: rv for tk, rv in tags.items() if tk in rtags}
+                    )
     aof = psub.get("allOf")
     if isinstance(aof, list):
         for arm in aof:
@@ -1879,7 +2070,7 @@ def _extract_conjunctive_arm_shape(
     """Collect conjunctive ``(requires_object, required_keys, properties_dicts)`` across ``$ref``/``allOf``."""
     if depth > 6 or not isinstance(node, dict):
         return None
-    if depth > 0 and any(
+    if any(
         sk in node
         for sk in (
             "$id",
@@ -1910,16 +2101,19 @@ def _extract_conjunctive_arm_shape(
     if isinstance(raw_props, dict) and raw_props:
         prop_dicts.append(raw_props)
 
-    if "$ref" in node:
-        rtgt = _lookup_ref_for_analysis(node.get("$ref"), root_defs, resolve_ref)
-        if rtgt is not None:
-            rshape = _extract_conjunctive_arm_shape(
-                rtgt, root_defs, memo, depth + 1, resolve_ref
+    for rk, is_dyn in (("$ref", False), ("$dynamicRef", True)):
+        if rk in node:
+            rtgt = _lookup_ref_for_analysis(
+                node.get(rk), root_defs, resolve_ref, is_dynamic=is_dyn
             )
-            if rshape is not None:
-                req_obj = req_obj or rshape[0]
-                req_set |= rshape[1]
-                prop_dicts.extend(rshape[2])
+            if rtgt is not None:
+                rshape = _extract_conjunctive_arm_shape(
+                    rtgt, root_defs, memo, depth + 1, resolve_ref
+                )
+                if rshape is not None:
+                    req_obj = req_obj or rshape[0]
+                    req_set |= rshape[1]
+                    prop_dicts.extend(rshape[2])
 
     aof = node.get("allOf")
     if isinstance(aof, list):
@@ -1946,17 +2140,22 @@ def _resolve_pure_null_arm(
 ) -> bool:
     cur = sub
     for _ in range(4):
-        if (
-            isinstance(cur, dict)
-            and "$ref" in cur
-            and cur.keys() <= _PURE_REF_ALLOWED_KEYS
-        ):
-            nxt = _lookup_ref_for_analysis(cur["$ref"], root_defs, resolve_ref)
-            if nxt is None:
-                break
-            cur = nxt
-        else:
-            break
+        if isinstance(cur, dict) and "$id" not in cur:
+            if "$ref" in cur and cur.keys() <= _PURE_REF_ALLOWED_KEYS:
+                nxt = _lookup_ref_for_analysis(
+                    cur["$ref"], root_defs, resolve_ref, is_dynamic=False
+                )
+                if nxt is not None:
+                    cur = nxt
+                    continue
+            if "$dynamicRef" in cur and cur.keys() <= _PURE_DYN_REF_ALLOWED_KEYS:
+                nxt = _lookup_ref_for_analysis(
+                    cur["$dynamicRef"], root_defs, resolve_ref, is_dynamic=True
+                )
+                if nxt is not None:
+                    cur = nxt
+                    continue
+        break
     return _pure_simple_type_of_subschema(cur) == "null"
 
 
@@ -1964,6 +2163,7 @@ def _analyze_discriminator_union(
     subs: list[object],
     root_defs: dict[str, object],
     disc_memo: dict[int, object] | None = None,
+    resolve_ref=None,
 ) -> tuple[str, dict[object, tuple[object, tuple[int, ...]]], bool, tuple[int, ...], int] | None:
     """Analyze ``oneOf``/``anyOf`` arms for a sound O(1) scalar property discriminator."""
     if len(subs) < 2:
@@ -1974,10 +2174,12 @@ def _analyze_discriminator_union(
     null_indices: list[int] = []
     obj_arms: list[tuple[int, bool, frozenset[str], tuple[dict[str, object], ...]]] = []
     for idx, sub in enumerate(subs):
-        if _resolve_pure_null_arm(sub, root_defs):
+        if _resolve_pure_null_arm(sub, root_defs, resolve_ref):
             null_indices.append(idx)
             continue
-        shape = _extract_conjunctive_arm_shape(sub, root_defs, disc_memo)
+        shape = _extract_conjunctive_arm_shape(
+            sub, root_defs, disc_memo, 0, resolve_ref
+        )
         if shape is None or not shape[1] or not shape[2]:
             return None
         obj_arms.append((idx, shape[0], shape[1], shape[2]))
@@ -2001,7 +2203,9 @@ def _analyze_discriminator_union(
             arm_tags: dict[object, object] | None = None
             for pd in pdicts:
                 if disc_key in pd:
-                    pt = _extract_conjunctive_prop_tags(pd[disc_key], root_defs)
+                    pt = _extract_conjunctive_prop_tags(
+                        pd[disc_key], root_defs, 0, resolve_ref
+                    )
                     if pt is not None:
                         arm_tags = (
                             dict(pt)
@@ -2394,10 +2598,12 @@ def _build_discriminator_union(
     disc_memo: dict[int, object] | None = None,
     resolve_ref=None,
 ):
-    info = _analyze_discriminator_union(subs, root_defs, disc_memo)
+    info = _analyze_discriminator_union(
+        subs, root_defs, disc_memo, resolve_ref
+    )
     if info is None:
         sc_fn = _build_scalar_const_union(
-            subs, root_defs, is_one_of=is_one_of
+            subs, root_defs, is_one_of=is_one_of, resolve_ref=resolve_ref
         )
         if sc_fn is not None:
             return sc_fn
@@ -2407,6 +2613,7 @@ def _build_discriminator_union(
             root_defs,
             is_one_of=is_one_of,
             disc_memo=disc_memo,
+            resolve_ref=resolve_ref,
         )
         if rp_fn is not None:
             return rp_fn
@@ -2624,23 +2831,30 @@ def _build_discriminator_union(
 
 
 def _extract_pure_scalar_const_arm(
-    sub: object, root_defs: dict[str, object]
+    sub: object, root_defs: dict[str, object], resolve_ref=None
 ) -> tuple[bool, object]:
     cur = sub
     for _ in range(4):
-        if (
-            isinstance(cur, dict)
-            and "$ref" in cur
-            and cur.keys() <= _PURE_REF_ALLOWED_KEYS
-            and isinstance(cur["$ref"], str)
-            and cur["$ref"].startswith("#/$defs/")
-            and "/" not in cur["$ref"][8:]
-            and "~" not in cur["$ref"][8:]
-            and "%" not in cur["$ref"][8:]
-        ):
-            cur = root_defs.get(cur["$ref"][8:])
-        else:
-            break
+        if isinstance(cur, dict) and "$id" not in cur:
+            if "$ref" in cur and cur.keys() <= _PURE_REF_ALLOWED_KEYS:
+                nxt = _lookup_ref_for_analysis(
+                    cur["$ref"], root_defs, resolve_ref, is_dynamic=False
+                )
+                if nxt is not None:
+                    cur = nxt
+                    continue
+            if "$dynamicRef" in cur and cur.keys() <= _PURE_DYN_REF_ALLOWED_KEYS:
+                nxt = _lookup_ref_for_analysis(
+                    cur["$dynamicRef"], root_defs, resolve_ref, is_dynamic=True
+                )
+                if nxt is not None:
+                    cur = nxt
+                    continue
+        break
+    if isinstance(cur, dict) and any(
+        sk in cur for sk in ("$id", "$schema", "$recursiveAnchor", "$vocabulary")
+    ):
+        return (False, None)
     if _pure_simple_type_of_subschema(cur) == "null":
         return (True, None)
     if not isinstance(cur, dict) or "const" not in cur:
@@ -2669,12 +2883,13 @@ def _build_scalar_const_union(
     root_defs: dict[str, object],
     *,
     is_one_of: bool,
+    resolve_ref=None,
 ):
     if len(subs) < 16:
         return None
     vals: list[object] = []
     for sub in subs:
-        ok, cv = _extract_pure_scalar_const_arm(sub, root_defs)
+        ok, cv = _extract_pure_scalar_const_arm(sub, root_defs, resolve_ref)
         if not ok:
             return None
         vals.append(cv)
@@ -2768,6 +2983,7 @@ def _build_scalar_const_union(
 def _build_localizer_scalar_const_candidates_fn(
     subs: list[object],
     root_defs: dict[str, object],
+    resolve_ref=None,
 ):
     if len(subs) < 16:
         return None
@@ -2779,7 +2995,7 @@ def _build_localizer_scalar_const_candidates_fn(
     true_list: list[tuple[int, object]] = []
     false_list: list[tuple[int, object]] = []
     for idx, sub in enumerate(subs):
-        ok, cv = _extract_pure_scalar_const_arm(sub, root_defs)
+        ok, cv = _extract_pure_scalar_const_arm(sub, root_defs, resolve_ref)
         if not ok:
             return None
         pair = (idx, sub)
@@ -2859,6 +3075,7 @@ def _analyze_required_partition_union(
     subs: list[object],
     root_defs: dict[str, object],
     disc_memo: dict[int, object] | None = None,
+    resolve_ref=None,
 ) -> tuple[dict[str, tuple[int, ...]], tuple[int, ...], bool, tuple[int, ...]] | None:
     """Partition ``>= 16`` object union arms by rarest conjunctive ``required`` key."""
     if len(subs) < 16:
@@ -2871,10 +3088,12 @@ def _analyze_required_partition_union(
     always_indices: list[int] = []
     req_arms: list[tuple[int, bool, frozenset[str]]] = []
     for idx, sub in enumerate(subs):
-        if _resolve_pure_null_arm(sub, root_defs):
+        if _resolve_pure_null_arm(sub, root_defs, resolve_ref):
             null_indices.append(idx)
             continue
-        shape = _extract_conjunctive_arm_shape(sub, root_defs, disc_memo)
+        shape = _extract_conjunctive_arm_shape(
+            sub, root_defs, disc_memo, 0, resolve_ref
+        )
         if shape is None or not shape[1]:
             always_indices.append(idx)
             if len(always_indices) > 2:
@@ -2924,8 +3143,11 @@ def _build_required_partition_union(
     *,
     is_one_of: bool,
     disc_memo: dict[int, object] | None = None,
+    resolve_ref=None,
 ):
-    info = _analyze_required_partition_union(subs, root_defs, disc_memo)
+    info = _analyze_required_partition_union(
+        subs, root_defs, disc_memo, resolve_ref
+    )
     if info is None:
         return None
     buckets, always_indices, all_req_obj, null_indices = info
@@ -3057,9 +3279,15 @@ def _build_discriminator_one_of(
     one_fns: list[object],
     root_defs: dict[str, object],
     disc_memo: dict[int, object] | None = None,
+    resolve_ref=None,
 ):
     return _build_discriminator_union(
-        one_subs, one_fns, root_defs, is_one_of=True, disc_memo=disc_memo
+        one_subs,
+        one_fns,
+        root_defs,
+        is_one_of=True,
+        disc_memo=disc_memo,
+        resolve_ref=resolve_ref,
     )
 
 
@@ -3067,11 +3295,14 @@ def _build_localizer_union_candidates_fn(
     subs: list[object],
     root_defs: dict[str, object],
     disc_memo: dict[int, object] | None = None,
+    resolve_ref=None,
 ):
     """Build an O(1) dict->candidate ``((arm_idx, arm_subschema), ...)`` lookup for ``iter_errors``."""
-    info = _analyze_discriminator_union(subs, root_defs, disc_memo)
+    info = _analyze_discriminator_union(subs, root_defs, disc_memo, resolve_ref)
     if info is None:
-        req_info = _analyze_required_partition_union(subs, root_defs, disc_memo)
+        req_info = _analyze_required_partition_union(
+            subs, root_defs, disc_memo, resolve_ref
+        )
         if req_info is None:
             return None
         buckets_rp, always_idxs_rp, _, _ = req_info
@@ -3290,9 +3521,39 @@ def _quantize_pat_lit_len(n_chars: int) -> int:
     return 1
 
 
+def _has_unsafe_qmark_group(pat: str) -> bool:
+    """Return True if ``pat`` has any unescaped ``(?...)`` group other than pure ``(?:...)``."""
+    if "(?" not in pat:
+        return False
+    n = len(pat)
+    i = 0
+    while i < n:
+        ch = pat[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "[":
+            i += 1
+            if i < n and pat[i] == "^":
+                i += 1
+            if i < n and pat[i] == "]":
+                i += 1
+            while i < n and pat[i] != "]":
+                i += 2 if pat[i] == "\\" else 1
+            i += 1
+            continue
+        if ch == "(" and i + 1 < n and pat[i + 1] == "?":
+            if i + 2 >= n or pat[i + 2] != ":":
+                return True
+            i += 3
+            continue
+        i += 1
+    return False
+
+
 def _classify_pattern_for_router(pat: str) -> tuple[str, object, bool]:
     """Classify regex ``pat`` into ``('prefix'|'suffix'|'substr'|'fallback', literal_or_lits, is_exact_prefix)``."""
-    if not pat or "(?" in pat:
+    if not pat or _has_unsafe_qmark_group(pat):
         return ("fallback", None, False)
     n = len(pat)
     tokens: list[tuple[str, str]] = []
@@ -3578,6 +3839,112 @@ def _build_pattern_key_matcher_from_tables(tables: tuple):
         return False
 
     return _matches_any
+
+
+def _build_fast_pat_key_matcher(
+    pat_pairs: list[tuple[str, re.Pattern[str]]],
+):
+    """Build an O(1) indexed or combined ``callable(key) -> bool`` matcher for ``patternProperties`` keys."""
+    n_p = len(pat_pairs)
+    if n_p == 1:
+        s0 = pat_pairs[0][1].search
+        return lambda k, _s0=s0: _s0(k) is not None
+    can_combine = not any(
+        _has_unsafe_qmark_group(ps) or (_PAT_BACKREF_RE.search(ps) is not None)
+        for ps, _ in pat_pairs
+    )
+    if can_combine and n_p >= 8:
+        tables = _build_indexed_pattern_tables(
+            [
+                (idx, ps, rx.search, None)
+                for idx, (ps, rx) in enumerate(pat_pairs)
+            ]
+        )
+        idx_m = _build_pattern_key_matcher_from_tables(tables)
+        s0_fb = pat_pairs[0][1].search
+        return lambda k, _im=idx_m, _s0=s0_fb: (
+            _im(k) if isinstance(k, str) else (_s0(k) is not None)
+        )
+    if can_combine:
+        joined = "|".join(ps for ps, _ in pat_pairs)
+        comb_rx = (
+            _compile_regex_direct(joined)
+            if n_p > 16
+            else _compile_cached_regex(joined)
+        )
+        if comb_rx is not None:
+            cs = comb_rx.search
+            return lambda k, _cs=cs: _cs(k) is not None
+    rxs_t = tuple(rx.search for _, rx in pat_pairs)
+    return lambda k, _rs=rxs_t: any(s(k) is not None for s in _rs)
+
+
+def _build_pat_evaluated_keys_collector(
+    pat_pairs: list[tuple[str, re.Pattern[str]]],
+):
+    """Build ``callable(inst_dict, out_set) -> None`` with C ``x.keys() <= known_ks`` memoization on ``dict``."""
+    matcher = _build_fast_pat_key_matcher(pat_pairs)
+    pbox: list[tuple[frozenset[str], frozenset[str]]] = [
+        (frozenset(), frozenset())
+    ]
+
+    def _collect_pat_keys(
+        x: dict,
+        out: set,
+        _m=matcher,
+        _box: list = pbox,
+    ) -> None:
+        if type(x) is dict:
+            known_ks, matched_ks = _box[0]
+            xks = x.keys()
+            if xks <= known_ks:
+                if matched_ks:
+                    if xks <= matched_ks:
+                        out.update(x)
+                    else:
+                        out.update(xks & matched_ks)
+                return
+            can_cache = len(known_ks) < 4096
+            add_known: list[str] | None = None
+            add_matched: list[str] | None = None
+            for k in x:
+                if type(k) is str and k in known_ks:
+                    if k in matched_ks:
+                        out.add(k)
+                    continue
+                is_m = _m(k)
+                if is_m:
+                    out.add(k)
+                if can_cache and type(k) is str and len(k) <= 256:
+                    if add_known is None:
+                        add_known = [k]
+                    else:
+                        add_known.append(k)
+                    if is_m:
+                        if add_matched is None:
+                            add_matched = [k]
+                        else:
+                            add_matched.append(k)
+                    if len(known_ks) + len(add_known) >= 4096:
+                        can_cache = False
+            if add_known is not None:
+                cur_k, cur_m = _box[0]
+                if len(cur_k) < 4096:
+                    rem = 4096 - len(cur_k)
+                    keep_k = frozenset(add_known[:rem])
+                    next_k = cur_k | keep_k
+                    next_m = (
+                        (cur_m | (frozenset(add_matched) & keep_k))
+                        if add_matched is not None
+                        else cur_m
+                    )
+                    _box[0] = (next_k, next_m)
+            return
+        for k in x:
+            if _m(k):
+                out.add(k)
+
+    return _collect_pat_keys
 
 
 def _build_fused_pattern_and_ap_validator(
@@ -4109,46 +4476,110 @@ def _build_c_fused_prop_pat_ap_validator(
                     return False
             return True
 
-        keep_existing = len(plans) < 4096
-        new_plans = dict(plans) if keep_existing else {}
-        new_vk = set(all_vk) if keep_existing else set()
-        new_str = set(str_uk) if keep_existing else set()
-        new_sc4 = set(sc4_uk) if keep_existing else set()
-        new_bad = set(bad_vk) if (keep_existing and len(bad_vk) < 1024) else set()
-        changed = False
+        can_cache_valid = len(plans) < 4096
+        can_cache_bad = len(bad_vk) < 1024
+        delta_plans: dict[str, object] | None = None
+        delta_vk: list[str] | None = None
+        delta_str: list[str] | None = None
+        delta_sc4: list[str] | None = None
+        delta_bad: list[str] | None = None
         ok_all = True
         for k, v in x.items():
-            if type(k) is str and k in new_bad:
-                ok_all = False
-                break
-            p = new_plans.get(k, _miss)
-            if p is _miss:
-                if type(k) is str:
+            if type(k) is str:
+                if k in bad_vk or (delta_bad is not None and k in delta_bad):
+                    ok_all = False
+                    break
+                p = plans.get(k, _miss)
+                if p is _miss and delta_plans is not None:
+                    p = delta_plans.get(k, _miss)
+                if p is _miss:
                     p, unc = _rk(k)
                     if len(k) <= 256:
                         if p is False:
-                            new_bad.add(k)
-                        else:
-                            new_plans[k] = p
-                            new_vk.add(k)
+                            if can_cache_bad:
+                                if delta_bad is None:
+                                    delta_bad = [k]
+                                else:
+                                    delta_bad.append(k)
+                                if len(bad_vk) + len(delta_bad) >= 1024:
+                                    can_cache_bad = False
+                        elif can_cache_valid:
+                            if delta_plans is None:
+                                delta_plans = {k: p}
+                                delta_vk = [k]
+                            else:
+                                delta_plans[k] = p
+                                delta_vk.append(k)  # type: ignore[union-attr]
                             if str in unc:
-                                new_str.add(k)
+                                if delta_str is None:
+                                    delta_str = [k]
+                                else:
+                                    delta_str.append(k)
                             if _sc4 <= unc:
-                                new_sc4.add(k)
-                        changed = True
-                else:
-                    p, _ = _rk(k)
+                                if delta_sc4 is None:
+                                    delta_sc4 = [k]
+                                else:
+                                    delta_sc4.append(k)
+                            if len(plans) + len(delta_plans) >= 4096:
+                                can_cache_valid = False
+            else:
+                p, _ = _rk(k)
             if p is False or (p is not True and not p(v)):  # type: ignore[operator]
                 ok_all = False
                 break
-        if changed:
-            _sbox[0] = (
-                new_plans,
-                frozenset(new_vk),
-                frozenset(new_str),
-                frozenset(new_sc4),
-                frozenset(new_bad),
-            )
+        if delta_plans is not None or delta_bad is not None:
+            cur_plans, cur_vk, cur_str, cur_sc4, cur_bad = _sbox[0]
+            if delta_plans is not None and len(cur_plans) < 4096:
+                rem_v = 4096 - len(cur_plans)
+                if len(delta_plans) <= rem_v:
+                    next_plans = {**cur_plans, **delta_plans}
+                    next_vk = cur_vk | frozenset(delta_vk)  # type: ignore[arg-type]
+                    next_str = (
+                        (cur_str | frozenset(delta_str))
+                        if delta_str is not None
+                        else cur_str
+                    )
+                    next_sc4 = (
+                        (cur_sc4 | frozenset(delta_sc4))
+                        if delta_sc4 is not None
+                        else cur_sc4
+                    )
+                else:
+                    keep_ks = delta_vk[:rem_v]  # type: ignore[index]
+                    keep_set = frozenset(keep_ks)
+                    next_plans = {
+                        **cur_plans,
+                        **{dk: delta_plans[dk] for dk in keep_ks},
+                    }
+                    next_vk = cur_vk | keep_set
+                    next_str = (
+                        (cur_str | (frozenset(delta_str) & keep_set))
+                        if delta_str is not None
+                        else cur_str
+                    )
+                    next_sc4 = (
+                        (cur_sc4 | (frozenset(delta_sc4) & keep_set))
+                        if delta_sc4 is not None
+                        else cur_sc4
+                    )
+            else:
+                next_plans = cur_plans
+                next_vk = cur_vk
+                next_str = cur_str
+                next_sc4 = cur_sc4
+            if delta_bad is not None and len(cur_bad) < 1024:
+                rem_b = 1024 - len(cur_bad)
+                next_bad = cur_bad | frozenset(delta_bad[:rem_b])
+            else:
+                next_bad = cur_bad
+            if next_plans is not cur_plans or next_bad is not cur_bad:
+                _sbox[0] = (
+                    next_plans,
+                    next_vk,
+                    next_str,
+                    next_sc4,
+                    next_bad,
+                )
         return ok_all
 
     return _check_fused_obj
@@ -4381,35 +4812,56 @@ def _compile_fast_draft202012(
             slot[0] = c_def
             return c_def
         if ref_target_counts.get(tid, 0) >= 2:
-            buckets = _inferred_type_buckets(
-                tgt_node, root_defs, 0, bucket_memo, _resolve_static_ref
+            inner_fn = (
+                loc_raw_fns.get(tid, c_def)
+                if (partial_mode and loc_raw_fns is not None)
+                else c_def
             )
-            if buckets is None or "object" in buckets or "array" in buckets:
-                cell_idx = memo_count[0]
-                memo_count[0] = cell_idx + 1
+            cell_idx = memo_count[0]
+            memo_count[0] = cell_idx + 1
 
-                def _memo_def(
-                    x: object,
-                    _fn=c_def,
-                    _idx: int = cell_idx,
-                    _tls: _SchemaMemoTLS = memo_tls,
-                ) -> bool:
-                    cells = _tls.cells
-                    if cells is not None:
-                        cell = cells[_idx]
-                        g = _tls.cur_gen
-                        oid = id(x)
-                        if cell[0] == g and cell[1] == oid:
+            def _memo_def(
+                x: object,
+                _fn=inner_fn,
+                _idx: int = cell_idx,
+                _tls: _SchemaMemoTLS = memo_tls,
+            ) -> bool:
+                cells = _tls.cells
+                if cells is not None:
+                    cell = cells[_idx]
+                    g = _tls.cur_gen
+                    oid = id(x)
+                    if cell[0] == g:
+                        if cell[1] == oid:
                             return cell[2]  # type: ignore[return-value]
-                        res = _fn(x)
+                        ov = cell[3]
+                        if ov is not None and oid in ov:  # type: ignore[operator]
+                            return ov[oid]  # type: ignore[index]
+                    res = _fn(x)
+                    if cell[0] != g:
                         cell[0] = g
                         cell[1] = oid
                         cell[2] = res
-                        return res
-                    return _fn(x)
+                        cell[3] = None
+                    else:
+                        ov2 = cell[3]
+                        if ov2 is None:
+                            ov2 = {cell[1]: cell[2]}
+                            cell[3] = ov2
+                        elif len(ov2) >= 4096:  # type: ignore[arg-type]
+                            ov2.clear()  # type: ignore[union-attr]
+                        ov2[oid] = res  # type: ignore[index]
+                        cell[1] = oid
+                        cell[2] = res
+                    return res
+                return _fn(x)
 
-                slot[0] = _memo_def
-                return _memo_def
+            slot[0] = _memo_def
+            if partial_mode:
+                assert loc_raw_fns is not None and loc_node_fns is not None
+                loc_raw_fns[tid] = _memo_def
+                loc_node_fns[tid] = _memo_def
+            return _memo_def
         slot[0] = c_def
         return c_def
 
@@ -4557,59 +5009,108 @@ def _compile_fast_draft202012(
                     if isinstance(el, dict):
                         _compile_node(el, is_root=False)
 
-    def _static_evaluated_props(
-        node: object, visited: set[int] | None = None
-    ) -> tuple[bool, set[str], list[re.Pattern[str]]]:
+    stat_ep_memo: dict[
+        int, tuple[bool, frozenset[str], tuple[tuple[str, re.Pattern[str]], ...]]
+    ] = {}
+
+    def _static_evaluated_props_inner(
+        node: object, visited: set[int] | None
+    ) -> tuple[bool, bool, set[str], list[tuple[str, re.Pattern[str]]]]:
         if isinstance(node, bool):
-            return (True, set(), [])
+            return (True, False, set(), [])
         if not isinstance(node, dict):
-            return (False, set(), [])
+            return (False, False, set(), [])
         nid = id(node)
-        if visited is not None:
+        is_sub = visited is not None
+        if is_sub:
+            assert visited is not None
             if nid in visited:
-                return (False, set(), [])
+                return (False, True, set(), [])
+            cached_ep = stat_ep_memo.get(nid)
+            if cached_ep is not None:
+                ok_m, ks_m, ps_m = cached_ep
+                return (ok_m, False, set(ks_m), list(ps_m))
             up_c = node.get("unevaluatedProperties")
             if up_c is not None and up_c is not False:
-                return (False, set(), [])
+                stat_ep_memo[nid] = (False, frozenset(), ())
+                return (False, False, set(), [])
             next_vis = visited | {nid}
         else:
             next_vis = {nid}
         for dyn_kw in ("anyOf", "oneOf", "if", "dependentSchemas"):
             if dyn_kw in node:
-                return (False, set(), [])
+                if is_sub:
+                    stat_ep_memo[nid] = (False, frozenset(), ())
+                return (False, False, set(), [])
         ap_c = node.get("additionalProperties")
         if ap_c is not None and ap_c is not False:
-            return (False, set(), [])
+            if is_sub:
+                stat_ep_memo[nid] = (False, frozenset(), ())
+            return (False, False, set(), [])
         keys: set[str] = set()
-        pats: list[re.Pattern[str]] = []
+        pats: list[tuple[str, re.Pattern[str]]] = []
+        seen_pstrs: set[str] = set()
         pm_c = node.get("properties")
         if isinstance(pm_c, dict):
             keys.update(pm_c.keys())
         patm_c = node.get("patternProperties")
         if isinstance(patm_c, dict):
+            use_dir_ep = len(patm_c) > 64
             for pk in patm_c:
-                rx = _compile_cached_regex(pk)
+                rx = (
+                    _compile_regex_direct(pk)
+                    if use_dir_ep
+                    else _compile_cached_regex(pk)
+                )
                 if rx is None:
-                    return (False, set(), [])
-                pats.append(rx)
+                    if is_sub:
+                        stat_ep_memo[nid] = (False, frozenset(), ())
+                    return (False, False, set(), [])
+                if pk not in seen_pstrs:
+                    seen_pstrs.add(pk)
+                    pats.append((pk, rx))
         for rk, is_dyn in (("$ref", False), ("$dynamicRef", True)):
             if rk in node:
                 tgt = _resolve_static_ref(node[rk], is_dynamic=is_dyn)
                 if tgt is None:
-                    return (False, set(), [])
-                ok_r, r_k, r_p = _static_evaluated_props(tgt, next_vis)
+                    if is_sub:
+                        stat_ep_memo[nid] = (False, frozenset(), ())
+                    return (False, False, set(), [])
+                ok_r, cyc_r, r_k, r_p = _static_evaluated_props_inner(
+                    tgt, next_vis
+                )
                 if not ok_r:
-                    return (False, set(), [])
+                    if is_sub and not cyc_r:
+                        stat_ep_memo[nid] = (False, frozenset(), ())
+                    return (False, cyc_r, set(), [])
                 keys |= r_k
-                pats.extend(r_p)
+                for pk_r, rx_r in r_p:
+                    if pk_r not in seen_pstrs:
+                        seen_pstrs.add(pk_r)
+                        pats.append((pk_r, rx_r))
         if "allOf" in node:
             for arm in node["allOf"]:
-                ok_a, a_k, a_p = _static_evaluated_props(arm, next_vis)
+                ok_a, cyc_a, a_k, a_p = _static_evaluated_props_inner(
+                    arm, next_vis
+                )
                 if not ok_a:
-                    return (False, set(), [])
+                    if is_sub and not cyc_a:
+                        stat_ep_memo[nid] = (False, frozenset(), ())
+                    return (False, cyc_a, set(), [])
                 keys |= a_k
-                pats.extend(a_p)
-        return (True, keys, pats)
+                for pk_a, rx_a in a_p:
+                    if pk_a not in seen_pstrs:
+                        seen_pstrs.add(pk_a)
+                        pats.append((pk_a, rx_a))
+        if is_sub:
+            stat_ep_memo[nid] = (True, frozenset(keys), tuple(pats))
+        return (True, False, keys, pats)
+
+    def _static_evaluated_props(
+        node: object,
+    ) -> tuple[bool, set[str], list[tuple[str, re.Pattern[str]]]]:
+        ok_s, _, ks_s, ps_s = _static_evaluated_props_inner(node, None)
+        return (ok_s, ks_s, ps_s)
 
     def _compile_sub_for_collector(sub: object):
         if sub is schema:
@@ -4622,7 +5123,7 @@ def _compile_fast_draft202012(
 
     def _build_eval_props_collector(node: object):
         if isinstance(node, bool):
-            return lambda _x, _out: None
+            return lambda _x, _out, _done: None
         if not isinstance(node, dict):
             return None
         nid = id(node)
@@ -4630,7 +5131,7 @@ def _compile_fast_draft202012(
         if existing_c is not None:
             return None if existing_c is False else existing_c
         box: list[object] = [None]
-        fn_proxy = lambda x, out, _b=box: _b[0](x, out)
+        fn_proxy = lambda x, out, done, _b=box: _b[0](x, out, done)
         eval_props_fns[nid] = fn_proxy
 
         def _fail():
@@ -4651,7 +5152,7 @@ def _compile_fast_draft202012(
         if isinstance(pm_c, dict) and pm_c:
             pks = frozenset(pm_c.keys())
             steps.append(
-                lambda x, out, _pks=pks: out.update(_pks & x.keys())
+                lambda x, out, _done, _pks=pks: out.update(_pks & x.keys())
                 if type(x) is dict
                 else out.update(_pks & set(x.keys()))
             )
@@ -4662,30 +5163,31 @@ def _compile_fast_draft202012(
                     return _fail()
                 if sub_vfn is _always_true:
                     steps.append(
-                        lambda x, out: out.update(x)
+                        lambda x, out, _done: out.update(x)
                         if type(x) is dict
                         else out.update(k for k, _ in x.items())
                     )
                 else:
                     steps.append(
-                        lambda x, out, _vf=sub_vfn: out.update(
+                        lambda x, out, _done, _vf=sub_vfn: out.update(
                             k for k, v in x.items() if _vf(v)
                         )
                     )
         patm_c = node.get("patternProperties")
         if isinstance(patm_c, dict) and patm_c:
-            rxs_list = []
+            use_dir_c = len(patm_c) > 64
+            pat_pairs_c: list[tuple[str, re.Pattern[str]]] = []
             for pk in patm_c:
-                rx = _compile_cached_regex(pk)
+                rx = (
+                    _compile_regex_direct(pk)
+                    if use_dir_c
+                    else _compile_cached_regex(pk)
+                )
                 if rx is None:
                     return _fail()
-                rxs_list.append(rx.search)
-            rxs_t = tuple(rxs_list)
-            steps.append(
-                lambda x, out, _rxs=rxs_t: out.update(
-                    k for k in x if any(s(k) for s in _rxs)
-                )
-            )
+                pat_pairs_c.append((pk, rx))
+            pat_col_fn = _build_pat_evaluated_keys_collector(pat_pairs_c)
+            steps.append(lambda x, out, _done, _pcf=pat_col_fn: _pcf(x, out))
         ds_c = node.get("dependentSchemas")
         if isinstance(ds_c, dict) and ds_c:
             ds_pairs = []
@@ -4695,30 +5197,220 @@ def _compile_fast_draft202012(
                     return _fail()
                 ds_pairs.append((dk, dcf))
             ds_t = tuple(ds_pairs)
+            if len(ds_t) >= 8:
+                ds_map_c = dict(ds_t)
+                ds_half_c = len(ds_map_c) >> 1
 
-            def _ds_step(x: dict, out: set, _dsc: tuple = ds_t) -> None:
-                for dk, cf in _dsc:
-                    if dk in x:
-                        cf(x, out)
+                def _ds_step_wide(
+                    x: dict,
+                    out: set,
+                    done: set[int],
+                    _dsc: tuple = ds_t,
+                    _dsm: dict = ds_map_c,
+                    _half: int = ds_half_c,
+                ) -> None:
+                    if type(x) is dict and len(x) < _half:
+                        for k in x:
+                            cf = _dsm.get(k)
+                            if cf is not None:
+                                cf(x, out, done)
+                        return
+                    for dk, cf in _dsc:
+                        if dk in x:
+                            cf(x, out, done)
 
-            steps.append(_ds_step)
-        for comb_kw in ("allOf", "oneOf", "anyOf"):
+                steps.append(_ds_step_wide)
+            else:
+
+                def _ds_step(
+                    x: dict, out: set, done: set[int], _dsc: tuple = ds_t
+                ) -> None:
+                    for dk, cf in _dsc:
+                        if dk in x:
+                            cf(x, out, done)
+
+                steps.append(_ds_step)
+        if "allOf" in node:
+            a_raw = node["allOf"]
+            arms_pairs_a = []
+            for arm in a_raw:
+                avf = _compile_sub_for_collector(arm)
+                acf = _build_eval_props_collector(arm)
+                if avf is None or acf is None:
+                    return _fail()
+                arms_pairs_a.append((avf, acf))
+            arms_ta = tuple(arms_pairs_a)
+            used_part_a = False
+            if len(a_raw) >= 4:
+                d_groups_c: dict[str, list[tuple[int, tuple[str, ...], bool]]] = {}
+                r_entries_c: list[tuple[int, tuple[str, ...]]] = []
+                oth_idxs_c: list[int] = []
+                for a_idx, arm in enumerate(a_raw):
+                    da = _extract_allof_if_then_disc_arm(arm)
+                    if da is not None:
+                        d_groups_c.setdefault(da[0], []).append(
+                            (a_idx, da[1], "required" in arm["if"])  # type: ignore[index]
+                        )
+                        continue
+                    ra = _extract_allof_if_then_req_arm(arm)
+                    if ra is not None:
+                        r_entries_c.append((a_idx, ra[0]))
+                        continue
+                    oth_idxs_c.append(a_idx)
+                act_dgs_c = []
+                for dk_c, ents_c in d_groups_c.items():
+                    if len(ents_c) >= 2:
+                        vm_c: dict[str, list[int]] = {}
+                        ms_c: list[int] = []
+                        for a_idx, vals_c, req_c in ents_c:
+                            for vc in vals_c:
+                                vm_c.setdefault(vc, []).append(a_idx)
+                            if not req_c:
+                                ms_c.append(a_idx)
+                        act_dgs_c.append(
+                            (
+                                dk_c,
+                                {vc: tuple(il) for vc, il in vm_c.items()},
+                                tuple(ms_c),
+                            )
+                        )
+                    else:
+                        oth_idxs_c.append(ents_c[0][0])
+                req_part_c = None
+                if len(r_entries_c) >= 8:
+                    rk_f_c: dict[str, int] = {}
+                    for _, rks_c in r_entries_c:
+                        for rk_c in set(rks_c):
+                            rk_f_c[rk_c] = rk_f_c.get(rk_c, 0) + 1
+                    bk_c: dict[str, list[int]] = {}
+                    for a_idx, rks_c in r_entries_c:
+                        sig_c = min(rks_c, key=lambda rk_c: (rk_f_c[rk_c], rk_c))
+                        bk_c.setdefault(sig_c, []).append(a_idx)
+                    if len(bk_c) >= 2:
+                        fr_c = {k_c: tuple(v_c) for k_c, v_c in bk_c.items()}
+                        req_part_c = (fr_c, tuple(fr_c.items()), len(fr_c) >> 1)
+                if req_part_c is None and r_entries_c:
+                    oth_idxs_c.extend(a_idx for a_idx, _ in r_entries_c)
+                if act_dgs_c or req_part_c is not None:
+                    used_part_a = True
+                    oth_t_c = tuple(arms_ta[i] for i in sorted(oth_idxs_c))
+                    dgs_t_c = tuple(act_dgs_c)
+
+                    def _allof_part_step(
+                        x: dict,
+                        out: set,
+                        done: set[int],
+                        _ac: tuple = arms_ta,
+                        _oth: tuple = oth_t_c,
+                        _dgs: tuple = dgs_t_c,
+                        _rp=req_part_c,
+                    ) -> None:
+                        if type(x) is not dict:
+                            for vf, cf in _ac:
+                                if vf(x):
+                                    cf(x, out, done)
+                            return
+                        for vf, cf in _oth:
+                            if vf(x):
+                                cf(x, out, done)
+                        for dk_c, vm_c, ms_c in _dgs:
+                            if dk_c not in x:
+                                idxs_c = ms_c
+                            else:
+                                dv_c = x[dk_c]
+                                idxs_c = (
+                                    vm_c.get(dv_c, ())
+                                    if isinstance(dv_c, str)
+                                    else ()
+                                )
+                            for ci in idxs_c:
+                                vf, cf = _ac[ci]
+                                if vf(x):
+                                    cf(x, out, done)
+                        if _rp is not None:
+                            rtbl, ritems, rhalf = _rp
+                            if len(x) < rhalf:
+                                for pk in x:
+                                    b_idxs = rtbl.get(pk)
+                                    if b_idxs is not None:
+                                        for ci in b_idxs:
+                                            vf, cf = _ac[ci]
+                                            if vf(x):
+                                                cf(x, out, done)
+                            else:
+                                for pk, b_idxs in ritems:
+                                    if pk in x:
+                                        for ci in b_idxs:
+                                            vf, cf = _ac[ci]
+                                            if vf(x):
+                                                cf(x, out, done)
+
+                    steps.append(_allof_part_step)
+            if not used_part_a:
+
+                def _allof_step(
+                    x: dict, out: set, done: set[int], _ac: tuple = arms_ta
+                ) -> None:
+                    for vf, cf in _ac:
+                        if vf(x):
+                            cf(x, out, done)
+
+                steps.append(_allof_step)
+        for comb_kw in ("oneOf", "anyOf"):
             if comb_kw in node:
+                u_arms = node[comb_kw]
                 arms_pairs = []
-                for arm in node[comb_kw]:
+                for arm in u_arms:
                     avf = _compile_sub_for_collector(arm)
                     acf = _build_eval_props_collector(arm)
                     if avf is None or acf is None:
                         return _fail()
                     arms_pairs.append((avf, acf))
                 arms_t = tuple(arms_pairs)
+                u_cand_fn = None
+                if len(u_arms) >= 4:
+                    u_cand_fn = _build_localizer_union_candidates_fn(
+                        u_arms, root_defs, disc_memo, _resolve_static_ref
+                    )
+                    if u_cand_fn is None:
+                        u_cand_fn = (
+                            _build_localizer_generalized_hybrid_candidates_fn(
+                                u_arms,
+                                root_defs,
+                                disc_memo,
+                                _resolve_static_ref,
+                            )
+                        )
+                if u_cand_fn is not None:
 
-                def _comb_step(x: dict, out: set, _ac: tuple = arms_t) -> None:
-                    for vf, cf in _ac:
-                        if vf(x):
-                            cf(x, out)
+                    def _union_disc_step(
+                        x: dict,
+                        out: set,
+                        done: set[int],
+                        _ac: tuple = arms_t,
+                        _cfn=u_cand_fn,
+                    ) -> None:
+                        if type(x) is dict:
+                            for arm_idx, _ in _cfn(x):
+                                vf, cf = _ac[arm_idx]
+                                if vf(x):
+                                    cf(x, out, done)
+                            return
+                        for vf, cf in _ac:
+                            if vf(x):
+                                cf(x, out, done)
 
-                steps.append(_comb_step)
+                    steps.append(_union_disc_step)
+                else:
+
+                    def _comb_step(
+                        x: dict, out: set, done: set[int], _ac: tuple = arms_t
+                    ) -> None:
+                        for vf, cf in _ac:
+                            if vf(x):
+                                cf(x, out, done)
+
+                    steps.append(_comb_step)
         if "if" in node:
             if_vf = _compile_sub_for_collector(node["if"])
             if_cf = _build_eval_props_collector(node["if"])
@@ -4738,44 +5430,70 @@ def _compile_fast_draft202012(
             def _if_step(
                 x: dict,
                 out: set,
+                done: set[int],
                 _iv=if_vf,
                 _ic=if_cf,
                 _tc=th_cf,
                 _ec=el_cf,
             ) -> None:
                 if _iv(x):
-                    _ic(x, out)
+                    _ic(x, out, done)
                     if _tc is not None:
-                        _tc(x, out)
+                        _tc(x, out, done)
                 elif _ec is not None:
-                    _ec(x, out)
+                    _ec(x, out, done)
 
             steps.append(_if_step)
         st = tuple(steps)
+        if ref_target_counts.get(nid, 0) >= 2:
 
-        def _run_collect(x: dict, out: set, _st: tuple = st) -> None:
-            for s in _st:
-                s(x, out)
+            def _run_collect_memo(
+                x: dict,
+                out: set,
+                done: set[int],
+                _st: tuple = st,
+                _nid: int = nid,
+            ) -> None:
+                if _nid in done:
+                    return
+                for s in _st:
+                    s(x, out, done)
+                done.add(_nid)
 
-        box[0] = _run_collect
-        eval_props_fns[nid] = _run_collect
-        return _run_collect
+            run_c_fn = _run_collect_memo
+        else:
+
+            def _run_collect(
+                x: dict, out: set, done: set[int], _st: tuple = st
+            ) -> None:
+                for s in _st:
+                    s(x, out, done)
+
+            run_c_fn = _run_collect
+
+        box[0] = run_c_fn
+        eval_props_fns[nid] = run_c_fn
+        return run_c_fn
 
     def _build_eval_items_collector(node: object):
         if isinstance(node, bool):
-            return lambda _x, _out: None
+            return lambda _x, _out, _done: None
         if not isinstance(node, dict):
             return None
         nid = id(node)
         existing_i = eval_items_fns.get(nid)
         if existing_i is not None:
             return None if existing_i is False else existing_i
-        if "items" in node:
-            fn_all = lambda x, out: out.update(range(len(x)))
+        if (
+            "items" in node
+            and "$ref" not in node
+            and "$dynamicRef" not in node
+        ):
+            fn_all = lambda x, out, _done: out.update(range(len(x)))
             eval_items_fns[nid] = fn_all
             return fn_all
         box: list[object] = [None]
-        eval_items_fns[nid] = lambda x, out, _b=box: _b[0](x, out)
+        eval_items_fns[nid] = lambda x, out, done, _b=box: _b[0](x, out, done)
 
         def _fail_i():
             eval_items_fns[nid] = False
@@ -4791,10 +5509,14 @@ def _compile_fast_draft202012(
                 if sub_ic is None:
                     return _fail_i()
                 steps.append(sub_ic)
+        if "items" in node:
+            steps.append(lambda x, out, _done: out.update(range(len(x))))
         if "prefixItems" in node:
             plen_c = len(node["prefixItems"])
             steps.append(
-                lambda x, out, _p=plen_c: out.update(range(min(_p, len(x))))
+                lambda x, out, _done, _p=plen_c: out.update(
+                    range(min(_p, len(x)))
+                )
             )
         if "if" in node:
             if_vf = _compile_sub_for_collector(node["if"])
@@ -4815,17 +5537,18 @@ def _compile_fast_draft202012(
             def _if_i(
                 x: list,
                 out: set,
+                done: set[int],
                 _iv=if_vf,
                 _ic=if_cf,
                 _tc=th_cf,
                 _ec=el_cf,
             ) -> None:
                 if _iv(x):
-                    _ic(x, out)
+                    _ic(x, out, done)
                     if _tc is not None:
-                        _tc(x, out)
+                        _tc(x, out, done)
                 elif _ec is not None:
-                    _ec(x, out)
+                    _ec(x, out, done)
 
             steps.append(_if_i)
         for kw in ("contains", "unevaluatedItems"):
@@ -4834,7 +5557,7 @@ def _compile_fast_draft202012(
                 if cvf is None:
                     return _fail_i()
                 steps.append(
-                    lambda x, out, _vf=cvf: out.update(
+                    lambda x, out, _done, _vf=cvf: out.update(
                         i for i, el in enumerate(x) if _vf(el)
                     )
                 )
@@ -4849,21 +5572,44 @@ def _compile_fast_draft202012(
                     arms_pairs_i.append((avf, acf))
                 arms_ti = tuple(arms_pairs_i)
 
-                def _comb_i(x: list, out: set, _ac: tuple = arms_ti) -> None:
+                def _comb_i(
+                    x: list, out: set, done: set[int], _ac: tuple = arms_ti
+                ) -> None:
                     for vf, cf in _ac:
                         if vf(x):
-                            cf(x, out)
+                            cf(x, out, done)
 
                 steps.append(_comb_i)
         st_i = tuple(steps)
+        if ref_target_counts.get(nid, 0) >= 2:
 
-        def _run_items(x: list, out: set, _st: tuple = st_i) -> None:
-            for s in _st:
-                s(x, out)
+            def _run_items_memo(
+                x: list,
+                out: set,
+                done: set[int],
+                _st: tuple = st_i,
+                _nid: int = nid,
+            ) -> None:
+                if _nid in done:
+                    return
+                for s in _st:
+                    s(x, out, done)
+                done.add(_nid)
 
-        box[0] = _run_items
-        eval_items_fns[nid] = _run_items
-        return _run_items
+            run_i_fn = _run_items_memo
+        else:
+
+            def _run_items(
+                x: list, out: set, done: set[int], _st: tuple = st_i
+            ) -> None:
+                for s in _st:
+                    s(x, out, done)
+
+            run_i_fn = _run_items
+
+        box[0] = run_i_fn
+        eval_items_fns[nid] = run_i_fn
+        return run_i_fn
 
     def _compile_fused_leaf(node: dict) -> tuple[bool, object]:
         vkeys = node.keys() - _ANNOTATION_ONLY_KEYS
@@ -5725,7 +6471,12 @@ def _compile_fast_draft202012(
                             return None
                         if (
                             len(compiled_pat_all) >= 8
-                            and "(?" not in joined_pat
+                            and (
+                                "(?" not in joined_pat
+                                or not any(
+                                    _has_unsafe_qmark_group(pk) for pk in patm
+                                )
+                            )
                             and not _PAT_BACKREF_RE.search(joined_pat)
                         ):
                             ap_tables = _build_indexed_pattern_tables(
@@ -6289,6 +7040,142 @@ def _compile_fast_draft202012(
                             return all((k in ev_k or _fn(x[k])) for k in x)
 
                         checks.append(_up_static_fn)
+                elif is_stat and stat_pats:
+                    sk_fs = frozenset(stat_keys)
+                    stat_pat_m = _build_fast_pat_key_matcher(stat_pats)
+                    if up is False:
+                        up_box_f: list[
+                            tuple[frozenset[str], frozenset[str]]
+                        ] = [(sk_fs, frozenset())]
+
+                        def _up_static_pat_false(
+                            x: object,
+                            _sk: frozenset = sk_fs,
+                            _pm=stat_pat_m,
+                            _box: list = up_box_f,
+                        ) -> bool:
+                            if type(x) is dict:
+                                vk, bk = _box[0]
+                                if x.keys() <= vk:
+                                    return True
+                                can_v = len(vk) < 4096
+                                can_b = len(bk) < 1024
+                                add_v: list[str] | None = None
+                                add_b: list[str] | None = None
+                                ok_u = True
+                                for k in x:
+                                    if type(k) is str:
+                                        if k in vk:
+                                            continue
+                                        if k in bk:
+                                            ok_u = False
+                                            break
+                                        if _pm(k):
+                                            if can_v and len(k) <= 256:
+                                                if add_v is None:
+                                                    add_v = [k]
+                                                else:
+                                                    add_v.append(k)
+                                                if len(vk) + len(add_v) >= 4096:
+                                                    can_v = False
+                                            continue
+                                        if can_b and len(k) <= 256:
+                                            if add_b is None:
+                                                add_b = [k]
+                                            else:
+                                                add_b.append(k)
+                                            if len(bk) + len(add_b) >= 1024:
+                                                can_b = False
+                                        ok_u = False
+                                        break
+                                    if k not in _sk and not _pm(k):
+                                        ok_u = False
+                                        break
+                                if add_v is not None or add_b is not None:
+                                    c_vk, c_bk = _box[0]
+                                    n_vk = (
+                                        (
+                                            c_vk
+                                            | frozenset(
+                                                add_v[: 4096 - len(c_vk)]
+                                            )
+                                        )
+                                        if (add_v is not None and len(c_vk) < 4096)
+                                        else c_vk
+                                    )
+                                    n_bk = (
+                                        (
+                                            c_bk
+                                            | frozenset(
+                                                add_b[: 1024 - len(c_bk)]
+                                            )
+                                        )
+                                        if (add_b is not None and len(c_bk) < 1024)
+                                        else c_bk
+                                    )
+                                    if n_vk is not c_vk or n_bk is not c_bk:
+                                        _box[0] = (n_vk, n_bk)
+                                return ok_u
+                            if not isinstance(x, dict):
+                                return True
+                            ev_k = (_sk & set(x.keys())) | {
+                                k for k in x if _pm(k)
+                            }
+                            return all(k in ev_k for k in x)
+
+                        checks.append(_up_static_pat_false)
+                    else:
+                        up_box_fn: list[frozenset[str]] = [sk_fs]
+
+                        def _up_static_pat_fn(
+                            x: object,
+                            _sk: frozenset = sk_fs,
+                            _pm=stat_pat_m,
+                            _fn=up_fn,
+                            _box: list = up_box_fn,
+                        ) -> bool:
+                            if type(x) is dict:
+                                vk = _box[0]
+                                if x.keys() <= vk:
+                                    return True
+                                can_v = len(vk) < 4096
+                                add_v: list[str] | None = None
+                                ok_u = True
+                                for k, v in x.items():
+                                    if type(k) is str:
+                                        if k in vk:
+                                            continue
+                                        if _pm(k):
+                                            if can_v and len(k) <= 256:
+                                                if add_v is None:
+                                                    add_v = [k]
+                                                else:
+                                                    add_v.append(k)
+                                                if len(vk) + len(add_v) >= 4096:
+                                                    can_v = False
+                                            continue
+                                    elif k in _sk or _pm(k):
+                                        continue
+                                    if not _fn(v):
+                                        ok_u = False
+                                        break
+                                if add_v is not None:
+                                    c_vk = _box[0]
+                                    if len(c_vk) < 4096:
+                                        _box[0] = c_vk | frozenset(
+                                            add_v[: 4096 - len(c_vk)]
+                                        )
+                                return ok_u
+                            if not isinstance(x, dict):
+                                return True
+                            ev_k = (
+                                (_sk & set(x.keys()))
+                                | {k for k in x if _pm(k)}
+                                | {k for k, v in x.items() if _fn(v)}
+                            )
+                            return all((k in ev_k or _fn(x[k])) for k in x)
+
+                        checks.append(_up_static_pat_fn)
                 else:
                     col_p = _build_eval_props_collector(node)
                     if col_p is None:
@@ -6299,7 +7186,7 @@ def _compile_fast_draft202012(
                             if not isinstance(x, dict):
                                 return True
                             ev: set = set()
-                            _col(x, ev)
+                            _col(x, ev, set())
                             return all(k in ev for k in x)
 
                         checks.append(_up_dyn_false)
@@ -6311,7 +7198,7 @@ def _compile_fast_draft202012(
                             if not isinstance(x, dict):
                                 return True
                             ev: set = set()
-                            _col(x, ev)
+                            _col(x, ev, set())
                             return all((k in ev or _fn(x[k])) for k in x)
 
                         checks.append(_up_dyn_fn)
@@ -6360,7 +7247,7 @@ def _compile_fast_draft202012(
                         if not isinstance(x, list):
                             return True
                         ev_i: set[int] = set()
-                        _ic(x, ev_i)
+                        _ic(x, ev_i, set())
                         return len(ev_i) == len(x)
 
                     checks.append(_ui_dyn)
@@ -6375,13 +7262,14 @@ def _compile_fast_draft202012(
             return None
     if partial_mode:
         assert _localizer_ctx is not None
-        for d_sec in (root_defs, root_definitions):
-            for dv in d_sec.values():
-                if isinstance(dv, dict) and id(dv) not in ref_slots:
-                    _compile_node(dv, is_root=False)
-                    while pending_targets:
-                        tgt_p, slot_p = pending_targets.pop()
-                        _finalize_target_slot(tgt_p, slot_p)
+        if failed_partial_ids:
+            for d_sec in (root_defs, root_definitions):
+                for dv in d_sec.values():
+                    if isinstance(dv, dict) and id(dv) not in ref_slots:
+                        _compile_node(dv, is_root=False)
+                        while pending_targets:
+                            tgt_p, slot_p = pending_targets.pop()
+                            _finalize_target_slot(tgt_p, slot_p)
         root_slot[0] = compiled_root
         bad_target_ids = frozenset(
             tid
@@ -6427,7 +7315,7 @@ def _compile_fast_draft202012(
             g = _tls.gen + 1
             _tls.gen = g
             _tls.cur_gen = g
-            _tls.cells = [[0, 0, False] for _ in range(_n_cells)]
+            _tls.cells = [[0, 0, False, None] for _ in range(_n_cells)]
             try:
                 return _root(instance)
             finally:
@@ -6435,7 +7323,7 @@ def _compile_fast_draft202012(
                 _tls.cur_gen = prev_gen
         cur_cells = _tls.pool
         if cur_cells is None:
-            cur_cells = [[0, 0, False] for _ in range(_n_cells)]
+            cur_cells = [[0, 0, False, None] for _ in range(_n_cells)]
             _tls.pool = cur_cells
         g = _tls.gen + 1
         _tls.gen = g
@@ -6552,6 +7440,7 @@ def _compile_schema_localizer(
     dep_sch_map_cache: dict[int, dict[str, tuple[int, str, object, object]]] = {}
     pat_router_cache: dict[int, tuple[bool, object]] = {}
     ap_pat_cache: dict[int, object] = {}
+    up_pat_cache: dict[int, object] = {}
     allof_part_cache: dict[int, object] = {}
     enum_info_cache: dict[int, list[object]] = {}
     req_set_cache: dict[int, frozenset[str]] = {}
@@ -6575,7 +7464,7 @@ def _compile_schema_localizer(
                 return bool(fn(x))
             pcells = _mtls.pool
             if pcells is None:
-                pcells = [[0, 0, False] for _ in range(_nc)]
+                pcells = [[0, 0, False, None] for _ in range(_nc)]
                 _mtls.pool = pcells
             g = _mtls.gen + 1
             _mtls.gen = g
@@ -6617,13 +7506,13 @@ def _compile_schema_localizer(
             union_disc_cache[aid] = False
             return False
         built_cands = _build_localizer_union_candidates_fn(
-            arms, root_defs, loc_disc_memo
+            arms, root_defs, loc_disc_memo, _resolve_loc_ref
         )
         if built_cands is not None:
             res: object = (True, built_cands)
         else:
             sc_cands = _build_localizer_scalar_const_candidates_fn(
-                arms, root_defs
+                arms, root_defs, _resolve_loc_ref
             )
             if sc_cands is not None:
                 res = (False, sc_cands)
@@ -6703,7 +7592,10 @@ def _compile_schema_localizer(
             return False
         if (
             len(pat_dict) >= 8
-            and "(?" not in joined_pat
+            and (
+                "(?" not in joined_pat
+                or not any(_has_unsafe_qmark_group(pat) for pat in pat_dict)
+            )
             and not _PAT_BACKREF_RE.search(joined_pat)
         ):
             use_direct = len(pat_dict) > 64
@@ -6729,46 +7621,162 @@ def _compile_schema_localizer(
         ap_pat_cache[pid] = matcher
         return matcher
 
+    def _get_up_pat_collector(pat_dict: dict) -> object:
+        """Return ``False`` if any regex is invalid, else ``callable(inst_dict, out_set) -> None``."""
+        pid = id(pat_dict)
+        cached = up_pat_cache.get(pid, _UNCOMPILED)
+        if cached is not _UNCOMPILED:
+            return cached
+        use_direct = len(pat_dict) > 64
+        pat_pairs_l: list[tuple[str, re.Pattern[str]]] = []
+        for pat in pat_dict:
+            rx = (
+                _compile_regex_direct(pat)
+                if use_direct
+                else _compile_cached_regex(pat)
+            )
+            if rx is None:
+                up_pat_cache[pid] = False
+                return False
+            pat_pairs_l.append((pat, rx))
+        col_fn = _build_pat_evaluated_keys_collector(pat_pairs_l)
+        up_pat_cache[pid] = col_fn
+        return col_fn
+
     def _get_allof_partition(arms: list) -> object:
         aid = id(arms)
         cached = allof_part_cache.get(aid, _UNCOMPILED)
         if cached is not _UNCOMPILED:
             return cached
-        if len(arms) < 8:
+        if len(arms) < 4:
             allof_part_cache[aid] = False
             return False
+        disc_groups_raw: dict[str, list[tuple[int, tuple[str, ...], bool, object]]] = {}
         req_entries: list[tuple[int, tuple[str, ...], object]] = []
         other_arms: list[tuple[int, object]] = []
         for idx, arm in enumerate(arms):
             if isinstance(arm, dict) and id(arm) in node_fns:
+                d_arm = _extract_allof_if_then_disc_arm(arm)
+                if d_arm is not None:
+                    disc_groups_raw.setdefault(d_arm[0], []).append(
+                        (idx, d_arm[1], "required" in arm["if"], arm)
+                    )
+                    continue
                 r_arm = _extract_allof_if_then_req_arm(arm)
                 if r_arm is not None:
                     req_entries.append((idx, r_arm[0], arm))
                     continue
             other_arms.append((idx, arm))
-        if len(req_entries) < 8:
+        active_dgs: list[
+            tuple[
+                str,
+                dict[str, tuple[tuple[int, object], ...]],
+                tuple[tuple[int, object], ...],
+            ]
+        ] = []
+        for dk, ents in disc_groups_raw.items():
+            if len(ents) >= 2:
+                v_map: dict[str, list[tuple[int, object]]] = {}
+                m_list: list[tuple[int, object]] = []
+                for idx, vals, req_dk, arm in ents:
+                    for val in vals:
+                        v_map.setdefault(val, []).append((idx, arm))
+                    if not req_dk:
+                        m_list.append((idx, arm))
+                active_dgs.append(
+                    (
+                        dk,
+                        {val: tuple(al) for val, al in v_map.items()},
+                        tuple(m_list),
+                    )
+                )
+            else:
+                idx0, _, _, arm0 = ents[0]
+                other_arms.append((idx0, arm0))
+        req_part_loc = None
+        if len(req_entries) >= 8:
+            rk_freq: dict[str, int] = {}
+            for _, rks, _ in req_entries:
+                for rk in set(rks):
+                    rk_freq[rk] = rk_freq.get(rk, 0) + 1
+            buckets_a: dict[str, list[tuple[int, object]]] = {}
+            for idx, rks, arm in req_entries:
+                sig_rk = min(rks, key=lambda rk: (rk_freq[rk], rk))
+                buckets_a.setdefault(sig_rk, []).append((idx, arm))
+            if len(buckets_a) >= 2:
+                frozen_a = {k: tuple(v) for k, v in buckets_a.items()}
+                req_part_loc = (
+                    frozen_a,
+                    tuple(frozen_a.items()),
+                    len(frozen_a) >> 1,
+                )
+        if req_part_loc is None and req_entries:
+            other_arms.extend((idx, arm) for idx, _, arm in req_entries)
+        if not active_dgs and req_part_loc is None:
             allof_part_cache[aid] = False
             return False
-        rk_freq: dict[str, int] = {}
-        for _, rks, _ in req_entries:
-            for rk in set(rks):
-                rk_freq[rk] = rk_freq.get(rk, 0) + 1
-        buckets_a: dict[str, list[tuple[int, object]]] = {}
-        for idx, rks, arm in req_entries:
-            sig_rk = min(rks, key=lambda rk: (rk_freq[rk], rk))
-            buckets_a.setdefault(sig_rk, []).append((idx, arm))
-        if len(buckets_a) < 2:
-            allof_part_cache[aid] = False
-            return False
-        frozen_a = {k: tuple(v) for k, v in buckets_a.items()}
-        res_a = (
-            frozen_a,
-            tuple(frozen_a.items()),
-            tuple(other_arms),
-            len(frozen_a) >> 1,
-        )
-        allof_part_cache[aid] = res_a
-        return res_a
+        if len(other_arms) > 1:
+            other_arms.sort(key=lambda item: item[0])
+        if (
+            len(active_dgs) == 1
+            and req_part_loc is None
+            and not other_arms
+        ):
+            only_dk, only_vmap, only_missing = active_dgs[0]
+
+            def _select_single_allof_disc(
+                d: dict,
+                _dk: str = only_dk,
+                _vm: dict = only_vmap,
+                _ms: tuple = only_missing,
+            ) -> tuple:
+                if _dk not in d:
+                    return _ms
+                dv = d[_dk]
+                if not isinstance(dv, str):
+                    return ()
+                return _vm.get(dv, ())
+
+            allof_part_cache[aid] = _select_single_allof_disc
+            return _select_single_allof_disc
+
+        dgs_t = tuple(active_dgs)
+        oth_t = tuple(other_arms)
+
+        def _select_allof_arms(
+            d: dict,
+            _dgs: tuple = dgs_t,
+            _rp=req_part_loc,
+            _oth: tuple = oth_t,
+        ) -> list[tuple[int, object]]:
+            hits: list[tuple[int, object]] = list(_oth) if _oth else []
+            for dk, vmap, ms in _dgs:
+                if dk not in d:
+                    if ms:
+                        hits.extend(ms)
+                else:
+                    dv = d[dk]
+                    if isinstance(dv, str):
+                        ba = vmap.get(dv)
+                        if ba is not None:
+                            hits.extend(ba)
+            if _rp is not None:
+                a_tbl, a_items, a_half = _rp
+                if type(d) is dict and len(d) < a_half:
+                    for pk in d:
+                        ba = a_tbl.get(pk)
+                        if ba is not None:
+                            hits.extend(ba)
+                else:
+                    for pk, ba in a_items:
+                        if pk in d:
+                            hits.extend(ba)
+            if len(hits) > 1:
+                hits.sort(key=lambda item: item[0])
+            return hits
+
+        allof_part_cache[aid] = _select_allof_arms
+        return _select_allof_arms
 
     def _localize_errors(instance: object):
         from jsonschema._utils import (
@@ -7477,27 +8485,9 @@ def _compile_schema_localizer(
                         )
                 elif k == "allOf":
                     if isinstance(subinstance, dict):
-                        apart = _get_allof_partition(v)
-                        if apart:
-                            a_tbl, a_items, a_other, a_half = apart  # type: ignore[misc]
-                            a_hits: list[tuple[int, object]] = (
-                                list(a_other) if a_other else []
-                            )
-                            if (
-                                type(subinstance) is dict
-                                and len(subinstance) < a_half
-                            ):
-                                for pk in subinstance:
-                                    ba = a_tbl.get(pk)
-                                    if ba is not None:
-                                        a_hits.extend(ba)
-                            else:
-                                for pk, ba in a_items:
-                                    if pk in subinstance:
-                                        a_hits.extend(ba)
-                            if len(a_hits) > 1:
-                                a_hits.sort(key=lambda item: item[0])
-                            for idx, arm in a_hits:
+                        apart_fn = _get_allof_partition(v)
+                        if apart_fn:
+                            for idx, arm in apart_fn(subinstance):  # type: ignore[operator]
                                 for err in _descend(
                                     subinstance, arm, schema_path=idx
                                 ):
@@ -7989,7 +8979,10 @@ def _compile_schema_localizer(
                         yield _finish_kw_error(err, k, v, subinstance, subschema)
 
         def _collect_eval_props_loc(
-            s_node: object, inst_d: dict, out_k: set
+            s_node: object,
+            inst_d: dict,
+            out_k: set,
+            done_nodes: set[int] | None = None,
         ) -> bool:
             if isinstance(s_node, bool):
                 return True
@@ -7999,11 +8992,16 @@ def _compile_schema_localizer(
                 s_node.keys() & _LOCALIZER_SUBRESOURCE_KEYS
             ):
                 return False
+            snid = id(s_node)
+            if done_nodes is not None and snid in done_nodes:
+                return True
+            if done_nodes is None:
+                done_nodes = set()
             for rk, is_dyn in (("$ref", False), ("$dynamicRef", True)):
                 if rk in s_node:
                     rtgt = _resolve_loc_ref(s_node[rk], is_dynamic=is_dyn)
                     if rtgt is None or not _collect_eval_props_loc(
-                        rtgt, inst_d, out_k
+                        rtgt, inst_d, out_k, done_nodes
                     ):
                         return False
             pm_l = s_node.get("properties")
@@ -8026,48 +9024,86 @@ def _compile_schema_localizer(
                                 out_k.add(mk)
             patm_l = s_node.get("patternProperties")
             if isinstance(patm_l, dict) and patm_l:
-                rxs_l = []
-                for pk in patm_l:
-                    rx = _compile_cached_regex(pk)
-                    if rx is None:
-                        return False
-                    rxs_l.append(rx.search)
-                for mk in inst_d:
-                    if any(s(mk) for s in rxs_l):
-                        out_k.add(mk)
+                up_pcol = _get_up_pat_collector(patm_l)
+                if up_pcol is False:
+                    return False
+                up_pcol(inst_d, out_k)  # type: ignore[operator]
             ds_l = s_node.get("dependentSchemas")
             if isinstance(ds_l, dict):
                 for dk, dv in ds_l.items():
                     if dk in inst_d and not _collect_eval_props_loc(
-                        dv, inst_d, out_k
+                        dv, inst_d, out_k, done_nodes
                     ):
                         return False
-            for comb_l in ("allOf", "oneOf", "anyOf"):
-                arms_l = s_node.get(comb_l)
-                if isinstance(arms_l, list):
-                    for arm_l in arms_l:
-                        if _eval_bool(arm_l, inst_d) and not _collect_eval_props_loc(
-                            arm_l, inst_d, out_k
+            aof_l = s_node.get("allOf")
+            if isinstance(aof_l, list):
+                apart_l = (
+                    _get_allof_partition(aof_l)
+                    if type(inst_d) is dict
+                    else False
+                )
+                if apart_l:
+                    for _, arm_l in apart_l(inst_d):  # type: ignore[operator]
+                        if _eval_bool(
+                            arm_l, inst_d
+                        ) and not _collect_eval_props_loc(
+                            arm_l, inst_d, out_k, done_nodes
                         ):
                             return False
+                else:
+                    for arm_l in aof_l:
+                        if _eval_bool(
+                            arm_l, inst_d
+                        ) and not _collect_eval_props_loc(
+                            arm_l, inst_d, out_k, done_nodes
+                        ):
+                            return False
+            for comb_l in ("oneOf", "anyOf"):
+                arms_l = s_node.get(comb_l)
+                if isinstance(arms_l, list):
+                    cand_l = (
+                        _get_union_cand_fn(arms_l)
+                        if type(inst_d) is dict
+                        else False
+                    )
+                    if cand_l:
+                        for _, arm_l in cand_l[1](inst_d):  # type: ignore[index]
+                            if _eval_bool(
+                                arm_l, inst_d
+                            ) and not _collect_eval_props_loc(
+                                arm_l, inst_d, out_k, done_nodes
+                            ):
+                                return False
+                    else:
+                        for arm_l in arms_l:
+                            if _eval_bool(
+                                arm_l, inst_d
+                            ) and not _collect_eval_props_loc(
+                                arm_l, inst_d, out_k, done_nodes
+                            ):
+                                return False
             if "if" in s_node:
                 if _eval_bool(s_node["if"], inst_d):
                     if not _collect_eval_props_loc(
-                        s_node["if"], inst_d, out_k
+                        s_node["if"], inst_d, out_k, done_nodes
                     ):
                         return False
                     if "then" in s_node and not _collect_eval_props_loc(
-                        s_node["then"], inst_d, out_k
+                        s_node["then"], inst_d, out_k, done_nodes
                     ):
                         return False
                 elif "else" in s_node and not _collect_eval_props_loc(
-                    s_node["else"], inst_d, out_k
+                    s_node["else"], inst_d, out_k, done_nodes
                 ):
                     return False
+            done_nodes.add(snid)
             return True
 
         def _collect_eval_items_loc(
-            s_node: object, inst_a: list, out_i: set[int]
+            s_node: object,
+            inst_a: list,
+            out_i: set[int],
+            done_nodes: set[int] | None = None,
         ) -> bool:
             if isinstance(s_node, bool):
                 return True
@@ -8077,16 +9113,28 @@ def _compile_schema_localizer(
                 s_node.keys() & _LOCALIZER_SUBRESOURCE_KEYS
             ):
                 return False
-            if "items" in s_node:
+            snid = id(s_node)
+            if done_nodes is not None and snid in done_nodes:
+                return True
+            if done_nodes is None:
+                done_nodes = set()
+            if (
+                "items" in s_node
+                and "$ref" not in s_node
+                and "$dynamicRef" not in s_node
+            ):
                 out_i.update(range(len(inst_a)))
+                done_nodes.add(snid)
                 return True
             for rk, is_dyn in (("$ref", False), ("$dynamicRef", True)):
                 if rk in s_node:
                     rtgt = _resolve_loc_ref(s_node[rk], is_dynamic=is_dyn)
                     if rtgt is None or not _collect_eval_items_loc(
-                        rtgt, inst_a, out_i
+                        rtgt, inst_a, out_i, done_nodes
                     ):
                         return False
+            if "items" in s_node:
+                out_i.update(range(len(inst_a)))
             if "prefixItems" in s_node and isinstance(s_node["prefixItems"], list):
                 out_i.update(
                     range(min(len(s_node["prefixItems"]), len(inst_a)))
@@ -8094,15 +9142,15 @@ def _compile_schema_localizer(
             if "if" in s_node:
                 if _eval_bool(s_node["if"], inst_a):
                     if not _collect_eval_items_loc(
-                        s_node["if"], inst_a, out_i
+                        s_node["if"], inst_a, out_i, done_nodes
                     ):
                         return False
                     if "then" in s_node and not _collect_eval_items_loc(
-                        s_node["then"], inst_a, out_i
+                        s_node["then"], inst_a, out_i, done_nodes
                     ):
                         return False
                 elif "else" in s_node and not _collect_eval_items_loc(
-                    s_node["else"], inst_a, out_i
+                    s_node["else"], inst_a, out_i, done_nodes
                 ):
                     return False
             for kw_i in ("contains", "unevaluatedItems"):
@@ -8115,10 +9163,13 @@ def _compile_schema_localizer(
                 arms_i = s_node.get(comb_i)
                 if isinstance(arms_i, list):
                     for arm_i in arms_i:
-                        if _eval_bool(arm_i, inst_a) and not _collect_eval_items_loc(
-                            arm_i, inst_a, out_i
+                        if _eval_bool(
+                            arm_i, inst_a
+                        ) and not _collect_eval_items_loc(
+                            arm_i, inst_a, out_i, done_nodes
                         ):
                             return False
+            done_nodes.add(snid)
             return True
 
         if loc_tls.active:
@@ -8149,7 +9200,9 @@ def _compile_schema_localizer(
             if memo_tls.active:
                 prev_m_cells = memo_tls.cells
                 prev_m_gen = memo_tls.cur_gen
-                local_m_cells = [[0, 0, False] for _ in range(n_memo_cells)]
+                local_m_cells = [
+                    [0, 0, False, None] for _ in range(n_memo_cells)
+                ]
                 mg = memo_tls.gen + 1
                 memo_tls.gen = mg
                 memo_tls.cur_gen = mg
@@ -8157,7 +9210,9 @@ def _compile_schema_localizer(
             else:
                 local_m_cells = memo_tls.pool
                 if local_m_cells is None:
-                    local_m_cells = [[0, 0, False] for _ in range(n_memo_cells)]
+                    local_m_cells = [
+                        [0, 0, False, None] for _ in range(n_memo_cells)
+                    ]
                     memo_tls.pool = local_m_cells
                 mg = memo_tls.gen + 1
                 memo_tls.gen = mg
@@ -8197,7 +9252,7 @@ def _compile_schema_localizer(
                             prev_m_cells = memo_tls.cells
                             prev_m_gen = memo_tls.cur_gen
                             local_m_cells = [
-                                [0, 0, False] for _ in range(n_memo_cells)
+                                [0, 0, False, None] for _ in range(n_memo_cells)
                             ]
                             own_memo = False
                         else:

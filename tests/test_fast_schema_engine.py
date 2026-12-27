@@ -4601,3 +4601,966 @@ def test_qr_f7_failed_conditional_and_dependent_unevaluated_parity_plus_lean_cor
     fv_lean_wrap = core_mod._FastDraft202012Validator(num_sc, _compiled_fn=lean_num)
     assert fv_lean_wrap.is_valid(Decimal("5")) is True
     assert fv_lean_wrap.is_valid(Decimal("50")) is False
+
+
+def test_wave9_universal_ref_and_dynamic_ref_diamond_dag_memoization_parity_cycles_snan_and_d60_perf() -> None:
+    import gc
+    import weakref
+    from decimal import Decimal, InvalidOperation
+
+    class _TrackedStr(str):
+        pass
+
+    class _TrackedDict(dict):
+        pass
+
+    def _make_neg_scalar_diamond(depth: int, *, use_definitions: bool = False) -> dict:
+        sec = "definitions" if use_definitions else "$defs"
+        defs: dict[str, object] = {
+            f"N_{i}": {
+                "allOf": [
+                    {"$ref": f"#/{sec}/N_{i + 1}"},
+                    {"$ref": f"#/{sec}/N_{i + 1}"},
+                ]
+            }
+            for i in range(depth)
+        }
+        defs[f"N_{depth}"] = {"type": "string", "minLength": 2, "maxLength": 16}
+        return {"not": {"$ref": f"#/{sec}/N_0"}, sec: defs}
+
+    # 1. Differential parity against stock Draft202012Validator on <= 6-level diamond DAGs
+    sc_neg6 = _make_neg_scalar_diamond(6, use_definitions=True)
+    fv_neg6 = VALIDATOR._FastDraft202012Validator(
+        sc_neg6, _compiled_fn=VALIDATOR._compile_fast_draft202012(sc_neg6)
+    )
+    sv_neg6 = Draft202012Validator(sc_neg6)
+    for sample in ("hello", "x", "", "x" * 20, 42, None, _TrackedStr("hello")):
+        _assert_full_validator_parity(fv_neg6, sv_neg6, sample)
+    assert fv_neg6._fallback_validator is None
+
+    # Numeric diamond DAG + signaling Decimal("sNaN") raising InvalidOperation before memo writes
+    sc_num_dag = {
+        "not": {"$ref": "#/definitions/M_0"},
+        "definitions": {
+            "M_0": {"allOf": [{"$ref": "#/definitions/M_1"}, {"$ref": "#/definitions/M_1"}]},
+            "M_1": {"allOf": [{"$ref": "#/definitions/M_2"}, {"$ref": "#/definitions/M_2"}]},
+            "M_2": {"minimum": 0, "maximum": 100},
+        },
+    }
+    fv_num = VALIDATOR._FastDraft202012Validator(
+        sc_num_dag, _compiled_fn=VALIDATOR._compile_fast_draft202012(sc_num_dag)
+    )
+    sv_num = Draft202012Validator(sc_num_dag)
+    snan = Decimal("sNaN")
+    for _ in range(2):
+        with pytest.raises(InvalidOperation):
+            fv_num.is_valid(snan)
+        _assert_full_validator_parity(fv_num, sv_num, snan)
+    for probe in (10, -5, 150, "str", Decimal("42")):
+        _assert_full_validator_parity(fv_num, sv_num, probe)
+
+    # $dynamicAnchor / $dynamicRef + unevaluatedProperties + unevaluatedItems diamond DAG parity (D=5)
+    defs_up5 = {
+        f"U_{i}": {
+            "$dynamicAnchor": f"ua_{i}",
+            "type": "object",
+            "properties": {f"k_{i}": {"type": "integer"}},
+            "if": {"properties": {"mode": {"const": "ext"}}, "required": ["mode"]},
+            "then": {"properties": {f"ext_{i}": {"type": "string"}}},
+            "allOf": [
+                {"$dynamicRef": f"#ua_{i + 1}"},
+                {"$ref": f"#/$defs/U_{i + 1}"},
+            ],
+        }
+        for i in range(5)
+    }
+    defs_up5["U_5"] = {
+        "$dynamicAnchor": "ua_5",
+        "type": "object",
+        "properties": {"leaf": {"type": "string"}, "mode": {"type": "string"}},
+    }
+    sc_up5 = {
+        "type": "object",
+        "$dynamicRef": "#ua_0",
+        "unevaluatedProperties": False,
+        "$defs": defs_up5,
+    }
+    fv_up5 = VALIDATOR._FastDraft202012Validator(sc_up5)
+    sv_up5 = Draft202012Validator(sc_up5)
+    for inst in (
+        {"k_0": 1, "k_4": 2, "leaf": "ok"},
+        {"mode": "ext", "ext_2": "yes", "leaf": "ok"},
+        {"mode": "off", "ext_2": "unexpected"},
+        {"k_0": 1, "rogue": 99},
+        {"k_0": "not_int"},
+    ):
+        _assert_full_validator_parity(fv_up5, sv_up5, inst)
+    assert fv_up5._fallback_validator is None
+
+    defs_ui5 = {
+        f"A_{i}": {
+            "prefixItems": [{"type": "string"}] * (i + 1),
+            "if": {"contains": {"const": "TAG"}},
+            "then": {"prefixItems": [{"type": "string"}] * 7},
+            "allOf": [
+                {"$ref": f"#/$defs/A_{i + 1}"},
+                {"$ref": f"#/$defs/A_{i + 1}"},
+            ],
+        }
+        for i in range(5)
+    }
+    defs_ui5["A_5"] = {"prefixItems": [{"type": "string"}] * 6}
+    sc_ui5 = {
+        "type": "array",
+        "$ref": "#/$defs/A_0",
+        "unevaluatedItems": False,
+        "$defs": defs_ui5,
+    }
+    fv_ui5 = VALIDATOR._FastDraft202012Validator(sc_ui5)
+    sv_ui5 = Draft202012Validator(sc_ui5)
+    for arr_inst in (
+        ["a", "b", "c", "d", "e", "f"],
+        ["TAG", "b", "c", "d", "e", "f", "g"],
+        ["a", "b", "c", "d", "e", "f", "too_many"],
+        ["a", 123],
+    ):
+        _assert_full_validator_parity(fv_ui5, sv_ui5, arr_inst)
+    assert fv_ui5._fallback_validator is None
+
+    # 2. Cyclic $ref (with multiplicity >= 2 and unevaluated*) still raises RecursionError identically
+    cyclic_schemas: tuple[tuple[dict, object], ...] = (
+        (
+            {
+                "$ref": "#/definitions/C",
+                "definitions": {
+                    "C": {"allOf": [{"$ref": "#/definitions/C"}, {"$ref": "#/definitions/C"}]}
+                },
+            },
+            "hello",
+        ),
+        (
+            {
+                "type": "object",
+                "allOf": [{"$ref": "#/$defs/C"}, {"$ref": "#/$defs/C"}],
+                "unevaluatedProperties": False,
+                "$defs": {"C": {"$ref": "#/$defs/C"}},
+            },
+            {"a": 1},
+        ),
+        (
+            {
+                "type": "array",
+                "items": True,
+                "unevaluatedItems": False,
+                "$ref": "#",
+            },
+            [1],
+        ),
+    )
+    for cyc_sc, cyc_inst in cyclic_schemas:
+        fv_cyc = VALIDATOR._FastDraft202012Validator(
+            cyc_sc, _compiled_fn=VALIDATOR._compile_fast_draft202012(cyc_sc)
+        )
+        sv_cyc = Draft202012Validator(cyc_sc)
+        with pytest.raises(RecursionError):
+            fv_cyc.is_valid(cyc_inst)
+        with pytest.raises(RecursionError):
+            list(fv_cyc.iter_errors(cyc_inst))
+        _assert_full_validator_parity(fv_cyc, sv_cyc, cyc_inst)
+
+    # 3. Mid-iteration mutation + zero retention across generator yield on multi-ref diamond
+    sc_mut = {
+        "type": "object",
+        "properties": {
+            "first": {"not": {"$ref": "#/definitions/D0"}},
+            "second": {"not": {"$ref": "#/definitions/D0"}},
+        },
+        "definitions": {
+            "D0": {"allOf": [{"$ref": "#/definitions/D1"}, {"$ref": "#/definitions/D1"}]},
+            "D1": {"type": "object", "required": ["v"], "properties": {"v": {"type": "integer", "minimum": 10}}},
+        },
+    }
+    fv_mut = VALIDATOR._FastDraft202012Validator(sc_mut)
+    shared_leaf = _TrackedDict({"v": 20})
+    outer_doc = _TrackedDict({"first": shared_leaf, "second": shared_leaf})
+    leaf_wr = weakref.ref(shared_leaf)
+    outer_wr = weakref.ref(outer_doc)
+    it = fv_mut.iter_errors(outer_doc)
+    first_err = next(it)
+    assert list(first_err.absolute_path) == ["first"]
+    # Mutate shared_leaf so D0 becomes False -> not(D0) becomes True for "second"!
+    shared_leaf["v"] = 1
+    with pytest.raises(StopIteration):
+        next(it)
+    del first_err, it, outer_doc, shared_leaf
+    gc.collect()
+    assert leaf_wr() is None
+    assert outer_wr() is None
+
+    # 4. D=60 diamond DAG fast-validator & localizer O(D) verification (DO NOT pass D=60 to stock!)
+    sc_d60 = _make_neg_scalar_diamond(60, use_definitions=True)
+    fn_d60 = VALIDATOR._compile_fast_draft202012(sc_d60)
+    assert callable(fn_d60)
+    fv_d60 = VALIDATOR._FastDraft202012Validator(sc_d60, _compiled_fn=fn_d60)
+    assert fv_d60.is_valid("hello") is False
+    assert fv_d60.is_valid("x") is True
+    errs_d60 = list(fv_d60.iter_errors("hello"))
+    assert len(errs_d60) == 1 and errs_d60[0].validator == "not"
+    assert fv_d60._fallback_validator is None
+    assert _best_of_ms(lambda: fv_d60.is_valid("hello"), repeats=3) < 2000.0
+    assert _best_of_ms(lambda: list(fv_d60.iter_errors("hello")), repeats=3) < 2000.0
+
+    defs_up60 = {
+        f"U_{i}": {
+            "type": "object",
+            "properties": {f"k_{i}": {"type": "integer"}},
+            "if": {"properties": {"mode": {"const": "on"}}, "required": ["mode"]},
+            "then": {"properties": {"flag": {"type": "boolean"}}},
+            "allOf": [
+                {"$ref": f"#/$defs/U_{i + 1}"},
+                {"$ref": f"#/$defs/U_{i + 1}"},
+            ],
+        }
+        for i in range(60)
+    }
+    defs_up60["U_60"] = {"type": "object", "properties": {"leaf": {"type": "string"}}}
+    sc_up60 = {
+        "type": "object",
+        "$ref": "#/$defs/U_0",
+        "unevaluatedProperties": False,
+        "$defs": defs_up60,
+    }
+    fv_up60 = VALIDATOR._FastDraft202012Validator(sc_up60)
+    assert fv_up60.is_valid({"k_0": 1, "k_59": 2, "leaf": "ok"}) is True
+    up60_errs = list(fv_up60.iter_errors({"k_0": 1, "unexpected_key": 2}))
+    assert len(up60_errs) == 1 and up60_errs[0].validator == "unevaluatedProperties"
+    assert fv_up60._fallback_validator is None
+    assert _best_of_ms(lambda: fv_up60.is_valid({"k_0": 1, "leaf": "ok"}), repeats=3) < 2000.0
+    assert (
+        _best_of_ms(lambda: list(fv_up60.iter_errors({"k_0": 1, "unexpected_key": 2})), repeats=3)
+        < 2000.0
+    )
+
+
+def test_wave9_unique_items_safe_subclasses_hostile_overrides_and_uncomparable_nan_containers_parity_and_perf() -> None:
+    from collections import namedtuple
+    from decimal import Decimal, InvalidOperation
+
+    class _SafeDict(dict):
+        pass
+
+    class _SafeList(list):
+        pass
+
+    class _SafeTuple(tuple):
+        pass
+
+    class _SafeStr(str):
+        pass
+
+    class _SafeInt(int):
+        pass
+
+    class _SubFloat(float):
+        pass
+
+    class _HostileKeysDict(dict):
+        def keys(self):  # type: ignore[override]
+            return frozenset(("always_same",))
+
+        def items(self):  # type: ignore[override]
+            return [("always_same", 1)]
+
+    class _CustomEqInt(int):
+        def __eq__(self, other: object) -> bool:
+            return True
+
+        def __hash__(self) -> int:
+            return 0
+
+    class _CustomLtList(list):
+        def __lt__(self, other: object) -> bool:
+            return False
+
+    Pt = namedtuple("Pt", ["x", "y"])
+
+    sc_uniq = {"type": "array", "uniqueItems": True}
+    fv = VALIDATOR._FastDraft202012Validator(sc_uniq)
+    sv = Draft202012Validator(sc_uniq)
+
+    nan_a = float("nan")
+    nan_b = float("nan")
+    dnan_a = Decimal("NaN")
+    dnan_b = Decimal("NaN")
+    dsnan = Decimal("sNaN")
+
+    parity_cases = [
+        [_SafeDict({"a": 1, "b": "x"}), _SafeDict({"a": 2, "b": "x"})],
+        [_SafeDict({"a": 1}), {"a": 1.0}],
+        [{"k": 1}, {_SafeStr("k"): 1}],
+        [_SafeStr("alpha"), "alpha"],
+        [_SafeStr("alpha"), _SafeStr("beta")],
+        [_SafeInt(1), True, _SafeInt(0), False],
+        [_SafeInt(1), 1.0],
+        [_SafeList([1, _SafeStr("x")]), _SafeTuple((1, "x"))],
+        [Pt(1, 2), [1, 2]],
+        [Pt(1, 2), Pt(1, 3)],
+        [_SubFloat(1.0), 1],
+        [_HostileKeysDict({"a": 1}), _HostileKeysDict({"b": 2})],
+        [_CustomEqInt(1), _CustomEqInt(2)],
+        [_CustomLtList([1]), _CustomLtList([1])],
+        [{"n": nan_a}, {"n": nan_b}],
+        [{"n": nan_a}, {"n": nan_a}],
+        [{"n": dnan_a}, {"n": dnan_b}],
+        [{"n": dnan_a}, {"n": dnan_a}],
+        [[nan_a, "x"], [nan_b, "x"], {"k": dnan_a}],
+        [[nan_a, "x"], [nan_a, "x"], {"k": dnan_a}],
+        [[dnan_a, "x"], {"k": 1}, [dnan_b, "x"]],
+        [[dnan_a, "x"], {"k": 1}, [dnan_a, "x"]],
+        [nan_a, 1, nan_a],
+        [[nan_a, 1], [nan_a, 1]],
+        [[nan_a, 1], [nan_b, 1]],
+        [[dsnan, "a"], ["b", 1]],
+        [[dsnan, 1], [dsnan, 2]],
+        [{1: "a"}, {2: "b"}],
+    ]
+    for case in parity_cases:
+        _assert_full_validator_parity(fv, sv, case)
+
+    # Decimal("NaN") < int ordering and distinct sNaN comparisons must raise InvalidOperation identically to stock!
+    for exc_case in (
+        [[dnan_a, 1], [1, 2]],
+        [[1], [1], [dnan_a, 2]],
+        [[Decimal("sNaN"), 1], [Decimal("sNaN"), 2]],
+    ):
+        with pytest.raises(InvalidOperation):
+            fv.is_valid(exc_case)
+        _assert_full_validator_parity(fv, sv, exc_case)
+
+    fv_perf = VALIDATOR._FastDraft202012Validator(sc_uniq)
+    sub_2500 = [_SafeDict({"id": i, "kind": "span"}) for i in range(2_500)]
+    nan_2500 = [
+        [float("nan"), i] if (i & 1) else {"k": Decimal("NaN"), "i": i}
+        for i in range(2_500)
+    ]
+    dup_nan_2500 = [*nan_2500, nan_2500[0]]
+    assert fv_perf.is_valid(sub_2500) is True
+    assert fv_perf.is_valid(nan_2500) is True
+    assert fv_perf.is_valid(dup_nan_2500) is False
+    assert len(list(fv_perf.iter_errors(dup_nan_2500))) == 1
+    assert fv_perf._fallback_validator is None
+    assert _best_of_ms(lambda: fv_perf.is_valid(sub_2500), repeats=3) < 2000.0
+    assert _best_of_ms(lambda: fv_perf.is_valid(nan_2500), repeats=3) < 2000.0
+    assert _best_of_ms(lambda: list(fv_perf.iter_errors(dup_nan_2500)), repeats=3) < 2000.0
+
+
+def test_wave9_universal_ref_dynamic_ref_union_discriminators_and_localizer_allof_if_then_partition_parity_and_perf() -> None:
+    class _SubStr(str):
+        pass
+
+    class _HostileIterDict(dict):
+        def __iter__(self):
+            return iter(())
+
+    # 1. Discriminated oneOf/anyOf, scalar const union (>=16), and required-partition union (>=16)
+    #    using #/definitions/..., #/$defs/nested/..., #anchor, and $dynamicAnchor/$dynamicRef
+    sc_unions = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": ["disc_def", "disc_anc", "disc_dyn", "sc_const", "req_part"],
+        "properties": {
+            "disc_def": {
+                "oneOf": [
+                    {"$ref": "#/definitions/ns~1v1/definitions/NullArm"},
+                    *[
+                        {"$ref": f"#/definitions/ns~1v1/definitions/Arm%20{i}"}
+                        for i in range(8)
+                    ],
+                ]
+            },
+            "disc_anc": {
+                "anyOf": [{"$ref": f"#anc_arm_{i}"} for i in range(6)]
+            },
+            "disc_dyn": {
+                "oneOf": [{"$dynamicRef": f"#dyn_arm_{i}"} for i in range(6)]
+            },
+            "sc_const": {
+                "oneOf": [
+                    {"$ref": f"#/$defs/nested/$defs/consts/$defs/C_{i}"}
+                    for i in range(20)
+                ]
+            },
+            "req_part": {
+                "oneOf": [
+                    {"$ref": f"#/definitions/req_arms/definitions/R_{i}"}
+                    for i in range(18)
+                ]
+            },
+        },
+        "definitions": {
+            "ns/v1": {
+                "definitions": {
+                    "NullArm": {"type": "null"},
+                    **{
+                        f"Arm {i}": {
+                            "type": "object",
+                            "required": ["kind", "val"],
+                            "properties": {
+                                "kind": {"const": f"d_{i}"},
+                                "val": {"type": "integer", "minimum": i},
+                            },
+                            "additionalProperties": False,
+                        }
+                        for i in range(8)
+                    },
+                }
+            },
+            "req_arms": {
+                "definitions": {
+                    f"R_{i}": {
+                        "type": "object",
+                        "required": ["common", f"rk_{i}"],
+                        "properties": {
+                            "common": {"type": "string"},
+                            f"rk_{i}": {"type": "integer", "minimum": 0},
+                        },
+                        "additionalProperties": False,
+                    }
+                    for i in range(18)
+                }
+            },
+        },
+        "$defs": {
+            "anchors": {
+                "$defs": {
+                    f"A_{i}": {
+                        "$anchor": f"anc_arm_{i}",
+                        "type": "object",
+                        "required": ["tag", "n"],
+                        "properties": {
+                            "tag": {"const": f"a_{i}"},
+                            "n": {"type": "integer", "minimum": 0},
+                        },
+                        "additionalProperties": False,
+                    }
+                    for i in range(6)
+                }
+            },
+            "dyns": {
+                "$defs": {
+                    f"D_{i}": {
+                        "$dynamicAnchor": f"dyn_arm_{i}",
+                        "type": "object",
+                        "required": ["op", "ok"],
+                        "properties": {
+                            "op": {"const": f"op_{i}"},
+                            "ok": {"type": "boolean"},
+                        },
+                        "additionalProperties": False,
+                    }
+                    for i in range(6)
+                }
+            },
+            "nested": {
+                "$defs": {
+                    "consts": {
+                        "$defs": {
+                            f"C_{i}": {"const": f"tok_{i}"} for i in range(20)
+                        }
+                    }
+                }
+            },
+        },
+    }
+    fv_u = VALIDATOR._FastDraft202012Validator(sc_unions)
+    sv_u = Draft202012Validator(sc_unions)
+    assert callable(fv_u._fast_fn)
+
+    base_u = {
+        "disc_def": {"kind": "d_5", "val": 10},
+        "disc_anc": {"tag": "a_3", "n": 1},
+        "disc_dyn": {"op": "op_4", "ok": True},
+        "sc_const": "tok_17",
+        "req_part": {"common": "yes", "rk_12": 7},
+    }
+    for probe_u in (
+        base_u,
+        {**base_u, "disc_def": None},
+        {**base_u, "disc_def": {"kind": "d_5", "val": 1}},
+        {**base_u, "disc_def": {"kind": "unknown", "val": 10}},
+        {**base_u, "disc_anc": {"tag": "a_3", "n": -1}},
+        {**base_u, "disc_dyn": {"op": "op_4", "ok": "not_bool"}},
+        {**base_u, "sc_const": "bad_tok"},
+        {**base_u, "sc_const": 999},
+        {**base_u, "req_part": {"common": "yes", "rk_12": -5}},
+        {**base_u, "req_part": {"common": "yes", "rk_1": 1, "rk_2": 2}},
+    ):
+        _assert_full_validator_parity(fv_u, sv_u, probe_u)
+    assert fv_u._fallback_validator is None
+
+    # Nested $id boundary inside union arm must fail closed cleanly without mis-resolving against root
+    sc_nested_id_union = {
+        "$id": "https://example.com/root.json",
+        "oneOf": [
+            {
+                "$id": "https://example.com/child.json",
+                "$ref": "#local_target",
+                "$defs": {
+                    "inner": {
+                        "$anchor": "local_target",
+                        "type": "object",
+                        "required": ["kind"],
+                        "properties": {"kind": {"const": "child_only"}},
+                    }
+                },
+            },
+            {
+                "type": "object",
+                "required": ["kind"],
+                "properties": {"kind": {"const": "other"}},
+            },
+        ],
+        "$defs": {
+            "root_decoy": {
+                "$anchor": "local_target",
+                "type": "object",
+                "required": ["kind"],
+                "properties": {"kind": {"const": "WRONG_ROOT_DECOY"}},
+            }
+        },
+    }
+    fv_nid = VALIDATOR._FastDraft202012Validator(sc_nested_id_union)
+    sv_nid = Draft202012Validator(sc_nested_id_union)
+    for p_nid in (
+        {"kind": "child_only"},
+        {"kind": "WRONG_ROOT_DECOY"},
+        {"kind": "other"},
+        {"kind": "neither"},
+    ):
+        _assert_full_validator_parity(fv_nid, sv_nid, p_nid)
+
+    # 2. allOf if/then discriminator partitioning in localizer:
+    #    - vacuous-if when dk not in subinstance and "required" is absent on "if"
+    #    - multi-discriminator + required-if + unconditional arms preserving exact arm_idx error order!
+    allof_arms: list[dict[str, object]] = [
+        {"required": ["base_id"]},
+        # Vacuous-if arm (NO "required" on "if"!): fires when "kind" is absent OR kind == "k_0"
+        {
+            "if": {"properties": {"kind": {"const": "k_0"}}},
+            "then": {"required": ["vacuous_p0"]},
+        },
+    ]
+    for i in range(1, 16):
+        allof_arms.append(
+            {
+                "if": {
+                    "properties": {"kind": {"enum": [f"k_{i}", "k_shared"]}},
+                    "required": ["kind"],
+                },
+                "then": {
+                    "required": [f"p_{i}"],
+                    "properties": {f"p_{i}": {"type": "integer", "minimum": 0}},
+                },
+            }
+        )
+    allof_arms.append({"properties": {"tail_str": {"type": "string"}}})
+    for j in range(4):
+        allof_arms.append(
+            {
+                "if": {
+                    "properties": {"tier": {"const": f"t_{j}"}},
+                    "required": ["tier"],
+                },
+                "then": {"required": [f"tier_req_{j}"]},
+            }
+        )
+
+    sc_allof_mix = {"type": "object", "allOf": allof_arms}
+    fv_am = VALIDATOR._FastDraft202012Validator(sc_allof_mix)
+    sv_am = Draft202012Validator(sc_allof_mix)
+    for probe_am in (
+        {"base_id": "ok", "kind": "k_3", "p_3": 10},
+        {"base_id": "ok", "kind": _SubStr("k_3"), "p_3": 10},
+        {"base_id": "ok", "kind": "k_3", "p_3": -1, "tail_str": 999, "tier": "t_2"},
+        {"kind": "k_shared", "tail_str": 123, "tier": "t_0"},
+        {"other_only": 1},  # triggers base_id AND vacuous-if arm 1 ("kind" absent!)
+        {"base_id": "ok", "vacuous_p0": 1},
+        {"base_id": "ok", "kind": 12345},
+        {"base_id": "ok", "kind": None},
+        {"base_id": "ok", "kind": True},
+        _HostileIterDict({"kind": "k_2"}),
+        "not_a_dict",
+    ):
+        _assert_full_validator_parity(fv_am, sv_am, probe_am)
+    assert fv_am._fallback_validator is None
+
+    # 3. Performance assertions (< 2000.0 ms CI-safe ceiling)
+    n_arms = 64
+    sc_64_defs = {
+        "type": "array",
+        "items": {"oneOf": [{"$ref": f"#/definitions/Arm_{i}"} for i in range(n_arms)]},
+        "definitions": {
+            f"Arm_{i}": {
+                "type": "object",
+                "required": ["kind", "val"],
+                "properties": {
+                    "kind": {"const": f"k_{i}"},
+                    "val": {"type": "integer", "minimum": 0},
+                },
+                "additionalProperties": False,
+            }
+            for i in range(n_arms)
+        },
+    }
+    fv_64u = VALIDATOR._FastDraft202012Validator(sc_64_defs)
+    u_2k = [{"kind": f"k_{i % n_arms}", "val": i} for i in range(2_000)]
+    u_2k_bad = [{"kind": "k_63", "val": -1}, *u_2k[1:]]
+    assert fv_64u.is_valid(u_2k) is True
+    assert len(list(fv_64u.iter_errors(u_2k_bad))) == 1
+    assert fv_64u._fallback_validator is None
+    assert _best_of_ms(lambda: fv_64u.is_valid(u_2k), repeats=3) < 2000.0
+    assert _best_of_ms(lambda: list(fv_64u.iter_errors(u_2k_bad)), repeats=3) < 2000.0
+
+    sc_64_allof = {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "required": ["kind"],
+            "allOf": [
+                {
+                    "if": {"properties": {"kind": {"const": f"k_{i}"}}, "required": ["kind"]},
+                    "then": {
+                        "required": [f"p_{i}"],
+                        "properties": {f"p_{i}": {"type": "integer", "minimum": 0}},
+                    },
+                }
+                for i in range(n_arms)
+            ],
+        },
+    }
+    fv_64a = VALIDATOR._FastDraft202012Validator(sc_64_allof)
+    a_500_bad = [{"kind": f"k_{i % n_arms}", f"p_{i % n_arms}": -1} for i in range(500)]
+    assert len(list(fv_64a.iter_errors(a_500_bad))) == 500
+    assert fv_64a._fallback_validator is None
+    assert _best_of_ms(lambda: list(fv_64a.iter_errors(a_500_bad)), repeats=3) < 2000.0
+
+
+def test_wave9_delta_only_fused_key_plan_cache_and_non_capturing_group_pattern_router_parity_threads_and_perf() -> None:
+    ext_mod = sys.modules["_fast_schema_ext"]
+
+    # 1. Direct unit checks on _has_unsafe_qmark_group and _classify_pattern_for_router
+    assert ext_mod._has_unsafe_qmark_group(r"^ns\.(?:metric|attr|tag)_[a-z]+$") is False
+    assert ext_mod._has_unsafe_qmark_group(r"^[(?i)]_(?:ok)$") is False
+    assert ext_mod._has_unsafe_qmark_group(r"^\(?i\)_(?:ok)$") is False
+    for unsafe_pat in (
+        r"(?i)^ns_",
+        r"^(?i:ns)_",
+        r"^(?:foo(?i)bar)_",
+        r"^ns_(?=end)",
+        r"^ns_(?!bad)",
+        r"(?<=pre)_ns",
+        r"(?<!pre)_ns",
+        r"^(?P<name>ns)_",
+        r"^[\]](?i)ns",
+        r"^\\(?i)ns",
+    ):
+        assert ext_mod._has_unsafe_qmark_group(unsafe_pat) is True, unsafe_pat
+        assert ext_mod._classify_pattern_for_router(unsafe_pat)[0] == "fallback"
+
+    assert ext_mod._classify_pattern_for_router(r"^gen_ai\.(?:prompt|completion)_")[0] == "prefix"
+    assert ext_mod._classify_pattern_for_router(r"(?:lat|dur)_millis$")[0] == "suffix"
+    assert ext_mod._classify_pattern_for_router(r"(?:a|b)_midtoken_(?:c|d)")[0] == "substr"
+    # QR-F1 multi-char escapes still fail closed to fallback
+    assert ext_mod._classify_pattern_for_router(r"^\x41bc_(?:x|y)")[0] == "fallback"
+    assert ext_mod._classify_pattern_for_router(r"^(a)(?:b)\1$")[0] == "fallback"
+
+    # 2. Differential parity against stock Draft202012Validator on mixed safe (?:...) + unsafe (?i)/lookahead/backref
+    sc_pat_mix = {
+        "type": "object",
+        "propertyNames": {"type": "string", "minLength": 2, "maxLength": 80},
+        "properties": {"id": {"type": "string"}},
+        "patternProperties": {
+            **{
+                f"^p_{i}\\.(?:alpha|beta)_": {"type": "integer", "minimum": 0}
+                for i in range(8)
+            },
+            r"(?:x|y)_dur_(?:ms|ns)$": {"type": "number", "minimum": 0},
+            r"(?:m|n)_core_tok_(?:1|2)": {"type": "boolean"},
+            r"^(?i:case_ins_)": {"type": "string"},
+            r"^look_(?=ok$)": {"type": "string"},
+            r"^[(?i)]_charclass$": {"type": "integer"},
+        },
+        "additionalProperties": False,
+    }
+    fv_pm = VALIDATOR._FastDraft202012Validator(sc_pat_mix)
+    sv_pm = Draft202012Validator(sc_pat_mix)
+    for sample_pm in (
+        {
+            "id": "s1",
+            "p_3.alpha_count": 4,
+            "x_dur_ms": 1.5,
+            "m_core_tok_2": True,
+            "CASE_INS_header": "v",
+            "look_ok": "yes",
+            "?_charclass": 7,
+        },
+        {"p_3.beta_count": -1},
+        {"x_dur_ns": "bad_num"},
+        {"n_core_tok_1": 1},
+        {"CASE_INS_header": 123},
+        {"look_nope": "yes"},
+        {"I_charclass": 7},  # [(?i)] is case-sensitive: 'I' must NOT match!
+        {"unmatched_extra": "v"},
+        {"x": "too_short_prop_name"},
+    ):
+        _assert_full_validator_parity(fv_pm, sv_pm, sample_pm)
+    assert fv_pm._fallback_validator is None
+
+    # Non-leading global (?i) + additionalProperties: false preserves stock re.error parity
+    sc_mid_global_flag = {
+        "type": "object",
+        "patternProperties": {"^a_": {"type": "string"}, "(?i)^b_": {"type": "string"}},
+        "additionalProperties": False,
+    }
+    _assert_full_validator_parity(
+        VALIDATOR._FastDraft202012Validator(sc_mid_global_flag),
+        Draft202012Validator(sc_mid_global_flag),
+        {"a_1": "ok"},
+    )
+
+    # 3. >4,096 valid dynamic keys + >1,024 bad dynamic keys + 8-thread concurrency
+    sc_dyn = {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "patternProperties": {
+                f"^ns_{p}\\.(?:metric|attr|tag)_": {"type": "integer"}
+                for p in range(24)
+            },
+            "additionalProperties": False,
+        },
+    }
+    fv_dyn = VALIDATOR._FastDraft202012Validator(sc_dyn)
+    sv_dyn = Draft202012Validator(sc_dyn)
+    base_25 = {f"ns_{p}.metric_base": p for p in range(24)} | {"id": "ok"}
+
+    for step in range(1_150):
+        assert fv_dyn.is_valid([{f"bad_unmatched_{step}": 1}]) is False
+    _assert_full_validator_parity(fv_dyn, sv_dyn, [{**base_25, "bad_unmatched_1149": 1}])
+    _assert_full_validator_parity(fv_dyn, sv_dyn, [{**base_25, "ns_5.tag_fresh_after_bad": True}])
+
+    barrier = threading.Barrier(8)
+    errs_t: list[BaseException] = []
+
+    def _run_thread(tid: int) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            for j in range(150):
+                ki = tid * 800 + j
+                assert fv_dyn.is_valid([{**base_25, f"ns_{ki % 24}.tag_t_{ki}": j}]) is True
+                assert fv_dyn.is_valid([{**base_25, f"ns_{ki % 24}.tag_t_{ki}": "bad"}]) is False
+                assert fv_dyn.is_valid([{**base_25, f"rogue_t_{ki}": 1}]) is False
+        except BaseException as exc:  # pragma: no cover
+            errs_t.append(exc)
+
+    ts = [threading.Thread(target=_run_thread, args=(i,)) for i in range(8)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout=10.0)
+    assert errs_t == []
+
+    dyn_5k = [{**base_25, f"ns_{i % 24}.tag_dyn_{i}": i} for i in range(5_000)]
+    assert fv_dyn.is_valid(dyn_5k) is True
+    assert fv_dyn._fallback_validator is None
+    assert _best_of_ms(lambda: fv_dyn.is_valid(dyn_5k), repeats=3) < 2000.0
+
+
+def test_wave9_unevaluated_properties_static_pattern_memo_indexed_union_dispatch_and_reachable_defs_localizer_parity_and_perf() -> None:
+    class _HostileKeysDict(dict):
+        def keys(self):  # type: ignore[override]
+            return frozenset(("bogus_unrelated_key",))
+
+        def items(self):  # type: ignore[override]
+            return [("bogus_unrelated_key", 999)]
+
+    # 1. Static properties + patternProperties (with (?:...) & $ref/allOf) + unevaluatedProperties (false & schema)
+    sc_stat_false = {
+        "type": "object",
+        "$ref": "#/$defs/BaseProps",
+        "patternProperties": {
+            f"^p_{i}_(?:ok|go)$": {"type": "integer"} for i in range(10)
+        },
+        "unevaluatedProperties": False,
+        "$defs": {
+            "BaseProps": {
+                "properties": {"id": {"type": "string"}},
+                "patternProperties": {"^meta_": {"type": "string"}},
+            }
+        },
+    }
+    sc_stat_schema = {
+        **sc_stat_false,
+        "unevaluatedProperties": {"type": "string", "minLength": 2},
+    }
+    for sc_s, probes_s in (
+        (
+            sc_stat_false,
+            [
+                {"id": "a", "meta_env": "prod", "p_3_ok": 10},
+                {"id": "a", "p_9_go": 1, "rogue": "nope"},
+                {"id": "a", "p_3_ok": "not_int"},
+                _HostileKeysDict({"id": "a", "p_1_ok": 2}),
+                _HostileKeysDict({"id": "a", "rogue": 2}),
+                "not_dict",
+            ],
+        ),
+        (
+            sc_stat_schema,
+            [
+                {"id": "a", "p_2_ok": 5, "extra_str": "valid_len"},
+                {"id": "a", "p_2_ok": 5, "extra_short": "x"},
+                {"id": "a", "p_2_ok": 5, "extra_int": 99},
+                _HostileKeysDict({"id": "a", "extra_str": "ok"}),
+                _HostileKeysDict({"id": "a", "extra_bad": 1}),
+            ],
+        ),
+    ):
+        fv_s = VALIDATOR._FastDraft202012Validator(sc_s)
+        sv_s = Draft202012Validator(sc_s)
+        for ps in probes_s:
+            _assert_full_validator_parity(fv_s, sv_s, ps)
+        assert fv_s._fallback_validator is None
+
+    # 2. O(1) union candidate dispatch + allOf if/then partition + indexed pattern router in unevaluatedProperties
+    #    explicitly verifying QR-F7 parity when a matched discriminator arm FAILS another keyword!
+    sc_qrf7_union_up = {
+        "type": "object",
+        "properties": {"kind": {"type": "string"}},
+        "oneOf": [
+            {"$ref": f"#/definitions/Variant_{i}"} for i in range(16)
+        ],
+        "allOf": [
+            {
+                "if": {"properties": {"kind": {"const": f"v_{i}"}}, "required": ["kind"]},
+                "then": {
+                    "properties": {f"if_prop_{i}": {"type": "string"}},
+                    "required": [f"if_must_{i}"],
+                },
+            }
+            for i in range(16)
+        ],
+        "patternProperties": {
+            f"^ext_{p}_(?:a|b)$": {"type": "string"} for p in range(12)
+        },
+        "unevaluatedProperties": False,
+        "definitions": {
+            f"Variant_{i}": {
+                "type": "object",
+                "required": ["kind", f"req_{i}"],
+                "properties": {
+                    "kind": {"const": f"v_{i}"},
+                    f"req_{i}": {"type": "integer"},
+                    f"opt_{i}": {"type": "string"},
+                },
+            }
+            for i in range(16)
+        },
+    }
+    fv_q = VALIDATOR._FastDraft202012Validator(sc_qrf7_union_up)
+    sv_q = Draft202012Validator(sc_qrf7_union_up)
+    q_probes = [
+        # Fully valid: Variant_5 + allOf[5] both pass -> opt_5, if_prop_5, ext_2_a are all evaluated!
+        {
+            "kind": "v_5",
+            "req_5": 1,
+            "opt_5": "ok",
+            "if_must_5": "present",
+            "if_prop_5": "evaluated_by_then",
+            "ext_2_a": "pat_ok",
+        },
+        # QR-F7 trap 1: Variant_5 discriminator "v_5" matches, BUT req_5 is missing so Variant_5 FAILS ->
+        # opt_5 MUST NOT be marked evaluated!
+        {
+            "kind": "v_5",
+            "opt_5": "must_be_unevaluated",
+            "if_must_5": "present",
+            "if_prop_5": "ok",
+        },
+        # QR-F7 trap 2: Variant_5 passes, and allOf[5] "if" passes ("v_5"), BUT "then" fails (if_must_5 missing):
+        # Under Draft 2020-12 / jsonschema, "if" passed so "then" IS entered by find_evaluated_property_keys_by_schema
+        # inside the "if" node, HOWEVER the outer allOf arm {"if": ..., "then": ...} FAILS is_valid, so the outer
+        # allOf collector MUST NOT collect if_prop_5!
+        {
+            "kind": "v_5",
+            "req_5": 1,
+            "opt_5": "ok",
+            "if_prop_5": "must_also_be_unevaluated_because_allOf_arm_failed",
+        },
+        {"kind": "v_5", "req_5": 1, "if_must_5": "ok", "rogue_unmatched": "bad"},
+        _HostileKeysDict({"kind": "v_5", "req_5": 1, "if_must_5": "ok"}),
+    ]
+    for qp in q_probes:
+        _assert_full_validator_parity(fv_q, sv_q, qp)
+    assert fv_q._fallback_validator is None
+
+    # 3. Reachable-only $defs localizer compilation + perf assertions (< 2000.0 ms CI-safe ceiling)
+    sc_stat_arr = {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "patternProperties": {f"^p_{p}_": {"type": "integer"} for p in range(20)},
+            "unevaluatedProperties": False,
+        },
+    }
+    fv_sa = VALIDATOR._FastDraft202012Validator(sc_stat_arr)
+    stat_2500 = [{"id": "x", **{f"p_{p}_k": p for p in range(16)}} for _ in range(2_500)]
+    assert fv_sa.is_valid(stat_2500) is True
+    assert _best_of_ms(lambda: fv_sa.is_valid(stat_2500), repeats=3) < 2000.0
+
+    sc_600_unused = {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "oneOf": [
+                {
+                    "type": "object",
+                    "required": ["kind", "v"],
+                    "properties": {"kind": {"const": f"k_{i}"}, "v": {"type": "integer"}},
+                }
+                for i in range(48)
+            ],
+            "patternProperties": {f"^ext_{p}_": {"type": "string"} for p in range(16)},
+            "unevaluatedProperties": False,
+        },
+        "$defs": {
+            f"Unused_{u}": {
+                "type": "object",
+                "required": ["a", "b"],
+                "properties": {
+                    "a": {"type": "string", "pattern": "^[a-z]+$"},
+                    "b": {"type": "integer"},
+                },
+                "additionalProperties": False,
+            }
+            for u in range(600)
+        },
+    }
+    dyn_1500 = [{"kind": f"k_{i % 48}", "v": i, "ext_3_a": "ok"} for i in range(1_500)]
+    dyn_1500_bad = [{**dyn_1500[0], "unexpected": 1}, *dyn_1500[1:]]
+    _assert_full_validator_parity(
+        VALIDATOR._FastDraft202012Validator(sc_600_unused),
+        Draft202012Validator(sc_600_unused),
+        dyn_1500_bad[:4],
+    )
+
+    def _run_unused_defs_cycle() -> None:
+        fv_u600 = VALIDATOR._FastDraft202012Validator(sc_600_unused)
+        assert fv_u600.is_valid(dyn_1500) is True
+        errs_u = list(fv_u600.iter_errors(dyn_1500_bad))
+        assert len(errs_u) == 1 and errs_u[0].validator == "unevaluatedProperties"
+        assert fv_u600._fallback_validator is None
+
+    assert _best_of_ms(_run_unused_defs_cycle, repeats=3) < 2000.0
