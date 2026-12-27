@@ -755,7 +755,14 @@ def test_workflows_and_publishing_validator_contract() -> None:
         encoding="utf-8"
     )
     assert "cache:" not in publish_wf
-    assert "release not found|HTTP 404" in publish_wf
+    assert "release not found|HTTP 404|\\(404\\)" in publish_wf
+    assert "|not found" not in publish_wf
+    assert "RELEASE_RETRY: ${{ steps.plan.outputs.retry }}" in publish_wf
+    assert 'if [[ "$RELEASE_RETRY" != true && -f scripts/package-skills.py ]]; then' in publish_wf
+    assert (
+        'python "$RUNNER_TEMP/package-skills.py" --skills-dir skills --skills-file "$RUNNER_TEMP/standalone-skills.txt" --out-dir skills --menu-out skills/skill-menu.json --version "$SKILLS_VERSION" --jobs 4'
+        in publish_wf
+    )
     assert 'trap \'git remote set-url origin "$clean_origin"\' EXIT' in publish_wf
     assert 'git remote set-url origin "$clean_origin"' in publish_wf
     assert (

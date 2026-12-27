@@ -52,7 +52,7 @@ jobs:
           # fail closed on non-404 API, auth, or network errors.
           if [[ "$action" == skip ]]; then
             if ! release_err=$(gh release view "skills-v${version}" 2>&1 >/dev/null); then
-              if grep -qiE 'release not found|HTTP 404|\(404\)|not found' <<< "$release_err"; then
+              if grep -qiE 'release not found|HTTP 404|\(404\)' <<< "$release_err"; then
                 action=publish
                 retry=true
               else
@@ -142,17 +142,22 @@ jobs:
         shell: bash
         env:
           SKILLS_VERSION: ${{ steps.plan.outputs.version }}
+          RELEASE_RETRY: ${{ steps.plan.outputs.retry }}
         run: |
           set -euo pipefail
           # Only the public skills in skills/. Preview skills live in plugins/neatlogs/skills.
           rm -f skills/*.zip skills/skill-menu.json
           expected_count=""
-          if [[ -f scripts/package-skills.py ]]; then
+          if [[ "$RELEASE_RETRY" != true && -f scripts/package-skills.py ]]; then
             python scripts/validate-skills.py --list-standalone > "$RUNNER_TEMP/standalone-skills.txt"
             test -s "$RUNNER_TEMP/standalone-skills.txt"
             expected_count=$(wc -l < "$RUNNER_TEMP/standalone-skills.txt" | tr -d '[:space:]')
             test "$expected_count" -gt 0
             python scripts/package-skills.py --skills-dir skills --skills-file "$RUNNER_TEMP/standalone-skills.txt" --out-dir skills --menu-out skills/skill-menu.json --version "$SKILLS_VERSION" --jobs 4
+          elif [[ -f scripts/validate-skills.py ]] && python scripts/validate-skills.py --list-standalone > "$RUNNER_TEMP/standalone-skills.txt" 2>/dev/null && [[ -s "$RUNNER_TEMP/standalone-skills.txt" ]]; then
+            expected_count=$(wc -l < "$RUNNER_TEMP/standalone-skills.txt" | tr -d '[:space:]')
+            test "$expected_count" -gt 0
+            python "$RUNNER_TEMP/package-skills.py" --skills-dir skills --skills-file "$RUNNER_TEMP/standalone-skills.txt" --out-dir skills --menu-out skills/skill-menu.json --version "$SKILLS_VERSION" --jobs 4
           else
             python "$RUNNER_TEMP/package-skills.py" --skills-dir skills --out-dir skills --menu-out skills/skill-menu.json --version "$SKILLS_VERSION" --jobs 4
           fi
