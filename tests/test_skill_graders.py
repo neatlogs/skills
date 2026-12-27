@@ -285,12 +285,15 @@ _GENERIC_ROOT_B3_UTF8_WS_RE = re.compile(
 
 
 def _may_have_escaping_inline_link(text: str) -> bool:
+    first_open = text.find("](")
+    if first_open == -1:
+        return False
     last_close = text.rfind(")")
-    if last_close < 4:
+    if last_close < first_open + 5:
         return False
     has_fences: bool | None = None
     n = len(text)
-    pos = 0
+    pos = first_open + 2
     while True:
         idx = text.find("../", pos)
         if idx == -1 or idx + 3 > last_close:
@@ -337,6 +340,37 @@ def _may_have_escaping_inline_link(text: str) -> bool:
                 return True
 
 
+def _may_have_escaping_ref_link(text: str) -> bool:
+    first_colon = text.find("]:")
+    if first_colon < 1:
+        return False
+    pos = first_colon + 2
+    while True:
+        idx = text.find("../", pos)
+        if idx == -1:
+            return False
+        pos = idx + 3
+        k = idx - 1
+        while k >= 0 and not text[k].isspace():
+            k -= 1
+        while k >= 0 and (text[k] == " " or text[k] == "\t"):
+            k -= 1
+        if k >= 0 and text[k] == "\n":
+            k -= 1
+            if k >= 0 and text[k] == "\r":
+                k -= 1
+            while k >= 0 and (text[k] == " " or text[k] == "\t"):
+                k -= 1
+        if k >= 1 and text[k - 1] == "]" and text[k] == ":":
+            nl_b = text.rfind("\n", 0, k - 1)
+            b = nl_b + 1
+            lim = min(k - 1, b + 3)
+            while b < lim and (text[b] == " " or text[b] == "\t"):
+                b += 1
+            if b < k - 1 and text[b] == "[" and text[b + 1] != "^":
+                return True
+
+
 class _EscapingInlineLinkScanner:
     """CommonMark-accurate O(N) inline escaping-link (`../`) extractor."""
 
@@ -351,7 +385,7 @@ class _EscapingInlineLinkScanner:
 
 ESCAPING_LINK_RE = _EscapingInlineLinkScanner()
 ESCAPING_REF_LINK_RE = re.compile(
-    r"(?m)^[ \t]{0,3}\[(?!\^)[^\[\]\r\n]+\]:[ \t]*<?([^\s>]*\.\./[^\s>]*)>?"
+    r"(?m)^[ \t]{0,3}\[(?!\^)[^\[\]\r\n]+\]:(?:[ \t]*\r?\n)?[ \t]*<?([^\s>]*\.\./[^\s>]*)>?"
 )
 _INLINE_BACKTICK_REF_RE = re.compile(r"`(references/[A-Za-z0-9._/-]+\.md)`")
 
@@ -982,6 +1016,8 @@ def _search_root_trace_workflow_pair(text: str) -> re.Match[str] | None:
     """Anchor forward on `neatlogs.workflow.name` and check the <=240-char preceding window."""
     if "neatlogs.workflow.name" not in text:
         return None
+    if "(" not in text and "neatlogs.trace" not in text:
+        return None
     n = len(text)
     pos = 0
     best_match: re.Match[str] | None = None
@@ -1017,17 +1053,15 @@ def _search_root_trace_workflow_pair(text: str) -> re.Match[str] | None:
         if '"' in wf_val or "'" in wf_val or "\n" in wf_val:
             continue
         lookback_start = max(0, q_wf_idx - 242 - val_len)
-        prev_window = text[lookback_start:q_wf_idx]
-        dq_idx = prev_window.find(f'"{wf_val}"')
-        sq_idx = prev_window.find(f"'{wf_val}'")
+        dq_idx = text.find(f'"{wf_val}"', lookback_start, q_wf_idx)
+        sq_idx = text.find(f"'{wf_val}'", lookback_start, q_wf_idx)
         if dq_idx == -1 and sq_idx == -1:
             continue
-        rel_title_q = (
+        first_title_q = (
             dq_idx
             if sq_idx == -1
             else (sq_idx if dq_idx == -1 else min(dq_idx, sq_idx))
         )
-        first_title_q = lookback_start + rel_title_q
         win_start = first_title_q
         for _ in range(5):
             while win_start > 0 and text[win_start - 1].isspace():
@@ -1035,6 +1069,14 @@ def _search_root_trace_workflow_pair(text: str) -> re.Match[str] | None:
             win_start = max(0, win_start - 140)
         if best_match is not None and win_start >= best_match.start():
             break
+        if text.find("neatlogs.trace", win_start, q_wf_idx) == -1:
+            if text.find("(", win_start, q_wf_idx) == -1:
+                continue
+            if (
+                text.find("trace", win_start, q_wf_idx) == -1
+                and text.find("StartSpan", win_start, q_wf_idx) == -1
+            ):
+                continue
         m = ROOT_TRACE_WORKFLOW_PAIR_RE.search(text, win_start, close_q3 + 1)
         if m is not None and (best_match is None or m.start() < best_match.start()):
             best_match = m
@@ -1217,52 +1259,57 @@ def _search_nli_key_in_cli(text: str) -> re.Match[str] | None:
             if not lead_prefix or not (
                 lead_prefix.strip().strip("\"'").strip().strip(":=").strip()
             ):
-                nt_pos = text.rfind("NEATLOGS_TOKEN", 0, log_start)
-                if nt_pos != -1:
-                    bridge = text[nt_pos + 14 : log_start]
-                    bridge_clean = (
-                        _FOLDED_BACKSLASH_NEWLINE_RE.sub(" ", bridge)
-                        if "\\" in bridge
-                        else bridge
-                    )
-                    if not (
-                        bridge_clean.strip().strip("\"'").strip().strip(":=").strip()
+                p = log_start - 1
+                while p >= 0:
+                    ch = text[p]
+                    if (
+                        ch.isspace()
+                        or ch in ('"', "'", ":", "=")
+                        or (ch == "\\" and text[p + 1] in ("\n", "\r"))
                     ):
-                        sb_nt = nt_pos
-                        while True:
-                            nl_nt = text.rfind("\n", 0, sb_nt)
-                            if nl_nt == -1:
-                                nt_log_start = 0
-                                break
-                            if nl_nt > 0 and text[nl_nt - 1] == "\\":
-                                sb_nt = nl_nt - 1
-                            elif (
-                                nl_nt > 1
-                                and text[nl_nt - 1] == "\r"
-                                and text[nl_nt - 2] == "\\"
-                            ):
-                                sb_nt = nl_nt - 2
-                            else:
-                                nt_log_start = nl_nt + 1
-                                break
-                        raw_cross = text[nt_log_start:log_end]
-                        folded_cross = (
-                            _FOLDED_BACKSLASH_NEWLINE_RE.sub(" ", raw_cross)
-                            if "\\" in raw_cross
-                            else raw_cross
-                        )
-                        cross_am = _NLI_TOKEN_ASSIGN_RE.search(folded_cross)
-                        if cross_am is not None and cross_am.start() < (
-                            len(folded_cross) - len(folded_line)
+                        p -= 1
+                    else:
+                        break
+                if p >= 13 and text[p - 13 : p + 1] == "NEATLOGS_TOKEN":
+                    sb_nt = p - 13
+                    while True:
+                        nl_nt = text.rfind("\n", 0, sb_nt)
+                        if nl_nt == -1:
+                            nt_log_start = 0
+                            break
+                        if nl_nt > 0 and text[nl_nt - 1] == "\\":
+                            sb_nt = nl_nt - 1
+                        elif (
+                            nl_nt > 1
+                            and text[nl_nt - 1] == "\r"
+                            and text[nl_nt - 2] == "\\"
                         ):
-                            return cross_am
+                            sb_nt = nl_nt - 2
+                        else:
+                            nt_log_start = nl_nt + 1
+                            break
+                    raw_cross = text[nt_log_start:log_end]
+                    folded_cross = (
+                        _FOLDED_BACKSLASH_NEWLINE_RE.sub(" ", raw_cross)
+                        if "\\" in raw_cross
+                        else raw_cross
+                    )
+                    cross_am = _NLI_TOKEN_ASSIGN_RE.search(folded_cross)
+                    if cross_am is not None and cross_am.start() < (
+                        len(folded_cross) - len(folded_line)
+                    ):
+                        return cross_am
 
         am = (
             _NLI_TOKEN_ASSIGN_RE.search(folded_line)
             if "NEATLOGS_TOKEN" in folded_line
             else None
         )
-        pm = _NLI_CLI_PREFIX_RE.search(folded_line)
+        pm = (
+            _NLI_CLI_PREFIX_RE.search(folded_line)
+            if ("neatlogs" in folded_line or "BASE" in folded_line)
+            else None
+        )
         if pm is not None:
             last_tok: re.Match[str] | None = None
             for tok_m in _NLI_WORD_TOKEN_RE.finditer(folded_line, pm.end()):
@@ -1409,7 +1456,11 @@ def _grade_output_hygiene_with_utf8(
                 violations.append(("nli_ingest_key_in_cli", m.group(0)))
 
     if "root_equals_workflow" not in disabled_rules:
-        if has_neatlogs and b"neatlogs.workflow.name" in stripped_utf8:
+        if (
+            has_neatlogs
+            and (b"(" in stripped_utf8 or b"neatlogs.trace" in stripped_utf8)
+            and b"neatlogs.workflow.name" in stripped_utf8
+        ):
             m = _search_root_trace_workflow_pair(text)
             if m:
                 violations.append(("root_equals_workflow", m.group(2)))
@@ -1441,7 +1492,7 @@ def _grade_output_hygiene_with_utf8(
                 ESCAPING_REF_LINK_RE.findall(
                     VALIDATOR._strip_fenced_code_blocks(text)
                 )
-                if b"]:" in stripped_utf8
+                if b"]:" in stripped_utf8 and _may_have_escaping_ref_link(text)
                 else ()
             )
             for target in (*inline_targets, *ref_targets):
@@ -1539,10 +1590,10 @@ def grade_output_hygiene(
             violations.append(("fixed_generic_root_title", m.group(0)))
 
     if "escaping_markdown_link" not in disabled_rules:
-        if "../" in text:
+        if "../" in text and ("](" in text or "]:" in text):
             ref_targets = (
                 ESCAPING_REF_LINK_RE.findall(VALIDATOR._strip_fenced_code_blocks(text))
-                if "]:" in text
+                if "]:" in text and _may_have_escaping_ref_link(text)
                 else ()
             )
             for target in (*ESCAPING_LINK_RE.findall(text), *ref_targets):
@@ -2978,3 +3029,155 @@ def test_stratified_600_skill_scenario_grading_and_metadata_cache_invalidation(
     }
     unlinked_errs = grade_skill_for_scenario(synth_skills, unlinked_scen)
     assert any("does not link references/unlinked.md" in e for e in unlinked_errs)
+
+
+def test_o1_backward_nli_bridge_escaping_ref_cooccurrence_and_root_workflow_jsonl_perf(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _ref_search_nli(sample: str) -> str | None:
+        folded = (
+            _FOLDED_BACKSLASH_NEWLINE_RE.sub(" ", sample)
+            if "\\" in sample
+            else sample
+        )
+        m = NLI_KEY_IN_CLI_RE.search(folded)
+        return None if m is None else m.group(0)
+
+    tok_k = "NEATLOGS_" + "TOKEN"
+    ing_k = "NEATLOGS_" + "INGEST_" + "KEY"
+    other_k = "OTHER_" + "TOKEN"
+
+    # 1. Exact O(1) backward bridge walk & CLI prefix guard parity across cross-line edges.
+    bridge_samples = [
+        f"{tok_k}=\n  nli_synthetic_cross_01\n",
+        f'export "{tok_k}" = \r\n  "nli_synthetic_cross_02"\r\n',
+        f"'{tok_k}':\\\n  \n  'nli_synthetic_cross_03'\n",
+        f"{tok_k}=\\\r\n\t\r\n  nli_synthetic_cross_04\r\n",
+        f'{tok_k}="\n  nli_synthetic_cross_05"\n',
+        f"{other_k}=\n  nli_synthetic_non_nt_06\n",
+        f"{ing_k}=\n  nli_synthetic_sdk_07\n",
+        f"export {tok_k}=nlsa_ok\nintervening_line\n  nli_synthetic_unassigned_08\n",
+        f"export {tok_k}=nlsa_ok; \n  nli_synthetic_semicolon_09\n",
+        '{"ingest_prefix": "nli_synthetic_json_10", "ok": true}\n',
+        '"${BASE[@]}" traces list --token nli_synthetic_base_11\n',
+    ]
+    for sample in bridge_samples:
+        got = _search_nli_key_in_cli(sample)
+        assert (None if got is None else got.group(0)) == _ref_search_nli(sample), (
+            sample
+        )
+
+    # Bad-condition multi-MB transcript: NEATLOGS_TOKEN at top + > 3 MB of `\\\n` continuations
+    # + 350 standalone `"nli_..."` lines + 20,000 JSONL `nli_` lines without `neatlogs`/`BASE`.
+    bad_bridge_3m = (
+        f'export {tok_k}="nlsa_synthetic_sa_01"\n'
+        + ("curl --config - \\\n  https://api.example.com/v1/health\n" * 55_000)
+        + ('  "nli_synthetic_field_01"\n' * 350)
+        + ('{"ingest_prefix":"nli_synthetic_tok_001","status":"ok"}\n' * 20_000)
+    )
+    assert len(bad_bridge_3m) > 4_000_000
+    assert _assert_under_ms(lambda: _search_nli_key_in_cli(bad_bridge_3m)) is None
+
+    bad_bridge_with_leak = (
+        bad_bridge_3m + f"{tok_k} = \\\n  \n  \"nli_synthetic_tail_bridge_99\"\n"
+    )
+    leak_hit = _assert_under_ms(
+        lambda: _search_nli_key_in_cli(bad_bridge_with_leak)
+    )
+    assert (
+        leak_hit is not None
+        and "nli_synthetic_tail_bridge_99" in leak_hit.group(0)
+    )
+
+    # 2. Rule 7 `escaping_markdown_link` co-occurrence prefilter + multiline `[ref]:\n  ../outside.md` parity.
+    assert grade_output_hygiene("See [label\n](../outside.md) here.\n") == [
+        ("escaping_markdown_link", "../outside.md")
+    ]
+    assert grade_output_hygiene("See [x].\n\n[x]:\n  ../outside.md\n") == [
+        ("escaping_markdown_link", "../outside.md")
+    ]
+    assert grade_output_hygiene("See [y].\r\n\r\n  [y]:   \r\n\t<../outside_ref.md>\r\n") == [
+        ("escaping_markdown_link", "../outside_ref.md")
+    ]
+    assert (
+        grade_output_hygiene(
+            "```markdown\n[fenced_ref]:\n  ../not_prose.md\n```\n"
+            "[^1]:\n  ../footnote_not_ref.md\n"
+        )
+        == []
+    )
+
+    # Multi-MB `[timestamp]:` log with `../` in shell/prose must NOT run `_strip_fenced_code_blocks`.
+    ts_log_25m = (
+        "```sh\ncd ../service\n```\n"
+        + (
+            "[2026-12-27T01:02:03Z]: INFO worker=alpha dir=../cache status=healthy latency_ms=4.2\n"
+            * 30_000
+        )
+    )
+    assert len(ts_log_25m) > 2_500_000
+
+    def _forbid_strip_on_ts_log(_text: str) -> str:
+        raise AssertionError(
+            "_strip_fenced_code_blocks must not run on [timestamp]: logs without escaping link co-occurrence"
+        )
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(VALIDATOR, "_strip_fenced_code_blocks", _forbid_strip_on_ts_log)
+        assert (
+            _assert_under_ms(
+                lambda: grade_output_hygiene(
+                    ts_log_25m,
+                    disabled_rules=ALL_HYGIENE_RULES - {"escaping_markdown_link"},
+                )
+            )
+            == []
+        )
+
+    # Appending a genuine multiline escaping reference link to the 2.5 MB `[timestamp]:` log must still fail.
+    assert grade_output_hygiene(
+        ts_log_25m + "\n[escape_ref]:\n  ../outside_after_logs.md\n",
+        disabled_rules=ALL_HYGIENE_RULES - {"escaping_markdown_link"},
+    ) == [("escaping_markdown_link", "../outside_after_logs.md")]
+
+    # 3. `_search_root_trace_workflow_pair` call-syntax precheck parity across Python/TS/Go & 25,000-span JSONL.
+    sdk_wf_cases = [
+        '@trace("support_bot")\ndef handle():\n    span.set_attribute("neatlogs.workflow.name", "support_bot")\n',
+        '@neatlogs.trace("support_bot")\ndef handle():\n    span.set_attribute("neatlogs.workflow.name", "support_bot")\n',
+        'with neatlogs.trace("support_bot", kind="WORKFLOW") as root:\n    root.set_attribute("neatlogs.workflow.name", "support_bot")\n',
+        'await trace("support_bot", async (root) => {\n  root.setAttribute("neatlogs.workflow.name", "support_bot");\n});\n',
+        'await trace({ name: "support_bot" }, async (root) => {\n  root.setAttribute("neatlogs.workflow.name", "support_bot");\n});\n',
+        'ctx, root := neatlogs.StartSpan(ctx, "support_bot")\nroot.SetAttribute("neatlogs.workflow.name", "support_bot")\n',
+        'ctx, root := neatlogs.StartTrace(ctx, "support_bot")\nroot.SetAttribute("neatlogs.workflow.name", "support_bot")\n',
+        'ctx, root := Trace(ctx, "support_bot")\nroot.SetAttribute("neatlogs.workflow.name", "support_bot")\n',
+        'with neatlogs.trace("Refund order #42", kind="WORKFLOW") as root:\n    root.set_attribute("neatlogs.workflow.name", "support_bot")\n',
+    ]
+    for sample in sdk_wf_cases:
+        got_wf = _search_root_trace_workflow_pair(sample)
+        ref_wf = ROOT_TRACE_WORKFLOW_PAIR_RE.search(sample)
+        assert (None if got_wf is None else got_wf.span()) == (
+            None if ref_wf is None else ref_wf.span()
+        ), sample
+
+    jsonl_25k = (
+        '{"trace_id":"tr_001","span_id":"sp_001","name":"support_bot",'
+        '"attributes":{"neatlogs.workflow.name":"support_bot","kind":"WORKFLOW"}}\n'
+    ) * 25_000
+    assert len(jsonl_25k) > 3_300_000
+    assert _assert_under_ms(lambda: _search_root_trace_workflow_pair(jsonl_25k)) is None
+    assert (
+        _assert_under_ms(
+            lambda: _search_root_trace_workflow_pair(
+                "# Export summary (25k spans)\n" + jsonl_25k
+            )
+        )
+        is None
+    )
+    jsonl_with_violation = (
+        jsonl_25k
+        + 'with neatlogs.trace("support_bot"):\n    root.set_attribute("neatlogs.workflow.name", "support_bot")\n'
+    )
+    hit_wf = _assert_under_ms(
+        lambda: _search_root_trace_workflow_pair(jsonl_with_violation)
+    )
+    assert hit_wf is not None and hit_wf.group(2) == "support_bot"

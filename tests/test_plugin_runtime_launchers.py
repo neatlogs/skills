@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -34,6 +35,9 @@ EXPECTED_NOT_FOUND_STDERR = (
 
 POSIX_SHELLS: tuple[str, ...] = tuple(
     shell for shell in ("/bin/sh", "/bin/dash") if Path(shell).is_file()
+)
+LAUNCH_TEST_SHELLS: tuple[str, ...] = tuple(
+    shell for shell in ("/bin/sh", "/bin/dash", "/bin/bash") if Path(shell).is_file()
 )
 
 
@@ -94,6 +98,14 @@ _DEFAULT_PERL_ENTRY_BODY = (
     "  close $mf;\n"
     "  exit(int($code));\n"
     "}\n"
+    'if ($mode eq "env") {\n'
+    '  my $lc = exists($ENV{LC_ALL}) ? "SET:$ENV{LC_ALL}" : "UNSET";\n'
+    '  my $ifs = exists($ENV{IFS}) ? "SET:$ENV{IFS}" : "UNSET";\n'
+    '  open my $mf, ">:raw", $marker or die "open $marker: $!";\n'
+    '  print $mf "$$|$^X|$0|$subcmd|$lc|$ifs";\n'
+    "  close $mf;\n"
+    "  exit(int($code));\n"
+    "}\n"
     'open my $mf, ">:raw", $marker or die "open $marker: $!";\n'
     'print $mf "$tag|$0|$subcmd";\n'
     "close $mf;\n"
@@ -116,6 +128,12 @@ _UNIVERSAL_SH_STUB_BODY = (
     "fi\n"
     'if [ "$mode" = "spy" ]; then\n'
     '  printf "unexpected|%s|%s" "$1" "$2" > "$marker"\n'
+    '  exit "$code"\n'
+    "fi\n"
+    'if [ "$mode" = "env" ]; then\n'
+    '  if [ -n "${LC_ALL+1}" ]; then lc="SET:$LC_ALL"; else lc="UNSET"; fi\n'
+    '  if [ -n "${IFS+1}" ]; then ifs="SET:$IFS"; else ifs="UNSET"; fi\n'
+    '  printf "%s|%s|%s|%s|%s|%s" "$$" "$0" "$1" "$2" "$lc" "$ifs" > "$marker"\n'
     '  exit "$code"\n'
     "fi\n"
     'printf "%s|%s|%s" "$tag" "$1" "$2" > "$marker"\n'
@@ -252,7 +270,7 @@ def test_launcher_manifests_schema_parity_and_posix_syntax() -> None:
     for cmd in (codex_cmd, mcp_cmd):
         assert "\r" not in cmd and "\n" not in cmd
         assert "$(" not in cmd and "`" not in cmd
-        for shell in POSIX_SHELLS:
+        for shell in LAUNCH_TEST_SHELLS:
             syntax = subprocess.run(
                 [shell, "-n", "-c", cmd],
                 capture_output=True,
@@ -262,6 +280,17 @@ def test_launcher_manifests_schema_parity_and_posix_syntax() -> None:
             )
             assert syntax.returncode == 0, (shell, syntax.stderr)
             assert syntax.stderr == ""
+
+    # Verify the `if [ -n "$k" ]; then ... fi` self-heal block in codex.json is
+    # 100% identical to mcp.json/.mcp.json except for `setup-gate` vs `mcp-proxy`.
+    heal_anchor = 'if [ -n "$k" ]; then '
+    mcp_heal_idx = mcp_cmd.index(heal_anchor)
+    codex_heal_idx = codex_cmd.index(heal_anchor)
+    mcp_heal_end = mcp_cmd.index('; fi; echo "NeatLogs CLI not found.', mcp_heal_idx)
+    codex_heal_end = codex_cmd.index("; exit 0", codex_heal_idx)
+    assert mcp_cmd[mcp_heal_idx:mcp_heal_end].replace("mcp-proxy", "setup-gate") == (
+        codex_cmd[codex_heal_idx:codex_heal_end]
+    )
 
 
 def _run_pid_probe(
@@ -1383,3 +1412,222 @@ def test_nodejs_only_path_recovery_across_all_three_launchers_and_byte_identity(
             path_marker.read_text(encoding="utf-8")
             == f"debian-nodejs|{entry}|{subcmd}"
         )
+
+
+def _make_env_probe_interpreter(path: Path, marker: Path) -> Path:
+    """Create a stub interpreter recording `pid|argv0|entry|subcmd|lc_all|ifs`."""
+    return _link_universal_stub(path, mode="env", marker=marker, exit_code=0)
+
+
+@pytest.mark.parametrize("shell", LAUNCH_TEST_SHELLS)
+def test_linear_zero_fork_large_path_self_heal_globs_utf8_decoys_env_restore_and_perf(
+    tmp_path: Path, shell: str
+) -> None:
+    untrusted_cwd = tmp_path / "untrusted_glob_cwd"
+    untrusted_cwd.mkdir(parents=True)
+    hijack_marker = tmp_path / "cwd_glob_hijack.txt"
+    for rel_hijack in (
+        untrusted_cwd / "node",
+        untrusted_cwd / "nodejs",
+        untrusted_cwd / "node_modules" / ".bin" / "node",
+        untrusted_cwd / "node_modules" / ".bin" / "nodejs",
+    ):
+        _make_spy_fail_interpreter(rel_hijack, hijack_marker, exit_code=88)
+
+    # Plant matching glob target directories in cwd so unguarded globbing without `set -f`
+    # could expand `*`, `?`, or `[v1]` against cwd entries.
+    for glob_bait in ("bait_star_a", "bait_q_1", "bait_v"):
+        (untrusted_cwd / glob_bait).mkdir()
+
+    # Decoy absolute PATH directories that must be skipped without crashing (rc=126/127):
+    # - 0755 directories named `node` and `nodejs`
+    # - 0644 non-executable files named `node` and `nodejs`
+    # - dead symlinks named `node` and `nodejs`
+    decoy_dir_as_bin = tmp_path / "decoy_0755_dir"
+    (decoy_dir_as_bin / "node").mkdir(parents=True, mode=0o755)
+    (decoy_dir_as_bin / "nodejs").mkdir(parents=True, mode=0o755)
+
+    decoy_nonexec = tmp_path / "decoy_0644_file"
+    _write_non_executable_entry(decoy_nonexec / "node", "not executable\n")
+    _write_non_executable_entry(decoy_nonexec / "nodejs", "not executable\n")
+
+    decoy_dead_link = tmp_path / "decoy_dead_symlink"
+    decoy_dead_link.mkdir(parents=True)
+    (decoy_dead_link / "node").symlink_to(tmp_path / "does_not_exist_target_node")
+    (decoy_dead_link / "nodejs").symlink_to(tmp_path / "does_not_exist_target_nodejs")
+
+    # Build a 1,500-entry hostile PATH mixing spaces, `*`, `?`, `[v1]`, UTF-8 `café`,
+    # empty `::`, relative `.` and `node_modules/.bin`, and all decoy directories.
+    hostile_prefixes = [
+        "",
+        ".",
+        "node_modules/.bin",
+        str(decoy_dir_as_bin),
+        "",
+        str(decoy_nonexec),
+        str(decoy_dead_link),
+        "./relative/café [v1]",
+    ]
+    synthetic_dirs = [
+        str(
+            tmp_path
+            / f"p_{i:04d}"
+            / ("dir with spaces café [v1]" if i % 3 == 0 else ("glob_*_dir" if i % 3 == 1 else "glob_?_dir"))
+        )
+        for i in range(1500)
+    ]
+
+    win_node_dir = tmp_path / "resolved_café [v1] bin"
+    env_marker = tmp_path / "env_probe.txt"
+    win_node = _make_env_probe_interpreter(win_node_dir / "node", env_marker)
+    entry = _write_non_executable_entry(tmp_path / "cli_entry_1500.js")
+    stale_cellar = tmp_path / "Cellar" / "node" / "22.1.0" / "bin" / "node"
+
+    # Trailing slash on winning directory proves `${d%/}/node` avoids `//node`.
+    large_path_1500 = ":".join([*hostile_prefixes, *synthetic_dirs, f"{win_node_dir}/", ""])
+
+    # 1. Verify < 2000.0 ms wall-clock scaling + zero-fork in-place exec (`reported_pid == proc.pid`)
+    # + exact `LC_ALL` restoration (`UNSET`, `en_US.UTF-8`, and empty `""`) + `IFS` isolation
+    # across `.mcp.json`, `mcp.json`, and `hooks/codex.json`.
+    launchers = (
+        ("dot_mcp", _mcp_launcher(DOT_MCP_JSON_PATH), "mcp-proxy", {}),
+        ("mcp", _mcp_launcher(MCP_JSON_PATH), "mcp-proxy", {}),
+        (
+            "codex",
+            _codex_command(),
+            "setup-gate",
+            {"NEATLOGS_SETUP_KEY_DIR": str(tmp_path / "keys")},
+        ),
+    )
+    lc_cases: tuple[tuple[str | None, str, str | None], ...] = (
+        (None, "UNSET", None),
+        ("en_US.UTF-8", "SET:en_US.UTF-8", ","),
+        ("", "SET:", ""),
+    )
+    for (label, cmd, expected_subcmd, extra_env), (lc_in, expected_lc, ifs_in) in zip(
+        launchers, lc_cases
+    ):
+        if env_marker.exists():
+            env_marker.unlink()
+        env = _clean_env(
+            tmp_path,
+            PATH=large_path_1500,
+            XDG_CONFIG_HOME=str(tmp_path / "no_xdg"),
+            NEATLOGS_SETUP_CLI_NODE=str(stale_cellar),
+            NEATLOGS_SETUP_CLI_ENTRY=str(entry),
+            LC_ALL=lc_in,
+            IFS=ifs_in,
+            **extra_env,
+        )
+        t0 = time.perf_counter()
+        proc = subprocess.Popen(
+            [shell, "-c", cmd],
+            cwd=untrusted_cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        _, stderr_out = proc.communicate(timeout=10)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        assert proc.returncode == 0, (shell, label, stderr_out)
+        assert stderr_out == ""
+        assert not hijack_marker.exists()
+        assert elapsed_ms < 2000.0, (
+            f"{shell} ({label}) 1,500-dir PATH self-heal took {elapsed_ms:.1f} ms (>= 2000.0 ms)"
+        )
+
+        pid_s, argv0, got_entry, got_subcmd, got_lc, got_ifs = (
+            env_marker.read_text(encoding="utf-8").split("|", 5)
+        )
+        assert int(pid_s) == proc.pid, (shell, label, pid_s, proc.pid)
+        assert argv0 == str(win_node) and "//" not in argv0
+        assert got_entry == str(entry)
+        assert got_subcmd == expected_subcmd
+        assert got_lc == expected_lc, (shell, label, lc_in, got_lc)
+        assert got_ifs != "SET::", (shell, label, ifs_in, got_ifs)
+        if _USE_DARWIN_PERL_STUB and ifs_in is None:
+            assert got_ifs == "UNSET", (shell, label, got_ifs)
+
+    # 2. 500-entry `nodejs`-only PATH with globs/spaces/UTF-8/decoys + empty `LC_ALL=""` and unset `LC_ALL`.
+    win_nodejs_dir = tmp_path / "debian café [v1] * ?"
+    win_nodejs = _make_env_probe_interpreter(win_nodejs_dir / "nodejs", env_marker)
+    nodejs_path_500 = ":".join(
+        [*hostile_prefixes, *synthetic_dirs[:500], f"{win_nodejs_dir}/"]
+    )
+    for lc_in, expected_lc in ((None, "UNSET"), ("", "SET:"), ("C.UTF-8", "SET:C.UTF-8")):
+        for cmd, expected_subcmd, extra_env in (
+            (_mcp_launcher(DOT_MCP_JSON_PATH), "mcp-proxy", {}),
+            (
+                _codex_command(),
+                "setup-gate",
+                {"NEATLOGS_SETUP_KEY_DIR": str(tmp_path / "keys")},
+            ),
+        ):
+            if env_marker.exists():
+                env_marker.unlink()
+            env500 = _clean_env(
+                tmp_path,
+                PATH=nodejs_path_500,
+                XDG_CONFIG_HOME=str(tmp_path / "no_xdg"),
+                NEATLOGS_SETUP_CLI_NODE="nodejs",
+                NEATLOGS_SETUP_CLI_ENTRY=str(entry),
+                LC_ALL=lc_in,
+                **extra_env,
+            )
+            t0 = time.perf_counter()
+            proc2 = subprocess.Popen(
+                [shell, "-c", cmd],
+                cwd=untrusted_cwd,
+                env=env500,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            _, err2 = proc2.communicate(timeout=10)
+            dt2 = (time.perf_counter() - t0) * 1000.0
+            assert proc2.returncode == 0, (shell, expected_subcmd, lc_in, err2)
+            assert not hijack_marker.exists()
+            assert dt2 < 2000.0
+            pid_s, argv0, got_entry, got_subcmd, got_lc, got_ifs = (
+                env_marker.read_text(encoding="utf-8").split("|", 5)
+            )
+            assert int(pid_s) == proc2.pid
+            assert argv0 == str(win_nodejs) and "//" not in argv0
+            assert got_entry == str(entry)
+            assert got_subcmd == expected_subcmd
+            assert got_lc == expected_lc
+            assert got_ifs != "SET::"
+
+    # 3. Post-loop fallback restoration: when NO `node`/`nodejs` exists anywhere in PATH
+    # (ignoring host `/opt/homebrew/bin` & `/usr/local/bin` via transformed self-heal probe),
+    # `LC_ALL`, `IFS`, and `set +f` are restored BEFORE the fallback error output/exit.
+    no_host_fallback_path = ":".join([*hostile_prefixes, *synthetic_dirs[:60]])
+    mcp_post_loop_probe = (
+        _mcp_launcher(MCP_JSON_PATH)
+        .replace("/opt/homebrew/bin /usr/local/bin", "/nonexistent_hb /nonexistent_ul")
+        .replace(
+            'echo "NeatLogs CLI not found. Run setup once with the NeatLogs CLI (see its README), then restart the agent." >&2; exit 1',
+            'printf "%s|%s" "${LC_ALL-<UNSET>}" "$IFS"; exit 1',
+        )
+    )
+    for lc_in, expected_lc_post in ((None, "<UNSET>"), ("en_US.UTF-8", "en_US.UTF-8"), ("", "")):
+        res_post = subprocess.run(
+            [shell, "-c", f'IFS=","; {mcp_post_loop_probe}'],
+            cwd=untrusted_cwd,
+            env=_clean_env(
+                tmp_path,
+                PATH=no_host_fallback_path,
+                XDG_CONFIG_HOME=str(tmp_path / "no_xdg"),
+                NEATLOGS_SETUP_CLI_NODE=str(stale_cellar),
+                NEATLOGS_SETUP_CLI_ENTRY=str(entry),
+                LC_ALL=lc_in,
+            ),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert res_post.returncode == 1
+        assert not hijack_marker.exists()
+        assert res_post.stdout == f"{expected_lc_post}|,"

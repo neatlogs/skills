@@ -42,19 +42,60 @@ SUBCMD_WORD_RE = re.compile(r"[a-z][a-z0-9-]*")
 API_RUN_RE = re.compile(r"\bapi\s+run\b")
 
 
+_NON_LF_SPLITLINES_CHARS: tuple[str, ...] = (
+    "\r",
+    "\x0b",
+    "\x0c",
+    "\x1c",
+    "\x1d",
+    "\x1e",
+    "\x85",
+    "\u2028",
+    "\u2029",
+)
+
+
 def _iter_plugin_action_cli_rows(text: str) -> list[tuple[int, str, str]]:
     """Yield (line_no, action_col, cli_col) for 3-column tables with public API actions."""
+    if "_api_v1_public_" not in text:
+        return []
     rows: list[tuple[int, str, str]] = []
-    for line_no, raw_line in enumerate(text.splitlines(), start=1):
-        stripped = raw_line.strip()
-        if not (stripped.startswith("|") and stripped.endswith("|")):
-            continue
-        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
-        if len(cells) != 3:
-            continue
-        if "_api_v1_public_" not in cells[1]:
-            continue
-        rows.append((line_no, cells[1], cells[2]))
+    if any(ch in text for ch in _NON_LF_SPLITLINES_CHARS) and (
+        any(ch in text for ch in _NON_LF_SPLITLINES_CHARS[1:])
+        or text.count("\r") != text.count("\r\n")
+    ):
+        for line_no, raw_line in enumerate(text.splitlines(), start=1):
+            if "_api_v1_public_" not in raw_line:
+                continue
+            stripped = raw_line.strip()
+            if not (stripped.startswith("|") and stripped.endswith("|")):
+                continue
+            cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+            if len(cells) == 3 and "_api_v1_public_" in cells[1]:
+                rows.append((line_no, cells[1], cells[2]))
+        return rows
+
+    n = len(text)
+    pos = 0
+    prev_pos = 0
+    line_no = 1
+    while pos < n:
+        hit = text.find("_api_v1_public_", pos)
+        if hit == -1:
+            break
+        nl_b = text.rfind("\n", prev_pos, hit)
+        line_start = prev_pos if nl_b == -1 else nl_b + 1
+        if line_start > prev_pos:
+            line_no += text.count("\n", prev_pos, line_start)
+            prev_pos = line_start
+        nl_a = text.find("\n", hit + 15)
+        line_end = n if nl_a == -1 else nl_a
+        stripped = text[line_start:line_end].strip()
+        if stripped.startswith("|") and stripped.endswith("|"):
+            cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+            if len(cells) == 3 and "_api_v1_public_" in cells[1]:
+                rows.append((line_no, cells[1], cells[2]))
+        pos = n if nl_a == -1 else nl_a + 1
     return rows
 
 
@@ -122,17 +163,6 @@ _ARGV_SECRET_ENV_KEYS: tuple[str, ...] = (
     "NEATLOGS_INGEST_KEY",
     "NEATLOGS_API_KEY",
     "NEATLOGS_TOKEN",
-)
-_NON_LF_SPLITLINES_CHARS: tuple[str, ...] = (
-    "\r",
-    "\x0b",
-    "\x0c",
-    "\x1c",
-    "\x1d",
-    "\x1e",
-    "\x85",
-    "\u2028",
-    "\u2029",
 )
 _DEFAULT_ALLOWED_PLUGIN_CLI_FLAGS: frozenset[str] = frozenset(ALLOWED_PLUGIN_CLI_FLAGS)
 _PLUGIN_SPAN_MEMO_MAX_CHARS = 256
@@ -337,11 +367,12 @@ def _find_unshipped_plugin_cli_usage(text: str) -> list[str]:
     for detail in VALIDATOR.find_disallowed_cli_040_commands(text):
         _record(detail)
 
-    if "```" in text and "api" in text:
-        for block in VALIDATOR.CLI_SHELL_FENCE_RE.finditer(text):
-            if block.group(1).lower() not in VALIDATOR.CLI_SHELL_LANGS:
+    if "api" in text and ("```" in text or "~~~" in text):
+        for _b_start, _b_end, info_lang, body in VALIDATOR._iter_cli_fenced_blocks(
+            text
+        ):
+            if info_lang.lower() not in VALIDATOR.CLI_SHELL_LANGS:
                 continue
-            body = block.group(2)
             if "api" not in body:
                 continue
             for raw_line in body.splitlines():
@@ -382,33 +413,59 @@ def _find_unshipped_plugin_cli_usage(text: str) -> list[str]:
     if not bad_spans:
         return findings
 
-    candidate_lines: dict[int, int] = {}
-    n_stripped = len(stripped_text)
-    for bad_raw in bad_spans:
-        needle = f"`{bad_raw}`"
-        needle_len = len(needle)
-        search_pos = 0
-        while search_pos < n_stripped:
-            hit = stripped_text.find(needle, search_pos)
-            if hit == -1:
-                break
-            nl_b = stripped_text.rfind("\n", 0, hit)
-            l_start = 0 if nl_b == -1 else nl_b + 1
-            nl_a = stripped_text.find("\n", hit + needle_len)
-            l_end = n_stripped if nl_a == -1 else nl_a
-            candidate_lines[l_start] = l_end
-            search_pos = l_end + 1
+    if len(bad_spans) <= 8:
+        candidate_lines: dict[int, int] = {}
+        n_stripped = len(stripped_text)
+        for bad_raw in bad_spans:
+            needle = f"`{bad_raw}`"
+            needle_len = len(needle)
+            search_pos = 0
+            while search_pos < n_stripped:
+                hit = stripped_text.find(needle, search_pos)
+                if hit == -1:
+                    break
+                nl_b = stripped_text.rfind("\n", 0, hit)
+                l_start = 0 if nl_b == -1 else nl_b + 1
+                nl_a = stripped_text.find("\n", hit + needle_len)
+                l_end = n_stripped if nl_a == -1 else nl_a
+                candidate_lines[l_start] = l_end
+                search_pos = l_end + 1
 
-    for line_start in sorted(candidate_lines):
-        line_end = candidate_lines[line_start]
-        prev_end = line_start
-        prev_prev_end = line_start
-        for match in INLINE_SPAN_RE.finditer(stripped_text, line_start, line_end):
+        for line_start in sorted(candidate_lines):
+            line_end = candidate_lines[line_start]
+            prev_end = line_start
+            prev_prev_end = line_start
+            for match in INLINE_SPAN_RE.finditer(stripped_text, line_start, line_end):
+                m_start = match.start()
+                m_end = match.end()
+                window_start = max(line_start, prev_prev_end - 32)
+                prev_prev_end = prev_end
+                prev_end = m_end
+
+                details = bad_spans.get(match.group(1))
+                if details is None:
+                    continue
+                eff_start = _bound_negation_window_start(
+                    stripped_text, window_start, m_start
+                )
+                if INLINE_NEGATION_RE.search(stripped_text, eff_start, m_start):
+                    continue
+                for detail in details:
+                    _record(detail)
+    else:
+        line_start = 0
+        prev_end = 0
+        prev_prev_end = 0
+        last_pos = 0
+        for match in INLINE_SPAN_RE.finditer(stripped_text):
             m_start = match.start()
             m_end = match.end()
+            nl = stripped_text.rfind("\n", last_pos, m_start)
+            if nl != -1:
+                line_start = prev_end = prev_prev_end = nl + 1
             window_start = max(line_start, prev_prev_end - 32)
             prev_prev_end = prev_end
-            prev_end = m_end
+            prev_end = last_pos = m_end
 
             details = bad_spans.get(match.group(1))
             if details is None:
@@ -1107,3 +1164,131 @@ def test_targeted_negation_line_lookup_parity_and_multimb_scaling() -> None:
         "unshipped CLI command 'traces explain' in `traces explain <id>`",
         "unshipped flag '--unshipped-tail-flag' in `--unshipped-tail-flag`",
     ]
+
+
+def test_linear_many_bad_spans_tilde_fences_and_fast_action_table_rows() -> None:
+    def _ref_iter_rows(sample: str) -> list[tuple[int, str, str]]:
+        out: list[tuple[int, str, str]] = []
+        for lno, raw_line in enumerate(sample.splitlines(), start=1):
+            stripped = raw_line.strip()
+            if not (stripped.startswith("|") and stripped.endswith("|")):
+                continue
+            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            if len(cells) == 3 and "_api_v1_public_" in cells[1]:
+                out.append((lno, cells[1], cells[2]))
+        return out
+
+    def _ref_inline_violations(sample: str) -> list[str]:
+        stripped = VALIDATOR._strip_fenced_code_blocks(sample)
+        bad: dict[str, tuple[str, ...]] = {}
+        for raw_span in dict.fromkeys(INLINE_SPAN_RE.findall(stripped)):
+            details = _classify_plugin_inline_span(raw_span)
+            if details:
+                bad[raw_span] = details
+        out: list[str] = []
+        seen_local: set[str] = set()
+        l_start = 0
+        p_end = 0
+        pp_end = 0
+        l_pos = 0
+        for m in INLINE_SPAN_RE.finditer(stripped):
+            ms, me = m.start(), m.end()
+            nl = stripped.rfind("\n", l_pos, ms)
+            if nl != -1:
+                l_start = p_end = pp_end = nl + 1
+            w_start = max(l_start, pp_end - 32)
+            pp_end = p_end
+            p_end = l_pos = me
+            dets = bad.get(m.group(1))
+            if dets is None:
+                continue
+            e_start = _bound_negation_window_start(stripped, w_start, ms)
+            if INLINE_NEGATION_RE.search(stripped, e_start, ms):
+                continue
+            for d in dets:
+                if d not in seen_local:
+                    seen_local.add(d)
+                    out.append(d)
+        return out
+
+    # 1. Tilde (`~~~sh`), CRLF, 4-backtick shell fences, comments, non-shell fences, and unclosed fence scaling.
+    assert _find_unshipped_plugin_cli_usage(
+        "~~~sh\n# neatlogs api run comment_ignored\nneatlogs api run get_api_v1_public_traces\n~~~\n"
+    ) == ["api run (in `neatlogs api run get_api_v1_public_traces`)"]
+    assert _find_unshipped_plugin_cli_usage(
+        "~~~console\r\nneatlogs api run get_api_v1_public_alerts\r\n~~~\r\n"
+    ) == ["api run (in `neatlogs api run get_api_v1_public_alerts`)"]
+    assert _find_unshipped_plugin_cli_usage(
+        "````bash\nneatlogs api run get_api_v1_public_datasets\n````\n"
+    ) == ["api run (in `neatlogs api run get_api_v1_public_datasets`)"]
+    assert (
+        _find_unshipped_plugin_cli_usage(
+            '~~~json\n{"note": "api run inside json fence is data"}\n~~~\n'
+        )
+        == []
+    )
+
+    # 2. Exact parity across `len(bad_spans)` threshold boundary (1, 8, 9, 25) with mixed negations.
+    for count in (1, 8, 9, 25):
+        lines = [
+            f"Line {i}: not `--bad-neg-{i}` or bare `--bad-alt-{i}`, use `--bad-hit-{i}`.\n"
+            for i in range(count)
+        ]
+        sample_doc = "".join(lines)
+        assert _find_unshipped_plugin_cli_usage(sample_doc) == _ref_inline_violations(
+            sample_doc
+        )
+
+    # Multi-MB scaling with 400+ distinct bad spans (`len(bad_spans) > 8` linear pass < 2000.0 ms).
+    many_bad_2m = (
+        ("Run `traces list --json` and `traces diagnostics <id>`.\n" * 35_000)
+        + "".join(
+            f"Avoid `--negated-only-{i}` (not `--negated-only-{i}`), flag `--unshipped-opt-{i}`.\n"
+            for i in range(400)
+        )
+    )
+    assert len(many_bad_2m) > 1_900_000
+    got_many = _assert_under_ms(
+        lambda: _find_unshipped_plugin_cli_usage(many_bad_2m)
+    )
+    assert len(got_many) == 800
+    assert got_many == _ref_inline_violations(many_bad_2m)
+
+    # 3. `_iter_plugin_action_cli_rows` parity across real plugin skills, edge linebreaks, and multi-MB prose.
+    for skill_md in sorted(PLUGIN_SKILLS_DIR.glob("*/SKILL.md")):
+        if skill_md.parent.is_symlink():
+            continue
+        raw_skill = skill_md.read_text(encoding="utf-8")
+        assert _iter_plugin_action_cli_rows(raw_skill) == _ref_iter_rows(raw_skill)
+
+    edge_table_cases = [
+        "",
+        "No public actions anywhere in this document.\n" * 20,
+        "| List | `get_api_v1_public_traces` | `traces list` |",
+        "| List | `get_api_v1_public_traces` | `api get_api_v1_public_traces` |\n"
+        "Prose mentioning get_api_v1_public_traces outside table.\n"
+        "| Wrong col `get_api_v1_public_x` | other | `ping` |\n"
+        "| Two cols | `get_api_v1_public_x` |\n"
+        "| Four | `get_api_v1_public_x` | `ping` | extra |\n"
+        "| Second | `post_api_v1_public_alerts` | — |",
+        "Header\r\n| Need | Action | CLI |\r\n|---|---|---|\r\n| A | `get_api_v1_public_a` | `ping` |\r\n",
+        "MacCR\r| A | `get_api_v1_public_cr` | `ping` |\rTail\r| B | `get_api_v1_public_cr2` | — |",
+        "LS\u2028| A | `get_api_v1_public_ls` | `ping` |\u2029| B | `get_api_v1_public_ps` | — |",
+    ]
+    for sample in edge_table_cases:
+        assert _iter_plugin_action_cli_rows(sample) == _ref_iter_rows(sample), sample
+
+    clean_prose_2m = "# Guide\n\nOperational notes without action tables.\n" * 45_000
+    assert len(clean_prose_2m) > 2_000_000
+    assert _assert_under_ms(lambda: _iter_plugin_action_cli_rows(clean_prose_2m)) == []
+
+    prose_plus_table_2m = (
+        clean_prose_2m
+        + "| Need | Action | CLI |\n|---|---|---|\n"
+        + ("| List traces | `get_api_v1_public_traces` | `traces list` |\n" * 60)
+    )
+    rows_2m = _assert_under_ms(
+        lambda: _iter_plugin_action_cli_rows(prose_plus_table_2m)
+    )
+    assert len(rows_2m) == 60
+    assert rows_2m == _ref_iter_rows(prose_plus_table_2m)
