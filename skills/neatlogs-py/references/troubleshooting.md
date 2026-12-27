@@ -55,7 +55,7 @@ If traces are not appearing in the NeatLogs dashboard, check these in order:
 
 1. **Is `neatlogs.init()` called?** → No → Add `neatlogs.init(...)` as the **very first NeatLogs call** at the top of your entry file, before any other imports or logic.
 2. **Is it called BEFORE LLM library imports?** → No → Move `neatlogs.init()` before `import openai` / `import anthropic` / etc.
-3. **Is the provider listed in `instrumentations=[]`?** → No → Add it (e.g. `instrumentations=["openai"]`). See the [Supported Instrumentations table in SKILL.md](../SKILL.md#supported-instrumentations) for valid keys.
+3. **Is the provider listed in `instrumentations=[]`?** → No → Add it (e.g. `instrumentations=["openai"]`). See [`supported-instrumentations.md`](supported-instrumentations.md) for valid keys.
 4. **Is `NEATLOGS_API_KEY` set?** → No → Set it via env var or `api_key=` param. Without it, export is **silently disabled** with no error.
 5. **Library version too old for its instrumentor?** → Some OpenInference-based instrumentors require a minimum library version and **silently emit no spans** below it. Notably `instrumentations=["dspy"]` requires **DSPy ≥ 2.6.0**. Fix: upgrade the library, or use `neatlogs.wrap(client_or_module)` instead (the `wrap()` path has no version requirement).
 
@@ -160,7 +160,7 @@ asyncio.run(main())
 
 ## 7. Data Masking
 
-For the full client-side masking example and server-side PII redaction configuration, see the [Data Masking and PII section in SKILL.md](../SKILL.md#data-masking-and-pii).
+For the full client-side masking example and server-side PII redaction configuration, see [Data Masking and PII](init-and-privacy.md#data-masking-and-pii).
 
 **Per-span mask override**: pass `mask=fn` to `@span(mask=fn)` or `trace(..., mask=fn)` to override the global mask for a specific span:
 

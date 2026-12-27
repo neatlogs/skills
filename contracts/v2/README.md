@@ -2,7 +2,7 @@
 
 This directory is the public, language-neutral source of truth for telemetry captured by NeatLogs SDKs and accepted by NeatLogs ingestion adapters. The canonical artifact is [`neatlogs-telemetry.schema.json`](neatlogs-telemetry.schema.json).
 
-Contract version: `2.1.0`  
+Contract version: `2.2.0`  
 Envelope `schema_version`: `2`  
 Canonical namespace: `neatlogs.v2.*`  
 Default SDK transport: OTLP HTTP/protobuf
@@ -97,7 +97,7 @@ Unknown attributes remain raw and cannot populate canonical fields without an ex
 
 The schema’s `x-neatlogs-policy.compatibility` section is normative:
 
-- Direct `neatlogs.*` attributes remain accepted.
+- Direct `neatlogs.*` attributes remain accepted, including `neatlogs.session.*` (with optional PII-safe `neatlogs.session.name`, max 255 characters) and `neatlogs.end_user.*`.
 - `gen_ai.*` remains accepted at the normalization boundary for OTLP sources.
 - OpenInference input/output, LLM, tool, retrieval, and embedding attributes remain for active Python integrations.
 - Provider-specific attributes are mapped only in their source adapter.

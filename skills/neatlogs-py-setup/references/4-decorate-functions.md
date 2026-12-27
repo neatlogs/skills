@@ -84,14 +84,14 @@ For each function, answer in order:
    into separate orphan traces. Open the WORKFLOW span INSIDE the generator instead:
    ```python
    # ❌ WRONG — decorator closes when the StreamingResponse is returned, orphaning the stream
-   @neatlogs.span(kind="WORKFLOW", name="chat")
+   @neatlogs.span(kind="WORKFLOW", name="Support chat · Turn 1")
    async def chat(...):
        return StreamingResponse(event_gen())
 
    # ✅ RIGHT — span lives inside the generator, stays open across all yields → one trace
-   async def chat(...):
+   async def chat(turn_num: int, ...):
        async def traced_gen():
-           with neatlogs.trace("chat", kind="WORKFLOW"):
+           with neatlogs.trace(f"Support chat · Turn {turn_num}", kind="WORKFLOW"):
                async for ev in event_gen():
                    yield ev
        return StreamingResponse(traced_gen())

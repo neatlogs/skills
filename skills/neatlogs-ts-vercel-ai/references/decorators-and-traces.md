@@ -291,7 +291,7 @@ Per turn, set them on the root `trace()` or `span()`:
 
 ```typescript
 await trace(
-  { name: 'turn', sessionId: 'conv_123', endUserId: 'u_456', endUserMetadata: { plan: 'pro' } },
+  { name: `Billing inquiry · Turn ${turnNumber}`, kind: 'WORKFLOW', sessionId: 'conv_123', endUserId: 'u_456', endUserMetadata: { plan: 'pro' } },
   async () => { /* this turn's work */ },
 );
 

@@ -23,7 +23,7 @@ await init({ apiKey: process.env.NEATLOGS_API_KEY });
 const client = wrapOpenAI(new OpenAI());
 ```
 
-Because the helpers patch the **instance** you pass (not the module), there is **no import-order rule** in the TypeScript SDK and no need for dynamic `import()`. See the [Supported Instrumentations table](../SKILL.md#supported-instrumentations) for the helper for each library.
+Because the helpers patch the **instance** you pass (not the module), there is **no import-order rule** in the TypeScript SDK and no need for dynamic `import()`. See the [Supported Instrumentations table](supported-instrumentations.md) for the helper for each library.
 
 ---
 
@@ -57,9 +57,9 @@ If traces are not appearing in the NeatLogs dashboard, check these in order:
 
 1. **Is `await init()` called?** → No → Add `await init(...)` at the top of your entry file.
 2. **Did `init()` throw a configuration error?** → Remove any obsolete `instrumentations: [...]` property and use the explicit helper (see §1).
-3. **Is the client actually wrapped?** → No → Apply the matching helper from the [Supported Instrumentations table](../SKILL.md#supported-instrumentations), e.g. `const client = wrapOpenAI(new OpenAI())`. Wrapping the *return value* and then calling the **original** variable is the usual slip.
+3. **Is the client actually wrapped?** → No → Apply the matching helper from the [Supported Instrumentations table](supported-instrumentations.md), e.g. `const client = wrapOpenAI(new OpenAI())`. Wrapping the *return value* and then calling the **original** variable is the usual slip.
 4. **Is `NEATLOGS_API_KEY` set?** → No → Set it via env var or `apiKey` param. Without it, export is **silently disabled**.
-5. **Does a helper exist for this library?** → Check the [Supported Instrumentations table](../SKILL.md#supported-instrumentations). If not, the calls are raw HTTP as far as Neatlogs is concerned → add manual spans (see [`raw-http-llm.md`](raw-http-llm.md)).
+5. **Does a helper exist for this library?** → Check the [Supported Instrumentations table](supported-instrumentations.md). If not, the calls are raw HTTP as far as Neatlogs is concerned → add manual spans (see [`raw-http-llm.md`](raw-http-llm.md)).
 6. **Still missing?** → Enable `debug: true` in `init()` and check console output for clues.
 
 ---
@@ -108,7 +108,7 @@ process.on('SIGTERM', async () => {
 
 No provider/framework key is accepted. The old no-op keys and their registry entries were removed too, so they cannot silently imply coverage.
 
-Use the [Supported Instrumentations table](../SKILL.md#supported-instrumentations) as the source of truth. For a library with no helper, instrument the call sites manually — see [`raw-http-llm.md`](raw-http-llm.md).
+Use the [Supported Instrumentations table](supported-instrumentations.md) as the source of truth. For a library with no helper, instrument the call sites manually — see [`raw-http-llm.md`](raw-http-llm.md).
 
 ---
 

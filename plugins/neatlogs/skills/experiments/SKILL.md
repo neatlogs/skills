@@ -21,7 +21,7 @@ An experiment runs the current app (A) and a changed one (B) on the same cases, 
 3. Run A before you edit the code, then make the change and run B with the same cases, trials and checks.
 4. Compare B with A. Read the cases that newly fail, not only the average.
 
-More detail on source capture, retries and saving rounds is in [local testing](../neatlogs-local-testing/SKILL.md). It describes the older CLI, so take the method from there and the commands from this page.
+More detail on source capture, retries and saving rounds is in [local testing](../neatlogs-local-testing/SKILL.md). **Credentials:** `experiments` (`local-experiments`) and `sandbox` require a signed-in user OAuth token (`--credential-source profile` / `nloa_*`); service-account `nlsa_*` tokens fail locally with exit `4` (`UNSUPPORTED_CREDENTIAL`).
 
 ## Or in a NeatLogs sandbox
 
@@ -42,21 +42,21 @@ Quote the number of cases behind every result. A few cases can show that a fix w
 | List or read experiments | `get_api_v1_public_local_experiments`, `get_api_v1_public_local_experiments_experimentId` | `experiments list`, `experiments get` |
 | Create an experiment | `post_api_v1_public_local_experiments` | `experiments create` |
 | Add a round | `post_api_v1_public_local_experiments_experimentId_rounds` | `experiments round` |
-| Save setup or decision | `post_api_v1_public_local_experiments_experimentId_checkpoints` | `experiments checkpoint` |
-| Follow a run | `get_api_v1_public_runs_runId` | `experiments run-status` |
-| Compare with a baseline | `get_api_v1_public_runs_runId_comparison` | `experiments compare` |
-| Grade again | `post_api_v1_public_runs_runId_regrade` | `experiments regrade` |
-| Pass or fail for CI | `post_api_v1_public_runs_runId_gate` | `experiments gate` |
-| Environments, and starting an experiment | `get_api_v1_public_sandbox_environments`, `post_api_v1_public_sandbox_environments_environmentId_experiments` | `experiments environments`, `experiments start` |
-| Pause, resume or stop | `post_api_v1_public_sandbox_experiments_experimentId_control` | `experiments pause`, `experiments resume`, `experiments stop` |
-| Decide on the goal check and the test | `post_api_v1_public_sandbox_experiments_experimentId_goal_check`, `post_api_v1_public_sandbox_experiments_experimentId_test_decision` | `experiments decide-goal`, `experiments decide-test` |
-| Code each attempt ran | `get_api_v1_public_sandbox_experiments_experimentId_rounds_round_changes` | `experiments changes` |
-| Delete one | `delete_api_v1_public_sandbox_experiments_experimentId` | `experiments delete` |
-| Read a sandbox experiment | `get_api_v1_public_sandbox_experiments_experimentId`, `get_api_v1_public_sandbox_experiments_experimentId_status` | `experiments sandbox`, `experiments sandbox-status` |
-| Check or submit the contract | `post_api_v1_public_sandbox_experiments_experimentId_contract_validate`, `post_api_v1_public_sandbox_experiments_experimentId_contract` | `experiments contract` |
-| Measure the original | `post_api_v1_public_sandbox_experiments_experimentId_baseline` | `experiments baseline` |
-| Submit a candidate | `post_api_v1_public_sandbox_experiments_experimentId_candidates` | `experiments submit` |
-| Final test, evidence, pull request | `post_api_v1_public_sandbox_experiments_experimentId_finalize`, `get_api_v1_public_sandbox_experiments_experimentId_report`, `post_api_v1_public_sandbox_experiments_experimentId_pull_request` | `experiments finalize`, `experiments report`, `experiments pr` |
+| Save setup or decision | `post_api_v1_public_local_experiments_experimentId_checkpoints` | `experiments record` |
+| Follow a run | `get_api_v1_public_runs_runId` | `runs get`, `evals status` |
+| Compare with a baseline | `get_api_v1_public_runs_runId_comparison` | `evals compare` |
+| Grade again | `post_api_v1_public_runs_runId_regrade` | `evals regrade` |
+| Pass or fail for CI | `post_api_v1_public_runs_runId_gate` | `evals gates` |
+| Environments, and starting an experiment | `get_api_v1_public_sandbox_environments`, `post_api_v1_public_sandbox_environments_environmentId_experiments` | — |
+| Pause, resume or stop | `post_api_v1_public_sandbox_experiments_experimentId_control` | — |
+| Decide on the goal check and the test | `post_api_v1_public_sandbox_experiments_experimentId_goal_check`, `post_api_v1_public_sandbox_experiments_experimentId_test_decision` | — |
+| Code each attempt ran | `get_api_v1_public_sandbox_experiments_experimentId_rounds_round_changes` | — |
+| Delete one | `delete_api_v1_public_sandbox_experiments_experimentId` | — |
+| Read a sandbox experiment | `get_api_v1_public_sandbox_experiments_experimentId`, `get_api_v1_public_sandbox_experiments_experimentId_status` | `sandbox show`, `sandbox status` |
+| Check or submit the contract | `post_api_v1_public_sandbox_experiments_experimentId_contract_validate`, `post_api_v1_public_sandbox_experiments_experimentId_contract` | `sandbox contract validate`, `sandbox contract submit` |
+| Measure the original | `post_api_v1_public_sandbox_experiments_experimentId_baseline` | `sandbox baseline` |
+| Submit a candidate | `post_api_v1_public_sandbox_experiments_experimentId_candidates` | `sandbox candidate submit` |
+| Final test, evidence, pull request | `post_api_v1_public_sandbox_experiments_experimentId_finalize`, `get_api_v1_public_sandbox_experiments_experimentId_report`, `post_api_v1_public_sandbox_experiments_experimentId_pull_request` | `sandbox finalize`, `sandbox report`, `sandbox pr open` |
 
 ## Next
 

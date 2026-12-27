@@ -1,73 +1,31 @@
-# Trace readback through the supported Public API
+# Trace and Session Readback (`neatlogs-cli@0.4.0`)
 
-Source: `neatlogs/neatlogs-app` `staging` commit
-`7253b22987c749cb4b1b50c063f6903c313273d3`, especially
-[`observability-contracts.ts`](https://github.com/neatlogs/neatlogs-app/blob/7253b22987c749cb4b1b50c063f6903c313273d3/backend/src/lib/public-api/observability-contracts.ts),
-[`observability operations`](https://github.com/neatlogs/neatlogs-app/blob/7253b22987c749cb4b1b50c063f6903c313273d3/backend/src/lib/public-api/operation-definitions/observability.ts), and
-[`CLI observability commands`](https://github.com/neatlogs/neatlogs-app/blob/7253b22987c749cb4b1b50c063f6903c313273d3/cli/src/commands/observability.ts).
+Use this reference for safe Public API trace and session readback on `neatlogs-cli@0.4.0`. Always pass the same `--host`, `--credential-source` (`profile` + `--profile`, or `token`), and `--project` binding on every read and pagination step.
 
-## Commands and response shapes
+## Commands and Public API Routes
 
-The table shows command suffixes. First follow the skill's 0.2.1 login or
-service-token flow, then pass the same explicit `--host`, `--profile` (OAuth),
-`--credential-source` and `--project` on every read and pagination request.
-For 0.2.0 compatibility, see [authentication](auth-and-operations.md).
-
-| Need | CLI | Public API |
+| Need | `neatlogs-cli@0.4.0` command | Public API route |
 | --- | --- | --- |
-| Exact trace metadata | `neatlogs traces get <trace-id> --json` | `GET /api/v1/public/traces/{traceId}` |
+| Reachability precheck | `neatlogs --host <origin> ping` | `GET /api/v1/public/ping` (`0` headers) |
+| Waterfall & anomaly context | `neatlogs traces context <trace-id> --wait --json` | Trace + finalized span tree projection |
+| Browserless diagnostics | `neatlogs traces diagnostics <trace-id> --json` | Trace waterfall timing, deep links & anomalies |
+| Exact trace metadata | `neatlogs traces get <trace-id> --wait --json` | `GET /api/v1/public/traces/{traceId}` |
 | Safe span metadata page | `neatlogs traces spans list <trace-id> --limit 50 --json` | `GET /api/v1/public/traces/{traceId}/spans?limit=50` |
-| One safe span | `neatlogs traces spans get <trace-id> <span-id> --json` | `GET /api/v1/public/traces/{traceId}/spans/{spanId}` |
+| Single safe span | `neatlogs traces spans get <trace-id> <span-id> --json` | `GET /api/v1/public/traces/{traceId}/spans/{spanId}` |
+| Session list & multi-turn readback | `neatlogs sessions list --limit 10 --json` / `sessions get <session-id> --limit 20 --json` | `GET /api/v1/public/sessions` / `/sessions/{sessionId}` (negotiated `Prefer: return=session-name`) |
+| High-level trace log (`700 KiB`) | `neatlogs traces log --body-stdin --idempotency-key <uuid> --json` | `POST /api/v1/public/traces/log` |
 | Bounded safe export | `neatlogs traces export <trace-id> --format json` | `GET /api/v1/public/traces/{traceId}/export?format=json` |
 
-The trace detail's `data` object contains `traceId`, `sessionId`,
-`traceName`, `workflowName`, `status`, `finalizationStatus`, `spansCount`,
-`llmCallsCount`, `toolCallsCount`, `totalTokens`, and other safe summary fields.
-It does not contain a `spans` array. The span list's `data` object contains
-`spans` and `page` (`limit`, `hasMore`, `nextCursor`). Each safe span has
-`spanId`, `parentSpanId`, `spanName`, `spanType`, `status`, `promptTokens`,
-`completionTokens`, and `totalTokens`. These names differ from the dashboard
-route's `_id`, `spanCount`, `totalTokensUsed`, `span_id`, `parent_span_id`,
-`node_name`, and `node_type` fields.
+## Response Shapes (`0.4.0`)
 
-The page limit is 1-50. Fetch subsequent pages with `--cursor <nextCursor>`
-until the cursor is null or a task-specific safety ceiling is reached. If a
-ceiling is reached, label the result partial and do not claim all parents or
-spans were checked. A trace summary count can be compared with the collected
-spans only after complete pagination and when the same projection is used.
+- **`traces get`** (`data`): `traceId`, `sessionId`, `traceName`, `workflowName`, `status`, `finalizationStatus`, `spansCount`, `llmCallsCount`, `toolCallsCount`, `totalTokens`. Does **not** contain a `spans` array.
+- **`traces context`**: returns snake_case waterfall diagnostics (`trace_id`, `session_id`, `name`, `workflow`, `status`, `finalization_status`, `span_count`, `returned_span_count`, `partial_span_page`, `pagination`, `total_tokens`, `total_cost_usd`, `invoked_tools`, `anomalies`, `spans`).
+- **`traces spans list`** (`data`): `spans[]` (`spanId`, `parentSpanId`, `spanName`, `spanType`, `status`, `promptTokens`, `completionTokens`, `totalTokens`) and `page` (`limit`, `hasMore`, `nextCursor`).
+- **`sessions list` / `sessions get`**: CLI builds supporting session-title negotiation send `Prefer: return=session-name` and return `sessionName` alongside `sessionId`, `workflowName`, `status`, `traceCount`, and per-turn `traces[].traceName` when `SESSION_TITLE_ROLLUP_ENABLED` is enabled on the target host. If `sessionName` is omitted because either the CLI build or the target host has not enabled session-title negotiation, inspect root span names or verify root-only `neatlogs.session.name` statically (`doc_verified`).
 
-For normal post-instrumentation readback, this API and the CLI can check the
-finalized trace that users see and its canonical hierarchy. The check is
-limited to the fields the public response exposes.
+## Pagination, Finalization & Projection Honesty
 
-The public span list reads the finalized [`spans_simplified` projection](https://github.com/neatlogs/neatlogs-app/blob/7253b22987c749cb4b1b50c063f6903c313273d3/backend/src/services/PublicObservabilityRead/span-repository.ts#L158).
-The finalizer can [repair parent links and normalize roots](https://github.com/neatlogs/neatlogs-app/blob/7253b22987c749cb4b1b50c063f6903c313273d3/backend/src/workers/trace-finalizer/simplified-view.ts#L5759),
-including [attaching extra parentless spans beneath one canonical root](https://github.com/neatlogs/neatlogs-app/blob/7253b22987c749cb4b1b50c063f6903c313273d3/backend/src/workers/trace-finalizer/span-tree.ts#L195).
-Therefore, complete pagination covers all available *public projected* spans;
-one public root or a valid public parent tree does not prove the emitted span
-topology had one root or those same parent links. If original emitted topology
-matters, inspect raw spans only with separate authorization or mark that aspect
-unverified. A normal metadata read need not be widened to payload access.
-
-## Interpret the result
-
-1. Match the exact trace ID and selected project to the workflow being tested.
-2. Treat `finalizationStatus: "pending"` (or a span read that reports its
-   projection is not ready) as incomplete; retry for a bounded period.
-   `finalizationStatus: "dlq"` is a failure requiring investigation, not
-   another flush. A null finalization status is unknown.
-3. Once finalized, inspect the expected semantic spans and parent IDs in the
-   canonical public projection. The public response is deliberately safe
-   metadata; it omits arbitrary span
-   attributes, raw input/output, and internal storage details. Use a
-   separately authorized payload read only when the user's task needs it.
-4. `totalTokens: 0` does not by itself prove an SDK regression. Token usage
-   can be absent from a provider response. Check the operation and provider
-   semantics before treating zero as an error.
-5. Do not call a trace healthy merely because the HTTP request succeeded or
-   a few bounded checks passed. Report exactly what was observed and what
-   remains unverified.
-
-The SDK Doctor probe is a separate controlled test of installed SDK capture
-and transport. Its internal read route and marker header are not the general
-purpose customer trace-read API.
+1. **Wait for finalization:** pass `--wait` (up to `15,000` ms) on `traces context` or `traces get`. Exit `6` (`TRACE_PROCESSING`) or `finalizationStatus: "pending"` means still finalizing—retry boundedly or report `pending`/`blocked`. `finalizationStatus: "dlq"` is a failure requiring investigation, not another flush.
+2. **Complete cursor pagination:** `traces spans list` pages are `1–50` spans. Follow `--cursor <nextCursor>` until `null` or use `--all --max-items <1-1000>`. If `partial_span_page: true` or a safety ceiling stops collection early, report the result as partial.
+3. **Finalized projection vs. emitted topology:** `traces context` and `traces spans list` read the canonical finalized public projection (`spans_simplified`), where finalization can repair missing parent links or fold extra roots beneath one canonical root. A clean single root in public spans proves what users see, **not** that the app emitted one root. When emitted topology matters, use separately authorized `traces raw-spans <trace-id>` or report emitted topology as unverified.
+4. **Payload & token honesty:** routine metadata reads do not require `traces payload` access. `totalTokens: 0` alone does not prove an SDK bug when a provider omits usage counts. Never treat HTTP acceptance or exporter flush as proof of persisted trace quality.

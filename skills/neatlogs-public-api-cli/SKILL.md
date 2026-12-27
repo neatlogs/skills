@@ -1,140 +1,57 @@
 ---
 name: neatlogs-public-api-cli
-description: Use when reading NeatLogs traces or managing a cloud project through the supported Public API or neatlogs-cli. Covers project-scoped authentication, CLI commands, safe trace readback, pagination, and the boundary between SDK ingest and public reads.
+description: Compatibility quickstart and forwarding stub for NeatLogs Public API and neatlogs-cli@0.4.0 reads. Use the neatlogs-cli skill for the full modular CLI command reference, fixes, findings, incidents, detections, analytics, alerts, prompts, evals, agent guides, and 15 AI archetype verification guides.
 ---
 
-# NeatLogs Public API and CLI
+# NeatLogs Public API and CLI (`0.4.0` Compatibility Guide)
 
-Use this skill for **cloud project reads and management**. For instrumenting an
-application or sending telemetry, use the Python, TypeScript, Go, or direct
-ingest skill instead. The SDK ingest credential and endpoint are separate from
-the Public API host and its authorization rules.
+> **Primary skill:** Use **`neatlogs-cli`** for the full modular `neatlogs-cli@0.4.0` command hub (traces, sessions, fixes, findings, incidents, detections, analytics, alerts, prompts, evals, agent guides, and all 15 AI archetype verification guides). This package remains self-contained for existing installs and direct Public API HTTP reads.
 
-This guidance targets **neatlogs-cli 0.2.1**, pending npm publication. Check the registry before installing it; do not claim a successful upgrade when that version is unavailable. The 0.2.0 compatibility path is in [authentication and operation selection](references/auth-and-operations.md).
+Use this skill only for **cloud project reads and management** on `/api/v1/public/*`. For instrumenting application code or exporting telemetry, use `neatlogs-py`, `neatlogs-ts`, `neatlogs-go`, or `neatlogs-ingest`.
 
-This guidance follows `neatlogs/neatlogs-app` `staging` at
-`8599c674ae103f39f98ace928f37bb553b877b01`. Before relying on a newly
-deployed capability, inspect the installed CLI's offline `schema show` output
-and confirm the target deployment enables the operation. A schema entry does
-not prove that a gated operation is enabled on the server.
+## 1. Supported Client, Host & Credential Boundary
 
-## Choose the supported client
+- **Binary disambiguation & registry preflight:** standalone **`neatlogs-cli@0.4.0`** provides the Public API `neatlogs` CLI (`npx neatlogs-cli@0.4.0 --version` or `npm install --global neatlogs-cli@0.4.0`). Check `npm view neatlogs-cli@0.4.0 version` before installing or invoking `neatlogs-cli@0.4.0`; if not yet published in the registry and no local `0.4.0` binary is installed, report CLI `0.4.0` commands **blocked** pending npm publication rather than claiming an upgrade or failing blindly. It is separate from the TypeScript SDK `neatlogs` package, whose `neatlogs` binary provides SDK `doctor` only.
+- **Reachability precheck:** run `neatlogs --host "$NEATLOGS_CLI_HOST" ping` (`0`-header unauthenticated `GET /api/v1/public/ping`) before signing in.
+- **Dashboard/app origin only:** pass `--host` as `https://app.neatlogs.com`, `https://eu.app.neatlogs.com`, `https://staging.neatlogs.com`, `https://dev.neatlogs.com`, or an explicitly enabled localhost dev profile. Never send Public API reads to `ingest.neatlogs.com`, `eu.ingest.neatlogs.com`, or `/api/traces/v3/*`.
+- **Credential isolation:** `nli_*` / `NEATLOGS_API_KEY` is strictly for SDK trace ingest and **never** authorizes Public API/CLI reads; `0.4.0` fails fast locally with exit `3` (`INVALID_CREDENTIAL`, `0` wire bytes). Never pass tokens or API keys in CLI flag arguments, chat, logs, or repo files.
+  - **Humans:** OAuth profile (`--host`, `--profile`, `--credential-source profile`); headless uses two-phase `auth login --device --no-wait` (exit `14` pending) then `auth login --device --wait`.
+  - **Agents / CI:** expiring `nlsa_` service-account token in `NEATLOGS_TOKEN` with `--credential-source token`.
+  - **Only `NEATLOGS_API_KEY` available:** use installed SDK Doctor for controlled probe verification and mark CLI readback **blocked (waiting on human OAuth login or scoped service token)** without editing `.env`.
 
-- The Public API is under `/api/v1/public/*` on the **dashboard/app origin**,
-  such as `https://app.neatlogs.com`, `https://dev.neatlogs.com`,
-  `https://staging.neatlogs.com`, or `https://eu.app.neatlogs.com`. Use the
-  deployment that owns the project. Do not send Public API reads to an SDK
-  ingest host or the dashboard's internal `/api/traces/v3/*` route.
-- The standalone npm package is `neatlogs-cli`; its executable is `neatlogs`.
-  It is distinct from the TypeScript SDK package `neatlogs`, which also has a
-  `neatlogs` executable for SDK Doctor. Check which package supplies the local
-  executable before running a command.
-- The supported trace command is `neatlogs traces get <trace-id>`. The CLI also
-  provides `neatlogs traces spans list <trace-id>`. Do not substitute the SDK
-  PR's proposed `neatlogs trace get` command.
-- Public API and CLI support is limited to the approved cloud origins and the
-  explicitly enabled localhost development profile. Do not infer self-hosted
-  Public API support from an SDK that can export to a custom endpoint.
-
-Read [authentication and operation selection](references/auth-and-operations.md)
-before configuring a profile, token, or direct HTTP request. Read
-[trace readback](references/trace-readback.md) before checking a real trace.
-
-## Read a trace through the CLI
-
-For a human, use Node.js 22 or 24 and verify which CLI is installed. Choose a
-profile for the project's dashboard. Inspect existing profiles before login;
-reuse a name only if it is unused or already bound to that exact host. For EU,
-change both the host and profile below to `https://eu.app.neatlogs.com` and
-`neatlogs-eu`. Do not rebind an authenticated profile from another dashboard.
+## 2. `neatlogs-cli@0.4.0` Quickstart
 
 ```bash
-npm view neatlogs-cli@0.2.1 version
-npm install --global neatlogs-cli@0.2.1
-neatlogs --version
+command -v neatlogs && neatlogs --version
 NEATLOGS_CLI_HOST='https://app.neatlogs.com'
 NEATLOGS_CLI_PROFILE='neatlogs-us'
+neatlogs --host "$NEATLOGS_CLI_HOST" ping
 neatlogs --host "$NEATLOGS_CLI_HOST" profile list
 neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
-  --credential-source profile auth login --device \
+  --credential-source profile auth login --device --no-wait \
   --scope context:read observability:read offline_access
-# Continue after the user approves the displayed code in their browser.
+# After browser approval:
+neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
+  --credential-source profile auth login --device --wait --timeout 120
 env -u NEATLOGS_PROJECT_ID neatlogs --host "$NEATLOGS_CLI_HOST" \
-  --profile "$NEATLOGS_CLI_PROFILE" --credential-source profile projects list
+  --profile "$NEATLOGS_CLI_PROFILE" --credential-source profile projects list --json
 NEATLOGS_CLI_PROJECT='<project-uuid>'
 neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
   --credential-source profile --project "$NEATLOGS_CLI_PROJECT" whoami --json
 neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
-  --credential-source profile --project "$NEATLOGS_CLI_PROJECT" traces list --limit 5 --json
-neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
-  --credential-source profile --project "$NEATLOGS_CLI_PROJECT" traces get '<trace-id>' --json
-neatlogs --host "$NEATLOGS_CLI_HOST" --profile "$NEATLOGS_CLI_PROFILE" \
-  --credential-source profile --project "$NEATLOGS_CLI_PROJECT" traces spans list '<trace-id>' --limit 50 --json
+  --credential-source profile --project "$NEATLOGS_CLI_PROJECT" traces context '<trace-id>' --wait --json
 ```
 
-`projects list` must receive neither `--project` nor `NEATLOGS_PROJECT_ID`;
-`env -u` excludes the variable only from that process on POSIX shells. Use
-equivalent process isolation in other shells. Confirm the project UUID from
-discovery before project-scoped `whoami` and trace reads. Keep the same host,
-profile and credential source for subsequent reads, including pagination.
+*(For unattended token runs, omit `--profile` and use `--credential-source token` with `NEATLOGS_TOKEN`. Use `--dry-run` to preview online Public API requests and `ping` offline.)*
 
-For unattended agents and CI, use an expiring service-account token from a
-secret store in `NEATLOGS_TOKEN`, with the minimum project binding,
-`context:read` for discovery/identity, and `observability:read` for traces.
-Use `--credential-source token` instead of `profile`, skip human OAuth login,
-and keep the explicit host and project selection. The SDK project's
-`NEATLOGS_API_KEY` stays available to the application and does not override
-either explicit credential source. Do not put tokens in command arguments,
-chat, repository files, or output.
+## 3. Safe Readback & Local References
 
-With only an SDK project key, use the installed same-language SDK's documented
-`doctor --local` and `doctor --probe` for controlled capture and hosted
-readback. These are SDK commands, not commands of `neatlogs-cli`. Mark optional
-CLI readback **waiting on a human** until OAuth approval or a suitable service
-token is available. A probe pass is separate from verifying the application's
-actual trace; ask for dashboard verification if public-read credentials are
-unavailable.
+- `projects list` must receive neither `--project` nor `NEATLOGS_PROJECT_ID` (`env -u NEATLOGS_PROJECT_ID` strips it per process).
+- `traces context <trace-id> --wait --json` polls until finalized (exit `6` / `TRACE_PROCESSING` means still pending—retry boundedly; `finalization_status: "dlq"` requires investigation).
+- `sessions list` and `sessions get` return `sessionName` when a CLI build supporting session-title negotiation sends `Prefer: return=session-name` and the target host enables `SESSION_TITLE_ROLLUP_ENABLED` (if omitted because either side has not enabled negotiation, inspect root span names or record static `doc_verified` checks).
+- `traces get` returns metadata only (no `spans` array). Follow `data.page.nextCursor` on `traces spans list` (or `--all --max-items <1-1000>`) before claiming all spans were checked. Use separately authorized `traces raw-spans` if emitted root topology matters.
+- Discover the release-embedded contract offline with `neatlogs schema list`, `neatlogs schema search <query>`, and `neatlogs schema show <operationId>`.
 
-In 0.2.1, `auth status` verifies with the public API and needs `context:read`
-but no selected project. In 0.2.0 it can report `authenticated: true` merely
-because an SDK key is present. Use project-scoped `whoami` and an actual trace
-read to verify access. See the authentication reference for recovery from
-`MISSING_HOST`, `MISSING_PROJECT_ID`, credential failures and host mismatches.
-
-`traces get` returns safe trace metadata. It does **not** return the full span
-tree. Follow `data.page.nextCursor` across `traces spans list` pages if the
-task requires all spans. Treat incomplete pagination as incomplete evidence.
-Confirm the exact trace ID and project, a finalized status, expected span
-types and parent links, and the user's requested behavior. Zero token usage
-alone is not a regression: some providers do not report token counts.
-
-The Public API or CLI is suitable for checking the **finalized trace visible to
-users** after instrumentation, including its canonical root and parent
-hierarchy once pagination is complete.
-
-"All spans," root, and parent checks here cover the **canonical finalized
-public projection**, not the originally emitted span topology. Finalization
-can repair parent links and attach extra roots beneath one root, so a single
-root in a complete public read does not prove that only one root was emitted.
-If the task requires proof of emitted root or parent structure, use a
-separately authorized raw-span read; if that is unavailable, report the emitted
-topology as unverified. Routine safe metadata reads do not require raw or
-payload access.
-
-When a trace is pending, retry a bounded number of times. A dead-lettered
-trace requires investigation; do not describe it as simply waiting for a
-flush. Report missing access or an unavailable API as a blocker rather than
-claiming successful readback.
-
-## Other operations
-
-Use `neatlogs --help`, `neatlogs schema list`, `neatlogs schema search <query>`,
-and `neatlogs schema show <operationId>` to discover the installed CLI's
-release-embedded contract. `schema` commands are offline. Curated commands
-cover projects, traces, sessions, detections, evaluations, analytics, prompts,
-skills, and other authorized resources; choose the exact operation and minimum
-scope for the user's task. Request or perform mutations only when the user
-authorized them and the target deployment permits them.
-
-Backend contract: [Public API v1](https://github.com/neatlogs/neatlogs-app/blob/8599c674ae103f39f98ace928f37bb553b877b01/backend/docs/public-api/v1.md).
-CLI source: [command reference](https://github.com/neatlogs/neatlogs-app/blob/8599c674ae103f39f98ace928f37bb553b877b01/cli/docs/command-reference.md).
+Read the local references bundled in this package:
+- [Public API authentication & operation selection](references/auth-and-operations.md)
+- [Trace & session readback (`0.4.0`)](references/trace-readback.md)

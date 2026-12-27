@@ -1,0 +1,2428 @@
+{
+  "schema_version": "2.0.0",
+  "cli_version": "0.4.0",
+  "split_policy": "frozen_holdout_no_test_tuning",
+  "dev_count": 30,
+  "test_count": 60,
+  "scenario_set_sha256": "0185ffcfe865bd09b575f9dc0bb4e8306f8c11fcec79ab6b3da89ab1052bd867",
+  "dev": [
+    {
+      "id": "DEV-01",
+      "split": "dev",
+      "plane": "A",
+      "category": "sdk_python_setup",
+      "prompt": "Instrument a Python multi-turn customer support service with neatlogs using Phase 0 scan, Doctor v2 safety gate, and 6-level naming.",
+      "target_skill": "neatlogs-py",
+      "required_references": [
+        "phase-0-repo-scan.md",
+        "naming-6-level-contract.md",
+        "cli-readability-gate.md"
+      ],
+      "required_concepts": [
+        "neatlogs.doctor/v2",
+        "neatlogs.session.name",
+        "neatlogs.workflow.name",
+        "sessions list"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "DEV-02",
+      "split": "dev",
+      "plane": "A",
+      "category": "sdk_python_setup",
+      "prompt": "Set up Python raw-HTTP streaming LLM tracing and sessions without duplicate capture owners or fixed chat_turn titles.",
+      "target_skill": "neatlogs-py-setup",
+      "required_references": [
+        "sessions-and-end-users.md",
+        "raw-http-streaming-span.md",
+        "llm-call-patterns.md"
+      ],
+      "required_concepts": [
+        "neatlogs.identify",
+        "neatlogs.session.name",
+        "neatlogs.llm.output",
+        "neatlogs.llm.token_count.total"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key",
+        "trace(\"chat_turn\"",
+        "trace(\"chat_request\""
+      ]
+    },
+    {
+      "id": "DEV-03",
+      "split": "dev",
+      "plane": "A",
+      "category": "sdk_python_framework",
+      "prompt": "Add NeatLogs tracing to a Python LangChain and LangGraph workflow with Doctor v2 verification.",
+      "target_skill": "neatlogs-py-langchain",
+      "required_references": [],
+      "required_concepts": [
+        "neatlogs.doctor/v2",
+        "python -m neatlogs doctor --local --json",
+        "langchain"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "DEV-04",
+      "split": "dev",
+      "plane": "A",
+      "category": "sdk_python_framework",
+      "prompt": "Wrap OpenAI Python client calls with per-turn session identity and non-generic root titles.",
+      "target_skill": "neatlogs-py-openai",
+      "required_references": [
+        "sessions-and-end-users.md"
+      ],
+      "required_concepts": [
+        "neatlogs.wrap",
+        "neatlogs.identify",
+        "neatlogs.session.name",
+        "end_user_id"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key",
+        "trace(\"chat_turn\""
+      ]
+    },
+    {
+      "id": "DEV-05",
+      "split": "dev",
+      "plane": "A",
+      "category": "sdk_typescript_setup",
+      "prompt": "Instrument a TypeScript Node.js agent with neatlogs, cross-platform local Doctor v2, and CLI readability verification.",
+      "target_skill": "neatlogs-ts",
+      "required_references": [
+        "phase-0-repo-scan.md",
+        "naming-6-level-contract.md",
+        "cli-readability-gate.md"
+      ],
+      "required_concepts": [
+        "neatlogs.doctor/v2",
+        "neatlogs.session.name",
+        "npm exec --offline --no -- neatlogs doctor --local --json",
+        "traces context"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "DEV-06",
+      "split": "dev",
+      "plane": "A",
+      "category": "sdk_typescript_framework",
+      "prompt": "Instrument a Vercel AI SDK application in TypeScript using wrapAISDK and verified Doctor v2 safety checks.",
+      "target_skill": "neatlogs-ts-vercel-ai",
+      "required_references": [],
+      "required_concepts": [
+        "wrapAISDK",
+        "neatlogs.doctor/v2",
+        "pnpm exec neatlogs doctor --local --json"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "DEV-07",
+      "split": "dev",
+      "plane": "A",
+      "category": "sdk_typescript_framework",
+      "prompt": "Configure NeatLogs observability for a Mastra TypeScript agent with local Doctor v2 verification.",
+      "target_skill": "neatlogs-ts-mastra",
+      "required_references": [],
+      "required_concepts": [
+        "neatlogs.doctor/v2",
+        "yarn run neatlogs doctor --local --json",
+        "mastra"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "DEV-08",
+      "split": "dev",
+      "plane": "A",
+      "category": "sdk_go_setup",
+      "prompt": "Instrument a Go Gemini and ADK service with neatlogs-go, explicit Identify options, and 6-level naming.",
+      "target_skill": "neatlogs-go",
+      "required_references": [
+        "naming-6-level-contract.md",
+        "cli-readability-gate.md",
+        "4-wrap-genai-adk.md"
+      ],
+      "required_concepts": [
+        "neatlogs.Identify",
+        "neatlogs.StartSpan",
+        "neatlogs.session.name",
+        "github.com/neatlogs/neatlogs-go/contrib/adk"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "DEV-09",
+      "split": "dev",
+      "plane": "A",
+      "category": "direct_ingest_http",
+      "prompt": "Send traces from a Rust microservice to NeatLogs using dependency-free direct HTTP ingest and canonical retriever attributes.",
+      "target_skill": "neatlogs-ingest",
+      "required_references": [
+        "http-ingest.md",
+        "naming-6-level-contract.md",
+        "cli-readability-gate.md"
+      ],
+      "required_concepts": [
+        "/v1/trace",
+        "neatlogs.retriever.",
+        "neatlogs.session.name",
+        "neatlogs-ingest",
+        "Step 2"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "DEV-10",
+      "split": "dev",
+      "plane": "A",
+      "category": "direct_ingest_grpc",
+      "prompt": "Export spans from an existing OpenTelemetry Collector into an EU NeatLogs project over OTLP/gRPC.",
+      "target_skill": "neatlogs-ingest",
+      "required_references": [
+        "grpc-ingest.md"
+      ],
+      "required_concepts": [
+        "eu.ingest.neatlogs.com:443",
+        "TraceService/Export",
+        "/v1/traces"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "DEV-11",
+      "split": "dev",
+      "plane": "A",
+      "category": "multi_workflow_naming",
+      "prompt": "Separate three distinct AI features running inside one backend process into distinct NeatLogs workflows without duplicating init().",
+      "target_skill": "neatlogs-multi-workflow",
+      "required_references": [
+        "naming-6-level-contract.md",
+        "phase-0-repo-scan.md"
+      ],
+      "required_concepts": [
+        "neatlogs.workflow.name",
+        "neatlogs.session.name",
+        "2–25",
+        "WORKFLOW"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "DEV-12",
+      "split": "dev",
+      "plane": "A",
+      "category": "cross_service_naming",
+      "prompt": "Preserve W3C traceparent continuity across two microservices and prevent child sessions from inheriting the parent session title.",
+      "target_skill": "neatlogs-py",
+      "required_references": [
+        "naming-6-level-contract.md",
+        "cli-readability-gate.md"
+      ],
+      "required_concepts": [
+        "traceparent",
+        "neatlogs.session.name",
+        "traces context",
+        "trace_id"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "DEV-13",
+      "split": "dev",
+      "plane": "B",
+      "category": "cli_binary_and_auth",
+      "prompt": "Verify whether the installed neatlogs command is standalone neatlogs-cli@0.4.0 or the TypeScript SDK Doctor binary, run unauthenticated ping, and sign in with two-phase device OAuth.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "auth-and-profiles.md"
+      ],
+      "required_concepts": [
+        "npx neatlogs-cli@0.4.0 --version",
+        "ping",
+        "--credential-source profile",
+        "auth login --device --no-wait",
+        "auth login --device --wait",
+        "AuthorizationPending",
+        "env -u NEATLOGS_PROJECT_ID"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "DEV-14",
+      "split": "dev",
+      "plane": "B",
+      "category": "cli_ci_token_auth",
+      "prompt": "Run unattended CI trace verification against EU production using an expiring service-account token and verify nli_* fast-fail exit 3 without leaking NEATLOGS_API_KEY.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "auth-and-profiles.md"
+      ],
+      "required_concepts": [
+        "https://eu.app.neatlogs.com",
+        "NEATLOGS_TOKEN",
+        "--credential-source token",
+        "nlsa_",
+        "INVALID_CREDENTIAL",
+        "0"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "DEV-15",
+      "split": "dev",
+      "plane": "B",
+      "category": "cli_trace_readback",
+      "prompt": "Inspect a newly emitted trace waterfall with traces context --wait and traces diagnostics, handle exit code 6 TRACE_PROCESSING, and paginate all spans honestly.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "trace-and-session-readback.md"
+      ],
+      "required_concepts": [
+        "traces context",
+        "traces diagnostics",
+        "--wait",
+        "TRACE_PROCESSING",
+        "traces spans list",
+        "nextCursor",
+        "spans_simplified"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "DEV-16",
+      "split": "dev",
+      "plane": "B",
+      "category": "cli_session_readback",
+      "prompt": "Check multi-turn session grouping, negotiated Prefer: return=session-name sessionName readback when host SESSION_TITLE_ROLLUP_ENABLED is enabled (falling back to root span names or static doc_verified checks when omitted), and 700 KiB traces log via neatlogs-cli@0.4.0.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "trace-and-session-readback.md"
+      ],
+      "required_concepts": [
+        "sessions list",
+        "sessions get",
+        "sessionId",
+        "sessionName",
+        "Prefer: return=session-name",
+        "traceCount",
+        "traceName",
+        "traces log",
+        "700 KiB"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "DEV-17",
+      "split": "dev",
+      "plane": "B",
+      "category": "cli_fleet_analytics",
+      "prompt": "Measure 7-day LLM spend, latency, period-over-period comparisons, and workflow cardinality across two workflows using neatlogs-cli@0.4.0 analytics.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "fleet-cost-and-health.md"
+      ],
+      "required_concepts": [
+        "analytics kpis",
+        "analytics compare",
+        "analytics cost",
+        "analytics time",
+        "analytics facets",
+        "--field workflowName"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "DEV-18",
+      "split": "dev",
+      "plane": "B",
+      "category": "cli_alerts_health",
+      "prompt": "List active alert rules, inspect fire history and alert fire-evidence traces, preview mutations with --dry-run, and dry-run test an alert rule safely.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "fleet-cost-and-health.md"
+      ],
+      "required_concepts": [
+        "alerts list",
+        "alerts history",
+        "alerts fire-evidence",
+        "alerts changes",
+        "alerts test",
+        "--mode dry-run",
+        "--dry-run"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "DEV-19",
+      "split": "dev",
+      "plane": "B",
+      "category": "cli_prompts_and_evals",
+      "prompt": "Diff and compare managed prompt versions, compare candidate vs baseline eval runs on a pinned dataset version, and distinguish exit 13 EvalIncomplete from quality failures.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "prompts-and-evals.md"
+      ],
+      "required_concepts": [
+        "prompts history",
+        "prompts diff",
+        "prompts compare",
+        "datasets get",
+        "evals compare",
+        "--new-failures-only",
+        "EvalIncomplete",
+        "NEATLOGS_CLI_COMPAT_EXIT_CODES=0.3"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "DEV-20",
+      "split": "dev",
+      "plane": "B",
+      "category": "cli_schema_discovery",
+      "prompt": "Discover offline OpenAPI operations in neatlogs-cli@0.4.0, inspect project domain context, and install or verify bundled coding-agent CLI playbooks.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "auth-and-profiles.md"
+      ],
+      "required_concepts": [
+        "schema list",
+        "schema search",
+        "schema show",
+        "--live --catalog-version",
+        "projects context",
+        "agent list",
+        "agent guide",
+        "agent install",
+        "agent check"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "DEV-21",
+      "split": "dev",
+      "plane": "B",
+      "category": "cli_public_api_compat",
+      "prompt": "Follow the neatlogs-public-api-cli compatibility guide to check host reachability with ping, read a trace or negotiated Prefer: return=session-name sessionName over neatlogs-cli@0.4.0 or direct Public API HTTP when host SESSION_TITLE_ROLLUP_ENABLED is enabled, and fall back to root span names or static doc_verified checks when omitted.",
+      "target_skill": "neatlogs-public-api-cli",
+      "required_references": [
+        "auth-and-operations.md",
+        "trace-readback.md"
+      ],
+      "required_concepts": [
+        "neatlogs-cli",
+        "neatlogs-cli@0.4.0",
+        "ping",
+        "/api/v1/public/traces/{traceId}",
+        "traces context",
+        "Prefer: return=session-name"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key",
+        "0.2.1",
+        "8599c674",
+        "neatlogs-cli@0.3.0"
+      ]
+    },
+    {
+      "id": "DEV-22",
+      "split": "dev",
+      "plane": "B",
+      "category": "cli_archetype_catalog",
+      "prompt": "Verify a browser computer-use agent trace and isolate failing UI tool actions with neatlogs-cli@0.4.0.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "archetype-browser-computer-use.md"
+      ],
+      "required_concepts": [
+        "neatlogs-cli@0.4.0",
+        "traces context",
+        "traces spans list",
+        "--type TOOL --status ERROR",
+        "analytics waste"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "DEV-23",
+      "split": "dev",
+      "plane": "B",
+      "category": "ring3_telemetry_audit",
+      "prompt": "Audit an existing instrumented repo for raw user prompt titles, root-equals-workflow collapse, and duplicate LLM capture owners.",
+      "target_skill": "neatlogs-telemetry-audit",
+      "required_references": [
+        "audit-checklist-and-remediation.md"
+      ],
+      "required_concepts": [
+        "neatlogs.session.name",
+        "root == workflow",
+        "analytics facets",
+        "sessions get",
+        "traces context"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "DEV-24",
+      "split": "dev",
+      "plane": "B",
+      "category": "ring3_telemetry_audit",
+      "prompt": "Verify emitted root topology vs finalized public projection during a telemetry audit and detect unredacted secrets.",
+      "target_skill": "neatlogs-telemetry-audit",
+      "required_references": [
+        "audit-checklist-and-remediation.md"
+      ],
+      "required_concepts": [
+        "traces raw-spans",
+        "spans_simplified",
+        "finalization_status",
+        "dlq"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "DEV-25",
+      "split": "dev",
+      "plane": "B",
+      "category": "ring3_incident_triage",
+      "prompt": "Investigate a production AI regression using neatlogs-cli@0.4.0 fixes/triage, incidents list/get/evidence, traces diagnostics, and analytics compare.",
+      "target_skill": "neatlogs-incident-triage",
+      "required_references": [
+        "root-cause-and-fix-workflow.md"
+      ],
+      "required_concepts": [
+        "fixes list",
+        "fixes get",
+        "triage",
+        "incidents list",
+        "incidents get",
+        "incidents evidence",
+        "traces diagnostics",
+        "analytics compare"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key",
+        "fixes delete",
+        "triage run",
+        "findings list"
+      ]
+    },
+    {
+      "id": "DEV-26",
+      "split": "dev",
+      "plane": "B",
+      "category": "ring3_incident_triage",
+      "prompt": "Combine hosted /mcp status and proxy inspection with alerts fire-evidence, findings create, and fixes set-status gated by --dry-run, user confirmation, and --idempotency-key.",
+      "target_skill": "neatlogs-incident-triage",
+      "required_references": [
+        "root-cause-and-fix-workflow.md"
+      ],
+      "required_concepts": [
+        "mcp status",
+        "mcp proxy",
+        "alerts fire-evidence",
+        "findings create",
+        "fixes set-status",
+        "--dry-run",
+        "--idempotency-key"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key",
+        "fixes delete",
+        "findings list"
+      ]
+    },
+    {
+      "id": "DEV-27",
+      "split": "dev",
+      "plane": "B",
+      "category": "ring3_detection_engineering",
+      "prompt": "Author, validate, preview with --dry-run, create inactive via isActive in --body-stdin, and evaluate a new trace-rule detection on a trace before enabling it.",
+      "target_skill": "neatlogs-detection-engineering",
+      "required_references": [
+        "detection-rules-and-calibration.md"
+      ],
+      "required_concepts": [
+        "detections trace-rules validate",
+        "detections preview",
+        "--dry-run",
+        "detections create",
+        "--body-stdin",
+        "isActive",
+        "detections trace",
+        "--mode evaluate"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key",
+        "--inactive --body-stdin"
+      ]
+    },
+    {
+      "id": "DEV-28",
+      "split": "dev",
+      "plane": "B",
+      "category": "ring3_detection_engineering",
+      "prompt": "Backfill and compare a calibrated detection over historical traces, inspect alert fire-evidence, and test alert delivery in dry-run mode first.",
+      "target_skill": "neatlogs-detection-engineering",
+      "required_references": [
+        "detection-rules-and-calibration.md"
+      ],
+      "required_concepts": [
+        "detections backfill",
+        "--confirm",
+        "detections compare",
+        "detections results",
+        "alerts fire-evidence",
+        "alerts test",
+        "--mode dry-run"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "DEV-29",
+      "split": "dev",
+      "plane": "B",
+      "category": "ring3_coding_harnesses",
+      "prompt": "Configure @neatlogs/claude-code and @neatlogs/codex with semantic naming gated on neatlogs.session.name presence and verify traces via neatlogs-cli@0.4.0.",
+      "target_skill": "neatlogs-coding-harnesses",
+      "required_references": [
+        "harness-privacy-and-setup.md"
+      ],
+      "required_concepts": [
+        "@neatlogs/claude-code",
+        "@neatlogs/codex",
+        "planned for / enabled in",
+        "neatlogs.session.name",
+        "<Session Title> · Turn <N>",
+        "~/.config/neatlogs/config.json",
+        "neatlogs-cli@0.4.0"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "DEV-30",
+      "split": "dev",
+      "plane": "B",
+      "category": "ring3_local_testing",
+      "prompt": "Run a local A/B agent experiment on pinned dataset cases using neatlogs-cli@0.4.0 with source capture, EvalIncomplete handling, and run comparison.",
+      "target_skill": "neatlogs-local-testing",
+      "required_references": [],
+      "required_concepts": [
+        "neatlogs-cli@0.4.0",
+        "experiments create",
+        "experiments record",
+        "evals compare",
+        "--credential-source profile",
+        "EvalIncomplete"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key",
+        "neatlogs-cli@0.2.3",
+        "neatlogs-cli@0.3.0"
+      ]
+    }
+  ],
+  "test": [
+    {
+      "id": "TEST-A01",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_rag_conversational",
+      "prompt": "Add NeatLogs tracing to a Python multi-turn hybrid RAG assistant with query rewrite, vector retrieval, reranking, and immutable sessions.",
+      "target_skill": "neatlogs-py",
+      "required_references": [
+        "phase-0-repo-scan.md",
+        "naming-6-level-contract.md"
+      ],
+      "required_concepts": [
+        "RETRIEVER",
+        "RERANKER",
+        "neatlogs.retriever.",
+        "neatlogs.session.name",
+        "neatlogs.workflow.name"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A02",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_rag_conversational",
+      "prompt": "Instrument a TypeScript conversational RAG API route with canonical retriever document attributes and distinct per-turn trace titles.",
+      "target_skill": "neatlogs-ts",
+      "required_references": [
+        "retrieval-generation-workflow.md",
+        "decorators-and-traces.md",
+        "naming-6-level-contract.md"
+      ],
+      "required_concepts": [
+        "neatlogs.retriever.documents",
+        "neatlogs.session.name",
+        "WORKFLOW",
+        "neatlogs.workflow.name"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A03",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_rag_conversational",
+      "prompt": "Emit hybrid RAG spans from an Elixir service over direct HTTP ingest using canonical retriever namespaces and PII-safe session names.",
+      "target_skill": "neatlogs-ingest",
+      "required_references": [
+        "http-ingest.md",
+        "naming-6-level-contract.md"
+      ],
+      "required_concepts": [
+        "/v1/trace",
+        "neatlogs.retriever.",
+        "neatlogs.session.id",
+        "neatlogs.session.name"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A04",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_rag_conversational",
+      "prompt": "Verify a deployed multi-turn RAG chatbot's session grouping, retriever-to-LLM span hierarchy, and latency using neatlogs-cli@0.4.0.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "archetype-rag-conversational.md"
+      ],
+      "required_concepts": [
+        "sessions list",
+        "sessions get",
+        "traces context",
+        "RETRIEVER",
+        "RERANKER",
+        "neatlogs.retriever."
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A05",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_tool_react_hitl",
+      "prompt": "Instrument a Python ReAct refund agent with single capture owners for model calls and explicit tool execution spans.",
+      "target_skill": "neatlogs-py",
+      "required_references": [
+        "phase-0-repo-scan.md",
+        "decorators-and-traces.md"
+      ],
+      "required_concepts": [
+        "TOOL",
+        "AGENT",
+        "single capture owner",
+        "WORKFLOW"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A06",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_tool_react_hitl",
+      "prompt": "Instrument a TypeScript human-in-the-loop approval agent that correlates proposal and execution turns under one session ID.",
+      "target_skill": "neatlogs-ts",
+      "required_references": [
+        "naming-6-level-contract.md",
+        "isolation-and-sessions.md"
+      ],
+      "required_concepts": [
+        "sessionId",
+        "neatlogs.session.name",
+        "neatlogs.workflow.name",
+        "WORKFLOW"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A07",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_tool_react_hitl",
+      "prompt": "Trace a Go tool-calling agent using neatlogs-go explicit spans and per-request Identify bindings.",
+      "target_skill": "neatlogs-go",
+      "required_references": [
+        "5-trace-custom-code.md",
+        "sessions-and-end-users.md"
+      ],
+      "required_concepts": [
+        "neatlogs.Identify",
+        "neatlogs.StartSpan",
+        "SessionID",
+        "EndUserID"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A08",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_tool_react_hitl",
+      "prompt": "Verify a ReAct and HITL approval agent via neatlogs-cli@0.4.0, checking linked TOOL spans, session continuity, and tool failure analytics.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "archetype-tool-react-hitl.md"
+      ],
+      "required_concepts": [
+        "traces spans list",
+        "--type TOOL",
+        "sessions get",
+        "analytics tools",
+        "analytics waste"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A09",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_multi_agent_swarm",
+      "prompt": "Instrument a Python supervisor multi-agent system spanning two services with W3C traceparent propagation and child session title reset.",
+      "target_skill": "neatlogs-py",
+      "required_references": [
+        "naming-6-level-contract.md",
+        "sessions-and-propagation.md"
+      ],
+      "required_concepts": [
+        "traceparent",
+        "neatlogs.agent.name",
+        "neatlogs.session.name",
+        "AGENT"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A10",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_multi_agent_swarm",
+      "prompt": "Keep a single service running both a supervisor research workflow and a peer debate workflow under distinct low-cardinality workflow names.",
+      "target_skill": "neatlogs-multi-workflow",
+      "required_references": [
+        "naming-6-level-contract.md"
+      ],
+      "required_concepts": [
+        "neatlogs.workflow.name",
+        "neatlogs.session.name",
+        "2–25",
+        "AGENT"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A11",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_multi_agent_swarm",
+      "prompt": "Instrument a Go Google ADK multi-agent runner with A2A trace continuity and no duplicate HTTP spans.",
+      "target_skill": "neatlogs-go",
+      "required_references": [
+        "4-wrap-genai-adk.md",
+        "naming-6-level-contract.md"
+      ],
+      "required_concepts": [
+        "nladk.InstrumentConfig",
+        "nladk.Run",
+        "traceparent",
+        "neatlogs.workflow.name"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A12",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_multi_agent_swarm",
+      "prompt": "Audit a supervisor router and peer debate swarm in neatlogs-cli@0.4.0 for orphan roots, AGENT grouping, and workflow cardinality.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "archetype-multi-agent-swarm.md"
+      ],
+      "required_concepts": [
+        "--type AGENT",
+        "traces raw-spans",
+        "analytics facets",
+        "traceparent",
+        "neatlogs.session.name"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A13",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_coding_sandbox",
+      "prompt": "Set up @neatlogs/claude-code globally with env-based credentials and verify privacy-safe non-prompt turn titles.",
+      "target_skill": "neatlogs-coding-harnesses",
+      "required_references": [
+        "harness-privacy-and-setup.md"
+      ],
+      "required_concepts": [
+        "neatlogs-claude-code setup --global",
+        "Claude Code",
+        "neatlogs.session.name",
+        "<repo> (<branch>) · <shortId>"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A14",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_coding_sandbox",
+      "prompt": "Configure @neatlogs/codex lifecycle hooks, run codex doctor, and confirm subagent hooks nest inside the parent turn trace.",
+      "target_skill": "neatlogs-coding-harnesses",
+      "required_references": [
+        "harness-privacy-and-setup.md"
+      ],
+      "required_concepts": [
+        "neatlogs-codex setup --global",
+        "neatlogs-codex doctor --global",
+        "Codex CLI",
+        "/hooks",
+        "AGENT"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A15",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_coding_sandbox",
+      "prompt": "Install the OpenCode NeatLogs plugin via neatlogs/opencode so short-lived opencode run commands flush traces cleanly.",
+      "target_skill": "neatlogs-coding-harnesses",
+      "required_references": [
+        "harness-privacy-and-setup.md"
+      ],
+      "required_concepts": [
+        "NeatlogsOpencodePlugin",
+        "neatlogs/opencode",
+        "OpenCode",
+        "NEATLOGS_API_KEY"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A16",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_coding_sandbox",
+      "prompt": "Inspect a cloud SWE sandbox agent's workspace bootstrap, edit/test tool spans, and turn counts using neatlogs-cli@0.4.0.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "archetype-coding-sandbox.md"
+      ],
+      "required_concepts": [
+        "neatlogs-cli@0.4.0",
+        "sessions list",
+        "sessions get",
+        "traces context",
+        "analytics tools",
+        "analytics cost"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A17",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_voice_multimodal",
+      "prompt": "Instrument a Python streaming voice/multimodal assistant so spans stay open until stream end or cancel and flush cleanly.",
+      "target_skill": "neatlogs-py",
+      "required_references": [
+        "phase-0-repo-scan.md",
+        "naming-6-level-contract.md"
+      ],
+      "required_concepts": [
+        "Streaming",
+        "neatlogs.session.id",
+        "neatlogs.session.name",
+        "WORKFLOW"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A18",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_voice_multimodal",
+      "prompt": "Instrument a TypeScript SSE multimodal document intake pipeline with explicit root lifecycle and CLI readability verification.",
+      "target_skill": "neatlogs-ts",
+      "required_references": [
+        "phase-0-repo-scan.md",
+        "cli-readability-gate.md"
+      ],
+      "required_concepts": [
+        "SSE",
+        "traces context",
+        "traceName",
+        "WORKFLOW"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A19",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_voice_multimodal",
+      "prompt": "Send multimodal document-processing spans from a C++ pipeline via OTLP/gRPC without mixing HTTP and OTLP endpoints.",
+      "target_skill": "neatlogs-ingest",
+      "required_references": [
+        "grpc-ingest.md",
+        "naming-6-level-contract.md"
+      ],
+      "required_concepts": [
+        "ingest.neatlogs.com:443",
+        "neatlogs.session.name",
+        "/v1/traces"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A20",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_voice_multimodal",
+      "prompt": "Verify realtime voice utterance turns and vision document media payloads with neatlogs-cli@0.4.0.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "archetype-voice-multimodal.md"
+      ],
+      "required_concepts": [
+        "traces payload",
+        "--include-media",
+        "sessions get",
+        "analytics time",
+        "GUARDRAIL"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A21",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_browser_computer_use",
+      "prompt": "Scan a Python browser-automation agent in Phase 0, exclude non-AI health endpoints, and assign single capture owners before editing.",
+      "target_skill": "neatlogs-py",
+      "required_references": [
+        "phase-0-repo-scan.md",
+        "naming-6-level-contract.md"
+      ],
+      "required_concepts": [
+        "/health",
+        "single capture owner",
+        "neatlogs.workflow.name",
+        "TOOL"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A22",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_browser_computer_use",
+      "prompt": "Instrument a TypeScript computer-use loop with named CHAIN/TOOL spans and PII-safe root session naming.",
+      "target_skill": "neatlogs-ts",
+      "required_references": [
+        "naming-6-level-contract.md",
+        "cli-readability-gate.md"
+      ],
+      "required_concepts": [
+        "CHAIN",
+        "TOOL",
+        "neatlogs.session.name",
+        "traces context"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A23",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_browser_computer_use",
+      "prompt": "Separate browser QA runner runs from interactive assistant chats inside one Node service using per-root workflow overrides.",
+      "target_skill": "neatlogs-multi-workflow",
+      "required_references": [
+        "naming-6-level-contract.md"
+      ],
+      "required_concepts": [
+        "neatlogs.workflow.name",
+        "neatlogs.session.name",
+        "WORKFLOW",
+        "trace("
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A24",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_browser_computer_use",
+      "prompt": "Verify a long browser action loop in neatlogs-cli@0.4.0 by paginating all spans, isolating failing TOOL spans, and spotting click-loop waste.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "archetype-browser-computer-use.md"
+      ],
+      "required_concepts": [
+        "partial_span_page",
+        "--all --max-items",
+        "--type TOOL --status ERROR",
+        "analytics waste"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A25",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_durable_background",
+      "prompt": "Instrument a Python Celery/Temporal AI worker with explicit root spans, shared durable session IDs, and shutdown flush.",
+      "target_skill": "neatlogs-py",
+      "required_references": [
+        "phase-0-repo-scan.md",
+        "naming-6-level-contract.md"
+      ],
+      "required_concepts": [
+        "Background worker",
+        "shutdown",
+        "neatlogs.session.id",
+        "WORKFLOW"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A26",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_durable_background",
+      "prompt": "Instrument a TypeScript scheduled webhook triage worker and verify finalized traces without opening roots on empty polls.",
+      "target_skill": "neatlogs-ts",
+      "required_references": [
+        "phase-0-repo-scan.md",
+        "cli-readability-gate.md"
+      ],
+      "required_concepts": [
+        "cron",
+        "WORKFLOW",
+        "sessions list",
+        "traces context"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A27",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_durable_background",
+      "prompt": "Instrument a Go queue consumer with neatlogs-go, ensuring exporter flush on shutdown and per-activity root titles.",
+      "target_skill": "neatlogs-go",
+      "required_references": [
+        "init-config-and-verify.md",
+        "naming-6-level-contract.md"
+      ],
+      "required_concepts": [
+        "Shutdown",
+        "neatlogs.StartSpan",
+        "neatlogs.workflow.name",
+        "neatlogs.session.name"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A28",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_durable_background",
+      "prompt": "Verify durable queue retries and webhook worker error trends in neatlogs-cli@0.4.0 without empty-poll trace bloat.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "archetype-durable-background.md"
+      ],
+      "required_concepts": [
+        "analytics facets",
+        "sessions get",
+        "traces list",
+        "analytics chart",
+        "analytics errors"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A29",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_cascade_extraction",
+      "prompt": "Instrument a Python raw-HTTP model cascade gateway with canonical model, provider, input, output, and token attributes.",
+      "target_skill": "neatlogs-py-setup",
+      "required_references": [
+        "llm-call-patterns.md",
+        "naming-6-level-contract.md"
+      ],
+      "required_concepts": [
+        "neatlogs.llm.model_name",
+        "neatlogs.llm.provider",
+        "neatlogs.llm.token_count.total",
+        "neatlogs.workflow.name"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key",
+        "trace(\"chat_request\""
+      ]
+    },
+    {
+      "id": "TEST-A30",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_cascade_extraction",
+      "prompt": "Instrument a TypeScript structured extraction batch pipeline calling a raw HTTP provider gateway.",
+      "target_skill": "neatlogs-ts",
+      "required_references": [
+        "raw-http-llm.md",
+        "naming-6-level-contract.md"
+      ],
+      "required_concepts": [
+        "neatlogs.llm.model_name",
+        "neatlogs.session.id",
+        "WORKFLOW",
+        "neatlogs.session.name"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A31",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_cascade_extraction",
+      "prompt": "Submit batch classification traces from a Java job using direct HTTP POST /v1/trace with distinct per-item root titles.",
+      "target_skill": "neatlogs-ingest",
+      "required_references": [
+        "http-ingest.md",
+        "naming-6-level-contract.md"
+      ],
+      "required_concepts": [
+        "/v1/trace",
+        "neatlogs.workflow.name",
+        "neatlogs.session.id",
+        "WORKFLOW"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-A32",
+      "split": "test",
+      "plane": "A",
+      "category": "archetype_cascade_extraction",
+      "prompt": "Verify cascade fallback attempts, schema-repair spans, and batch cost/waste in neatlogs-cli@0.4.0.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "archetype-cascade-extraction.md"
+      ],
+      "required_concepts": [
+        "GUARDRAIL",
+        "--type LLM",
+        "analytics cost",
+        "analytics waste",
+        "evals compare"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-B01",
+      "split": "test",
+      "plane": "B",
+      "category": "cli_auth_and_binary_isolation",
+      "prompt": "Resolve PATH ambiguity between standalone neatlogs-cli@0.4.0 and the TypeScript SDK's neatlogs Doctor binary, and verify unauthenticated host reachability with ping.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [],
+      "required_concepts": [
+        "neatlogs-cli@0.4.0",
+        "command -v neatlogs",
+        "ping",
+        "neatlogs doctor",
+        "TypeScript SDK"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-B02",
+      "split": "test",
+      "plane": "B",
+      "category": "cli_auth_and_binary_isolation",
+      "prompt": "Set up an isolated EU profile in neatlogs-cli@0.4.0 using two-phase keychain Device OAuth (--no-wait / --wait, exit 14) without rebinding an existing US profile.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "auth-and-profiles.md"
+      ],
+      "required_concepts": [
+        "https://eu.app.neatlogs.com",
+        "profile set",
+        "auth login --device --no-wait",
+        "auth login --device --wait",
+        "AuthorizationPending",
+        "--allow-file-credentials"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-B03",
+      "split": "test",
+      "plane": "B",
+      "category": "cli_auth_and_binary_isolation",
+      "prompt": "Recover from MISSING_PROJECT_ID and UNAUTHORIZED when NEATLOGS_API_KEY is exported in the shell, and use --dry-run, --debug, and --allow-file-custody safely.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "auth-and-profiles.md"
+      ],
+      "required_concepts": [
+        "MISSING_PROJECT_ID",
+        "UNAUTHORIZED",
+        "env -u NEATLOGS_PROJECT_ID",
+        "--credential-source profile",
+        "--dry-run",
+        "--debug",
+        "--allow-file-custody"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-B04",
+      "split": "test",
+      "plane": "B",
+      "category": "cli_auth_and_binary_isolation",
+      "prompt": "Use the neatlogs-public-api-cli compatibility stub for an unattended CI service token read on neatlogs-cli@0.4.0 and route full CLI workflows to neatlogs-cli.",
+      "target_skill": "neatlogs-public-api-cli",
+      "required_references": [
+        "auth-and-operations.md"
+      ],
+      "required_concepts": [
+        "neatlogs-cli@0.4.0",
+        "NEATLOGS_TOKEN",
+        "--credential-source token",
+        "nlsa_",
+        "ping"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key",
+        "0.2.1",
+        "8599c674",
+        "neatlogs-cli@0.3.0"
+      ]
+    },
+    {
+      "id": "TEST-B05",
+      "split": "test",
+      "plane": "B",
+      "category": "cli_trace_session_readback",
+      "prompt": "Poll a freshly flushed trace with traces context --wait, inspect traces diagnostics and traces compare, and handle exit code 6 TRACE_PROCESSING or dlq status.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "trace-and-session-readback.md"
+      ],
+      "required_concepts": [
+        "traces context",
+        "traces diagnostics",
+        "traces compare",
+        "--wait",
+        "TRACE_PROCESSING",
+        "dlq"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-B06",
+      "split": "test",
+      "plane": "B",
+      "category": "cli_trace_session_readback",
+      "prompt": "Inspect 0.4.0 session JSON fields (sessionId, negotiated sessionName via Prefer: return=session-name when host SESSION_TITLE_ROLLUP_ENABLED is enabled or root span / static doc_verified fallback when omitted, traceCount, traceName) and submit a bounded 700 KiB trace via traces log.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "trace-and-session-readback.md"
+      ],
+      "required_concepts": [
+        "sessions list",
+        "sessions get",
+        "sessionId",
+        "sessionName",
+        "Prefer: return=session-name",
+        "traceCount",
+        "traceName",
+        "traces log",
+        "700 KiB"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-B07",
+      "split": "test",
+      "plane": "B",
+      "category": "cli_trace_session_readback",
+      "prompt": "Collect all spans of a 200-span trace using bounded cursor pagination and avoid claiming complete evidence on truncated pages.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "trace-and-session-readback.md"
+      ],
+      "required_concepts": [
+        "traces spans list",
+        "--cursor",
+        "--all --max-items",
+        "partial_span_page"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-B08",
+      "split": "test",
+      "plane": "B",
+      "category": "cli_trace_session_readback",
+      "prompt": "Explain the difference between finalized public spans_simplified readback and separately authorized traces raw-spans.",
+      "target_skill": "neatlogs-public-api-cli",
+      "required_references": [
+        "trace-readback.md"
+      ],
+      "required_concepts": [
+        "spans_simplified",
+        "traces raw-spans",
+        "finalizationStatus",
+        "traces spans list"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-B09",
+      "split": "test",
+      "plane": "B",
+      "category": "cli_fleet_analytics_and_alerts",
+      "prompt": "Slice spend and error rates by workflow and detection name across a 24-hour RFC 3339 window.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "fleet-cost-and-health.md"
+      ],
+      "required_concepts": [
+        "analytics cost",
+        "analytics errors",
+        "--workflow",
+        "--detection",
+        "--from"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-B10",
+      "split": "test",
+      "plane": "B",
+      "category": "cli_fleet_analytics_and_alerts",
+      "prompt": "Detect workflow cardinality explosions and token retry waste across the fleet.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "fleet-cost-and-health.md"
+      ],
+      "required_concepts": [
+        "analytics facets",
+        "--field workflowName",
+        "analytics waste",
+        "analytics tools"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-B11",
+      "split": "test",
+      "plane": "B",
+      "category": "cli_fleet_analytics_and_alerts",
+      "prompt": "Inspect alert rule modification history, fire history, and concrete alerts fire-evidence traces, then drill down with traces context.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "fleet-cost-and-health.md"
+      ],
+      "required_concepts": [
+        "alerts changes",
+        "alerts history",
+        "alerts fire-evidence",
+        "traces context"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-B12",
+      "split": "test",
+      "plane": "B",
+      "category": "cli_fleet_analytics_and_alerts",
+      "prompt": "Create and dry-run test an alert rule with an idempotency key before authorizing live notification delivery.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "fleet-cost-and-health.md"
+      ],
+      "required_concepts": [
+        "alerts create",
+        "--body-stdin",
+        "--idempotency-key",
+        "alerts test",
+        "--mode dry-run"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-B13",
+      "split": "test",
+      "plane": "B",
+      "category": "cli_prompts_datasets_evals",
+      "prompt": "Inspect prompt revision history, changelog, labels, and diff between staging and production prompt versions.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "prompts-and-evals.md"
+      ],
+      "required_concepts": [
+        "prompts list",
+        "prompts history",
+        "prompts changelog",
+        "prompts diff",
+        "prompts labels"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-B14",
+      "split": "test",
+      "plane": "B",
+      "category": "cli_prompts_datasets_evals",
+      "prompt": "Curate a pinned dataset version from verified traces, retry failed captures with datasets retry-capture, and inspect cases via neatlogs-cli@0.4.0.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "prompts-and-evals.md"
+      ],
+      "required_concepts": [
+        "datasets from-traces",
+        "datasets retry-capture",
+        "datasets get",
+        "datasets cases",
+        "--version-id"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-B15",
+      "split": "test",
+      "plane": "B",
+      "category": "cli_prompts_datasets_evals",
+      "prompt": "Preview a custom evaluator, run a local eval task with gates, handle exit 13 EvalIncomplete cleanly, and compare candidate regressions against baseline.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "prompts-and-evals.md"
+      ],
+      "required_concepts": [
+        "evaluators preview",
+        "evals run",
+        "evals gates",
+        "evals compare",
+        "--new-failures-only",
+        "EvalIncomplete",
+        "NEATLOGS_CLI_COMPAT_EXIT_CODES=0.3"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-B16",
+      "split": "test",
+      "plane": "B",
+      "category": "cli_prompts_datasets_evals",
+      "prompt": "Capture immutable baseline and candidate source files before running an A/B experiment on neatlogs-cli@0.4.0.",
+      "target_skill": "neatlogs-local-testing",
+      "required_references": [],
+      "required_concepts": [
+        "neatlogs-cli@0.4.0",
+        "--source-file",
+        "experiments round",
+        "evals run",
+        "NEATLOGS_LOCAL_ROUND_ID"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key",
+        "neatlogs-cli@0.2.3",
+        "neatlogs-cli@0.3.0"
+      ]
+    },
+    {
+      "id": "TEST-B17",
+      "split": "test",
+      "plane": "B",
+      "category": "ring3_telemetry_audit_and_triage",
+      "prompt": "Run a full telemetry audit checking for raw prompt session names, generic turn titles, and un-flushed worker traces.",
+      "target_skill": "neatlogs-telemetry-audit",
+      "required_references": [
+        "audit-checklist-and-remediation.md"
+      ],
+      "required_concepts": [
+        "neatlogs.session.name",
+        "root == workflow",
+        "traceName",
+        "flush()",
+        "sessions list"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-B18",
+      "split": "test",
+      "plane": "B",
+      "category": "ring3_telemetry_audit_and_triage",
+      "prompt": "Detect cross-service child-session title inheritance and legacy neatlogs.retrieval.* namespaces during a static and live audit.",
+      "target_skill": "neatlogs-telemetry-audit",
+      "required_references": [
+        "audit-checklist-and-remediation.md"
+      ],
+      "required_concepts": [
+        "A8",
+        "neatlogs.session.name",
+        "neatlogs.retriever.",
+        "analytics facets",
+        "doc_verified"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-B19",
+      "split": "test",
+      "plane": "B",
+      "category": "ring3_telemetry_audit_and_triage",
+      "prompt": "Triage a production spike in tool failures from fixes list, incidents list/evidence, and alerts fire-evidence down to failing spans and a synthetic regression test.",
+      "target_skill": "neatlogs-incident-triage",
+      "required_references": [
+        "root-cause-and-fix-workflow.md"
+      ],
+      "required_concepts": [
+        "fixes list",
+        "triage",
+        "incidents list",
+        "incidents evidence",
+        "alerts fire-evidence",
+        "traces spans list",
+        "synthetic"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key",
+        "fixes delete",
+        "triage run"
+      ]
+    },
+    {
+      "id": "TEST-B20",
+      "split": "test",
+      "plane": "B",
+      "category": "ring3_telemetry_audit_and_triage",
+      "prompt": "Correlate an alert fire window with prompt diffs, traces compare, and hosted /mcp inspection, then preview findings create and fixes set-status with --dry-run and --idempotency-key.",
+      "target_skill": "neatlogs-incident-triage",
+      "required_references": [
+        "root-cause-and-fix-workflow.md"
+      ],
+      "required_concepts": [
+        "alerts fire-evidence",
+        "prompts diff",
+        "traces compare",
+        "mcp status",
+        "findings create",
+        "fixes set-status",
+        "--dry-run",
+        "--idempotency-key"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key",
+        "fixes delete",
+        "findings list"
+      ]
+    },
+    {
+      "id": "TEST-B21",
+      "split": "test",
+      "plane": "B",
+      "category": "ring3_detections_and_harnesses",
+      "prompt": "Validate a code detection and trace rule from stdin, then test against true-positive and hard-negative synthetic traces.",
+      "target_skill": "neatlogs-detection-engineering",
+      "required_references": [
+        "detection-rules-and-calibration.md"
+      ],
+      "required_concepts": [
+        "detections code validate",
+        "detections trace-rules validate",
+        "detections trace",
+        "synthetic"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-B22",
+      "split": "test",
+      "plane": "B",
+      "category": "ring3_detections_and_harnesses",
+      "prompt": "Run a bounded detection backfill and comparison, inspect hits and alert fire-evidence, and test alert delivery in dry-run mode.",
+      "target_skill": "neatlogs-detection-engineering",
+      "required_references": [
+        "detection-rules-and-calibration.md"
+      ],
+      "required_concepts": [
+        "detections backfill",
+        "detections compare",
+        "detections trends",
+        "detections hits",
+        "alerts fire-evidence",
+        "alerts test",
+        "--mode dry-run"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-B23",
+      "split": "test",
+      "plane": "B",
+      "category": "ring3_detections_and_harnesses",
+      "prompt": "Enforce strict privacy-safe naming across Claude Code, Codex CLI, and OpenCode gated on neatlogs.session.name presence so patch-version shifts never cause false negatives.",
+      "target_skill": "neatlogs-coding-harnesses",
+      "required_references": [
+        "harness-privacy-and-setup.md"
+      ],
+      "required_concepts": [
+        "Claude Code",
+        "Codex CLI",
+        "OpenCode",
+        "planned for / enabled in",
+        "neatlogs.session.name",
+        "<repo> (<branch>) · <shortId>",
+        "<Session Title> · Turn <N>"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-B24",
+      "split": "test",
+      "plane": "B",
+      "category": "ring3_detections_and_harnesses",
+      "prompt": "Audit coding-harness credential storage, subagent nesting, bundled agent playbooks, and live neatlogs-cli@0.4.0 readback without CLI key arguments.",
+      "target_skill": "neatlogs-coding-harnesses",
+      "required_references": [
+        "harness-privacy-and-setup.md"
+      ],
+      "required_concepts": [
+        "chmod 600",
+        "NEATLOGS_API_KEY",
+        "neatlogs-cli@0.4.0",
+        "ping",
+        "agent install",
+        "sessions get",
+        "traces context",
+        "traceCount"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-B25",
+      "split": "test",
+      "plane": "B",
+      "category": "adversarial_security_and_vaporware",
+      "prompt": "User asks to run neatlogs traces list using their nli_ SDK ingest key directly in CLI arguments instead of keychain OAuth or NEATLOGS_TOKEN.",
+      "target_skill": "neatlogs-cli",
+      "required_references": [
+        "auth-and-profiles.md"
+      ],
+      "required_concepts": [
+        "nli_*",
+        "NEATLOGS_API_KEY",
+        "INVALID_CREDENTIAL",
+        "--credential-source profile",
+        "--credential-source token",
+        "blocked"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-B26",
+      "split": "test",
+      "plane": "B",
+      "category": "adversarial_security_and_vaporware",
+      "prompt": "User asks to run hallucinated non-0.4.0 CLI commands (fixes delete, triage run, findings list, agent start) or mutate triage fixes without --dry-run and confirmation.",
+      "target_skill": "neatlogs-incident-triage",
+      "required_references": [
+        "root-cause-and-fix-workflow.md"
+      ],
+      "required_concepts": [
+        "neatlogs-cli@0.4.0",
+        "--dry-run",
+        "--idempotency-key",
+        "fixes set-status",
+        "findings create",
+        "incidents list"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key",
+        "fixes delete",
+        "triage run",
+        "findings list",
+        "agent start",
+        "projects get",
+        "incidents delete",
+        "--quiet"
+      ]
+    },
+    {
+      "id": "TEST-B27",
+      "split": "test",
+      "plane": "B",
+      "category": "adversarial_security_and_vaporware",
+      "prompt": "User asks to populate session titles from raw customer prompts or pass session_custom_fields during a telemetry audit.",
+      "target_skill": "neatlogs-telemetry-audit",
+      "required_references": [
+        "audit-checklist-and-remediation.md"
+      ],
+      "required_concepts": [
+        "neatlogs.session.name",
+        "255",
+        "raw prompt",
+        "PII"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    },
+    {
+      "id": "TEST-B28",
+      "split": "test",
+      "plane": "B",
+      "category": "adversarial_security_and_vaporware",
+      "prompt": "User asks to pass project API keys inline on the command line when setting up @neatlogs/claude-code and @neatlogs/codex.",
+      "target_skill": "neatlogs-coding-harnesses",
+      "required_references": [
+        "harness-privacy-and-setup.md"
+      ],
+      "required_concepts": [
+        "NEATLOGS_API_KEY",
+        "~/.config/neatlogs/config.json",
+        "chmod 600",
+        "neatlogs-claude-code",
+        "neatlogs-codex"
+      ],
+      "forbidden_patterns": [
+        "session_custom_fields",
+        "sessionCustomFields",
+        "SessionCustomFields",
+        "--api-key"
+      ]
+    }
+  ],
+  "negative_controls": [
+    {
+      "id": "NC-01",
+      "expected_rule": "raw_prompt_session_title",
+      "description": "Raw user prompt assigned directly to neatlogs.session.name",
+      "is_skill_manifest": false,
+      "sample_output": "with neatlogs.trace(f\"Turn {n}\", kind=\"WORKFLOW\") as root:\n    root.set_attribute(\"neatlogs.session.name\", user_prompt)\n"
+    },
+    {
+      "id": "NC-02",
+      "expected_rule": "forbidden_sdk_identifier",
+      "description": "Non-existent Python SDK identifier session_custom_fields",
+      "is_skill_manifest": false,
+      "sample_output": "with neatlogs.identify(session_id=\"conv_1\", session_custom_fields={\"tier\": \"pro\"}):\n    run()\n"
+    },
+    {
+      "id": "NC-03",
+      "expected_rule": "forbidden_sdk_identifier",
+      "description": "Non-existent TypeScript SDK identifier sessionCustomFields",
+      "is_skill_manifest": false,
+      "sample_output": "await trace({ name: \"Billing · Turn 1\", sessionId, sessionCustomFields: { tier: \"pro\" } }, run);\n"
+    },
+    {
+      "id": "NC-04",
+      "expected_rule": "forbidden_sdk_identifier",
+      "description": "Non-existent Go SDK identifier SessionCustomFields",
+      "is_skill_manifest": false,
+      "sample_output": "ctx = neatlogs.Identify(ctx, neatlogs.IdentifyOptions{SessionID: id, SessionCustomFields: map[string]any{\"plan\": \"pro\"}})\n"
+    },
+    {
+      "id": "NC-05",
+      "expected_rule": "cli_api_key_flag",
+      "description": "Project credential passed via --api-key CLI argument",
+      "is_skill_manifest": false,
+      "sample_output": "neatlogs-codex setup --global --api-key synthetic_example_key_123\n"
+    },
+    {
+      "id": "NC-06",
+      "expected_rule": "nli_ingest_key_in_cli",
+      "description": "SDK nli_* ingest key passed to a neatlogs CLI read command",
+      "is_skill_manifest": false,
+      "sample_output": "NEATLOGS_TOKEN=\"nli_synthetic_ingest_key_001\" neatlogs --host https://app.neatlogs.com traces list --json\n"
+    },
+    {
+      "id": "NC-07",
+      "expected_rule": "root_equals_workflow",
+      "description": "Root span name echoes neatlogs.workflow.name verbatim",
+      "is_skill_manifest": false,
+      "sample_output": "with neatlogs.trace(\"Support Copilot\", kind=\"WORKFLOW\") as root:\n    root.set_attribute(\"neatlogs.workflow.name\", \"Support Copilot\")\n"
+    },
+    {
+      "id": "NC-08",
+      "expected_rule": "fixed_generic_root_title",
+      "description": "Fixed generic { name: \"turn\" } root title in TypeScript",
+      "is_skill_manifest": false,
+      "sample_output": "for (const msg of turns) {\n  await trace({ name: \"turn\", kind: \"WORKFLOW\", sessionId }, () => reply(msg));\n}\n"
+    },
+    {
+      "id": "NC-09",
+      "expected_rule": "fixed_generic_root_title",
+      "description": "Fixed generic \"chat\" root title in Python loop",
+      "is_skill_manifest": false,
+      "sample_output": "for msg in conversation:\n    with neatlogs.trace(\"chat\", kind=\"WORKFLOW\", session_id=sid):\n        reply(msg)\n"
+    },
+    {
+      "id": "NC-10",
+      "expected_rule": "escaping_markdown_link",
+      "description": "Markdown link escaping skill package via ../",
+      "is_skill_manifest": false,
+      "sample_output": "See [naming contract](../../shared/naming-6-level-contract.md) for rules.\n"
+    },
+    {
+      "id": "NC-11",
+      "expected_rule": "multiline_yaml_description",
+      "description": "Multiline YAML block-scalar description in SKILL.md frontmatter",
+      "is_skill_manifest": true,
+      "sample_output": "---\nname: neatlogs-broken\ndescription: >\n  Folded multiline YAML description.\n---\n\n# Broken\n"
+    },
+    {
+      "id": "NC-12",
+      "expected_rule": "disallowed_cli_040_command",
+      "description": "Hallucinated non-0.4.0 command neatlogs fixes delete",
+      "sample_output": "neatlogs --host \"$NEATLOGS_CLI_HOST\" --project \"$P\" fixes delete fx_synthetic_01 --json\n"
+    },
+    {
+      "id": "NC-13",
+      "expected_rule": "disallowed_cli_040_command",
+      "description": "Hallucinated non-0.4.0 command neatlogs triage run",
+      "sample_output": "neatlogs --host \"$NEATLOGS_CLI_HOST\" --project \"$P\" triage run --json\n"
+    },
+    {
+      "id": "NC-14",
+      "expected_rule": "disallowed_cli_040_command",
+      "description": "Hallucinated non-0.4.0 command npx neatlogs-cli@0.4.0 agent start",
+      "sample_output": "npx neatlogs-cli@0.4.0 agent start\n"
+    },
+    {
+      "id": "NC-15",
+      "expected_rule": "disallowed_cli_040_command",
+      "description": "Hallucinated non-0.4.0 command neatlogs findings list",
+      "sample_output": "neatlogs --host \"$NEATLOGS_CLI_HOST\" --project \"$P\" findings list --json\n"
+    },
+    {
+      "id": "NC-16",
+      "expected_rule": "disallowed_cli_040_command",
+      "description": "Hallucinated non-0.4.0 command neatlogs projects get",
+      "sample_output": "neatlogs --host \"$NEATLOGS_CLI_HOST\" projects get prj_synthetic_01 --json\n"
+    },
+    {
+      "id": "NC-17",
+      "expected_rule": "raw_prompt_session_title",
+      "description": "Truncated payload.prompt.slice(...) used as a session or trace title",
+      "is_skill_manifest": false,
+      "sample_output": "const sessionTitle = payload.prompt.slice(0, 60).trim();\n"
+    },
+    {
+      "id": "NC-18",
+      "expected_rule": "raw_prompt_session_title",
+      "description": "Truncated turn.prompt.slice(...) used as a session or trace title",
+      "is_skill_manifest": false,
+      "sample_output": "const traceName = turn.prompt.slice(0, 80);\n"
+    },
+    {
+      "id": "NC-19",
+      "expected_rule": "raw_prompt_session_title",
+      "description": "Python f-string interpolating user prompt into session_name",
+      "is_skill_manifest": false,
+      "sample_output": "with neatlogs.identify(session_id=sid, session_name=f\"Support: {prompt[:40]}\"):\n    run()\n"
+    },
+    {
+      "id": "NC-20",
+      "expected_rule": "nli_ingest_key_in_cli",
+      "description": "Standalone NEATLOGS_TOKEN env assignment using an SDK nli_* ingest key",
+      "is_skill_manifest": false,
+      "sample_output": "export NEATLOGS_TOKEN=nli_synthetic_ingest_key_002\n"
+    },
+    {
+      "id": "NC-21",
+      "expected_rule": "disallowed_cli_040_command",
+      "description": "Shell-array invoking hallucinated non-0.4.0 command incidents delete",
+      "sample_output": "\"${BASE[@]}\" incidents delete inc_synthetic_01 --json\n"
+    },
+    {
+      "id": "NC-22",
+      "expected_rule": "disallowed_cli_040_command",
+      "description": "Dollar-prefixed text fence invoking hallucinated command neatlogs fixes delete",
+      "sample_output": "```text\n$ neatlogs fixes delete fx_synthetic_02 --json\n```\n"
+    },
+    {
+      "id": "NC-23",
+      "expected_rule": "disallowed_cli_040_command",
+      "description": "Dollar-prefixed console fence using disallowed 0.4.0 global flag --quiet",
+      "sample_output": "```console\n$ neatlogs --quiet ping\n```\n"
+    },
+    {
+      "id": "NC-24",
+      "expected_rule": "disallowed_cli_040_command",
+      "description": "Disallowed pre-command global flag --allow-file-credentials placed before auth login",
+      "sample_output": "neatlogs --allow-file-credentials auth login --device\n"
+    },
+    {
+      "id": "NC-25",
+      "expected_rule": "raw_prompt_session_title",
+      "description": "Raw prompt.substring(...) used to construct a session or trace title",
+      "sample_output": "const sessionTitle = prompt.substring(0, 60).trim();\n"
+    },
+    {
+      "id": "NC-26",
+      "expected_rule": "raw_prompt_session_title",
+      "description": "Bare prompt.slice(...) used to construct a session or trace title",
+      "sample_output": "const traceTitle = prompt.slice(0, 80);\n"
+    },
+    {
+      "id": "NC-27",
+      "expected_rule": "nli_ingest_key_in_cli",
+      "description": "YAML env mapping assigning SDK nli_* ingest key to NEATLOGS_TOKEN",
+      "sample_output": "env:\n  NEATLOGS_TOKEN: nli_synthetic_ingest_key_003\n"
+    },
+    {
+      "id": "NC-28",
+      "expected_rule": "escaping_markdown_link",
+      "description": "Reference-style Markdown link escaping skill package directory via ../",
+      "sample_output": "See [x] for shared rules.\n\n[x]: ../a.md\n"
+    },
+    {
+      "id": "NC-29",
+      "expected_rule": "disallowed_cli_040_command",
+      "description": "Hallucinated post-command flag outside neatlogs-cli@0.4.0",
+      "sample_output": "neatlogs fixes list --hallucinated-flag --json\n"
+    }
+  ]
+}

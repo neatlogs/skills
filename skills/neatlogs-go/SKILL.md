@@ -9,154 +9,59 @@ metadata:
 
 # Neatlogs Go Setup — `neatlogs-go`
 
-The Go SDK is OpenTelemetry-based but keeps to a **private tracer provider**:
-`neatlogs.Init()` configures it and **never touches process-global OTel state**
-(no `otel.SetTracerProvider` / `SetTextMapPropagator`). So Neatlogs can neither
-export nor parent (nor be parented by) a co-tenant tracer like Datadog — and,
-symmetrically, OTel-native frameworks are **not** auto-captured. You instrument
-explicitly: `WrapGenAI()` wraps a `google.golang.org/genai` client,
-`contrib/adk` instruments Google ADK through injected model/tool callbacks and
-a run wrapper, and a small set of span helpers cover direct provider calls,
-retrieval, and boundaries.
-Export is OTLP/HTTP to the managed Neatlogs cloud.
+The Go SDK uses a **private tracer provider**: `neatlogs.Init()` never touches process-global OTel state (`otel.SetTracerProvider` / `SetTextMapPropagator`). OTel-native frameworks are not auto-captured; instrument explicitly with `WrapGenAI()` (`contrib/genai`), `contrib/adk` (`InstrumentConfig` + `Run`), and explicit span helpers. Export is OTLP/HTTP protobuf.
 
-## Transport selection
-
-Use this SDK for Go. Neatlogs also has SDKs for Python and TypeScript/Node.js. For a language without a supported Neatlogs SDK, default to the dependency-free HTTP ingest endpoint `POST /v1/trace`; if that project already emits OpenTelemetry, OTLP/gRPC is also supported. Use the `neatlogs-ingest` skill for the complete HTTP and gRPC contracts. Do not confuse `/v1/trace` nested JSON with the `/v1/traces` OTLP/HTTP protobuf route.
-
-Module: `github.com/neatlogs/neatlogs-go` (requires Go 1.25+). The Gemini wrapper
-lives in a separate module (`contrib/genai`) so its heavy dependency stays out of
-apps that only need the core helpers.
+For unsupported languages use `neatlogs-ingest` (`POST /v1/trace` JSON or OTLP/gRPC — never confuse `/v1/trace` with OTLP/HTTP `/v1/traces`). Module: `github.com/neatlogs/neatlogs-go` (Go 1.25+):
 
 ```bash
 go get github.com/neatlogs/neatlogs-go
-go get github.com/neatlogs/neatlogs-go/contrib/genai   # only if wrapping Gemini
-go get github.com/neatlogs/neatlogs-go/contrib/adk     # only if using Google ADK
+go get github.com/neatlogs/neatlogs-go/contrib/genai   # Gemini wrapper
+go get github.com/neatlogs/neatlogs-go/contrib/adk     # Google ADK integration
 ```
 
-## The small public API most integrations need
-
-`neatlogs.Init(ctx, Config{...}) (ShutdownFunc, error)`, `neatlogs.Trace(ctx, name)`,
-`neatlogs.StartSpan(ctx, name, kind, attrs...)`, `neatlogs.Identify(ctx, IdentifyOptions{...})`,
-`genai.WrapGenAI(client)` (from `contrib/genai`), and the explicit span helpers
-`neatlogs.StartLLMSpan`, `neatlogs.StartRetrieverSpan`, `neatlogs.StartToolSpanFromHeaders`,
-`adk.InstrumentConfig` and `adk.Run` (from `contrib/adk`), plus
-`neatlogs.InjectTraceContext` / `ExtractTraceContext` for cross-process boundaries.
+Core API: `neatlogs.Init`, `neatlogs.Trace`, `neatlogs.StartSpan`, `neatlogs.Identify`, `nlgenai.WrapGenAI`, `nladk.InstrumentConfig`, `nladk.Run`, `neatlogs.StartLLMSpan`, `neatlogs.StartRetrieverSpan`, `neatlogs.StartToolSpanFromHeaders`, `neatlogs.InjectTraceContext`, and `neatlogs.ExtractTraceContext`.
 
 ## Core mechanism
 
-1. **`Init` once, at startup**, and `defer` its shutdown:
+1. **Phase 0 first**: Complete [`references/phase-0-repo-scan.md`](references/phase-0-repo-scan.md) (`file:line` census, `A1–A8` archetype, exclusions, naming blueprint) before editing.
+2. **`Init` once at startup** and `defer shutdown(ctx)`:
    ```go
    shutdown, err := neatlogs.Init(ctx, neatlogs.Config{
-       APIKey:       os.Getenv("NEATLOGS_API_KEY"), // falls back to NEATLOGS_API_KEY
-       WorkflowName: "my-service",
+       APIKey:       os.Getenv("NEATLOGS_API_KEY"),
+       WorkflowName: "Support Service",
    })
    if err != nil { log.Fatal(err) }
    defer shutdown(ctx)
    ```
-2. **Gemini** — wrap the genai client (one added line); call it exactly as normal:
+3. **Gemini (`contrib/genai`)**: `gc := nlgenai.WrapGenAI(client)` returns `*nlgenai.GenAIModels` (not `*genai.Client`), so call **`gc.GenerateContent(turnCtx, ...)` directly (NOT `gc.Models.GenerateContent`)**. It owns the canonical `llm` span — do not wrap calls through `gc` with `Trace` or `StartLLMSpan`.
    ```go
-   import nlgenai "github.com/neatlogs/neatlogs-go/contrib/genai"
-   gc := nlgenai.WrapGenAI(client)                 // client = *genai.Client
-   resp, err := gc.GenerateContent(ctx, "gemini-2.5-flash", contents, cfg)
-   ```
-   `WrapGenAI` owns the canonical LLM span. Do not surround calls through `gc`
-   with `Trace`, `StartSpan(..., "llm")`, or `StartLLMSpan`.
-3. **Google ADK** — instrument the agent config and drive each turn through the
-   Neatlogs run wrapper:
-   ```go
-   import nladk "github.com/neatlogs/neatlogs-go/contrib/adk"
-
-   config := nladk.InstrumentConfig(llmagent.Config{
-       Name: "support_agent", Model: model, Tools: tools,
-   })
-   adkAgent, err := llmagent.New(config)
-   // Build runner with adkAgent, then:
-   for event, err := range nladk.Run(
-       ctx, runner, userID, sessionID, message, agent.RunConfig{},
-   ) {
-       // Handle the unchanged ADK event stream.
-   }
-   ```
-   `InstrumentConfig` owns model/tool spans. `Run` owns the workflow root,
-   identity, input/output, and private trace context. Use both; do not add a
-   second LLM span around the wrapped model call.
-4. **Direct provider calls (OpenAI/Anthropic/…)** — open an LLM span you fill in:
-   ```go
-   ctx, llm := neatlogs.StartLLMSpan(ctx, neatlogs.LLMCallOptions{
-       Provider: "openai", Model: "gpt-5.5",
-       Messages: []neatlogs.LLMMessage{{Role: "user", Content: prompt}},
-   })
-   defer llm.End()
-   // ... real call ...
-   llm.SetOutputMessage("assistant", out)
-   llm.SetUsage(promptTok, completionTok, totalTok)
-   ```
-5. **Custom code / boundaries** — open a span you control:
-   ```go
-   ctx, span, end := neatlogs.Trace(ctx, "handle_request") // workflow root
+   runes := []rune(safeTopic)
+   title := string(runes[:min(len(runes), 255)])
+   turnCtx := neatlogs.Identify(ctx, neatlogs.IdentifyOptions{SessionID: sessionID, EndUserID: userID})
+   turnCtx, _, end := neatlogs.StartSpan(turnCtx, fmt.Sprintf("%s · Turn %d", title, turn), "workflow", attribute.String("neatlogs.session.name", title))
    defer end()
    ```
+4. **Google ADK (`contrib/adk`)**: combine `nladk.InstrumentConfig(llmagent.Config{...})` (model/tool spans) and `nladk.Run(ctx, runner, userID, sessionID, message, agent.RunConfig{})` (workflow root, identity, I/O, private context). For remote ADK A2A agents, use `A2AHTTPClient`, `A2AHandler`, `A2ABeforeRequest`, and `A2AAfterRequest`. These helpers do not create HTTP spans.
+5. **Direct calls & custom boundaries**: use `neatlogs.StartLLMSpan`, `neatlogs.StartRetrieverSpan` (canonical `neatlogs.retriever.*`), `neatlogs.StartSpan`, or `neatlogs.Trace`.
 
-## Steps
+## Steps & References
 
-1. **Install** → `references/1-install.md`
-2. **Add Init (+ deferred shutdown)** → `references/2-add-init.md`
-3. **Set environment variables** → `references/3-set-env.md`
-4. **Instrument Gemini, Google ADK, or direct calls** → `references/4-wrap-genai-adk.md`
-5. **Trace custom code** → `references/5-trace-custom-code.md`
-6. **Sessions & end-users (`Identify`)** → `references/sessions-and-end-users.md`
+0. **Phase 0 scan & naming blueprint** → [`references/phase-0-repo-scan.md`](references/phase-0-repo-scan.md) & [`references/naming-6-level-contract.md`](references/naming-6-level-contract.md)
+1. **Install** → [`references/1-install.md`](references/1-install.md)
+2. **Add `Init` (+ `defer shutdown`)** → [`references/2-add-init.md`](references/2-add-init.md) & [`references/init-config-and-verify.md`](references/init-config-and-verify.md)
+3. **Set environment variables** → [`references/3-set-env.md`](references/3-set-env.md)
+4. **Instrument Gemini, Google ADK, or direct calls** → [`references/4-wrap-genai-adk.md`](references/4-wrap-genai-adk.md)
+5. **Trace custom code** → [`references/5-trace-custom-code.md`](references/5-trace-custom-code.md)
+6. **Sessions & end-users (`Identify`)** → [`references/sessions-and-end-users.md`](references/sessions-and-end-users.md)
+7. **Post-instrumentation CLI readability proof** → [`references/cli-readability-gate.md`](references/cli-readability-gate.md)
 
 ## Rules (apply to ALL steps)
 
-- `neatlogs.Init()` MUST include `APIKey: os.Getenv("NEATLOGS_API_KEY")` (or set the env var) — without it, export is disabled and spans are dropped silently.
-- `Init` is single-shot; call it once at startup. Always `defer shutdown(ctx)` (or call it before exit) so buffered spans flush.
-- **The provider is private.** `Init` does NOT register the global OTel provider, so Google ADK is not passively auto-captured. For ADK, use `contrib/adk`'s explicit `InstrumentConfig` + `Run` integration; for other calls use `WrapGenAI` or the span helpers.
-- **Google ADK needs both owners.** `InstrumentConfig` captures model/tool spans; `Run` supplies the workflow root, identity, input/output, and private trace context. Do not rely on ADK's global OTel spans, and do not add a second `WrapModel` or `StartLLMSpan` around an already instrumented ADK model.
-- For remote ADK agents, use `A2AHTTPClient` and `A2AHandler` for propagation plus `A2ABeforeRequest` / `A2AAfterRequest` for client-side I/O. These helpers do not create HTTP spans.
-- Gemini wrapping lives in `contrib/genai`: import `nlgenai "github.com/neatlogs/neatlogs-go/contrib/genai"` and call `nlgenai.WrapGenAI(client)` (NOT `neatlogs.WrapGenAI`).
-- **Use exactly one capture owner per model call.** `WrapGenAI` owns Gemini calls made through the wrapped client. Never add `Trace`, an `llm` `StartSpan`, or `StartLLMSpan` around those calls. Use `StartLLMSpan` only for a direct or unsupported provider call that has no supported wrapper.
-- Session & end-user identity is per-request — set it with `neatlogs.Identify(ctx, ...)`, NEVER on `Init`. It rides on `ctx`. See step 6.
-- Pass the `ctx` from `Identify` / `Trace` / `StartLLMSpan` down into whatever runs the turn — Go propagates identity and parent-span through `context.Context`.
-- Never hardcode the API key; use `os.Getenv`.
-- For EU projects, set `Endpoint: "https://eu.ingest.neatlogs.com"` in `neatlogs.Config`. For other managed projects, omit `Endpoint` and `NEATLOGS_ENDPOINT`. Preserve an explicit self-hosted endpoint.
-- **Multiple independent workflows in one service?** `Config.WorkflowName` is process-wide and single-shot. At each independent feature entry point, start a parentless `workflow` span with the canonical per-root override — `neatlogs.StartSpan(ctx, name, "workflow", attribute.String("neatlogs.workflow.name", name))` — so each fresh request/job becomes a distinct dashboard workflow. See the `neatlogs-multi-workflow` skill.
-
-## `neatlogs.Init()` Config Reference
-
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `APIKey` | `string` | `NEATLOGS_API_KEY` env | Auth key. Empty (after env fallback) → export disabled, spans dropped |
-| `Endpoint` | `string` | `NEATLOGS_ENDPOINT`, then `https://ingest.neatlogs.com` | OTLP/HTTP base URL; set to `https://eu.ingest.neatlogs.com` for EU projects. |
-| `WorkflowName` | `string` | caller source path, then `neatlogs-app` | Labels this service/run |
-| `Tags` | `[]string` | `nil` | Attached to every span as a resource attribute |
-| `Debug` | `bool` | `false` | Verbose diagnostics on stderr |
-| `DisableExport` | `bool` | `false` | Drop all spans instead of sending (useful in tests) |
-
-> Note: `Init` has NO session / end-user field. Those are per-request — see `Identify` (step 6). Config carries no operator id either; identity is set at the trace boundary.
-
-`neatlogs.Version` is exported (const) and stamped on every trace as the `service.version` resource attribute + the instrumentation-scope version — useful when pinning down which SDK build emitted a span.
-
-## Verify
-
-Run the repository's existing checks. At minimum, run `go test ./...` and
-`go build ./...`; run `go mod tidy` first when dependencies changed. Restart the
-real server, worker, or binary after changing startup instrumentation, then
-exercise the actual instrumented path. Run with `Debug: true` and confirm export
-succeeds.
-
-Check the target Neatlogs project, not merely local debug output. For
-`WrapGenAI`, confirm exactly one canonical `llm` span per call, nested under the
-expected `workflow`, with input/output messages and token usage. For explicit
-helpers, confirm each `StartLLMSpan` / `StartRetrieverSpan` records its I/O (an
-empty retriever result is recorded as `"[]"`, not omitted).
-`StartRetrieverSpan` emits the canonical `neatlogs.retriever.*` namespace;
-never emit the legacy `neatlogs.retrieval.*` spelling from new code.
-
-For Google ADK, confirm one `workflow` root with the expected `llm` and `tool`
-children, that root and LLM input/output are populated, and that token usage is
-present when ADK returns it. For A2A, also confirm the semantic `agent` span.
-Confirm no transport-only HTTP span was introduced.
+- `Init` is single-shot and requires `NEATLOGS_API_KEY` (via `os.Getenv`, never hardcoded); always `defer shutdown(ctx)`.
+- **One capture owner per call**: never add `StartLLMSpan` or `WrapModel` around `WrapGenAI` or `nladk.InstrumentConfig`.
+- **Private provider & context**: propagate `ctx` returned by `Identify`, `Trace`, or `StartSpan` down every call and goroutine.
+- **Region endpoint**: set `Endpoint: "https://eu.ingest.neatlogs.com"` for EU projects; omit `Endpoint` and `NEATLOGS_ENDPOINT` for other managed projects; preserve explicit self-hosted endpoints.
+- **Multiple workflows & 6-level naming**: keep `WorkflowName` low-cardinality (`2–25`/project) via `Init` or a per-feature `neatlogs.NewClient(ctx, neatlogs.Config{WorkflowName: workflowLabel, ...})` + `client.Context(ctx)` (span `neatlogs.workflow.name` does not override `Init`), and set a distinct per-turn title + PII-safe session title via `neatlogs.StartSpan(ctx, turnTitle, "workflow", attribute.String("neatlogs.session.name", safeTitle))`. See `neatlogs-multi-workflow`.
 
 ## Safety gate
 
@@ -168,7 +73,7 @@ SDK module version without changing dependencies:
 go list -m -f '{{.Version}}' github.com/neatlogs/neatlogs-go
 ```
 
-A Go module dependency does not install its CLI. If the `neatlogs` binary is
+A Go module dependency does not install its CLI. `neatlogs doctor` comes from `github.com/neatlogs/neatlogs-go/cmd/neatlogs` (distinct from standalone npm `neatlogs-cli@0.4.0`). If the `neatlogs` binary is
 missing, check the canonical module tags for the latest published stable
 release. If the project uses an older release that lacks Doctor v2, show the
 exact module-upgrade command and obtain explicit user approval before running
@@ -245,43 +150,13 @@ success from installation, local logs, exporter flush, HTTP 2xx, or any
 uncorrelated trace. Probe success proves the controlled path only. Verify the
 real user workflow separately through the completion gate below.
 
-## Public CLI credentials after SDK verification
-
-The project key supports SDK Doctor probe readback without public CLI login.
-If it is the only credential available, report optional CLI readback as
-**waiting on a human** and verify the application's exact trace separately in
-the dashboard. A controlled probe is not proof of the real workflow.
-
-For terminal readback, follow the `neatlogs-public-api-cli` skill or
-https://docs.neatlogs.com/cli if that skill is unavailable. Its 0.2.1 guidance
-uses explicit dashboard host, OAuth profile or service-token selection, and
-project discovery before project-scoped reads. Keep the SDK key available to
-the app; it must not override CLI authentication. Check publication and installed
-version before using 0.2.1 options; the CLI skill documents the 0.2.0 fallback.
-
 ## Completion gate
 
-After local Doctor passes and the requested instrumentation is in place:
+After local Doctor passes and instrumentation is in place:
 
-1. Show the exact project build, test, and real-workflow commands and obtain
-   explicit user approval before running them.
-2. Run only the approved checks. Restart a long-running process so it loads the
-   new initialization and wrappers; keep reruns idempotent.
-3. Exercise one representative real user workflow. End every opened span and
-   use the documented flush/shutdown lifecycle for that process type.
-4. Through the target project's normal product trace view or supported public
-   read path, verify that exact run is finalized, has one meaningful root and
-   the expected semantic hierarchy, and contains no duplicate operation spans.
-   If using a terminal public read, follow the separate
-   `neatlogs-public-api-cli` skill; its app-origin credentials and
-   `neatlogs traces get` command are not the SDK's ingest key or Doctor. Its
-   root and parent checks cover the canonical public projection, not emitted
-   span topology.
+1. Show exact `go test ./...`, `go build ./...`, and real-workflow commands and obtain explicit user approval before running them.
+2. Restart long-running processes, exercise a representative real workflow, and confirm deferred shutdown drains spans (see [`references/init-config-and-verify.md`](references/init-config-and-verify.md)).
+3. Verify readability and hierarchy via [`references/cli-readability-gate.md`](references/cli-readability-gate.md) (`neatlogs-cli` `0.4.0` with `--credential-source profile` or `NEATLOGS_TOKEN` — never send `nli_*` ingest keys to CLI reads) or the dashboard; report CLI readback **blocked** waiting on human OAuth login if only an SDK key exists.
+4. Never infer success from installation, local logs, exporter flush, HTTP 2xx, or Doctor alone.
 
-Keep project credentials in the process environment or client secret storage;
-never put them in commands, output, files, or agent context. Do not use a
-legacy marker-discovery protocol. Installation, local logs, exporter flush,
-HTTP 2xx, a local Doctor pass, and a separate probe pass are not proof that the
-application's real workflow is correct. If the exact user trace cannot be
-inspected, report the missing access or observation as a blocker and provide
-rollback/manual recovery instructions without claiming completion.
+Keep credentials in the process environment only (never in commands, files, or output), run only approved idempotent checks without legacy marker-discovery, and report blockers with rollback/manual recovery steps instead of claiming completion on failure.

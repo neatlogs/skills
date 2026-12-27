@@ -39,17 +39,103 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          cp scripts/package-skills.py "$RUNNER_TEMP/package-skills.py"
+          cp requirements-ci.txt "$RUNNER_TEMP/requirements-ci.txt"
           python scripts/release/weekly.py --apply > "$RUNNER_TEMP/release-plan.json"
           cat "$RUNNER_TEMP/release-plan.json"
           action=$(jq -r .action "$RUNNER_TEMP/release-plan.json")
           version=$(jq -r .version "$RUNNER_TEMP/release-plan.json")
           commit=$(jq -r '.commit // false' "$RUNNER_TEMP/release-plan.json")
           retry=false
-          # A previous run may have created the tag but failed before uploading
-          # the GitHub Release. Retry that exact version without bumping again.
-          if [[ "$action" == skip ]] && ! gh release view "skills-v${version}" >/dev/null 2>&1; then
-            action=publish
-            retry=true
+          # A previous run may have created the tag, left a draft/prerelease, or
+          # failed mid-upload before publishing all assets. Retry that exact
+          # version without bumping again; fail closed on non-404 API, auth, or
+          # network errors.
+          if [[ "$action" == skip && -n "$version" && "$version" != null ]]; then
+            if release_json=$(gh release view "skills-v${version}" --json isDraft,isPrerelease,assets 2>"$RUNNER_TEMP/release-view.err"); then
+              release_state=$(RELEASE_JSON="$release_json" RELEASE_TAG="refs/tags/skills-v${version}" python - <<'PY'
+          import json
+          import os
+          import subprocess
+
+          tag_ref = os.environ["RELEASE_TAG"]
+          ls_proc = subprocess.run(
+              ["git", "ls-tree", "-r", "-z", tag_ref, "--", "skills"],
+              capture_output=True,
+              check=True,
+          )
+          standalone_ids: set[str] = set()
+          for rec in ls_proc.stdout.split(b"\0"):
+              if not rec:
+                  continue
+              meta, sep, raw_path = rec.partition(b"\t")
+              if not sep:
+                  continue
+              meta_parts = meta.decode("ascii", "replace").split()
+              if len(meta_parts) != 3:
+                  continue
+              mode, obj_type, _oid = meta_parts
+              if obj_type != "blob" or mode not in ("100644", "100755"):
+                  continue
+              parts = raw_path.decode("utf-8", "surrogateescape").split("/")
+              if (
+                  len(parts) == 3
+                  and parts[0] == "skills"
+                  and parts[1]
+                  and parts[2] == "SKILL.md"
+              ):
+                  standalone_ids.add(parts[1])
+
+          expected_zips = len(standalone_ids)
+          data = json.loads(os.environ["RELEASE_JSON"])
+          if not isinstance(data, dict):
+              raise ValueError("unexpected gh release view payload")
+          assets = data.get("assets")
+          if (
+              expected_zips <= 0
+              or data.get("isDraft") is not False
+              or data.get("isPrerelease") is not False
+              or not isinstance(assets, list)
+          ):
+              print("incomplete")
+          else:
+              def _asset_ok(a: object) -> bool:
+                  if not isinstance(a, dict):
+                      return False
+                  if not isinstance(a.get("name"), str):
+                      return False
+                  sz = a.get("size")
+                  if type(sz) is not int or sz <= 0:
+                      return False
+                  if "state" in a and a["state"] is not None:
+                      return a["state"] == "uploaded"
+                  return True
+
+              expected_all_names = {"skill-menu.json", *(f"{sid}.zip" for sid in standalone_ids)}
+              if (
+                  len(assets) == len(expected_all_names)
+                  and all(_asset_ok(a) for a in assets)
+                  and {a["name"] for a in assets} == expected_all_names
+              ):
+                  print("healthy")
+              else:
+                  print("incomplete")
+          PY
+              )
+              if [[ "$release_state" != healthy ]]; then
+                action=publish
+                retry=true
+              fi
+            else
+              release_err=$(cat "$RUNNER_TEMP/release-view.err")
+              if grep -qiE 'release not found|HTTP 404|\(404\)' <<< "$release_err"; then
+                action=publish
+                retry=true
+              else
+                printf '%s\n' "$release_err" >&2
+                exit 1
+              fi
+            fi
           fi
           echo "action=$action" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -74,10 +160,28 @@ jobs:
 
       - name: Validate release inputs
         if: steps.plan.outputs.action == 'publish'
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.plan.outputs.version }}
+          RELEASE_RETRY: ${{ steps.plan.outputs.retry }}
         run: |
-          python -m pip install -r requirements-ci.txt
+          set -euo pipefail
+          if [[ "$RELEASE_RETRY" != true && -f requirements-ci.txt ]]; then
+            python -m pip install -r requirements-ci.txt
+          elif [[ -f "$RUNNER_TEMP/requirements-ci.txt" ]]; then
+            python -m pip install -r "$RUNNER_TEMP/requirements-ci.txt"
+          else
+            python -m pip install -r requirements-ci.txt
+          fi
           python scripts/validate-skills.py
           python -m pytest -q
+          rm -rf "$RUNNER_TEMP/preflight-dist"
+          if [[ "$RELEASE_RETRY" != true && -f scripts/package-skills.py ]]; then
+            python scripts/package-skills.py --skills-dir skills --out-dir "$RUNNER_TEMP/preflight-dist" --menu-out "$RUNNER_TEMP/preflight-dist/skill-menu.json" --version "$RELEASE_VERSION"
+          else
+            python "$RUNNER_TEMP/package-skills.py" --skills-dir skills --out-dir "$RUNNER_TEMP/preflight-dist" --menu-out "$RUNNER_TEMP/preflight-dist/skill-menu.json" --version "$RELEASE_VERSION"
+          fi
+          rm -rf "$RUNNER_TEMP/preflight-dist"
 
       - name: Create a repository-scoped release token
         if: steps.plan.outputs.action == 'publish'
@@ -99,6 +203,8 @@ jobs:
           set -euo pipefail
           git config user.name 'neatlogs-release[bot]'
           git config user.email 'neatlogs-release[bot]@users.noreply.github.com'
+          clean_origin="https://github.com/${GITHUB_REPOSITORY}.git"
+          trap 'git remote set-url origin "$clean_origin"' EXIT
           git remote set-url origin "https://x-access-token:${RELEASE_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           if [[ "$RELEASE_COMMIT" == true ]]; then
             git add .claude-plugin/plugin.json .claude-plugin/marketplace.json contracts/launch-support-manifest.json
@@ -116,41 +222,86 @@ jobs:
             git tag -a "$tag" -m "Skills ${RELEASE_VERSION}"
           fi
           git push origin "refs/tags/${tag}"
+          git remote set-url origin "$clean_origin"
+          trap - EXIT
 
-      - name: Package skills
-        if: steps.plan.outputs.action == 'publish'
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Only the public skills in skills/. Preview skills live in plugins/neatlogs/skills.
-          python scripts/validate-skills.py --list-standalone > "$RUNNER_TEMP/standalone-skills.txt"
-          test -s "$RUNNER_TEMP/standalone-skills.txt"
-          cd skills
-          while read -r skill_id; do
-            zip -qr "${skill_id}.zip" "${skill_id}/"
-            unzip -tq "${skill_id}.zip"
-          done < "$RUNNER_TEMP/standalone-skills.txt"
-
-      - name: Generate skill-menu.json
+      - name: Package skills and generate skill-menu.json
         if: steps.plan.outputs.action == 'publish'
         shell: bash
         env:
           SKILLS_VERSION: ${{ steps.plan.outputs.version }}
+          RELEASE_RETRY: ${{ steps.plan.outputs.retry }}
         run: |
           set -euo pipefail
-          cd skills
-          base="https://github.com/neatlogs/skills/releases/latest/download"
-          entries=""
-          while read -r skill_id; do
-            dir="${skill_id}/"
-            name=$(grep -m1 '^description:' "${dir}SKILL.md" | sed 's/^description:[[:space:]]*//' | tr -d '"' | cut -c1-80)
-            [[ -n "$name" ]] || name="$skill_id"
-            name=$(printf '%s' "$name" | sed 's/\\/\\\\/g; s/"/\\"/g')
-            [[ -z "$entries" ]] || entries="${entries},"
-            entries="${entries}{\"id\":\"${skill_id}\",\"name\":\"${name}\",\"downloadUrl\":\"${base}/${skill_id}.zip\"}"
-          done < "$RUNNER_TEMP/standalone-skills.txt"
-          printf '{"version":"%s","categories":{"setup":[%s]}}' "$SKILLS_VERSION" "$entries" > skill-menu.json
-          python3 -m json.tool skill-menu.json >/dev/null
+          # Only the public skills in skills/. Preview skills live in plugins/neatlogs/skills.
+          rm -f skills/*.zip skills/skill-menu.json
+          expected_count=""
+          if [[ "$RELEASE_RETRY" != true && -f scripts/package-skills.py ]]; then
+            python scripts/validate-skills.py --list-standalone > "$RUNNER_TEMP/standalone-skills.txt"
+            test -s "$RUNNER_TEMP/standalone-skills.txt"
+            expected_count=$(wc -l < "$RUNNER_TEMP/standalone-skills.txt" | tr -d '[:space:]')
+            test "$expected_count" -gt 0
+            python scripts/package-skills.py --skills-dir skills --skills-file "$RUNNER_TEMP/standalone-skills.txt" --out-dir skills --menu-out skills/skill-menu.json --version "$SKILLS_VERSION" --jobs 4
+          elif [[ -f scripts/validate-skills.py ]] && grep -q -- '--list-standalone' scripts/validate-skills.py; then
+            python scripts/validate-skills.py --list-standalone > "$RUNNER_TEMP/standalone-skills.txt"
+            test -s "$RUNNER_TEMP/standalone-skills.txt"
+            expected_count=$(wc -l < "$RUNNER_TEMP/standalone-skills.txt" | tr -d '[:space:]')
+            test "$expected_count" -gt 0
+            python "$RUNNER_TEMP/package-skills.py" --skills-dir skills --skills-file "$RUNNER_TEMP/standalone-skills.txt" --out-dir skills --menu-out skills/skill-menu.json --version "$SKILLS_VERSION" --jobs 4
+          else
+            python "$RUNNER_TEMP/package-skills.py" --skills-dir skills --out-dir skills --menu-out skills/skill-menu.json --version "$SKILLS_VERSION" --jobs 4
+          fi
+          jq -e '.version == env.SKILLS_VERSION and (.categories.setup | type == "array" and length > 0)' skills/skill-menu.json >/dev/null
+          shopt -s nullglob
+          zips=(skills/*.zip)
+          shopt -u nullglob
+          zip_count=${#zips[@]}
+          test "$zip_count" -gt 0
+          menu_count=$(jq '.categories.setup | length' skills/skill-menu.json)
+          test "$zip_count" -eq "$menu_count"
+          if [[ -n "$expected_count" ]]; then
+            test "$zip_count" -eq "$expected_count"
+          fi
+          for z in "${zips[@]}"; do
+            unzip -tq "$z"
+          done
+
+      - name: Prune unexpected release assets on retry
+        if: steps.plan.outputs.action == 'publish' && steps.plan.outputs.retry == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.release-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="skills-v${RELEASE_VERSION}"
+          expected_all_names=$(jq -c '[(.categories.setup[].id + ".zip"), "skill-menu.json"] | sort' skills/skill-menu.json)
+          if release_assets=$(gh release view --json assets -- "$tag" 2>"$RUNNER_TEMP/prune-view.err"); then
+            stale_assets=$(jq -r --argjson expected "$expected_all_names" '
+              def asset_ok:
+                ((.size | type) == "number") and (.size > 0) and
+                (if has("state") and .state != null then (.state == "uploaded") else true end);
+              (.assets | map(.name)) as $all_names
+              | .assets[]
+              | select(
+                  ((.name as $n | $expected | index($n)) == null)
+                  or (asset_ok | not)
+                  or ((.name as $n | [$all_names[] | select(. == $n)] | length) > 1)
+                )
+              | .name
+            ' <<< "$release_assets")
+            while IFS= read -r stale_name; do
+              [[ -n "$stale_name" ]] || continue
+              gh release delete-asset --yes -- "$tag" "$stale_name"
+            done <<< "$stale_assets"
+          else
+            prune_err=$(cat "$RUNNER_TEMP/prune-view.err")
+            if ! grep -qiE 'release not found|HTTP 404|\(404\)' <<< "$prune_err"; then
+              printf '%s\n' "$prune_err" >&2
+              exit 1
+            fi
+          fi
 
       - name: Create the GitHub Release
         if: steps.plan.outputs.action == 'publish'
@@ -160,6 +311,8 @@ jobs:
           tag_name: skills-v${{ steps.plan.outputs.version }}
           name: Skills v${{ steps.plan.outputs.version }}
           body: Auto-published NeatLogs skill packages for coding agents
+          draft: false
+          prerelease: false
           files: |
             skills/*.zip
             skills/skill-menu.json
@@ -176,13 +329,18 @@ jobs:
         run: |
           set -euo pipefail
           tag="skills-v${RELEASE_VERSION}"
-          release=$(gh release view "$tag" --json url,tagName,isDraft,isPrerelease,assets)
-          jq -e --arg tag "$tag" '
+          expected_all_names=$(jq -c '[(.categories.setup[].id + ".zip"), "skill-menu.json"] | sort' skills/skill-menu.json)
+          test "$(jq '.categories.setup | length' skills/skill-menu.json)" -gt 0
+          release=$(gh release view --json url,tagName,isDraft,isPrerelease,assets -- "$tag")
+          jq -e --arg tag "$tag" --argjson expected_all_names "$expected_all_names" '
+            def asset_ok:
+              ((.size | type) == "number") and (.size > 0) and
+              (if has("state") and .state != null then (.state == "uploaded") else true end);
             .tagName == $tag and
             .isDraft == false and
             .isPrerelease == false and
-            any(.assets[]; .name == "skill-menu.json") and
-            any(.assets[]; .name | endswith(".zip"))
+            ([.assets[] | select(asset_ok) | .name] | sort) == $expected_all_names and
+            ([.assets[].name] | sort) == $expected_all_names
           ' <<< "$release" >/dev/null
           remote_tag=$(git ls-remote --tags origin "refs/tags/${tag}" | cut -f1)
           test -n "$remote_tag"

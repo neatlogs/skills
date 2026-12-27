@@ -97,7 +97,9 @@ async def stream_completion(self, model, system_prompt, contents, payload, url, 
 If the call isn't streamed, a normal context manager is fine (no early-close needed):
 
 ```python
-with neatlogs.trace("chat_request", kind="WORKFLOW"):
+ticket_id = "4821"
+turn_number = 1
+with neatlogs.trace(f"Support inquiry #{ticket_id} · Turn {turn_number}", kind="WORKFLOW"):
     with neatlogs.trace("Gemini generate", kind="LLM") as span:
         span.set_attribute("neatlogs.llm.model_name", model)
         span.set_attribute("neatlogs.llm.provider", "google")

@@ -20,14 +20,18 @@ export NEATLOGS_INGEST_URL=https://eu.ingest.neatlogs.com
 export NEATLOGS_INGEST_URL=https://ingest.neatlogs.com
 ```
 
-Use an ingest key in `x-api-key` or `Authorization: Bearer ...`. The setup handoff configures a managed project ingest key (`nli_…`) in the app's server-side `NEATLOGS_INGEST_KEY` variable. When reusing a personal write key (`nlw_…`), use the app's existing key reference and include the target project name in the root-level `project` field.
+Use an ingest key in `x-api-key` or `Authorization: Bearer ...`. The setup handoff configures a managed project ingest key (`nli_…`) in the app's server-side `NEATLOGS_INGEST_KEY` variable. Pass the key via stdin (`curl --config -`) so it never leaks in process `argv`. When reusing a personal write key (`nlw_…`), use the app's existing key reference and include the target project name in the root-level `project` field.
 
 ```bash
-curl -X POST "$NEATLOGS_INGEST_URL/v1/trace" \
+printf 'header = "x-api-key: %s"\n' "$NEATLOGS_INGEST_KEY" | curl --config - -sS -X POST "$NEATLOGS_INGEST_URL/v1/trace" \
   -H "Content-Type: application/json" \
-  -H "x-api-key: $NEATLOGS_INGEST_KEY" \
   -d '{
-    "name": "answer-question",
+    "name": "HTTP ingest inquiry · Turn 1",
+    "attributes": {
+      "neatlogs.workflow.name": "Docs Assistant",
+      "neatlogs.session.id": "ses_101",
+      "neatlogs.session.name": "HTTP ingest inquiry"
+    },
     "children": [
       {
         "name": "retrieve-context",

@@ -6,7 +6,7 @@
 - [`Span()` method decorator](#2-span-class-method-decorator)
 - [`trace()` callback wrapper](#3-trace-callback-wrapper)
 - [`log()` structured logging](#4-log--structured-logging)
-- [Combining spans and traces](#5-combining-span-and-trace)
+- [Combining spans and traces](#5-combine-orchestration-with-automatically-captured-calls)
 - [Custom span attributes](#6-custom-span-attributes-via-trace)
 
 Complete reference for all manual instrumentation APIs in the NeatLogs TypeScript SDK.
@@ -300,7 +300,7 @@ Per turn, set them on the root `trace()` or `span()`:
 
 ```typescript
 await trace(
-  { name: 'turn', sessionId: 'conv_123', endUserId: 'u_456', endUserMetadata: { plan: 'pro' } },
+  { name: `Billing inquiry · Turn ${turnNumber}`, kind: 'WORKFLOW', sessionId: 'conv_123', endUserId: 'u_456', endUserMetadata: { plan: 'pro' } },
   async () => { /* this turn's work */ },
 );
 

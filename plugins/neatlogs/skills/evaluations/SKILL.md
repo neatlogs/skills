@@ -14,7 +14,7 @@ Use an evaluator to score a few traces now. Use an evaluation for a set of trace
 
 ## Get a first check working
 
-Use this when the project has no evaluator that fits, or the user does not know what to measure. Do the reading and the proposal yourself. The user should only have to answer "is this one good or bad?" and say yes.
+Use when no evaluator fits or the user is unsure what to measure. Read and propose yourself so they only answer "good or bad?" and confirm.
 
 1. **Read real answers.** List recent traces of one workflow and read the input and final answer of about 20, or all of them if there are fewer. With no traces, run [setup](../setup/SKILL.md) first.
 2. **Name what goes wrong.** Write one line per bad answer, then group them. Choose the group that hurts the user most, not a general quality such as "helpfulness". If every answer looks fine, choose the promise that would hurt most if broken, and say you saw no failure.
@@ -22,7 +22,7 @@ Use this when the project has no evaluator that fits, or the user does not know 
 4. **Write one pass-or-fail check.** Use code when a rule can decide it: valid JSON, a required phrase, a number that must match. Code is free and gives the same answer every time. Use an AI judge only when it takes reading to decide.
 5. **Try it on those two answers.** It must pass the good one and fail the bad one. Then score a few more and show the results with links.
 
-A code check is a file with one function. It returns each question's key, which is the `--pass-fail` label in lower case with underscores:
+A code check returns each pass/fail `outputSpec` key:
 
 ```python
 def evaluate(item):
@@ -31,9 +31,11 @@ def evaluate(item):
 ```
 
 ```sh
-neatlogs evaluators preview --code check.py --pass-fail "Names a time limit" --trace <trace-id>
-neatlogs evaluators create --name "Names a time limit" --code check.py --pass-fail "Names a time limit"
+neatlogs evaluators preview --request-stdin < preview.json
+neatlogs evaluators create --body-stdin < evaluator.json
 ```
+
+Pass `item.traceId`, `type: "code"`, `codeLanguage: "python"`, `codeSource`, and `outputSpec` in JSON (`neatlogs schema show post_api_v1_public_evaluators_preview`).
 
 For an AI judge, write what passes, what fails, and one example of each, taken from step 3. Ask one question per field. Avoid 1–10 scores: nobody can say what separates a 6 from a 7.
 
@@ -47,16 +49,18 @@ Then stop and show the result. Add a second check only for another problem you a
 
 ## Trust an AI judge
 
-Before anyone relies on its scores, have the user mark about 20 answers as pass or fail, with both kinds present, without seeing the judge's result. Run the judge on the same ones. Report how many bad answers it caught and how many good ones it passed, as two numbers. One average hides a judge that passes everything. Fix the instructions where they differ, then check on answers you did not use for fixing.
+Before relying on its scores, have the user mark ~20 mixed answers pass/fail blind. Run the judge on them and report caught bad and passed good separately (one average hides a judge that passes everything). Fix disagreements, then recheck on unseen answers.
 
 ## Score with an evaluator
 
 1. List the evaluators and reuse one that measures the same thing.
 2. Preview a new or changed one on a known good and a known bad trace. An AI preview uses credits, so show those two traces and get a yes before the first one. If it gets either wrong, fix the instructions before saving.
 3. Create it, then start a run with a trace ID, and a span ID to judge one step.
-4. Read the run until `status` is `succeeded`, `failed` or `cancelled`. Report the score with its reasoning. A failed run is not a failing score.
+4. Read the run until `status` is `succeeded`, `failed` or `cancelled` (`evaluators run` has no `--wait` flag — poll with `evaluators run-status`). Report the score with its reasoning. A failed run is not a failing score.
 
 Every AI evaluator preview, test and run uses credits, including the first. Before it, confirm which traces, how many, and that credits are used. A code evaluator uses none.
+
+**Credentials:** OAuth-only (`--credential-source profile` / `nloa_*`; `nlsa_*` fails locally with exit `4` `UNSUPPORTED_CREDENTIAL`): `evaluators preview`, `evaluators validate-code`, `evaluators playground`, `evaluators run`/`run-status`/`run-cancel`, `evals activate`, `classifiers`, `experiments`, and `sandbox`. Service-account `nlsa_*` tokens work on `evaluators list`/`get`/`create`/`update`, `datasets`, `traces`, `detections`, `alerts`, `incidents`, and `fixes list`/`get`/`versions`.
 
 ## Run an evaluation
 
@@ -74,16 +78,16 @@ Every AI evaluator preview, test and run uses credits, including the first. Befo
 | List or read evaluators | `get_api_v1_public_evaluators`, `get_api_v1_public_evaluators_evaluatorId` | `evaluators list`, `evaluators get` |
 | Preview an evaluator | `post_api_v1_public_evaluators_preview` | `evaluators preview` |
 | Create or change an evaluator | `post_api_v1_public_evaluators`, `patch_api_v1_public_evaluators_evaluatorId` | `evaluators create`, `evaluators update` |
-| Score a trace | `post_api_v1_public_evaluators_evaluatorId_runs` | `evaluators run --wait` |
+| Score a trace | `post_api_v1_public_evaluators_evaluatorId_runs` | `evaluators run` |
 | Read the score | `get_api_v1_public_evaluators_evaluatorId_runs_runId` | `evaluators run-status` |
 | List or read evaluations | `get_api_v1_public_evaluations`, `get_api_v1_public_evaluations_evaluationId` | `evals list`, `evals get` |
 | Create a draft | `post_api_v1_public_evaluations` | `evals create` |
-| Set the form | `put_api_v1_public_evaluations_evaluationId_form` | `evals set-form` |
-| Preview, then add traces | `post_api_v1_public_evaluations_evaluationId_cohort_preview`, `post_api_v1_public_evaluations_evaluationId_cohort_items_batch_add` | `evals add-traces` |
-| Add members or AI evaluators | `post_api_v1_public_evaluations_evaluationId_reviewers_members`, `post_api_v1_public_evaluations_evaluationId_reviewers_ai` | `evals add-reviewers` |
-| Activate | `post_api_v1_public_evaluations_evaluationId_activate` | `evals launch` |
+| Set the form | `put_api_v1_public_evaluations_evaluationId_form` | `evals form set` |
+| Preview, then add traces | `post_api_v1_public_evaluations_evaluationId_cohort_preview`, `post_api_v1_public_evaluations_evaluationId_cohort_items_batch_add` | `evals cohort preview`, `evals cohort add` |
+| Add members or AI evaluators | `post_api_v1_public_evaluations_evaluationId_reviewers_members`, `post_api_v1_public_evaluations_evaluationId_reviewers_ai` | `evals add-members`, `evals add-ai` |
+| Activate | `post_api_v1_public_evaluations_evaluationId_activate` | `evals activate` |
 | Progress and responses | `get_api_v1_public_evaluations_evaluationId_progress`, `get_api_v1_public_evaluations_evaluationId_responses` | `evals progress`, `evals responses` |
-| Scores already on a trace | `get_api_v1_public_traces_traceId_evaluations` | `api run` |
+| Scores already on a trace | `get_api_v1_public_traces_traceId_evaluations` | `traces evaluations` |
 
 Never submit a review on a person's behalf.
 
